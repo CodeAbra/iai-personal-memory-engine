@@ -205,6 +205,28 @@ def _l2_segments(
     return summaries
 
 
+def user_model_segment(
+    store: MemoryStore,
+    record_ids: list[str],
+    *,
+    budget: int = RICH_CLUB_BUDGET_TOKENS,
+) -> str:
+    """Render user-model prefetch hits as one l2 segment.
+
+    ``UserModelPrefetcher.prefetch`` answers with record ids, while l2 holds
+    rendered segments: an id appended raw surfaces as a bare UUID under
+    "## Topic communities". Render through the rich-club path so a hit reads
+    as a memory line, and drop ids that no longer resolve.
+    """
+    ids: list[UUID] = []
+    for rid in record_ids:
+        try:
+            ids.append(UUID(str(rid)))
+        except (TypeError, ValueError):
+            continue
+    return _rich_club_segment_with_budget(store, ids, budget=budget)
+
+
 def _rich_club_segment(store: MemoryStore, rich_club: list[UUID]) -> str:
     return _rich_club_segment_with_budget(store, rich_club, budget=RICH_CLUB_BUDGET_TOKENS)
 
