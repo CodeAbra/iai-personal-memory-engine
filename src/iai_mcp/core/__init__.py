@@ -2399,14 +2399,13 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 store, _user_model, top_k=_user_model_cfg.prefetch_top_k,
             )
             if _prefetched_ids:
-                _existing = set(payload.l2)
-                _new = [
-                    rid for rid in _prefetched_ids if rid not in _existing
-                ]
-                payload.l2 = _new + list(payload.l2)
-                _cap = len(_existing) + _user_model_cfg.prefetch_top_k
-                if len(payload.l2) > _cap:
-                    payload.l2 = payload.l2[:_cap]
+                from iai_mcp.session import user_model_segment
+                _seg = user_model_segment(store, _prefetched_ids)
+                if _seg:
+                    payload.l2 = [_seg] + list(payload.l2)
+                    _cap = max(1, _user_model_cfg.prefetch_top_k)
+                    if len(payload.l2) > _cap:
+                        payload.l2 = payload.l2[:_cap]
         except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
             import logging
             logging.getLogger(__name__).warning(

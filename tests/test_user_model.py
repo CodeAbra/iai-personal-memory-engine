@@ -418,5 +418,68 @@ def test_R7_defaults_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.user_model_path == "~/.iai-mcp/user_model.json"
     assert cfg.dry_run is True
 
+def test_R8_session_start_payload_renders_prefetch_hits_as_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The prefetcher answers with record ids; l2 must carry rendered lines.
+
+    Regression: the ids were appended to ``payload.l2`` verbatim, so every
+    prefetch hit surfaced as a bare UUID under "## Topic communities".
+    """
+    from iai_mcp.core import dispatch
+
+    monkeypatch.setenv("IAI_MCP_USER_MODEL_DRY_RUN", "false")
+
+    store = _make_store(tmp_path)
+    cid = uuid.uuid4()
+    surface = "alice topic alpha second record"
+    # The community label is the newest member's surface, so the topic-matching
+    # record is seeded last.
+    _seed_records_for_communities(
+        store, [("alice topic alpha", cid), (surface, cid)],
+    )
+
+    save(UserModel(
+        top_recent_topics=[surface],
+        tool_usage_freq={},
+        time_of_day_pattern={},
+        last_updated=datetime.now(timezone.utc),
+        aggregation_window_days=30,
+    ))
+
+    payload = dispatch(
+        store, "session_start_payload", {"session_id": "regression"},
+    )
+    l2 = payload["l2"]
+
+    assert l2, "prefetcher matched this store but nothing reached l2"
+    for segment in l2:
+        with pytest.raises(ValueError):
+            uuid.UUID(segment.strip())
+    assert any("alice topic alpha" in segment for segment in l2), l2
+
+def test_R9_user_model_segment_skips_non_ids_and_unresolvable_hits(
+    tmp_path: Path,
+) -> None:
+    from iai_mcp.session import user_model_segment
+
+    store = _make_store(tmp_path)
+    real = _seed_records_for_communities(
+        store, [("alice topic alpha", uuid.uuid4())],
+    )[0]
+
+    segment = user_model_segment(
+        store, [str(uuid.uuid4()), "not-a-uuid", str(real)],
+    )
+
+    assert "alice topic alpha" in segment, segment
+    assert "not-a-uuid" not in segment
+    # A hit whose record is gone must not leave a dangling id on the surface.
+    assert all(line.strip() for line in segment.splitlines())
+    for line in segment.splitlines():
+        with pytest.raises(ValueError):
+            uuid.UUID(line.strip())
+    assert user_model_segment(store, []) == ""
+
 if __name__ == "__main__":  # pragma: no cover -- direct-run convenience
     raise SystemExit(pytest.main([__file__, "-v"]))
