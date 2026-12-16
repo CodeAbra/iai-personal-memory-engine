@@ -669,11 +669,17 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
         _write_state_file(tmp_path, str(new_offset))
         os.replace(tmp_path, offset_path)
         # Rename durability needs the directory entry flushed too.
-        dfd = os.open(str(state_dir), os.O_RDONLY)
+        # POSIX-only: Windows cannot open a directory as a file descriptor
+        # (os.open raises PermissionError [Errno 13]); the directory fsync is a
+        # durability nicety and is safely skipped there.
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            dfd = os.open(str(state_dir), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except (OSError, PermissionError):
+            pass
 
         try:
             _drive_trajectory_metrics(args.session_id, state_dir)
