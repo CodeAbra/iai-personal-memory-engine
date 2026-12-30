@@ -257,6 +257,46 @@ class TestAntigravityCaptureWrapper:
 
 
 class TestHermesRecallWrapper:
+    @pytest.mark.parametrize(
+        ("fields", "route", "prompt"),
+        [
+            ({"extra": {"is_first_turn": True, "user_message": "café"}}, "session", "café"),
+            ({"extra": {"is_first_turn": False, "user_message": "café"}}, "per-turn", "café"),
+            ({"is_first_turn": True, "user_message": "legacy"}, "session", "legacy"),
+            ({"is_first_turn": False, "user_message": "legacy"}, "per-turn", "legacy"),
+            (
+                {"is_first_turn": False, "extra": {"is_first_turn": True, "user_message": "nested"}},
+                "per-turn", "nested",
+            ),
+            (
+                {"user_message": "", "extra": {"is_first_turn": True, "user_message": "nested"}},
+                "session", "",
+            ),
+            ({"extra": ["unexpected"]}, "per-turn", ""),
+            ({"extra": None}, "per-turn", ""),
+        ],
+        ids=["nested-first", "nested-later", "flat-first", "flat-later", "explicit-false",
+             "explicit-empty", "list-extra", "null-extra"],
+    )
+    def test_routes_event_and_preserves_prompt(
+        self, tmp_path: Path, fields: dict, route: str, prompt: str,
+    ) -> None:
+        staged = _stage(
+            tmp_path, "#!/usr/bin/env bash\nprintf 'session\\n'\ncat\n",
+            "iai-mcp-session-recall.sh",
+        )
+        per_turn = staged / "iai-mcp-per-turn-recall.sh"
+        per_turn.write_text("#!/usr/bin/env bash\nprintf 'per-turn\\n'\ncat\n")
+        proc = _run(staged, "iai-mcp-hermes-recall.sh",
+                    {"session_id": "h1", "cwd": "/synthetic", **fields}, tmp_path)
+        assert proc.returncode == 0
+        assert not proc.stderr
+        child_route, child_input = json.loads(proc.stdout)["context"].split("\n", 1)
+        assert (child_route, json.loads(child_input)) == (route, {
+            "session_id": "h1", "source": "startup", "cwd": "/synthetic",
+            "transcript_path": "", "prompt": prompt,
+        })
+
     def test_first_turn_wraps_in_context_envelope(self, tmp_path: Path) -> None:
         staged = _stage(
             tmp_path, "#!/usr/bin/env bash\nprintf 'identity block'\n",
