@@ -33,7 +33,9 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import uuid4
+
+from bench.adapters.throwaway_store import throwaway_store
 
 PRODUCTION_STORE = Path.home() / ".iai-mcp"
 BENCH_PASSPHRASE = "iai-mcp-bench-falsifiability-deterministic-2026"
@@ -75,7 +77,6 @@ def _fetch_dataset(data_path: Path) -> "list[dict[str, Any]]":
 
 
 def _parse_session_datetime(raw: str, fallback: datetime) -> datetime:
-    # Dataset format: "1:56 pm on 8 May, 2023" (occasionally without minutes).
     for fmt in ("%I:%M %p on %d %B, %Y", "%I %p on %d %B, %Y"):
         try:
             return datetime.strptime(raw.strip(), fmt).replace(tzinfo=timezone.utc)
@@ -123,149 +124,139 @@ def _run_one_conversation(
     from iai_mcp.embed import Embedder
     from iai_mcp.pipeline import recall_for_benchmark
     from iai_mcp.retrieve import build_runtime_graph
-    from iai_mcp.store import MemoryStore
     from iai_mcp.types import MemoryRecord
 
-    store_dir.mkdir(parents=True, exist_ok=True)
-    os.environ["IAI_MCP_STORE"] = str(store_dir)
     if not os.environ.get("IAI_MCP_CRYPTO_PASSPHRASE"):
         os.environ["IAI_MCP_CRYPTO_PASSPHRASE"] = BENCH_PASSPHRASE
-    store = MemoryStore(path=store_dir / "lancedb")
-    asyncio.run(store.enable_async_writes(coalesce_ms=50, max_batch=128))
-    embedder = Embedder()
+    with throwaway_store(store_dir) as store:
+        asyncio.run(store.enable_async_writes(coalesce_ms=50, max_batch=128))
+        embedder = Embedder()
 
-    conversation = sample["conversation"]
-    fallback_base = datetime.now(timezone.utc) - timedelta(days=365)
+        conversation = sample["conversation"]
+        fallback_base = datetime.now(timezone.utc) - timedelta(days=365)
 
-    turns: "list[tuple[str, str, datetime]]" = []
-    for s_idx, s_key in enumerate(_session_keys_in_order(conversation)):
-        session_ts = _parse_session_datetime(
-            str(conversation.get(f"{s_key}_date_time", "")),
-            fallback_base + timedelta(days=s_idx),
-        )
-        for t_idx, turn in enumerate(conversation[s_key] or []):
-            text = str(turn.get("text", "")).strip()
-            dia_id = str(turn.get("dia_id", ""))
-            if not text or not dia_id:
-                continue
-            speaker = str(turn.get("speaker", "")).strip()
-            surface = f"{speaker}: {text}" if speaker else text
-            turns.append((dia_id, surface, session_ts + timedelta(seconds=t_idx)))
+        turns: "list[tuple[str, str, datetime]]" = []
+        for s_idx, s_key in enumerate(_session_keys_in_order(conversation)):
+            session_ts = _parse_session_datetime(
+                str(conversation.get(f"{s_key}_date_time", "")),
+                fallback_base + timedelta(days=s_idx),
+            )
+            for t_idx, turn in enumerate(conversation[s_key] or []):
+                text = str(turn.get("text", "")).strip()
+                dia_id = str(turn.get("dia_id", ""))
+                if not text or not dia_id:
+                    continue
+                speaker = str(turn.get("speaker", "")).strip()
+                surface = f"{speaker}: {text}" if speaker else text
+                turns.append((dia_id, surface, session_ts + timedelta(seconds=t_idx)))
 
-    import numpy as np
+        import numpy as np
 
-    id_to_dia: "dict[str, str]" = {}
-    if embed_window > 0:
-        # Embed each turn with its conversational neighbors (same session
-        # only): the stored surface stays the verbatim turn — only the
-        # vector sees the context that binds a fragment to its topic.
-        session_of = [t[0].split(":")[0] for t in turns]
-        embed_texts = []
-        for i, (_dia, surface, _ts) in enumerate(turns):
-            lo = max(0, i - embed_window)
-            hi = min(len(turns), i + embed_window + 1)
-            parts = [
-                turns[j][1] for j in range(lo, hi)
-                if session_of[j] == session_of[i]
+        id_to_dia: "dict[str, str]" = {}
+        if embed_window > 0:
+            session_of = [t[0].split(":")[0] for t in turns]
+            embed_texts = []
+            for i, (_dia, surface, _ts) in enumerate(turns):
+                lo = max(0, i - embed_window)
+                hi = min(len(turns), i + embed_window + 1)
+                parts = [
+                    turns[j][1] for j in range(lo, hi)
+                    if session_of[j] == session_of[i]
+                ]
+                embed_texts.append("\n".join(parts))
+        else:
+            embed_texts = [t[1] for t in turns]
+        if embed_date:
+            embed_texts = [
+                f"On {ts.strftime('%-d %B %Y')}: {text}"
+                for (_dia, _surface, ts), text in zip(turns, embed_texts)
             ]
-            embed_texts.append("\n".join(parts))
-    else:
-        embed_texts = [t[1] for t in turns]
-    if embed_date:
-        # Prefix the session date into the embedded text only — timestamps
-        # are metadata the record already carries; this binds "when did X"
-        # cues to the vector without touching the verbatim surface.
-        embed_texts = [
-            f"On {ts.strftime('%-d %B %Y')}: {text}"
-            for (_dia, _surface, ts), text in zip(turns, embed_texts)
-        ]
-    embeddings = embedder.embed_batch(embed_texts)
-    emb_matrix = np.asarray(embeddings, dtype=np.float32)
-    emb_matrix /= (np.linalg.norm(emb_matrix, axis=1, keepdims=True) + 1e-12)
-    dia_order = [t[0] for t in turns]
-    for (dia_id, surface, ts), emb in zip(turns, embeddings):
-        rec_id = uuid4()
-        store.insert(MemoryRecord(
-            id=rec_id,
-            tier="episodic",
-            literal_surface=surface,
-            aaak_index="",
-            embedding=list(emb),
-            community_id=None,
-            centrality=0.0,
-            detail_level=2,
-            pinned=False,
-            stability=0.0,
-            difficulty=0.0,
-            last_reviewed=None,
-            never_decay=False,
-            never_merge=False,
-            provenance=[{"ts": ts.isoformat(), "cue": surface[:60],
-                         "session_id": dia_id.split(":")[0]}],
-            created_at=ts,
-            updated_at=ts,
-            tags=["bench-locomo", f"dia:{dia_id}"],
-            language="en",
-        ))
-        id_to_dia[str(rec_id)] = dia_id
+        embeddings = embedder.embed_batch(embed_texts)
+        emb_matrix = np.asarray(embeddings, dtype=np.float32)
+        emb_matrix /= (np.linalg.norm(emb_matrix, axis=1, keepdims=True) + 1e-12)
+        dia_order = [t[0] for t in turns]
+        for (dia_id, surface, ts), emb in zip(turns, embeddings):
+            rec_id = uuid4()
+            store.insert(MemoryRecord(
+                id=rec_id,
+                tier="episodic",
+                literal_surface=surface,
+                aaak_index="",
+                embedding=list(emb),
+                community_id=None,
+                centrality=0.0,
+                detail_level=2,
+                pinned=False,
+                stability=0.0,
+                difficulty=0.0,
+                last_reviewed=None,
+                never_decay=False,
+                never_merge=False,
+                provenance=[{"ts": ts.isoformat(), "cue": surface[:60],
+                             "session_id": dia_id.split(":")[0]}],
+                created_at=ts,
+                updated_at=ts,
+                tags=["bench-locomo", f"dia:{dia_id}"],
+                language="en",
+            ))
+            id_to_dia[str(rec_id)] = dia_id
 
-    asyncio.run(store.disable_async_writes())
-    if entity_link:
-        from iai_mcp.entity_link import mine_entity_edges
-        mine_entity_edges(store)
-    graph, assignment, rich_club = build_runtime_graph(store)
+        asyncio.run(store.disable_async_writes())
+        if entity_link:
+            from iai_mcp.entity_link import mine_entity_edges
+            mine_entity_edges(store)
+        graph, assignment, rich_club = build_runtime_graph(store)
 
-    qa_items = sample["qa"][:qa_limit] if qa_limit else sample["qa"]
-    rows: "list[dict[str, Any]]" = []
-    for qa in qa_items:
-        category = int(qa.get("category", 0))
-        evidence = [str(e) for e in (qa.get("evidence") or [])]
-        if category == ADVERSARIAL_CATEGORY or not evidence:
+        qa_items = sample["qa"][:qa_limit] if qa_limit else sample["qa"]
+        rows: "list[dict[str, Any]]" = []
+        for qa in qa_items:
+            category = int(qa.get("category", 0))
+            evidence = [str(e) for e in (qa.get("evidence") or [])]
+            if category == ADVERSARIAL_CATEGORY or not evidence:
+                rows.append({
+                    "sample_id": sample.get("sample_id", ""),
+                    "category": category,
+                    "question": str(qa.get("question", "")),
+                    "skipped_no_evidence": True,
+                })
+                continue
+            question = str(qa.get("question", ""))
+            resp = recall_for_benchmark(
+                store=store, graph=graph, assignment=assignment,
+                rich_club=rich_club, embedder=embedder,
+                cue=question, session_id="bench-locomo",
+                k_hits=pool, mode="concept",
+            )
+            hits = list(resp.hits) if hasattr(resp, "hits") else []
+            ranked_dia = [
+                id_to_dia.get(str(h.record_id), "") for h in hits
+            ]
+            cue_vec = np.asarray(embedder.embed(question), dtype=np.float32)
+            cue_vec /= (np.linalg.norm(cue_vec) + 1e-12)
+            cos_order = np.argsort(-(emb_matrix @ cue_vec))[:pool]
+            cos_ranked_dia = [dia_order[int(i)] for i in cos_order]
             rows.append({
                 "sample_id": sample.get("sample_id", ""),
                 "category": category,
-                "question": str(qa.get("question", "")),
-                "skipped_no_evidence": True,
+                "question": question,
+                "gold_answer": str(qa.get("answer", "")),
+                "retrieved_top10": [
+                    getattr(h, "literal_surface", "") or "" for h in hits[:10]
+                ],
+                "n_evidence": len(evidence),
+                "evidence_recall_at_5": evidence_recall_at_k(ranked_dia, evidence, 5),
+                "evidence_recall_at_10": evidence_recall_at_k(ranked_dia, evidence, 10),
+                "any_hit_at_5": any_evidence_hit_at_k(ranked_dia, evidence, 5),
+                "any_hit_at_10": any_evidence_hit_at_k(ranked_dia, evidence, 10),
+                "cos_any_hit_at_5": any_evidence_hit_at_k(cos_ranked_dia, evidence, 5),
+                "cos_any_hit_at_10": any_evidence_hit_at_k(cos_ranked_dia, evidence, 10),
+                "cos_evidence_recall_at_10": evidence_recall_at_k(
+                    cos_ranked_dia, evidence, 10),
             })
-            continue
-        question = str(qa.get("question", ""))
-        resp = recall_for_benchmark(
-            store=store, graph=graph, assignment=assignment,
-            rich_club=rich_club, embedder=embedder,
-            cue=question, session_id="bench-locomo",
-            k_hits=pool, mode="concept",
-        )
-        hits = list(resp.hits) if hasattr(resp, "hits") else []
-        ranked_dia = [
-            id_to_dia.get(str(h.record_id), "") for h in hits
-        ]
-        cue_vec = np.asarray(embedder.embed(question), dtype=np.float32)
-        cue_vec /= (np.linalg.norm(cue_vec) + 1e-12)
-        cos_order = np.argsort(-(emb_matrix @ cue_vec))[:pool]
-        cos_ranked_dia = [dia_order[int(i)] for i in cos_order]
-        rows.append({
-            "sample_id": sample.get("sample_id", ""),
-            "category": category,
-            "question": question,
-            "gold_answer": str(qa.get("answer", "")),
-            "retrieved_top10": [
-                getattr(h, "literal_surface", "") or "" for h in hits[:10]
-            ],
-            "n_evidence": len(evidence),
-            "evidence_recall_at_5": evidence_recall_at_k(ranked_dia, evidence, 5),
-            "evidence_recall_at_10": evidence_recall_at_k(ranked_dia, evidence, 10),
-            "any_hit_at_5": any_evidence_hit_at_k(ranked_dia, evidence, 5),
-            "any_hit_at_10": any_evidence_hit_at_k(ranked_dia, evidence, 10),
-            "cos_any_hit_at_5": any_evidence_hit_at_k(cos_ranked_dia, evidence, 5),
-            "cos_any_hit_at_10": any_evidence_hit_at_k(cos_ranked_dia, evidence, 10),
-            "cos_evidence_recall_at_10": evidence_recall_at_k(
-                cos_ranked_dia, evidence, 10),
-        })
-    return rows
+        return rows
 
 
 def _claude_p(prompt: str, timeout: int = 120) -> str:
-    """One subscription-billed `claude -p` call; empty string on failure."""
     try:
         proc = subprocess.run(
             ["claude", "-p", prompt],
@@ -279,10 +270,6 @@ def _claude_p(prompt: str, timeout: int = 120) -> str:
 def _judge_sample(
     rows: "list[dict[str, Any]]", n_sample: int, seed: int = 7,
 ) -> "dict[str, Any]":
-    """Answer-accuracy prong over a disclosed sample: answer strictly from
-    the retrieved top-10 turns, then a yes/no judge against gold. This is
-    the axis third-party leaderboards report; retrieval metrics above stay
-    the primary result."""
     candidates = [
         r for r in rows
         if not r.get("skipped_no_evidence") and r.get("retrieved_top10")

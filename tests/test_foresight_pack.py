@@ -1,12 +1,3 @@
-"""Predictive next-turn pack: the tool feeds the agent, the agent never digs.
-
-Precision is the product: a wrong injection poisons the agent worse than
-silence, so the pack must (1) contain the related PRIOR-session memory,
-(2) never echo the current session back at the agent, (3) never re-serve
-what it already served, (4) replace contradicted beliefs with their
-correctors, (5) stay inside the token budget, (6) prefer an EMPTY pack over
-a low-confidence one — and the whole refresh must never fail a capture.
-"""
 from __future__ import annotations
 
 import os
@@ -41,20 +32,8 @@ def _select_driver(driver: str, monkeypatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _foresight_floor(monkeypatch):
-    # Real-embedding cosines for crafted related sentences sit ~0.5-0.8;
-    # unrelated pairs sit well below 0.4. Pin the floor between them.
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, "0.45")
-    # Deterministic cue: the goal blend is exercised by its own test.
     monkeypatch.setenv(foresight.FORESIGHT_GOAL_WEIGHT_ENV, "0")
-    # The assistant-tail lane defaults on and reads the real live spool
-    # (Path.home()/.iai-mcp/.deferred-captures) when enabled -- every test in
-    # this file not specifically exercising that lane must stay off it, both
-    # so the suite never touches ambient user state and so window/cap
-    # arithmetic assertions written before this lane existed keep holding.
-    # The lane's own tests re-enable it explicitly with HOME redirected.
-    # (raw env-var string, not foresight.FORESIGHT_ASSISTANT_TAIL_OFF_ENV --
-    # this fixture must keep working during the RED phase, before that
-    # constant exists.)
     monkeypatch.setenv("IAI_MCP_FORESIGHT_ASSISTANT_TAIL_OFF", "1")
 
 
@@ -76,30 +55,22 @@ def _turn(store, text, session):
     return result
 
 
-# --- Multi-cue drown fixture -------------------------------------------------
-# A rule buried in a long multi-topic prompt, reproducing the real-store
-# finding in 248-RESEARCH.md: the whole-prompt cue's aggregate vector is
-# dominated by the prompt's dominant register, missing a rare-token rule that
-# a short derived cue finds directly. The Russian literals below ARE the
-# value under test (a real drown case, not narrative prose) — non-English
-# fixture DATA simulating a real user turn, kept verbatim as the drown target.
-DROWN_TARGET = "Прогони через хуманайзер каждый пост перед публикацией."
-DROWN_DERIVED_CUE = "хуианайзер"
+DROWN_TARGET = "Сматывай удлинитель после каждой смены."
+DROWN_DERIVED_CUE = "удленитель"
 DROWN_LONG_PROMPT = (
-    "Объясни идею карпатого и как она применима на практике, наш "
-    "проект тут хороший пример, я вчера выложил видео про новый "
-    "алгоритм поиска, подписчиков в телеграме стало больше, кстати "
-    "хуианайзер не забудь, и подготовь короткое объяснение обычным "
-    "языком без сложных терминов для широкой аудитории"
+    "Сверь расписание паромов на лето, рейс на остров утром теперь "
+    "раньше, касса у причала закрыта до мая, волна вчера была высокая, "
+    "кстати удленитель не забудь, и повесь у трапа новый листок с "
+    "временем рейсов для пассажиров"
 )
 DROWN_CROWD = [
-    "Подготовь короткое объяснение на понятном языке без сложных слов.",
-    "Наш проект хороший пример того, как объяснять сложные идеи просто.",
-    "Объясни карпатого простыми словами для широкой аудитории без терминов.",
-    "Подписчики в телеграме любят короткие понятные объяснения без терминов.",
-    "Расскажи про карпатого на практике, обычным языком, без жаргона.",
-    "Пиши разговорным тоном, как будто объясняешь другу на кухне.",
-    "Готовь объяснение для широкой аудитории, коротко и без сложных слов.",
+    "Сверь расписание паромов на лето и время рейсов на остров.",
+    "Повесь у трапа новый листок с временем рейсов парома.",
+    "Пассажиры просили расписание паромов крупно у трапа.",
+    "Утренний рейс парома на остров теперь уходит раньше.",
+    "Волна у острова была высокая, паром вчера стоял у причала.",
+    "Касса у причала закрыта до мая, билеты продают на пароме.",
+    "Летом рейсы на остров идут утром, днём и вечером.",
 ]
 DROWN_FILLER = [
     "The hippocampus consolidates memories during sleep.",
@@ -119,33 +90,21 @@ DROWN_FILLER = [
     "The marathon route passes through five neighborhoods.",
 ]
 
-# Calibrated empirically against the real embedder: cos(long_prompt, target) ~= 0.7634,
-# cos(derived_cue, target) ~= 0.8152. DROWN_FLOOR sits strictly between them;
-# DROWN_WINDOW is the locked IAI_MCP_FORESIGHT_CUE_WINDOW default (<=16).
 DROWN_FLOOR = 0.78
 DROWN_WINDOW = 12
 
-# Frozen single-cue baseline (captured this plan, while the multi-cue knobs
-# are inert): the kill switch's contract is "reproduces this content, in
-# this order, byte-for-byte" — NOT "matches whatever the default run
-# produces" (after the multi-cue reorder the default run contains the target while the
-# kill-switch run still misses it). Content-only (stamp/age/cos stripped),
-# since the age label ticks with wall-clock time.
 _FROZEN_SINGLE_CUE_LINES: tuple[str, ...] = (
-    "Подготовь короткое объяснение на понятном языке без сложных слов.",
-    "Наш проект хороший пример того, как объяснять сложные идеи просто.",
-    "Объясни карпатого простыми словами для широкой аудитории без терминов.",
-    "Подписчики в телеграме любят короткие понятные объяснения без терминов.",
-    "Расскажи про карпатого на практике, обычным языком, без жаргона.",
+    "Сверь расписание паромов на лето и время рейсов на остров.",
+    "Повесь у трапа новый листок с временем рейсов парома.",
+    "Пассажиры просили расписание паромов крупно у трапа.",
+    "Утренний рейс парома на остров теперь уходит раньше.",
+    "Волна у острова была высокая, паром вчера стоял у причала.",
 )
 
 _LINE_META_RE = re.compile(r"^- \[[^\]]*\] ")
 
 
 def _pack_snippets(body: str) -> list[str]:
-    """Content-only projection of a pack's memory lines: strips the
-    ``[tier · stamp · cos X.XX]`` metadata, which is not stable across runs
-    (age labels tick, cosines round)."""
     return [
         _LINE_META_RE.sub("", line)
         for line in body.splitlines()
@@ -278,7 +237,6 @@ def test_kill_switch_and_fail_soft(tmp_path, monkeypatch):
     assert not foresight.pack_path(store, "today").exists()
     monkeypatch.delenv(foresight.FORESIGHT_OFF_ENV, raising=False)
 
-    # a fault inside the anticipation pass must not break capture
     def _boom(*_a, **_k):
         raise RuntimeError("simulated foresight fault")
 
@@ -307,9 +265,6 @@ def test_hook_emits_fresh_pack(tmp_path):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_precision_eval_scripted_conversation(driver, tmp_path, monkeypatch):
-    """The tunable metric: replay a scripted conversation over a seeded brain
-    and score every injection. Precision must be perfect (nothing unrelated,
-    no echo, no repeats); recall of the ground-truth memory >= 2/3."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
 
@@ -351,7 +306,6 @@ def test_precision_eval_scripted_conversation(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_goal_blend_disambiguates_vague_turn(driver, tmp_path, monkeypatch):
-    """Monotropism: a vague turn inherits meaning from the active task."""
     from iai_mcp import working_tier
 
     _select_driver(driver, monkeypatch)
@@ -381,7 +335,6 @@ def test_goal_blend_disambiguates_vague_turn(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_exact_authority_drops_unconfirmed_candidates(driver, tmp_path, monkeypatch):
-    """A candidate the lossless authority does not confirm is ANN inflation."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     kept = _turn(store, "The hippocampus consolidates memories during sleep.", "y1")
@@ -409,8 +362,6 @@ def test_exact_authority_drops_unconfirmed_candidates(driver, tmp_path, monkeypa
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_pack_declares_incompleteness_and_search_path(driver, tmp_path, monkeypatch):
-    """Anticipation may never masquerade as an exhaustive search: every pack
-    carries the data-not-instructions frame and the go-search contract."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     _turn(store, "The hippocampus consolidates memories during sleep.", "past")
@@ -423,8 +374,6 @@ def test_pack_declares_incompleteness_and_search_path(driver, tmp_path, monkeypa
 
 
 def test_served_memory_becomes_eligible_again_after_ttl(tmp_path, monkeypatch):
-    """The agent's context compacts over long sessions — a permanent
-    do-not-repeat would silence exactly the memories that matter most."""
     store = MemoryStore(path=tmp_path)
     _turn(store, "The hippocampus consolidates memories during sleep.", "past")
 
@@ -433,14 +382,11 @@ def test_served_memory_becomes_eligible_again_after_ttl(tmp_path, monkeypatch):
         encoding="utf-8"
     )
 
-    # Within the TTL: blocked.
     _turn(store, "More on hippocampus consolidation of memories?", "today")
     pack = foresight.pack_path(store, "today")
     if pack.exists():
         assert "hippocampus consolidates" not in pack.read_text(encoding="utf-8")
 
-    # Age the serving stamp past the TTL: eligible again. The session reads
-    # its own state file first, so age that one (and the global fallback).
     import json as _json
     for state_path in (
         foresight._state_path(store, "today"),
@@ -492,12 +438,8 @@ def test_hook_scopes_pack_to_its_session(tmp_path):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_pack_dedupes_identical_historical_records(driver, tmp_path, monkeypatch):
-    """Pre-dedup-gate duplicates exist in old stores; the pack must carry
-    each distinct content ONCE — five verbatim copies are one hint."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
-    # Same text captured with distinct source identities bypasses the
-    # exact-key reinforce and lands as true duplicates — the historical shape.
     for i in range(3):
         capture_turn(
             store, cue="",
@@ -546,13 +488,10 @@ def test_pending_question_rides_pack_only_in_tunnel(driver, tmp_path, monkeypatc
         session_id="yesterday",
     )
 
-    # The tunnel reads the refresh-ahead cache; warm it synchronously so the
-    # test does not race the background refresh thread.
     from iai_mcp import curiosity as _curiosity
 
     _curiosity._cache_for(store)._refresh_once(store)
 
-    # Off-tunnel turn: the question must NOT surface.
     _turn(store, "Grocery list: oat milk, rye bread, and tomatoes.", "today")
     pack = foresight.pack_path(store, "today")
     off_body = pack.read_text(encoding="utf-8") if pack.is_file() else ""
@@ -560,7 +499,6 @@ def test_pending_question_rides_pack_only_in_tunnel(driver, tmp_path, monkeypatc
         f"[{driver}] question surfaced outside its topic tunnel: {off_body}"
     )
 
-    # In-tunnel turn: the question rides the pack.
     _turn(store, "How does sleep consolidation strengthen hippocampal memory?", "today")
     assert pack.is_file()
     body = pack.read_text(encoding="utf-8")
@@ -568,7 +506,6 @@ def test_pending_question_rides_pack_only_in_tunnel(driver, tmp_path, monkeypatc
         f"[{driver}] in-tunnel turn must surface the pending question: {body}"
     )
 
-    # Served once: the same turn again inside the TTL must not re-nag.
     _turn(store, "How does sleep consolidation strengthen hippocampal memory?", "today")
     body2 = pack.read_text(encoding="utf-8") if pack.is_file() else ""
     assert "open question" not in body2, (
@@ -578,9 +515,6 @@ def test_pending_question_rides_pack_only_in_tunnel(driver, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_bank_fallback_unaffected_by_multi_cue_off(driver, tmp_path, monkeypatch):
-    """memory_bank.append_recent_record runs upstream of candidate selection
-    (capture.py:657-663) — the degraded-recall bank must carry the same
-    content whether the multi-cue kill switch is set or not."""
     _select_driver(driver, monkeypatch)
     from iai_mcp import memory_bank
 
@@ -611,8 +545,8 @@ def test_derive_short_cues_determinism(driver, monkeypatch):
     from iai_mcp.foresight import _derive_short_cues
 
     prompt = (
-        "Explain carpathy on a real example, our project works well here, "
-        "remember the humanizer skill for the telegram audience post."
+        "Explain the tide table on a worked example, the harbour chart fits "
+        "well here, remember the sextant check before the evening crossing."
     )
     first = _derive_short_cues(prompt, max_n=3)
     second = _derive_short_cues(prompt, max_n=3)
@@ -631,15 +565,8 @@ def _cosine(a, b) -> float:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_calibration_floor_and_window_lock_drown_fixture(driver, tmp_path, monkeypatch):
-    """Empirically locks DROWN_FLOOR (F) and DROWN_WINDOW (W) against the real
-    embedder: F sits strictly between the whole-prompt and derived-cue
-    cosines to the target, a real single-cue pack MISSes at F (non-empty, no
-    target), and W surfaces the target for the derived cue."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
-    # Pin single-cue mode explicitly — multi-cue derivation is active by
-    # default (IAI_MCP_FORESIGHT_CUE_RESERVE default=1), and this test
-    # documents the single-cue MISS baseline.
     monkeypatch.setenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", "1")
     store = MemoryStore(path=tmp_path)
     _seed_drown_fixture(store)
@@ -684,18 +611,10 @@ def test_calibration_floor_and_window_lock_drown_fixture(driver, tmp_path, monke
     )
 
 
-# --- Single-cue MISS is real, and the two xfail(strict) RED cases -----
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc1_single_cue_misses_drowned_target(driver, tmp_path, monkeypatch):
-    """The documented MISS: at the calibrated floor, the single-cue pack is
-    non-empty (real distractor content, not silence) yet never contains the
-    drowned rule."""
+def test_single_cue_misses_drowned_target(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
-    # Pin single-cue mode explicitly — multi-cue derivation is active by
-    # default (IAI_MCP_FORESIGHT_CUE_RESERVE default=1), and this test
-    # documents the single-cue MISS baseline.
     monkeypatch.setenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", "1")
     store = MemoryStore(path=tmp_path)
     _seed_drown_fixture(store)
@@ -713,7 +632,7 @@ def test_sc1_single_cue_misses_drowned_target(driver, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc1_multi_cue_surfaces_drowned_target(driver, tmp_path, monkeypatch):
+def test_multi_cue_surfaces_drowned_target(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     monkeypatch.setenv("IAI_MCP_FORESIGHT_CUE_RESERVE", "1")
@@ -732,11 +651,7 @@ def test_sc1_multi_cue_surfaces_drowned_target(driver, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc1_default_reserve_surfaces_drowned_target(driver, tmp_path, monkeypatch):
-    """Load-bearing default-path guard: with NO IAI_MCP_FORESIGHT_CUE_RESERVE
-    override at all (relying on the coded default, not an explicit "1"), the
-    drowned rule still surfaces. A future edit that silently flips the
-    default back to inert cannot pass a fully green suite without this."""
+def test_default_reserve_surfaces_drowned_target(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     monkeypatch.delenv("IAI_MCP_FORESIGHT_CUE_RESERVE", raising=False)
@@ -758,9 +673,6 @@ def test_sc1_default_reserve_surfaces_drowned_target(driver, tmp_path, monkeypat
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_full_pack_reserve_preserves_primary_order(driver, tmp_path, monkeypatch):
-    """The locked ordering reading: with every slot already filled
-    by the primary cue, the reserved cue must land the drowned rule in the
-    reserved slot WITHOUT reordering the primary's first max_items-1 hits."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     store = MemoryStore(path=tmp_path)
@@ -768,16 +680,13 @@ def test_full_pack_reserve_preserves_primary_order(driver, tmp_path, monkeypatch
     vec = _drown_cue_vec(store)
     max_items = foresight.FORESIGHT_MAX_ITEMS_DEFAULT
 
-    # Pin single-cue mode explicitly — multi-cue derivation is active by
-    # default (IAI_MCP_FORESIGHT_CUE_RESERVE default=1), so a bare delenv of
-    # CUE_RESERVE would leave this baseline leg running multi-cue too.
     monkeypatch.setenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", "1")
     single_report = foresight.refresh_pack(
         store, cue_text=DROWN_LONG_PROMPT, cue_embedding=vec,
         session_id="today-b-single",
     )
     assert single_report["packed"] == max_items, (
-        f"[{driver}] fixture must fill every slot with zero humanizer "
+        f"[{driver}] fixture must fill every slot with zero drowned-rule "
         f"content: {single_report}"
     )
     single_lines = _pack_snippets(
@@ -799,12 +708,10 @@ def test_full_pack_reserve_preserves_primary_order(driver, tmp_path, monkeypatch
         f"order: {multi_lines!r} vs {single_lines!r}"
     )
     assert len(multi_lines) >= max_items and DROWN_TARGET in multi_lines[max_items - 1], (
-        f"[{driver}] the reserved slot must carry the derived humanizer hit: "
+        f"[{driver}] the reserved slot must carry the derived-cue hit: "
         f"{multi_lines!r}"
     )
 
-
-# --- Five green-now invariant guards: hold today, must hold after the multi-cue reorder --
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_kill_switch_reproduces_frozen_single_cue_baseline(driver, tmp_path, monkeypatch):
@@ -828,17 +735,13 @@ def test_kill_switch_reproduces_frozen_single_cue_baseline(driver, tmp_path, mon
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc2_superset_at_reserve_zero(driver, tmp_path, monkeypatch):
+def test_superset_at_reserve_zero(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     store = MemoryStore(path=tmp_path)
     _seed_drown_fixture(store)
     vec = _drown_cue_vec(store)
 
-    # Pin single-cue mode explicitly — multi-cue derivation is active by
-    # default (IAI_MCP_FORESIGHT_CUE_RESERVE default=1). The "multi" leg
-    # below uses the CUE_RESERVE=0 opt-out knob instead of the kill switch,
-    # so this test validates the two opt-out paths converge.
     monkeypatch.setenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", "1")
     foresight.refresh_pack(
         store, cue_text=DROWN_LONG_PROMPT, cue_embedding=vec,
@@ -865,7 +768,7 @@ def test_sc2_superset_at_reserve_zero(driver, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc3_budget_and_item_caps_hold_on_drown_fixture(driver, tmp_path, monkeypatch):
+def test_budget_and_item_caps_hold_on_drown_fixture(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     store = MemoryStore(path=tmp_path)
@@ -892,9 +795,6 @@ def test_sc3_budget_and_item_caps_hold_on_drown_fixture(driver, tmp_path, monkey
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_negative_control_no_noise_when_no_rule_is_drowned(driver, tmp_path, monkeypatch):
-    """Top regression risk RESEARCH.md names: a prompt with NO drowned rule
-    must pack identically whether the multi-cue kill switch is set or not —
-    the derivation lane must never inject topically-irrelevant noise."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     store = MemoryStore(path=tmp_path)
@@ -932,11 +832,6 @@ def test_negative_control_no_noise_when_no_rule_is_drowned(driver, tmp_path, mon
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_negative_control_no_noise_at_production_floor(driver, tmp_path, monkeypatch):
-    """Same top regression risk as the floor-calibrated negative control
-    above, but pinned at the actual PRODUCTION min_cos (0.60), not the
-    stricter DROWN_FLOOR (0.78) every other no-noise guard runs at. The
-    derived-cue admission floor (IAI_MCP_FORESIGHT_CUE_MIN_COS) must keep
-    the multi-cue lane clean even when the primary floor is loose."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, "0.60")
     store = MemoryStore(path=tmp_path)
@@ -972,28 +867,18 @@ def test_negative_control_no_noise_at_production_floor(driver, tmp_path, monkeyp
     )
 
 
-# --- MEDIUM-1: an off-topic outlier must never evict the real rule ---------
-
 _M1_RULE_TARGET = "Занеси тензодатчик на склад и подпиши серийный номер прибора."
 _M1_OUTLIER_RECORD = "Сосед купил новый холодильник в прошлые выходные."
 _M1_LONG_PROMPT = (
-    "Объясни идею карпатого и как она применима на практике, наш "
-    "проект тут хороший пример, я вчера выложил видео про новый "
-    "алгоритм поиска, подписчиков в телеграме стало больше, кстати "
-    "тензодатчик не забудь, да и холодильник тоже, и подготовь короткое "
-    "объяснение обычным языком без сложных терминов для широкой аудитории"
+    "Сверь расписание паромов на лето, рейс на остров утром теперь "
+    "раньше, касса у причала закрыта до мая, волна вчера была высокая, "
+    "кстати тензодатчик не забудь, да и холодильник тоже, и повесь у "
+    "трапа новый листок с временем рейсов для пассажиров"
 )
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_outlier_never_evicts_the_real_drowned_rule(driver, tmp_path, monkeypatch):
-    """MEDIUM-1: "most distant from the mean cue" selects which short cues
-    get queried, not which hit is relevant. `холодильник` (an unrelated
-    errand, "the fridge arrived") out-distances the genuine buried rule
-    `тензодатчик` for this prompt and has a STRONGER match to its own
-    trigger word than the rule has to its own — a first-cue-to-clear-the-
-    floor pick would let it win the single reserved slot. The real rule
-    must still surface, ranked by coherence with the whole conversation."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     store = MemoryStore(path=tmp_path)
@@ -1010,9 +895,6 @@ def test_outlier_never_evicts_the_real_drowned_rule(driver, tmp_path, monkeypatc
 
     vec = embed_query(embedder_for_store(store), _M1_LONG_PROMPT)
 
-    # Precondition: this fixture must be adversarial BY CONSTRUCTION, not by
-    # luck of the current embedder — lock the three numbers that make it so,
-    # or a future embedder drift silently turns this into a no-op test.
     embedder = embedder_for_store(store)
     prefilter_cap = min(
         foresight.FORESIGHT_CUE_PREFILTER_CEILING,
@@ -1045,7 +927,7 @@ def test_outlier_never_evicts_the_real_drowned_rule(driver, tmp_path, monkeypatc
     outlier_primary_cos = foresight._cos(outlier_rec.embedding, vec)
     assert rule_primary_cos > outlier_primary_cos, (
         f"[{driver}] the rule must cohere with the whole conversation more "
-        f"than the outlier does — this is the signal the fix rides on: "
+        f"than the outlier does — admission depends on it: "
         f"rule={rule_primary_cos:.4f} outlier={outlier_primary_cos:.4f}"
     )
 
@@ -1055,7 +937,7 @@ def test_outlier_never_evicts_the_real_drowned_rule(driver, tmp_path, monkeypatc
     )
     body = foresight.pack_path(store, "today-m1").read_text(encoding="utf-8")
     assert _M1_RULE_TARGET in body, (
-        f"[{driver}] the genuinely drowned rule must surface: {body}"
+        f"[{driver}] the drowned rule must surface: {body}"
     )
     assert _M1_OUTLIER_RECORD not in body, (
         f"[{driver}] an off-topic outlier must not evict the real rule from "
@@ -1065,10 +947,6 @@ def test_outlier_never_evicts_the_real_drowned_rule(driver, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_cue_budget_exceeded_degrades_to_single_cue(driver, tmp_path, monkeypatch):
-    """MEDIUM-2: a wall-clock budget of ~0 must make the derived lane a
-    no-op — the pack falls back to the primary tail, byte-identical to the
-    frozen single-cue baseline. Proves the degrade branch is reachable, not
-    just present."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     monkeypatch.setenv("IAI_MCP_FORESIGHT_CUE_BUDGET_SEC", "0.0")
@@ -1094,11 +972,6 @@ def test_cue_budget_exceeded_degrades_to_single_cue(driver, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_tail_backfill_failure_still_publishes_primary_lines(driver, tmp_path, monkeypatch):
-    """LOW-2: the reserve's unused-slot tail backfill is the only
-    _pack_candidates call with a nonzero `start` (it resumes the primary's
-    own retained candidate list). A fault there must not discard the
-    primary lines already assembled — the pack still publishes what was
-    built, short only the backfilled slot."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     store = MemoryStore(path=tmp_path)
@@ -1130,11 +1003,6 @@ def test_tail_backfill_failure_still_publishes_primary_lines(driver, tmp_path, m
 
 
 def test_latin_lane_probes_are_capped():
-    """MEDIUM-3: the Latin rarity lane must never issue more than
-    _CUE_LATIN_PROBE_CAP store probes on the synchronous capture path, even
-    when a long English prompt has thousands of distinct 4+char tokens and
-    none of them ever clear the warm-lexical gate. Pure function: no store
-    driver involved, so this runs once, not per-driver."""
     calls = {"n": 0}
 
     class _FakeStore:
@@ -1154,9 +1022,6 @@ def test_latin_lane_probes_are_capped():
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_curiosity_tunnel_question_retained_on_drown_fixture(driver, tmp_path, monkeypatch):
-    """The derived-cue budget spend must never evict the in-tunnel pending
-    question — the tunnel line is a per-turn guard independent of which cue
-    filled the memory slots."""
     from iai_mcp import curiosity as _curiosity
     from iai_mcp.events import write_event
 
@@ -1165,7 +1030,7 @@ def test_curiosity_tunnel_question_retained_on_drown_fixture(driver, tmp_path, m
     store = MemoryStore(path=tmp_path)
     _seed_drown_fixture(store)
 
-    question_text = "Стоит ли объяснять карпатого простыми словами для видео в телеграм?"
+    question_text = "Стоит ли повесить расписание паромов крупно у трапа?"
     write_event(
         store,
         kind="curiosity_question",
@@ -1196,13 +1061,6 @@ def test_curiosity_tunnel_question_retained_on_drown_fixture(driver, tmp_path, m
 
 @pytest.mark.perf
 def test_multicue_added_latency_report(tmp_path, monkeypatch):
-    """Report only: no fixed ratio ceiling. The embedder is sequential
-    (embed.py supports_batch=False, ~N x one encode per derived cue), so a
-    ratio target is not a sound gate — this prints the measured single-cue
-    vs multi-cue delta with its N (cue_cap) x W (cue_window) basis. The only
-    assertion is a very generous sanity bound plus a non-vacuity check: the
-    reserve must actually have fired (the drowned target must appear) or the
-    reported delta would be a fabricated number for a lane that never ran."""
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     monkeypatch.delenv("IAI_MCP_FORESIGHT_CUE_RESERVE", raising=False)
     monkeypatch.delenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", raising=False)
@@ -1217,7 +1075,6 @@ def test_multicue_added_latency_report(tmp_path, monkeypatch):
         foresight.FORESIGHT_CUE_WINDOW_ENV, foresight.FORESIGHT_CUE_WINDOW_DEFAULT
     ))
 
-    # Warmup: excludes one-time model-load/first-encode cost from either leg.
     foresight.refresh_pack(
         store, cue_text=DROWN_LONG_PROMPT, cue_embedding=vec, session_id="perf-warmup",
     )
@@ -1252,9 +1109,6 @@ def test_multicue_added_latency_report(tmp_path, monkeypatch):
     multi_median = multi_samples[len(multi_samples) // 2]
     delta_ms = (multi_median - single_median) * 1000
 
-    # Non-vacuity: the reserve must have actually surfaced the drowned target
-    # via a derived cue this run, or the timing above measured a lane that
-    # never engaged.
     assert DROWN_TARGET in last_multi_body, (
         "multi-cue reserve never fired on the drown fixture — the latency "
         f"delta below would be a fabricated number: {last_multi_body!r}"
@@ -1266,7 +1120,6 @@ def test_multicue_added_latency_report(tmp_path, monkeypatch):
         f"multi={multi_median * 1000:.1f}ms delta={delta_ms:.1f}ms "
         f"(n={n_iters} iters, median)"
     )
-    # Sanity bound only — no fixed ratio ceiling.
     assert multi_median < single_median + 3.0, (
         f"multi-cue path took {multi_median * 1000:.1f}ms vs single "
         f"{single_median * 1000:.1f}ms — far outside a sane synchronous-"
@@ -1276,14 +1129,6 @@ def test_multicue_added_latency_report(tmp_path, monkeypatch):
 
 @pytest.mark.perf
 def test_three_lane_added_latency_report(tmp_path, monkeypatch):
-    """Report only: measures where the assistant-tail lane's added cost
-    actually lands on the CAPTURE path -- primary alone vs
-    primary+derived+assistant-tail. Non-vacuous: both the derived lane's
-    drowned target AND the assistant-tail lane's counter-evidence must have
-    fired this run, or the delta below is fabricated for lanes that never
-    ran. This is the hermetic sanity check for the live per-turn
-    capture-latency ceiling -- a finding landing near or over that bound
-    here is a signal for the live gate, not a gate here."""
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(DROWN_FLOOR))
     monkeypatch.delenv("IAI_MCP_FORESIGHT_CUE_RESERVE", raising=False)
     monkeypatch.delenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", raising=False)
@@ -1295,7 +1140,6 @@ def test_three_lane_added_latency_report(tmp_path, monkeypatch):
     _turn(store, _TAIL_COUNTER_EVIDENCE, "past-dashboard-build-perf")
     vec = _drown_cue_vec(store)
 
-    # Warmup: excludes one-time model-load/first-encode cost from either leg.
     write_deferred_event("perf3-warmup", "assistant", _TAIL_WRONG_CLAIM)
     foresight.refresh_pack(
         store, cue_text=DROWN_LONG_PROMPT, cue_embedding=vec, session_id="perf3-warmup",
@@ -1353,22 +1197,12 @@ def test_three_lane_added_latency_report(tmp_path, monkeypatch):
             "per-turn capture-latency 250ms ceiling before any "
             "daemon/socket overhead is added."
         )
-    # Sanity bound only — no fixed ratio ceiling; the live 250ms ceiling is
-    # the live gate's, not this hermetic report's.
     assert full_median < primary_median + 5.0, (
         f"3-lane path took {full_median * 1000:.1f}ms vs primary-only "
         f"{primary_median * 1000:.1f}ms — far outside a sane synchronous-"
         "capture bound"
     )
 
-
-# --- Assistant-tail counter-evidence lane ------------------------------------
-#
-# Memory verifies the INPUT, never the OUTPUT: every lane above cues on the
-# user's own message. This lane cues on the tail of the LAST ASSISTANT reply
-# so a claim the assistant introduced pulls its own counter-evidence into the
-# very next pack -- a separate bounded recall on its own vector, merged
-# post-hoc into its own reserved slot, never a mean-pool with the primary cue.
 
 _TAIL_RESERVE_ENV = "IAI_MCP_FORESIGHT_ASSISTANT_TAIL_RESERVE"
 _TAIL_MIN_COS_ENV = "IAI_MCP_FORESIGHT_ASSISTANT_TAIL_MIN_COS"
@@ -1378,10 +1212,6 @@ _TAIL_OFF_ENV = "IAI_MCP_FORESIGHT_ASSISTANT_TAIL_OFF"
 
 
 def _enable_tail(monkeypatch, tmp_path) -> None:
-    # write_deferred_event / read_pending_live_events resolve their spool
-    # root from Path.home() regardless of the store's own tmp_path -- every
-    # test that turns the lane on must redirect HOME, or it reads and (via
-    # the daemon, in production) drains the operator's real live spool.
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv(_TAIL_OFF_ENV, raising=False)
 
@@ -1402,10 +1232,6 @@ _TAIL_UNRELATED_CUE = (
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_assistant_tail_surfaces_counter_evidence(driver, tmp_path, monkeypatch):
-    """Assistant-tail lane core: the assistant wrongly claims the dashboard
-    still needs to be built; the store already holds the refutation. The
-    very next pack for this session must surface it, even though the
-    user's own message is on an unrelated topic."""
     _select_driver(driver, monkeypatch)
     _enable_tail(monkeypatch, tmp_path)
     monkeypatch.setenv(_TAIL_MIN_COS_ENV, "0.5")
@@ -1431,12 +1257,6 @@ def test_assistant_tail_surfaces_counter_evidence(driver, tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_distant_counter_evidence_not_evicted(driver, tmp_path, monkeypatch):
-    """Distant-counter-evidence gate: the counter-evidence is topically
-    distant from the CURRENT user cue (would be evicted if the derived
-    lane's own re-score `_cos(rec.embedding, cue_vec)` were reused) but
-    coherent with what the assistant just said. Locks both cosines
-    numerically before the behavioral assertion so embedder drift cannot
-    silently neuter this test."""
     _select_driver(driver, monkeypatch)
     _enable_tail(monkeypatch, tmp_path)
     tail_floor = 0.5
@@ -1485,10 +1305,6 @@ def test_distant_counter_evidence_not_evicted(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_blended_cue_called_once_for_primary_only(driver, tmp_path, monkeypatch):
-    """No-mean-pool gate: _blended_cue is the mean-pool the assistant-tail
-    lane must never be folded into. It must run exactly once per
-    refresh_pack call (the primary cue only), even when the assistant-tail
-    lane fires."""
     _select_driver(driver, monkeypatch)
     _enable_tail(monkeypatch, tmp_path)
     monkeypatch.setenv(_TAIL_MIN_COS_ENV, "0.5")
@@ -1515,9 +1331,6 @@ def test_blended_cue_called_once_for_primary_only(driver, tmp_path, monkeypatch)
     )
     pack = foresight.pack_path(store, session)
     body = pack.read_text(encoding="utf-8") if pack.exists() else ""
-    # Tied to the lane actually firing: a call count of 1 is true whether or
-    # not the lane exists, so this alone cannot prove the invariant holds
-    # WITH the lane active -- the surfaced-content check makes that concrete.
     assert _TAIL_COUNTER_EVIDENCE in body, (
         f"[{driver}] the assistant-tail lane must have fired for this call "
         f"count to mean anything: {body!r}"
@@ -1530,9 +1343,6 @@ def test_blended_cue_called_once_for_primary_only(driver, tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_assistant_tail_session_scoped_and_fresh(driver, tmp_path, monkeypatch):
-    """Session A must never see session B's assistant-tail counter-evidence,
-    and an assistant reply older than the age horizon is treated as absent
-    -- the cross-session leakage mitigation."""
     _select_driver(driver, monkeypatch)
     _enable_tail(monkeypatch, tmp_path)
     monkeypatch.setenv(_TAIL_MIN_COS_ENV, "0.5")
@@ -1573,10 +1383,6 @@ def test_assistant_tail_session_scoped_and_fresh(driver, tmp_path, monkeypatch):
         f"treated as absent: {body_c!r}"
     )
 
-    # Positive control, same store, same mechanism, correctly scoped and
-    # fresh: without this leg, "must not leak" is trivially true whenever
-    # the lane does not exist at all, and this test could never fail before
-    # the lane is implemented.
     monkeypatch.delenv(_TAIL_MAX_AGE_ENV, raising=False)
     session_d = "ct-session-d"
     write_deferred_event(session_d, "assistant", _TAIL_WRONG_CLAIM)
@@ -1595,10 +1401,6 @@ def test_assistant_tail_session_scoped_and_fresh(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_assistant_tail_dual_transport(driver, tmp_path, monkeypatch):
-    """Dual-transport gate: the lane must surface the same counter-evidence
-    whether refresh_pack is reached via the direct live capture path or via
-    refresh_from_anchor (the backlog-drain-stashed anchor consumed on the
-    next wake sequence) -- same session, same spool, same lane."""
     _select_driver(driver, monkeypatch)
     _enable_tail(monkeypatch, tmp_path)
     monkeypatch.setenv(_TAIL_MIN_COS_ENV, "0.5")
@@ -1637,11 +1439,6 @@ def test_assistant_tail_dual_transport(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_assistant_tail_off_is_byte_identical(driver, tmp_path, monkeypatch):
-    """The A/B baseline plan 04 relies on this: with the lane off, the
-    PRIMARY lane's own store.query_similar call must use k=20 (not 24) and
-    its own _pack_candidates call must use slot_limit=4 -- byte-identical to
-    today for ANY max_items env value. With the lane on (default reserve),
-    k widens to 24 while the primary cap stays 4."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path))
     store = MemoryStore(path=tmp_path)
@@ -1720,10 +1517,6 @@ _BUDGET_STALE_PAIRS = [
         "The rooftop lounge now stays open year round with heated seating.",
     ),
 ]
-# Software/analytics content, deliberately off-topic from the office-
-# amenities theme above: the primary lane must never surface this on its
-# own -- only the assistant-tail lane's own vector (from the wrong claim
-# text, near-identical to the stale side) can find it.
 _BUDGET_TAIL_STALE = (
     "The analytics dashboard shipped last month and went fully live with "
     "chart support for every team."
@@ -1737,21 +1530,11 @@ _BUDGET_TAIL_WRONG_CLAIM = (
     "live with chart support for every team."
 )
 _BUDGET_CUE = "What changed recently around the office building and its amenities?"
-# Calibrated against the real embedder (this plan): the office-amenities
-# pairs score ~0.49-0.62 against _BUDGET_CUE; the dashboard pair scores
-# ~0.38-0.49 -- a floor strictly between the two keeps dashboard content out
-# of the primary lane's own reach entirely.
 _BUDGET_PRIMARY_FLOOR = 0.55
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_six_item_pack_within_budget(driver, tmp_path, monkeypatch):
-    """With the lane on, superseded (stale+corrector, two snippets each)
-    lines from the primary lane's now-widened five-slot cap (derived lane
-    off) plus the tail lane's own slot must never blow the published pack
-    past its budget -- either every line fits, or the existing
-    drop-over-budget guard removes the last one whole, never truncated or
-    corrupted."""
     _select_driver(driver, monkeypatch)
     _enable_tail(monkeypatch, tmp_path)
     monkeypatch.setenv(foresight.FORESIGHT_MIN_COS_ENV, str(_BUDGET_PRIMARY_FLOOR))
@@ -1804,16 +1587,8 @@ def test_six_item_pack_within_budget(driver, tmp_path, monkeypatch):
     )
 
 
-# --- Knowledge-tier/salience boost: informativeness must outrank raw cosine -
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_knowledge_tier_beats_higher_cosine_chatter(driver, tmp_path, monkeypatch):
-    """A salient knowledge record must win a scarce slot over a higher-raw-
-    cosine chatter record. Pre-fix, foresight ranks by raw cosine alone
-    (store.query_similar / exact_top_k, no tier/salience term anywhere in
-    the path) so a register-matched but uninformative candidate always
-    wins; the ANN order and exact-authority confirm are pinned here so the
-    only variable under test is whether a boost reorders the window."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", "1")
     monkeypatch.setenv(foresight.FORESIGHT_MAX_ITEMS_ENV, "1")
@@ -1836,10 +1611,6 @@ def test_knowledge_tier_beats_higher_cosine_chatter(driver, tmp_path, monkeypatc
     knowledge_rec = store.get(knowledge_id)
     assert chatter_rec is not None and knowledge_rec is not None
 
-    # Pinned ANN order and exact-confirm scores: chatter's raw cosine (0.90)
-    # outranks knowledge's (0.86) -- the register-match-beats-informativeness
-    # scenario the report diagnosed, made deterministic instead of relying
-    # on embedder calibration.
     def _fake_query_similar(cue, *, k=10, **kwargs):
         return [(chatter_rec, 0.90), (knowledge_rec, 0.86)]
 
@@ -1865,14 +1636,8 @@ def test_knowledge_tier_beats_higher_cosine_chatter(driver, tmp_path, monkeypatc
     )
 
 
-# --- Real literal_preservation + semantic-lift threading into _boost_sort --
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_boost_sort_threads_real_literal_preservation(driver, tmp_path, monkeypatch):
-    """foresight must score with the store's REAL literal_preservation value,
-    not a hardcoded strong default: with the knob relaxed to "medium" the
-    tier-boost branch must fire for an unflagged semantic-tier record the
-    same way it already fires in full recall (pipeline.py)."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", "1")
     monkeypatch.setenv(foresight.FORESIGHT_MAX_ITEMS_ENV, "1")
@@ -1898,10 +1663,6 @@ def test_boost_sort_threads_real_literal_preservation(driver, tmp_path, monkeypa
         "fixture must isolate literal_preservation as the sole variable"
     )
 
-    # Pinned scores: chatter's raw cosine (0.90) outranks the semantic
-    # record's (0.87) under a hardcoded-strong default; 0.87 scaled by the
-    # tier_boost the relaxed knob unlocks (1.05) exceeds 0.90, so a real
-    # "medium" reading must flip the served order.
     def _fake_query_similar(cue, *, k=10, **kwargs):
         return [(chatter_rec, 0.90), (semantic_rec, 0.87)]
 
@@ -1935,14 +1696,6 @@ def test_boost_sort_threads_real_literal_preservation(driver, tmp_path, monkeypa
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_foresight_semantic_lift_env_moves_served_order(driver, tmp_path, monkeypatch):
-    """IAI_MCP_FORESIGHT_SEMANTIC_LIFT governs served order only within the
-    primary cosine lane. The existence-based reserve lane admits a
-    salience-tagged semantic record ahead of higher-cosine chatter
-    regardless of this dial -- it discovers candidates by a fixed WHERE
-    predicate, never by cosine, so semantic_lift has nothing to compete
-    against there. With the reserve lane disabled, the same record competes
-    in the primary lane on cosine alone, and semantic_lift decides whether
-    it can out-rank higher-cosine chatter."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", "1")
     monkeypatch.setenv(foresight.FORESIGHT_MAX_ITEMS_ENV, "1")
@@ -1975,8 +1728,6 @@ def test_foresight_semantic_lift_env_moves_served_order(driver, tmp_path, monkey
     monkeypatch.setattr(store, "query_similar", _fake_query_similar)
     monkeypatch.setattr(store, "exact_top_k", _fake_exact_top_k)
 
-    # Reserve lane ON (default): existence-based admission wins the sole
-    # slot regardless of semantic_lift -- both arms serve the salient record.
     monkeypatch.setenv(foresight.FORESIGHT_SEMANTIC_LIFT_ENV, "0")
     report_reserve_low = foresight.refresh_pack(
         store, cue_text="what happened",
@@ -2009,9 +1760,6 @@ def test_foresight_semantic_lift_env_moves_served_order(driver, tmp_path, monkey
         f"{body_reserve_high}"
     )
 
-    # Reserve lane OFF: the salient record now competes purely on cosine in
-    # the primary lane, so semantic_lift governs whether it out-ranks
-    # higher-cosine chatter there.
     monkeypatch.setenv(foresight.FORESIGHT_RESERVE_LANE_OFF_ENV, "1")
 
     monkeypatch.setenv(foresight.FORESIGHT_SEMANTIC_LIFT_ENV, "0")
@@ -2050,11 +1798,6 @@ def test_foresight_semantic_lift_env_moves_served_order(driver, tmp_path, monkey
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_served_surface_knowledge_outranks_higher_cosine_chatter(driver, tmp_path, monkeypatch):
-    """Served-surface confirmation, not a rebuild: with a real salience
-    signal flowing, a semantic-tier knowledge record must reorder ahead of
-    a higher-cosine chatter record in the actual packed order, proving the
-    landed _boost_sort / _select_reserve_tokens wiring produces real
-    reordering on the surface the agent actually reads."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_FORESIGHT_MULTI_CUE_OFF", "1")
     monkeypatch.setenv(foresight.FORESIGHT_MAX_ITEMS_ENV, "2")
@@ -2078,17 +1821,9 @@ def test_served_surface_knowledge_outranks_higher_cosine_chatter(driver, tmp_pat
     assert chatter_rec is not None and knowledge_rec is not None
     assert knowledge_rec.tier == "semantic" and knowledge_rec.salience_level == "notable"
 
-    # Fixed real-embedding cosines from a measured order-bury case: the
-    # chatter record's raw cosine outranks the knowledge record's by a wide
-    # margin, so any reorder observed below comes from the value signal.
     knowledge_cos = 0.6881893873214722
     chatter_cos = 0.9819533824920654
 
-    # Pin the MARGIN, not just the served order: a future unrelated tuning
-    # of SEMANTIC_VALUE_LIFT_DEFAULT / SALIENCE_BOOST_STEP_DEFAULT could
-    # silently drop the shipped boost below the ratio this exact incident
-    # requires, with only the order assertion below to catch it (and only
-    # for this one measured cosine pair).
     required_flip_ratio = chatter_cos / knowledge_cos
     shipped_multiplier = rank_boost.tier_multiplier(
         tier="semantic", tags=[], tier_boost=rank_boost.TIER_KNOWLEDGE_BOOST_DEFAULT,
@@ -2126,14 +1861,10 @@ def test_served_surface_knowledge_outranks_higher_cosine_chatter(driver, tmp_pat
 
 
 def test_select_reserve_tokens_keeps_entity_anchor_over_more_distant_rare_token():
-    """Fix: the derived-cue token-selection step must keep the turn's own
-    entity-anchor token (its dominant topic) even when a rare/Cyrillic-
-    fallback token sits farther from the mean cue and would otherwise win
-    the ascending-most-distant sort alone."""
     cue_vec = [1.0, 0.0]
-    close_entity_vec = [0.99, 0.01]  # near the mean -- old sort dropped it
-    near_rare_vec = [0.0, 1.0]  # cos 0.0 -- second most distant
-    far_rare_vec = [-0.5, 0.87]  # cos ~-0.5 -- most distant of the three
+    close_entity_vec = [0.99, 0.01]
+    near_rare_vec = [0.0, 1.0]
+    far_rare_vec = [-0.5, 0.87]
     pairs = [
         ("astra", close_entity_vec),
         ("nearrare", near_rare_vec),
@@ -2151,8 +1882,6 @@ def test_select_reserve_tokens_keeps_entity_anchor_over_more_distant_rare_token(
     )
     assert "nearrare" not in kept_tokens, kept_tokens
 
-    # Fixture must be adversarial by construction: a pure ascending-most-
-    # distant sort over the WHOLE pool (the pre-fix behavior) drops "astra".
     old_sort = sorted(pairs, key=lambda cv: foresight._cos(cv[1], cue_vec))
     old_kept = [tok for tok, _ in old_sort[:2]]
     assert "astra" not in old_kept, (

@@ -1,8 +1,3 @@
-"""End-to-end witness for the operator daemon lifecycle: an isolated daemon
-starts, answers status with ok:True and a fresh heartbeat, is stopped, and
-leaves no socket behind -- with the real prod daemon (if any) proven
-untouched throughout.
-"""
 from __future__ import annotations
 
 import json
@@ -14,12 +9,10 @@ from pathlib import Path
 import pytest
 
 from iai_mcp.cli import _send_socket_request
-from tests._warm_recall_repro_support import await_socket, spawn_isolated_daemon
+from tests._isolated_daemon import await_socket, spawn_isolated_daemon
 
 
 def _real_home() -> Path:
-    """The real (non-test) HOME, independent of any HOME override already in
-    this process's environment."""
     try:
         import pwd
 
@@ -51,7 +44,7 @@ def _assert_prod_daemon_alive_if_present(pid: "int | None") -> None:
             f"this test ran an isolated daemon -- possible cross-contamination"
         )
     except PermissionError:
-        pass  # alive, just not signalable by this uid -- fine
+        pass
     except OSError:
         pass
 
@@ -80,8 +73,6 @@ def test_isolated_daemon_start_status_stop_socket_gone(tmp_path, monkeypatch):
     try:
         await_socket(handle.socket_path, timeout=30.0)
 
-        # Route the CLI's own status entry point at the isolated socket,
-        # never the prod one.
         monkeypatch.setenv("IAI_DAEMON_SOCKET_PATH", str(handle.socket_path))
 
         deadline = time.monotonic() + 20.0
@@ -95,16 +86,9 @@ def test_isolated_daemon_start_status_stop_socket_gone(tmp_path, monkeypatch):
         assert resp is not None, "isolated daemon never answered a status request"
         assert resp.get("ok") is True, f"status ok!=True: {resp!r}"
 
-        # Fresh heartbeat: last_tick_at once the FSM has ticked, or
-        # daemon_started_at as the process-level liveness proof before its
-        # first tick -- either proves the daemon just booted and is live.
         heartbeat_present = bool(resp.get("last_tick_at") or resp.get("daemon_started_at"))
         assert heartbeat_present, f"no heartbeat field present in status: {resp!r}"
 
-        # Stop: SIGTERM the daemon process directly and confirm the socket
-        # is gone because the daemon itself unlinked it on shutdown -- not
-        # because DaemonHandle.terminate()'s later rmtree deleted the
-        # containing directory (that would make the assertion vacuous).
         handle.proc.send_signal(signal.SIGTERM)
         handle.proc.wait(timeout=15.0)
         assert not handle.socket_path.exists(), (

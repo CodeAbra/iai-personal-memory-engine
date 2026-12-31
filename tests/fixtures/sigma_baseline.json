@@ -15012,7 +15012,7 @@
       "literature_anchor": null,
       "m": 0,
       "n": 0,
-      "note": "live_n2000 unavailable; the 8 mandatory fixtures remain the constitutional gated set.",
+      "note": "live_n2000 unavailable; the 8 mandatory fixtures remain the gated set.",
       "regime": "unavailable",
       "sigma": null,
       "snapshot_path": null,
@@ -35306,7 +35306,6 @@
     }
   },
   "generator_meta": {
-    "consilium_reference": "4/4 unanimous (multi-channel) \u2014 3-round multi-Socratic",
     "generated_at": "2026-05-27T00:00:00+00:00",
     "host_python": "frozen",
     "n_random": 3,
@@ -41761,5 +41760,5 @@
     }
   },
   "schema_version": "1",
-  "sha256_self_check": "79b90bd3e2b66515ba394a924500ebb6eda811bd367aaf624c8e327f805eddef"
+  "sha256_self_check": "e5d6f15c253e13d4a614334c0d45e228c4fcfdfae80f9f62de7b0414ff1934f5"
 }

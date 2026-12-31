@@ -1,14 +1,3 @@
-//! In-memory schema catalog: column metadata and table registry.
-//!
-//! Populated by DDL statements (CREATE TABLE, ALTER TABLE, DROP TABLE, CREATE
-//! INDEX). CREATE INDEX is accepted and recorded as index metadata but does not
-//! create a scan path — the planner always emits a full scan in this engine.
-//!
-//! Type affinity follows the sqlite3 rules: a declared column type maps to one
-//! of INTEGER / REAL / BLOB / NUMERIC / TEXT by a fixed keyword map, falling
-//! back to TEXT for an unknown type. The map is exact parity with the reference
-//! catalog so column storage classes agree across the two storage drivers.
-
 use std::collections::BTreeMap;
 
 use lillibrain::Value;
@@ -17,27 +6,17 @@ use crate::ast::{DdlStmt, Stmt};
 use crate::error::{EngineError, Result};
 use crate::lexer::{tokenize, Token};
 
-/// Metadata for one column in the schema catalog.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnMeta {
-    /// The column name in declaration order.
     pub name: String,
-    /// The sqlite3 affinity: `INTEGER`, `TEXT`, `REAL`, `BLOB`, or `NUMERIC`.
     pub affinity: String,
-    /// True unless the column is `NOT NULL` or part of a PRIMARY KEY.
     pub nullable: bool,
-    /// True when the column participates in the table's PRIMARY KEY.
     pub primary_key: bool,
-    /// True when the column carries a column-level `UNIQUE` constraint.
-    /// Table-level `UNIQUE(...)` and `CREATE UNIQUE INDEX` are not reflected here.
     pub unique: bool,
-    /// The column `DEFAULT`, or `None` when no default was declared. A declared
-    /// `DEFAULT NULL` is carried as `Some(Value::Null)`, distinct from `None`.
     pub default: Option<Value>,
 }
 
 impl ColumnMeta {
-    /// A column with the given name and affinity, nullable, no PK, no default.
     fn new(name: impl Into<String>, affinity: impl Into<String>) -> Self {
         ColumnMeta {
             name: name.into(),
@@ -50,13 +29,7 @@ impl ColumnMeta {
     }
 }
 
-/// Map a declared type token to its sqlite3 affinity.
-///
-/// Tries a direct lookup against the keyword map first, then a substring match
-/// for compound type names (e.g. `VARYING CHARACTER`), then falls back to TEXT.
 fn affinity_for(type_token: &str) -> String {
-    // The keyword → affinity pairs, in the reference's iteration order so a
-    // substring match resolves identically.
     const MAP: &[(&str, &str)] = &[
         ("INTEGER", "INTEGER"),
         ("INT", "INTEGER"),
@@ -89,14 +62,6 @@ fn affinity_for(type_token: &str) -> String {
     "TEXT".to_string()
 }
 
-/// Coerce a value to a column affinity, following the sqlite3 storage-class
-/// rules: an INTEGER-affinity column stores a whole-valued REAL as an integer
-/// and a numeric-looking TEXT as a number; a REAL-affinity column stores an
-/// integer as a real; a TEXT-affinity column stores a number as its text form;
-/// a BLOB-affinity column applies no coercion. NULL is never coerced.
-///
-/// This is the single coercion the row executor reuses so a stored cell's
-/// storage class agrees with stdlib sqlite3 for the same column type.
 pub fn coerce_affinity(value: Value, affinity: &str) -> Value {
     match (affinity, &value) {
         (_, Value::Null) | (_, Value::Blob(_)) => value,
@@ -119,21 +84,8 @@ pub fn coerce_affinity(value: Value, affinity: &str) -> Value {
     }
 }
 
-/// Render a float to the text form sqlite3 stores when coercing a REAL into a
-/// TEXT column (and the form Python's `str(float)` produces).
-///
-/// sqlite3 renders a whole-valued REAL with a trailing `.0` (`1.0` -> `"1.0"`,
-/// not `"1"`), unlike Rust's default `{}` formatting which drops it. Rust's
-/// shortest round-tripping decimal (Ryū) equals sqlite3 / Python `str(float)`
-/// byte-for-byte across the bounded decimal range these REAL columns carry
-/// (scores, weights), and Rust emits no scientific notation for `f64` — so the
-/// only normalization needed is guaranteeing the decimal point sqlite3 always
-/// keeps on a whole value.
 pub fn render_float_text(f: f64) -> String {
     if f.is_nan() {
-        // sqlite3 stores a NaN REAL as NULL; the coercion layer never reaches a
-        // NaN through a normal bind, but render a stable token rather than the
-        // platform-specific "NaN" if one ever arrives.
         return "0.0".to_string();
     }
     if f.is_infinite() {
@@ -151,9 +103,6 @@ pub fn render_float_text(f: f64) -> String {
     }
 }
 
-/// Coerce a numeric-looking text cell for an INTEGER / NUMERIC affinity: an
-/// integer string becomes Int, a real string becomes Float (or Int when whole
-/// for INTEGER affinity), a non-numeric string is left as text.
 fn coerce_numeric_text(s: &str, affinity: &str) -> Value {
     if let Ok(i) = s.parse::<i64>() {
         return Value::Int(i);
@@ -167,24 +116,14 @@ fn coerce_numeric_text(s: &str, affinity: &str) -> Value {
     Value::Text(s.to_string())
 }
 
-/// Registry mapping table names to their ordered column metadata list.
-///
-/// Insertion order of tables is preserved (a `BTreeMap` would reorder them);
-/// the index registry is stored for completeness and never selects a scan path.
 #[derive(Debug, Default, Clone)]
 pub struct Catalog {
     tables: Vec<(String, Vec<ColumnMeta>)>,
-    // table → list of (index_name, column, is_partial). Recorded, never used.
     indexes: BTreeMap<String, Vec<(String, String, bool, bool)>>,
-    // table → the original CREATE TABLE text, as the `sql` column of the
-    // sqlite_master row for that table. Set when a CREATE TABLE is applied.
     ddl_sql: BTreeMap<String, String>,
-    // table → its B-tree root page, as the `rootpage` column of the
-    // sqlite_master row. Set by the meta layer after it allocates the root.
     rootpage: BTreeMap<String, i64>,
 }
 
-/// The parsed shape of a CREATE [UNIQUE] INDEX statement.
 pub struct CreateIndexDecl {
     pub table: String,
     pub index: String,
@@ -194,24 +133,16 @@ pub struct CreateIndexDecl {
     pub is_unique: bool,
 }
 
-/// One synthesized `sqlite_master` row: the schema-object kind, its name, the
-/// name of the table it belongs to, its root page, and the stored DDL text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaRow {
-    /// `"table"` or `"index"`.
     pub object_type: String,
-    /// The object name (table name, or index name).
     pub name: String,
-    /// The table the object belongs to (equals `name` for a table row).
     pub tbl_name: String,
-    /// The object's root page, or 0 when unknown.
     pub rootpage: i64,
-    /// The stored CREATE DDL text, or NULL when none was retained.
     pub sql: Value,
 }
 
 impl Catalog {
-    /// An empty catalog.
     pub fn new() -> Self {
         Catalog::default()
     }
@@ -220,7 +151,6 @@ impl Catalog {
         self.tables.iter().position(|(n, _)| n == table)
     }
 
-    /// Register (or replace) a table with the given column list.
     pub fn register(&mut self, table: impl Into<String>, columns: Vec<ColumnMeta>) {
         let table = table.into();
         match self.table_index(&table) {
@@ -229,20 +159,16 @@ impl Catalog {
         }
     }
 
-    /// The column names for `table` in declaration order.
     pub fn column_names(&self, table: &str) -> Result<Vec<String>> {
         Ok(self.get(table)?.iter().map(|c| c.name.clone()).collect())
     }
 
-    /// The `ColumnMeta` list for `table`. Errors when the table is absent.
     pub fn get(&self, table: &str) -> Result<&[ColumnMeta]> {
         self.table_index(table)
             .map(|i| self.tables[i].1.as_slice())
             .ok_or_else(|| EngineError::parse(format!("catalog: unknown table {table:?}")))
     }
 
-    /// The PRIMARY KEY column names for `table` in declaration order. Empty when
-    /// the table has no primary key.
     pub fn primary_key_columns(&self, table: &str) -> Result<Vec<String>> {
         Ok(self
             .get(table)?
@@ -252,12 +178,6 @@ impl Catalog {
             .collect())
     }
 
-    /// Every UNIQUE / PRIMARY KEY key-set tracked for `table`: the PRIMARY KEY
-    /// columns (if any) as one composite key-set, plus each column carrying a
-    /// column-level `UNIQUE` constraint as its own singleton key-set. Identical
-    /// key-sets are de-duplicated. Table-level `UNIQUE(...)` and `CREATE UNIQUE
-    /// INDEX` are not represented — Tier-1 (column-level) enforcement only.
-    /// Empty when `table` has neither a PRIMARY KEY nor a UNIQUE column.
     pub fn unique_keysets(&self, table: &str) -> Result<Vec<Vec<String>>> {
         let cols = self.get(table)?;
         let mut keysets: Vec<Vec<String>> = Vec::new();
@@ -280,9 +200,6 @@ impl Catalog {
         Ok(keysets)
     }
 
-    /// The PRAGMA `table_info(table)` rows: `(cid, name, type, notnull,
-    /// dflt_value, pk)` per column. `dflt_value` is the declared default
-    /// rendered to its stored cell, or `Value::Null` when none was declared.
     #[allow(clippy::type_complexity)]
     pub fn table_info(&self, table: &str) -> Result<Vec<(i64, String, String, i64, Value, i64)>> {
         let cols = self.get(table)?;
@@ -302,15 +219,10 @@ impl Catalog {
             .collect())
     }
 
-    /// Record a table's B-tree root page so the `sqlite_master.rootpage` column
-    /// reports it. Called by the meta layer once a root is allocated or replayed.
     pub fn set_rootpage(&mut self, table: &str, root_page: i64) {
         self.rootpage.insert(table.to_string(), root_page);
     }
 
-    /// The table names in declaration order, excluding the engine-internal
-    /// `sqlite_`-prefixed objects (none exist here, but the filter keeps parity
-    /// with stdlib's reserved-name convention).
     pub fn table_names(&self) -> Vec<String> {
         self.tables
             .iter()
@@ -319,10 +231,6 @@ impl Catalog {
             .collect()
     }
 
-    /// The synthesized `sqlite_master` rows: one `type='table'` row per table
-    /// (in declaration order) followed by one `type='index'` row per tracked
-    /// index. Matches stdlib sqlite3's `(type, name, tbl_name, rootpage, sql)`
-    /// shape so a schema-introspection query reads identically across drivers.
     pub fn sqlite_master_rows(&self) -> Vec<SchemaRow> {
         let mut rows: Vec<SchemaRow> = Vec::new();
         for (table, _) in &self.tables {
@@ -357,11 +265,6 @@ impl Catalog {
         rows
     }
 
-    /// Update the catalog from a parsed statement.
-    ///
-    /// Handles the DDL kinds (`create_table`, `alter_add_column`,
-    /// `alter_drop_column`, `alter_rename_table`, `drop_table`, `create_index`).
-    /// PRAGMA and non-DDL statements are silently accepted.
     pub fn apply_ddl(&mut self, stmt: &Stmt) -> Result<()> {
         let Stmt::Ddl(DdlStmt { kind, raw }) = stmt else {
             return Ok(());
@@ -373,7 +276,7 @@ impl Catalog {
             "alter_rename_table" => self.apply_alter_rename(raw),
             "drop_table" => self.apply_drop_table(raw),
             "create_index" => self.apply_create_index(raw),
-            _ => Ok(()), // pragma and others: accepted, no-op
+            _ => Ok(()),
         }
     }
 
@@ -394,19 +297,17 @@ impl Catalog {
         let mut columns: Vec<ColumnMeta> = Vec::new();
         while !matches!(w.peek_upper().as_str(), ")" | "") {
             let head = w.peek_upper();
-            // Table-level constraint clause (PRIMARY KEY (...), UNIQUE (...), ...).
             if matches!(
                 head.as_str(),
                 "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN" | "CONSTRAINT"
             ) {
                 let is_primary = head == "PRIMARY";
                 let mut pk_cols: Vec<String> = Vec::new();
-                // Skip up to the opening paren.
                 while !w.at_end() && w.peek_raw() != "(" {
                     w.advance();
                 }
                 if !w.at_end() && w.peek_raw() == "(" {
-                    w.advance(); // "("
+                    w.advance();
                     let mut depth = 1;
                     while !w.at_end() && depth > 0 {
                         let v = w.peek_raw();
@@ -440,7 +341,7 @@ impl Catalog {
                     for cm in &mut columns {
                         if pk_set.contains(&cm.name.to_ascii_lowercase()) {
                             cm.primary_key = true;
-                            cm.nullable = false; // PRIMARY KEY implies NOT NULL
+                            cm.nullable = false;
                         }
                     }
                 }
@@ -450,7 +351,6 @@ impl Catalog {
                 continue;
             }
 
-            // Column definition: name [type] [constraints...].
             let col_name = w.advance();
             let mut affinity = "TEXT".to_string();
             if w.peek_is_type_token() {
@@ -464,12 +364,12 @@ impl Catalog {
             while !matches!(w.peek_upper().as_str(), "," | ")" | "") {
                 match w.peek_upper().as_str() {
                     "PRIMARY" => {
-                        w.advance(); // PRIMARY
-                        w.advance(); // KEY
+                        w.advance();
+                        w.advance();
                         primary_key = true;
                     }
                     "NOT" => {
-                        w.advance(); // NOT
+                        w.advance();
                         if w.peek_upper() == "NULL" {
                             w.advance();
                             nullable = false;
@@ -487,12 +387,12 @@ impl Catalog {
                         default = Some(parse_default(&mut w));
                     }
                     "REFERENCES" => {
-                        w.advance(); // REFERENCES
-                        w.advance(); // referenced table
+                        w.advance();
+                        w.advance();
                         if w.peek_raw() == "(" {
-                            w.advance(); // (
-                            w.advance(); // col
-                            w.advance(); // )
+                            w.advance();
+                            w.advance();
+                            w.advance();
                         }
                     }
                     _ => break,
@@ -503,8 +403,6 @@ impl Catalog {
             col.nullable = nullable;
             col.primary_key = primary_key;
             col.unique = unique;
-            // A declared default is stored in the column's affinity, matching the
-            // storage class sqlite3 would persist for that column type.
             col.default = default.map(|d| coerce_affinity(d, &col.affinity));
             if columns
                 .iter()
@@ -599,8 +497,6 @@ impl Catalog {
         if let Some(page) = self.rootpage.remove(&old_name) {
             self.rootpage.insert(new_name.clone(), page);
         }
-        // sqlite3 rewrites the table name inside the stored DDL on RENAME; mirror
-        // that so the renamed table's `sql` column names the new table.
         if let Some(sql) = self.ddl_sql.remove(&old_name) {
             let rewritten = rewrite_ddl_table_name(&sql, &old_name, &new_name);
             self.ddl_sql.insert(new_name, rewritten);
@@ -635,31 +531,14 @@ impl Catalog {
         }
     }
 
-    /// The single-column indexes declared for `table`, as `(column, is_partial)` pairs.
-    ///
-    /// Each recorded `CREATE INDEX` contributes one entry — its leading column and
-    /// a flag indicating whether the index carries a `WHERE` predicate (partial).
-    /// When the same column appears under more than one index, only one entry is
-    /// returned; the non-partial flag takes precedence (a non-partial index subsumes
-    /// the partial one for equality probes). Returns an empty `Vec` for an unknown
-    /// table or a table with no recorded indexes.
-    ///
-    /// Callers that build a hash secondary index over these columns should skip
-    /// partial-flagged entries unless they have special knowledge that the partial
-    /// predicate is satisfied implicitly by their probe (e.g. `embedding_pending=1`
-    /// for a `WHERE embedding_pending=1` partial index, where an equality probe
-    /// `col = 1` is a subset of the partial's domain).
     pub fn indexed_columns(&self, table: &str) -> Vec<(String, bool)> {
         let Some(entries) = self.indexes.get(table) else {
             return Vec::new();
         };
-        // Dedup by column: if a column appears both partial and non-partial, the
-        // non-partial flag wins (the non-partial index is a superset of the partial).
         let mut seen: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
         for (_index_name, col, is_partial, _is_unique) in entries {
             seen.entry(col.clone())
                 .and_modify(|existing| {
-                    // Non-partial wins over partial.
                     if !is_partial {
                         *existing = false;
                     }
@@ -672,9 +551,9 @@ impl Catalog {
     fn apply_create_index(&mut self, raw: &str) -> Result<()> {
         let decl = Catalog::parse_create_index(raw)?;
         let entries = self.indexes.entry(decl.table).or_default();
-        // A bloated meta history replays the same CREATE INDEX many times;
-        // a repeated registration must not multiply the registry. sqlite
-        // identifiers compare case-insensitively.
+        // A bloated meta history replays the same CREATE INDEX many times; a repeated
+        // registration must not multiply the registry. sqlite identifiers compare
+        // case-insensitively.
         if entries
             .iter()
             .any(|(name, _, _, _)| name.eq_ignore_ascii_case(&decl.index))
@@ -685,30 +564,27 @@ impl Catalog {
         Ok(())
     }
 
-    /// Parse the shape of a CREATE [UNIQUE] INDEX statement without applying it.
     pub fn parse_create_index(raw: &str) -> Result<CreateIndexDecl> {
         let tokens = tokenize(raw)?;
         let mut w = Walker::new(&tokens);
-        w.advance(); // CREATE
-                     // CREATE UNIQUE INDEX carries the UNIQUE keyword before INDEX; consume it
-                     // so the index name is the actual name, not the keyword.
+        w.advance();
         let is_unique = w.peek_upper() == "UNIQUE";
         if is_unique {
-            w.advance(); // UNIQUE
+            w.advance();
         }
-        w.advance(); // INDEX
+        w.advance();
         let if_not_exists = w.peek_upper() == "IF";
         if if_not_exists {
-            w.advance(); // IF
-            w.advance(); // NOT
-            w.advance(); // EXISTS
+            w.advance();
+            w.advance();
+            w.advance();
         }
         let index = w.advance();
-        w.advance(); // ON
+        w.advance();
         let table = w.advance();
-        w.advance(); // (
+        w.advance();
         let column = w.advance();
-        w.advance(); // )
+        w.advance();
         let is_partial = w.peek_upper() == "WHERE";
         Ok(CreateIndexDecl {
             table,
@@ -720,8 +596,6 @@ impl Catalog {
         })
     }
 
-    /// True when `table` already carries an index registered as `index`
-    /// (case-insensitive, matching sqlite identifier semantics).
     pub fn has_index(&self, table: &str, index: &str) -> bool {
         self.indexes
             .get(table)
@@ -733,11 +607,6 @@ impl Catalog {
             .unwrap_or(false)
     }
 
-    /// `PRAGMA index_list(table)` rows, sqlite3-shaped:
-    /// `(seq, name, unique, origin, partial)`, newest index first. Only
-    /// explicitly created indexes are listed (this engine materialises no
-    /// `sqlite_autoindex_*` rows for UNIQUE column constraints). An unknown
-    /// table yields an empty list, matching sqlite3.
     pub fn index_list(&self, table: &str) -> Vec<(i64, String, bool, String, bool)> {
         let Some(entries) = self.indexes.get(table) else {
             return Vec::new();
@@ -759,18 +628,7 @@ impl Catalog {
     }
 }
 
-/// Parse a `DEFAULT <literal>` value into a stored cell.
-///
-/// A hex blob literal `x'<hex>'` arrives as two tokens (an `x` ident followed by
-/// a quoted string) when the DDL was round-tripped through the space-joined raw
-/// form, so the `x` prefix is recognized and the following quoted run is decoded
-/// to bytes. A single-quoted string strips its quotes; `NULL` becomes
-/// `Value::Null`; an unquoted numeric literal becomes Int or Float.
 fn parse_default(w: &mut Walker) -> Value {
-    // A blob literal `x'<hex>'` re-tokenizes as a single Blob token; decode its
-    // hex body. (When the raw text inserted a space — `x ''` — it instead
-    // arrives as an `x` ident followed by a quoted string; both forms decode to
-    // the same blob.)
     if w.peek_is_blob() {
         let blob_tok = w.advance();
         let inner = blob_tok
@@ -807,9 +665,6 @@ fn parse_default(w: &mut Walker) -> Value {
     Value::Text(first)
 }
 
-/// Rewrite the table name in a stored CREATE TABLE DDL after a RENAME, replacing
-/// the name immediately after `CREATE TABLE` (honoring an `IF NOT EXISTS`
-/// clause) with `new_name`. sqlite3 keeps the rest of the DDL verbatim.
 fn rewrite_ddl_table_name(sql: &str, old_name: &str, new_name: &str) -> String {
     let upper = sql.to_ascii_uppercase();
     let Some(kw_pos) = upper.find("CREATE TABLE") else {
@@ -818,7 +673,6 @@ fn rewrite_ddl_table_name(sql: &str, old_name: &str, new_name: &str) -> String {
     let after = kw_pos + "CREATE TABLE".len();
     let head = &sql[..after];
     let tail = &sql[after..];
-    // Skip leading whitespace / an optional IF NOT EXISTS before the name.
     let trimmed = tail.trim_start();
     let lead_ws = &tail[..tail.len() - trimmed.len()];
     let rest_upper = trimmed.to_ascii_uppercase();
@@ -830,10 +684,6 @@ fn rewrite_ddl_table_name(sql: &str, old_name: &str, new_name: &str) -> String {
     };
     let body_trimmed = body.trim_start();
     let body_ws = &body[..body.len() - body_trimmed.len()];
-    // The table name at the head of the body may be bare (`t`) or bracket-quoted
-    // (`[t]`). Identify the whole name token's byte span and its unwrapped value,
-    // then replace the entire token — a byte-prefix compare against the unwrapped
-    // name would miss a `[t]` whose first byte is `[`, not `t`.
     if let Some((unwrapped, token_len)) = leading_name_token(body_trimmed) {
         if unwrapped.eq_ignore_ascii_case(old_name) {
             let suffix = &body_trimmed[token_len..];
@@ -843,24 +693,18 @@ fn rewrite_ddl_table_name(sql: &str, old_name: &str, new_name: &str) -> String {
     sql.to_string()
 }
 
-/// The table-name token at the start of `s`, returned as its unwrapped value and
-/// the byte length of the whole token in `s` (including any surrounding brackets).
-/// Handles a bare identifier and a bracket-quoted `[name]`; returns `None` when no
-/// identifier-shaped token starts `s`.
 fn leading_name_token(s: &str) -> Option<(String, usize)> {
     let mut chars = s.char_indices();
     match chars.next() {
-        // Bracket-quoted `[name]`: the token is everything through the closing `]`.
         Some((_, '[')) => {
             let close_rel = s[1..].find(']')?;
-            let close = 1 + close_rel; // byte index of `]` in `s`
+            let close = 1 + close_rel;
             if close <= 1 {
-                return None; // empty `[]` is not a name
+                return None;
             }
             let name = s[1..close].to_string();
             Some((name, close + 1))
         }
-        // Bare identifier: [A-Za-z_][A-Za-z0-9_]*.
         Some((_, c)) if c == '_' || c.is_ascii_alphabetic() => {
             let mut end = s.len();
             for (idx, ch) in s.char_indices() {
@@ -878,7 +722,6 @@ fn leading_name_token(s: &str) -> Option<(String, usize)> {
     }
 }
 
-/// Decode a hex string to bytes; an empty string yields an empty blob.
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if s.is_empty() {
         return Some(Vec::new());
@@ -896,8 +739,6 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A forward token cursor over a tokenized DDL string, mirroring the reference
-/// catalog's manual token walk.
 struct Walker<'t> {
     tokens: &'t [Token],
     pos: usize,
@@ -912,7 +753,6 @@ impl<'t> Walker<'t> {
         self.pos >= self.tokens.len() || matches!(self.tokens.get(self.pos), Some(Token::Eof))
     }
 
-    /// The raw (case-preserving) value of the token at the cursor.
     fn peek_raw(&self) -> String {
         match self.tokens.get(self.pos) {
             Some(t) => token_text(t),
@@ -920,23 +760,18 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// The upper-cased value of the token at the cursor.
     fn peek_upper(&self) -> String {
         self.peek_raw().to_ascii_uppercase()
     }
 
-    /// True when the cursor sits on a string-literal token (`'...'`).
     fn peek_is_string(&self) -> bool {
         matches!(self.tokens.get(self.pos), Some(Token::Str(_)))
     }
 
-    /// True when the cursor sits on a blob-literal token (`x'..'`).
     fn peek_is_blob(&self) -> bool {
         matches!(self.tokens.get(self.pos), Some(Token::Blob(_)))
     }
 
-    /// True when the cursor sits on a token that can serve as a column type
-    /// (a keyword or identifier that is not a constraint keyword or delimiter).
     fn peek_is_type_token(&self) -> bool {
         match self.tokens.get(self.pos) {
             Some(Token::Keyword(_)) | Some(Token::Ident(_)) => !matches!(
@@ -955,14 +790,12 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// Return the current token's raw value and advance.
     fn advance(&mut self) -> String {
         let v = self.peek_raw();
         self.pos += 1;
         v
     }
 
-    /// Advance past a token whose upper-cased value must equal `value`.
     fn expect(&mut self, value: &str) -> Result<()> {
         let got = self.advance().to_ascii_uppercase();
         if got != value.to_ascii_uppercase() {
@@ -974,8 +807,6 @@ impl<'t> Walker<'t> {
     }
 }
 
-/// The raw source text of a token, matching the parser's `token_value` rendering
-/// (string/blob keep their surrounding quotes; punctuation is its character).
 fn token_text(tok: &Token) -> String {
     match tok {
         Token::Keyword(s) | Token::Ident(s) | Token::Op(s) | Token::Str(s) | Token::Blob(s) => {
@@ -1045,12 +876,10 @@ mod tests {
         );
 
         let cols = cat.indexed_columns("budget_ledger");
-        // Leading column "date" should appear as non-partial.
         assert!(
             cols.iter().any(|(c, partial)| c == "date" && !partial),
             "expected leading column \"date\" as non-partial; got {cols:?}"
         );
-        // The trailing column "kind" should NOT appear (only leading column captured).
         assert!(
             !cols.iter().any(|(c, _)| c == "kind"),
             "trailing column \"kind\" must not appear in indexed_columns; got {cols:?}"
@@ -1069,7 +898,6 @@ mod tests {
 
     #[test]
     fn indexed_columns_dedup_prefers_non_partial() {
-        // Same column indexed twice: once full, once partial. Non-partial wins.
         let mut cat = Catalog::new();
         apply_ddl_str(&mut cat, "CREATE TABLE t (id TEXT, x INTEGER)");
         apply_ddl_str(&mut cat, "CREATE INDEX idx_t_x_partial ON t(x) WHERE x=1");

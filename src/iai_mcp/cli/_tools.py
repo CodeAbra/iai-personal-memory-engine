@@ -1,34 +1,3 @@
-"""`iai-mcp tools` operator CLI: index/search the brain-independent code
-index, session store, and executor.
-
-Asymmetry, load-bearing: `index` and `embed-index` MAY import iai_mcp.study
-for file discovery. Every other subcommand (`search`, `search-symbol`,
-`search-xref`, `search-vector`, `search-fused`, `session-search`, `stats`,
-`run`, `fetch`, `batch-run`) MUST NOT import iai_mcp.study, iai_mcp.hippo,
-iai_mcp.lilli, or iai_mcp_native -- only iai_mcp.tools (reaches only
-iai_mcp_tools_core), iai_mcp.tools.session, iai_mcp.tools.stats,
-iai_mcp.tools_exec_client (a thin socket client to the executor daemon), or
-iai_mcp.tools.exec_cli (the shared `run`/`fetch`/`batch-run` command body,
-also used by the `iai-tools` console script so the two surfaces cannot
-drift).
-`search-vector` and `search-fused` SPAWN `iai_mcp.tools.embed_worker` as a
-subprocess to embed query text -- `search-fused` only when its gate
-reports the base lanes' top result is weak; `embed-index` submits that
-same worker module as a detached background run through the executor
-daemon -- none of these import iai_mcp_native or embed_worker in this
-process.
-
-This module's own discipline is necessary but NOT sufficient for a
-brain-free `iai-mcp tools` invocation: `iai_mcp.cli.__init__` imports
-`._analytics`/`._maintenance`/`._capture` at module load time, and those
-transitively reach `iai_mcp.hippo`/`iai_mcp.store` before argparse ever
-dispatches into this file -- so `iai-mcp tools search/run/fetch/batch-run`
-still pays that import cost. The zero-brain-import guarantee this module
-follows is actually reached end-to-end only via the standalone `iai-tools`
-console script (`tools_cli.py`), whose own module-level imports are
-stdlib-only.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -159,7 +128,7 @@ def cmd_tools_embed_index(args: argparse.Namespace) -> int:
 
     files = [str(f) for f in iter_study_files(args.path, max_files=sys.maxsize)]
     store_root = str(default_vector_store_root())
-    worker_args = ["-m", "iai_mcp.tools.embed_worker", "index", store_root, *files]
+    worker_args = ["-P", "-m", "iai_mcp.tools.embed_worker", "index", store_root, *files]
 
     result = tools_exec_client.run(sys.executable, worker_args, background=not args.foreground)
     tail = result["bounded_tail"]

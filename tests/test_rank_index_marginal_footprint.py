@@ -1,24 +1,3 @@
-"""Hermetic marginal phys_footprint harness for the columnar rank-feature
-index.
-
-Builds a wholly synthetic, production-shaped corpus (never real store
-content) as flat Python columns, samples macOS ``phys_footprint``
-immediately before and after constructing the columnar ``RankIndex`` once,
-and reports the marginal delta -- the same before/after-one-build
-differential the naive layout was measured with. The corpus is shaped on
-four cost-driving axes (record count, average surface length, token
-vocabulary/posting count, symmetrized adjacency count) because the index's
-arena, postings CSR and adjacency CSR are driven by text and graph shape,
-not record count alone -- a record-count-only corpus would make the
-assertion below vacuous.
-
-The measurement never touches a live store, graph, or daemon: the columns
-are handed straight to the crate's constructor, isolating the struct's own
-allocation cost from every Python-side pipeline cost around it. Each
-measurement runs in a fresh subprocess (no accumulated allocator state
-across repeats) and the run is repeated so the reported number is a
-stable median, not a single noisy sample.
-"""
 from __future__ import annotations
 
 import argparse
@@ -49,14 +28,11 @@ _GATE_MIB = 45.0
 _GATE_BYTES = int(_GATE_MIB * _BYTES_PER_MIB)
 _NUM_RUNS = 3
 
-_TOKEN_WIDTH = 8  # "tkn" + 5 digits -- fixed width, exact char-length math
+_TOKEN_WIDTH = 8
 _OCC_PER_DOC = max(1, round((_TARGET_CHARS_PER_SURFACE + 1) / (_TOKEN_WIDTH + 1)))
 
 
 def _phys_footprint_bytes(pid: "int | None" = None) -> "int | None":
-    """macOS charged-memory reader, vendored from
-    ``tests/rss_rca/phys_footprint_harness.py`` so the worker subprocess
-    stays self-contained."""
     if sys.platform != "darwin":
         return None
     try:
@@ -93,14 +69,11 @@ def _phys_footprint_bytes(pid: "int | None" = None) -> "int | None":
             return None
         footprint = int(info.ri_phys_footprint)
         return footprint if footprint > 0 else None
-    except Exception:  # noqa: BLE001 -- unreadable footprint must never crash
+    except Exception:  # noqa: BLE001
         return None
 
 
 def _sample_footprint_stable(n_samples: int = 3, pause: float = 0.05) -> int:
-    """Median of a few back-to-back readings, to damp single-sample noise
-    without repeating the build itself (a repeated build would understate
-    the true marginal cost once the allocator starts reusing freed pages)."""
     vals: list[int] = []
     for _ in range(n_samples):
         gc.collect()
@@ -117,10 +90,6 @@ def _token(i: int) -> str:
 
 
 def _build_pairs(n: int, target_undirected: int) -> "list[tuple[int, int]]":
-    """Ring plus chord layers over ``n`` ids -- a cheap, deterministic way
-    to hit an exact undirected pair count without a real graph structure
-    (the footprint cost here is a function of adjacency ENTRY count, not
-    topology)."""
     pairs: list[tuple[int, int]] = []
     for off in (1, 2):
         for i in range(n):
@@ -132,13 +101,8 @@ def _build_pairs(n: int, target_undirected: int) -> "list[tuple[int, int]]":
 
 
 def _build_columns(n: int, seed: int) -> "tuple[dict, dict]":
-    """Builds the exact positional columns ``RankIndex.new()`` takes, plus
-    the achieved corpus-shape stats for the evidence record."""
     rnd = random.Random(seed)
 
-    # Unique-tokens-per-doc split: distributes the total posting-pair target
-    # evenly over the record count (remainder to the first N docs), then
-    # shuffled so no doc position is systematically larger.
     base, extra = divmod(_TARGET_POSTINGS, n)
     unique_counts = [base + 1] * extra + [base] * (n - extra)
     rnd.shuffle(unique_counts)
@@ -224,7 +188,7 @@ def _worker_main(seed: int) -> dict:
         columns["centrality"],
     )
     after = _sample_footprint_stable()
-    built_len = len(index)  # keeps the struct referenced through the sample
+    built_len = len(index)
 
     marginal = after - before
     return {
@@ -311,7 +275,7 @@ def _cli_main() -> int:
         return 0
     try:
         result = _worker_main(args.seed)
-    except Exception as exc:  # noqa: BLE001 -- report failure as a result line
+    except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "error": repr(exc)}
     sys.stdout.write(_RESULT_SENTINEL + json.dumps(result, default=str) + "\n")
     sys.stdout.flush()

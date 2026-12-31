@@ -11,7 +11,7 @@ from pathlib import Path
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="arousal_budget A/B ship-gate harness",
+        description="Compare recall with and without the arousal budget",
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seeds", type=int, nargs="+", default=[13, 42, 137])
@@ -21,14 +21,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--threshold", type=float, default=0.05,
-        help="Ship-gate threshold (delta_rescue >= threshold -> keep)",
+        help="smallest gain in Rescue@10 that counts as an improvement",
     )
     parser.add_argument(
         "--store-dir", default=None,
         help=(
-            "Bench-isolated IAI_MCP_STORE path passed through to inner bench. "
-            "Default lets the inner bench use its DEFAULT_STORE_DIR "
-            "(/tmp/iai-mcp-bench-claude/store)."
+            "directory for the throwaway stores (default: the one of the "
+            "contradiction benchmark)"
         ),
     )
     args = parser.parse_args(argv)
@@ -40,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     env.pop("IAI_MCP_AROUSAL_USE_SHADOW", None)
     cmd = [
         sys.executable,
-        str(worktree_root / "bench" / "contradiction_longitudinal_claude.py"),
+        str(worktree_root / "bench" / "contradiction_longitudinal.py"),
         "--output-dir", str(args.output_dir),
         "--scale", args.scale,
         "--seeds", *(str(s) for s in args.seeds),

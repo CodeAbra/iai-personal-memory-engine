@@ -14,16 +14,10 @@ use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWind
 
 const DEFAULT_PORT: u16 = 4477;
 const MAIN_WINDOW: &str = "main";
-// The server itself waits out a nightly consolidation window before it can
-// attach to the store; the window is bounded by the daemon's own backoff.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct AppState {
     child: Mutex<Option<Child>>,
-    // False whenever the live window still shows the local splash and must be
-    // pointed at the server; set true once navigated so the supervisor does
-    // not reload the page (and wipe UI state) on every poll. Reset on server
-    // loss and on window re-creation so the fresh page gets navigated again.
     navigated: AtomicBool,
 }
 
@@ -42,22 +36,18 @@ fn dashboard_reachable(port: u16) -> bool {
     .is_ok()
 }
 
-/// The dashboard page marker checked before the webview is ever pointed at
-/// the port — identity, not just liveness. Any process squatting the port
-/// must never be rendered inside the app window.
+/// Any process squatting the port must never be rendered inside the app window.
 const DASHBOARD_MARKER: &str = "cybernetic brain";
 
 fn response_is_dashboard(text: &str) -> bool {
-    // The 200 must be on the STATUS LINE — a foreign page whose BODY happens
-    // to contain " 200 " and the marker words must not be accepted.
+    // The 200 must be on the STATUS LINE — a foreign page whose BODY happens to contain "
+    // 200 " and the marker words must not be accepted.
     let status_line = text.lines().next().unwrap_or("");
     status_line.starts_with("HTTP/1.")
         && status_line.contains(" 200 ")
         && text.contains(DASHBOARD_MARKER)
 }
 
-/// GET / is served statically by the dashboard (no store read), so this stays
-/// truthful even while the daemon grinds through consolidation.
 fn dashboard_identity_ok(port: u16) -> bool {
     use std::io::{Read, Write};
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -75,17 +65,12 @@ fn dashboard_identity_ok(port: u16) -> bool {
     response_is_dashboard(&String::from_utf8_lossy(&buf))
 }
 
-/// Poison-tolerant lock: a panicking holder must not freeze the supervisor —
-/// the exact failure it exists to prevent. The guarded state (a child handle)
-/// stays meaningful even after a holder panicked.
+/// Poison-tolerant lock: a panicking holder must not freeze the supervisor — the exact failure
+/// it exists to prevent.
 fn lock_child(m: &Mutex<Option<Child>>) -> std::sync::MutexGuard<'_, Option<Child>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The respawn decision: clear the slot when its child has already exited so
-/// the supervisor spawns a fresh one. A still-running child (or an empty
-/// slot) is left alone. Errors from try_wait keep the child — killing or
-/// double-spawning on a transient wait error is worse than one late respawn.
 fn clear_exited_child(guard: &mut Option<Child>) -> bool {
     if let Some(child) = guard.as_mut() {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -96,7 +81,6 @@ fn clear_exited_child(guard: &mut Option<Child>) -> bool {
     false
 }
 
-/// The exit sequence: kill + reap whatever child the slot holds.
 fn kill_child(guard: &mut Option<Child>) {
     if let Some(mut child) = guard.take() {
         let _ = child.kill();
@@ -112,8 +96,6 @@ fn find_iai() -> Option<PathBuf> {
         }
     }
     let home = std::env::var("HOME").map(PathBuf::from).ok();
-    // GUI apps get a minimal PATH; the CLI-path cache written at install time
-    // is the reliable pointer to the venv that actually has iai.
     if let Some(h) = &home {
         if let Ok(cached) = std::fs::read_to_string(h.join(".iai-mcp/.cli-path")) {
             let cached = PathBuf::from(cached.trim());
@@ -193,15 +175,11 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-// Point the live window at the running server, but only once per page load —
-// re-navigating an already-attached window would reload it and wipe UI state.
 fn navigate_if_needed(app: &AppHandle, state: &AppState, port: u16) {
     if state.navigated.load(Ordering::SeqCst) {
         return;
     }
     if !dashboard_identity_ok(port) {
-        // Reachable but foreign: never render an unknown responder in the
-        // memory window. The splash stays up with an actionable line.
         splash_error(
             app,
             "another program answers the memory port — close it, or set \
@@ -218,9 +196,9 @@ fn navigate_if_needed(app: &AppHandle, state: &AppState, port: u16) {
 }
 
 fn supervise(app: AppHandle) {
-    // Supervisor, not a one-shot boot: the window must never freeze on a dead
-    // page — a crashed/killed server is respawned and the (possibly
-    // re-created) webview re-navigated, forever.
+    // Supervisor, not a one-shot boot: the window must never freeze on a dead page — a
+    // crashed/killed server is respawned and the (possibly re-created) webview
+    // re-navigated, forever.
     let port = port();
     loop {
         if dashboard_reachable(port) {
@@ -229,8 +207,6 @@ fn supervise(app: AppHandle) {
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
-        // Server is gone: whatever the window shows is dead, so the next
-        // successful boot must re-point it.
         {
             let state = app.state::<AppState>();
             state.navigated.store(false, Ordering::SeqCst);
@@ -271,8 +247,8 @@ fn supervise(app: AppHandle) {
                 navigate_if_needed(&app, &state, port);
                 break;
             }
-            // A child that died while we wait must not blind the supervisor
-            // for the whole boot window — bail out so the outer loop respawns.
+            // A child that died while we wait must not blind the supervisor for the
+            // whole boot window — bail out so the outer loop respawns.
             {
                 let state = app.state::<AppState>();
                 let mut guard = lock_child(&state.child);
@@ -354,7 +330,6 @@ mod tests {
         assert!(!response_is_dashboard("cybernetic brain, no http status"));
         assert!(!response_is_dashboard("HTTP/1.1 500 err\r\n\r\ncybernetic brain"));
         assert!(!response_is_dashboard("HTTP/1.1 200 OK\r\n\r\nsomething else"));
-        // A 200 in the BODY of a non-200 response must not be accepted.
         assert!(!response_is_dashboard(
             "HTTP/1.1 403 Forbidden\r\n\r\nsaw code 200 once; cybernetic brain"
         ));
@@ -364,7 +339,6 @@ mod tests {
     fn exited_child_is_cleared_for_respawn() {
         let child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
         let mut slot = Some(child);
-        // Reap window: the child needs a moment to exit.
         for _ in 0..50 {
             if clear_exited_child(&mut slot) {
                 break;
@@ -397,8 +371,6 @@ mod tests {
 
     #[test]
     fn spawn_kill_cycle_with_a_real_process() {
-        // The supervisor's authority end-to-end on a stand-in binary: spawn,
-        // observe alive, kill, observe cleared — no zombie left behind.
         let mut slot = Some(
             Command::new("/bin/sleep")
                 .arg("30")
@@ -411,7 +383,6 @@ mod tests {
         let pid = slot.as_ref().unwrap().id();
         assert!(!clear_exited_child(&mut slot));
         kill_child(&mut slot);
-        // After kill+wait the pid must be reaped: signalling it fails.
         let alive = unsafe { libc_kill_probe(pid as i32) };
         assert!(!alive, "killed child must be fully reaped");
     }
@@ -456,10 +427,6 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building IAI Brain")
         .run(|app, event| match event {
-            // macOS keeps the process alive after the last window closes; a
-            // Dock/Finder re-activation must bring a window back, or the app
-            // looks broken ("won't open"). Re-create it and let the supervisor
-            // re-point it at the server on its next tick.
             #[cfg(target_os = "macos")]
             RunEvent::Reopen {
                 has_visible_windows,

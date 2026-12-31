@@ -209,7 +209,7 @@ def check_identity_anchor_on_write(
                 " AND language != '' AND tombstoned_at IS NULL"
             )
             rows = _ro.execute(sql).fetchall()
-    except Exception:  # noqa: BLE001 -- best-effort cross-lingual scan must never fail the identity write
+    except Exception:  # noqa: BLE001
         rows = []
     record_language = record.language or ""
     anchors_with_other_lang = [
@@ -232,7 +232,7 @@ def check_identity_anchor_on_write(
                 session_id="-",
                 source_ids=[record.id],
             )
-        except Exception:  # noqa: BLE001 -- best-effort cross-lingual scan must never fail the identity write
+        except Exception:  # noqa: BLE001
             pass
 
     return True, ""
@@ -298,9 +298,6 @@ def detect_drift_anomaly(
         increases,
         cycles,
     )
-    # Persist only when this drift episode differs from the last recorded one:
-    # a sustained episode spans many hourly audit passes and would otherwise
-    # re-emit an identical row each pass. The returned alert is unconditional.
     if not _drift_alert_already_persisted(store, signature):
         write_event(
             store,

@@ -1,14 +1,3 @@
-"""Constructibility gate for the eval-copy recall baseline.
-
-A freshly-opened eval-copy store comes up with a deterministically-cold
-lexical index and a cold exact-cosine index; the recall-path entry points
-degrade a cold index to an empty result with zero side effects rather than
-rebuilding it. These tests prove the explicit warm-up fixes the cold
-degrade, prove the graph-cache generation-parity gate raises when it
-should, and prove the discovery-stage 2-hop spread mechanism actually
-fires (and is cue-order independent) on an isolated, synthetic seeded
-store -- never the live store, never real memory content.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -35,11 +24,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _reset_graph_cache_generation_epoch():
-    """The graph-cache module generation counter, dirty counter, and
-    community-detection child-process pool are all process-global state
-    shared across every store opened in this pytest process -- reset them
-    before each test so one test's structural state can never leak into the
-    next and make a failure uninterpretable."""
     from iai_mcp import runtime_graph_cache as rgc
 
     with rgc._GEN_LOCK:
@@ -87,11 +71,6 @@ def _flush(store) -> None:
     flush_edge_buffer(store)
 
 
-# ---------------------------------------------------------------------------
-# Warm-up constructibility proofs
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_warm_lexical_nonempty_after_warmup(driver, tmp_path, monkeypatch) -> None:
     _select_driver(driver, monkeypatch)
@@ -121,11 +100,6 @@ def test_warm_lexical_nonempty_after_warmup(driver, tmp_path, monkeypatch) -> No
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_unwarmed_lexical_empty(driver, tmp_path, monkeypatch) -> None:
-    """Regression guard: an UNWARMED copy must still degrade to an empty
-    lexical result, not merely happen to return one. If the production
-    entry point's cold-degrade contract ever regresses to an implicit
-    rebuild, this goes red -- proving the explicit warm-up above is
-    load-bearing, not decorative."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.store import MemoryStore
 
@@ -143,11 +117,6 @@ def test_unwarmed_lexical_empty(driver, tmp_path, monkeypatch) -> None:
         "— a fresh store's index must never rebuild implicitly on this path"
     )
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# Graph-cache generation parity
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
@@ -175,15 +144,8 @@ def test_graphcache_generation_parity(driver, tmp_path, monkeypatch) -> None:
     ok = rgc.save_with_generation(store, assignment, [node_id])
     assert ok, "test setup: save_with_generation must succeed"
 
-    # Positive control: the module generation was just stamped from THIS
-    # store's own snapshot write, so the copy is generation-matched.
     assert_graphcache_generation_parity(store)
 
-    # Negative control: skew the process-wide module generation ABOVE what
-    # the on-disk snapshot stamps. This is not self-healing — the loader
-    # only ever raises its bootstrap floor, never lowers it — so this
-    # deterministically reproduces the cross-store generation-leak risk a
-    # process that opens more than one store can hit.
     with rgc._GEN_LOCK:
         rgc._current_generation = 99
     with pytest.raises(RuntimeError, match="generation mismatch"):
@@ -194,15 +156,6 @@ def test_graphcache_generation_parity(driver, tmp_path, monkeypatch) -> None:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_graphcache_generation_parity_fresh_process_single_store(driver, tmp_path, monkeypatch) -> None:
-    """Regression guard for the standalone-consult-overlay ordering bug: a
-    snapshot written by a DIFFERENT process (module generation counter still
-    at 0, never bootstrapped in THIS process) must still pass. This is
-    exactly the eval harness's real call pattern -- `open_eval_copy_store`
-    opens one fresh store per process and never itself calls
-    `save_with_generation` -- which the positive control above does not
-    exercise: it bootstraps the module generation as a side effect of
-    writing the snapshot in the SAME process, so it cannot see a bug that
-    only fires when the read happens before any bootstrap in-process."""
     _select_driver(driver, monkeypatch)
     from iai_mcp import runtime_graph_cache as rgc
     from iai_mcp.community import CommunityAssignment
@@ -226,23 +179,16 @@ def test_graphcache_generation_parity_fresh_process_single_store(driver, tmp_pat
     ok = rgc.save_with_generation(store, assignment, [node_id])
     assert ok, "test setup: save_with_generation must succeed"
 
-    # Simulate a fresh process opening this copy: the snapshot on disk is
-    # real and current (just stamped above), but nothing in THIS process
-    # has bootstrapped the module-global generation counter yet.
     with rgc._GEN_LOCK:
         rgc._current_generation = 0
 
-    assert_graphcache_generation_parity(store)  # must not raise
+    assert_graphcache_generation_parity(store)
 
     store.close()
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_graphcache_generation_parity_raises_on_cold_degrade(driver, tmp_path, monkeypatch) -> None:
-    """Negative control distinct from the epoch-skew case above: a copy with
-    NO snapshot at all (never built, or a fully torn/deleted file) must
-    still raise -- proving the reordered check is not tautologically green
-    on a genuinely cold copy."""
     _select_driver(driver, monkeypatch)
     from iai_mcp import runtime_graph_cache as rgc
     from iai_mcp.store import MemoryStore
@@ -261,13 +207,6 @@ def test_graphcache_generation_parity_raises_on_cold_degrade(driver, tmp_path, m
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_graphcache_generation_parity_exempts_fuse_tripped(driver, tmp_path, monkeypatch) -> None:
-    """The fuse_tripped exemption must survive the reorder: a
-    generation-matched snapshot whose age/dirty-count freshness fuse has
-    tripped still decodes the SAME copied file via the `normal` fallback
-    tier, so it must NOT raise -- an operator copy whose daemon simply
-    hasn't rebuilt in the fuse window is not a broken copy. Without this
-    test, deleting the exemption would still pass every other test in this
-    file (they only ever exercise `overlay` or `cold_degrade`)."""
     _select_driver(driver, monkeypatch)
     from iai_mcp import runtime_graph_cache as rgc
     from iai_mcp.community import CommunityAssignment
@@ -291,12 +230,10 @@ def test_graphcache_generation_parity_exempts_fuse_tripped(driver, tmp_path, mon
     ok = rgc.save_with_generation(store, assignment, [node_id])
     assert ok, "test setup: save_with_generation must succeed"
 
-    # Trip the dirty-count fuse (fixed floor of 50 at this corpus scale) --
-    # the generation stays matched, so this is the fuse path, not epoch skew.
     for _ in range(rgc._FUSE_DIRTY_THRESHOLD + 1):
         rgc.increment_dirty_counter()
 
-    assert_graphcache_generation_parity(store)  # must not raise
+    assert_graphcache_generation_parity(store)
 
     _assignment, _rich_club, _max_degree, structural_source, _node_degrees = (
         rgc.load_recall_structural(store)
@@ -309,17 +246,7 @@ def test_graphcache_generation_parity_exempts_fuse_tripped(driver, tmp_path, mon
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# _copy_real_store torn graph-cache detection
-# ---------------------------------------------------------------------------
-
-
 def _write_minimal_real_store(root, *, graph_cache_bytes: "bytes | None") -> None:
-    """Write a minimal stand-in for a real operator store root: just enough
-    for `_copy_real_store` to find `hippo/brain.sqlite3` and (optionally) a
-    `runtime_graph_cache.json` sibling. `_copy_real_store` never opens
-    either file itself (`shutil.copy2` only), so byte-plausible stand-ins
-    are sufficient -- no real store construction needed."""
     hippo_dir = root / "hippo"
     hippo_dir.mkdir(parents=True, exist_ok=True)
     (hippo_dir / "brain.sqlite3").write_bytes(b"stand-in, never opened by _copy_real_store")
@@ -328,9 +255,6 @@ def _write_minimal_real_store(root, *, graph_cache_bytes: "bytes | None") -> Non
 
 
 def test_copy_real_store_raises_on_empty_graph_cache(tmp_path, monkeypatch) -> None:
-    """A 0-byte graph-cache copy (the observed race with the live daemon's
-    atomic snapshot rewrite) must raise loud, not silently degrade to a
-    structurally-cold eval copy."""
     from bench import recall_accuracy_real as bar
 
     fake_real_home = tmp_path / "operator_home"
@@ -342,8 +266,6 @@ def test_copy_real_store_raises_on_empty_graph_cache(tmp_path, monkeypatch) -> N
 
 
 def test_copy_real_store_raises_on_unencrypted_graph_cache(tmp_path, monkeypatch) -> None:
-    """A non-empty but non-ciphertext copy (torn mid-write short of clean
-    0 bytes) must also raise loud rather than pass a corrupt file through."""
     from bench import recall_accuracy_real as bar
 
     fake_real_home = tmp_path / "operator_home"
@@ -357,9 +279,6 @@ def test_copy_real_store_raises_on_unencrypted_graph_cache(tmp_path, monkeypatch
 
 
 def test_copy_real_store_accepts_valid_encrypted_graph_cache(tmp_path, monkeypatch) -> None:
-    """A genuinely-encrypted, non-empty graph-cache copy must pass through
-    unmodified -- the verification is a torn/absent detector, not a decrypt
-    gate (decrypt happens later, in the eval copy's own store context)."""
     from iai_mcp.crypto import CIPHERTEXT_PREFIX
     from bench import recall_accuracy_real as bar
 
@@ -373,9 +292,6 @@ def test_copy_real_store_accepts_valid_encrypted_graph_cache(tmp_path, monkeypat
 
 
 def test_copy_real_store_no_graph_cache_source_is_not_an_error(tmp_path, monkeypatch) -> None:
-    """A store that has genuinely never built a graph-cache snapshot (no
-    source file at all) is a legitimate cold-start state, not a race --
-    `_copy_real_store` must not raise for it."""
     from bench import recall_accuracy_real as bar
 
     fake_real_home = tmp_path / "operator_home"
@@ -386,16 +302,7 @@ def test_copy_real_store_no_graph_cache_source_is_not_an_error(tmp_path, monkeyp
     assert not (dest / "runtime_graph_cache.json").exists()
 
 
-# ---------------------------------------------------------------------------
-# 2-hop spread discovery + cue-order independence
-# ---------------------------------------------------------------------------
-
-
 def _build_spread_fixture(store, *, with_edge: bool) -> dict:
-    """Seed a corpus where ``target`` is cosine-excluded from the
-    (test-shrunk) ANN candidate window and reachable only through a
-    hebbian edge from ``anchor`` -- so serving it in the response proves
-    the 2-hop discovery path, not plain cosine rank."""
     anchor = _make_record(
         "alice project anchor note about topic zero", _dense_vec(_ANCHOR_ACTIVE)
     )
@@ -405,8 +312,6 @@ def _build_spread_fixture(store, *, with_edge: bool) -> dict:
     distractors = [
         _make_record(
             f"alice distractor note number {i}",
-            # Partial overlap with the anchor/cue window: cosine-ranked
-            # between the anchor and the fully-disjoint target.
             _dense_vec(range(2 * i, 2 * i + 20)),
         )
         for i in range(1, 6)
@@ -424,11 +329,6 @@ def _build_spread_fixture(store, *, with_edge: bool) -> dict:
 
 
 def _dispatch_spread_cue(store, monkeypatch) -> list:
-    """Dispatch the anchor cue through the exact production entry point,
-    with the ANN candidate window shrunk (test-only monkeypatch, no
-    production-code change) so a small seeded corpus can still exercise a
-    genuine cosine-rank exclusion, and exact-authority off so it cannot
-    smuggle the low-cosine target in independently of the graph edge."""
     from iai_mcp import core
 
     monkeypatch.setenv("IAI_MCP_EXACT_AUTHORITY_OFF", "1")
@@ -484,11 +384,6 @@ def test_two_hop_only_record_discovered(driver, tmp_path, monkeypatch) -> None:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_cue_order_independence(driver, tmp_path, monkeypatch) -> None:
-    """Dispatch two cues, forward against one fresh copy and reversed
-    against a separate fresh copy of the identical seed content, and assert
-    identical per-cue hit sets. The corpus includes the spread-only fixture
-    above so this check has a live graph-dependent mechanism to be
-    sensitive to, not just plain cosine rank."""
     _select_driver(driver, monkeypatch)
     from iai_mcp import core
     from iai_mcp.store import MemoryStore
@@ -520,7 +415,6 @@ def test_cue_order_independence(driver, tmp_path, monkeypatch) -> None:
 
     from iai_mcp import runtime_graph_cache as rgc
 
-    # Forward direction.
     with rgc._GEN_LOCK:
         rgc._current_generation = 0
     rgc.reset_dirty_counter()
@@ -540,7 +434,6 @@ def test_cue_order_independence(driver, tmp_path, monkeypatch) -> None:
     outcomes_fwd = _dispatch_all(store_fwd, cues)
     store_fwd.close()
 
-    # Reversed direction, on a SEPARATE fresh copy of identical content.
     with rgc._GEN_LOCK:
         rgc._current_generation = 0
     rgc.reset_dirty_counter()
@@ -549,9 +442,6 @@ def test_cue_order_independence(driver, tmp_path, monkeypatch) -> None:
     store_rev.close()
 
     def _relabel(outcome: dict[str, set], fixture: dict) -> dict[str, set]:
-        """Map each direction's own record ids back to fixture roles
-        (anchor/target/distractor-N) so the two independently-constructed
-        copies (different uuid4() ids) compare by ROLE, not by raw id."""
         role_by_id = {str(fixture["anchor"].id): "anchor", str(fixture["target"].id): "target"}
         role_by_id.update(
             {str(d.id): f"distractor_{i}" for i, d in enumerate(fixture["distractors"], start=1)}

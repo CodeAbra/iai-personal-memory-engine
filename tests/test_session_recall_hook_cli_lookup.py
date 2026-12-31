@@ -1,11 +1,3 @@
-"""Both halves of the session hook pair resolve the CLI the same way.
-
-A stock `pip install` puts the binary in `~/.local/bin`; the capture half
-found it there while the recall half knew only two paths — so capture worked
-and recall silently skipped. The recall hook now carries the capture hook's
-resolution order: env override, cache, PATH lookup, then the shared
-candidate list.
-"""
 from __future__ import annotations
 
 import os
@@ -54,7 +46,6 @@ def test_recall_hook_resolves_cli_from_path(tmp_path) -> None:
     )
     assert proc.returncode == 0
     assert "RESOLVED_VIA_PATH_MARKER" in proc.stdout
-    # First successful resolution is cached for later session-ends.
     assert (home / ".iai-mcp" / ".cli-path").read_text(
         encoding="utf-8"
     ) == str(fake)
@@ -73,7 +64,7 @@ def test_recall_hook_finds_user_site_install(tmp_path) -> None:
 
     env = dict(os.environ)
     env["HOME"] = str(home)
-    env["PATH"] = "/usr/bin:/bin"  # no iai-mcp on PATH
+    env["PATH"] = "/usr/bin:/bin"
     env.pop("IAI_MCP_SESSION_RECALL_CLI", None)
 
     proc = subprocess.run(

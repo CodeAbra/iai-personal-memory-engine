@@ -1,24 +1,3 @@
-"""Background write queue for deferred reinforcement writes.
-
-Moves the per-hit reconsolidation write (labile_until UPDATE + edge boost)
-off the recall response thread.  The recall handler enqueues record ids and
-returns immediately; this queue drains them on a background daemon thread,
-calling store.reinforce_record(rid, is_retrieval=True) per id.
-
-Design mirrors ProvenanceWriteQueue (provenance_queue.py):
-  - bounded stdlib queue.Queue, daemon thread, coalesced batch drain
-  - enqueue is non-blocking: on a full queue the batch is logged+dropped
-    (reinforcement is best-effort — a dropped boost degrades gracefully)
-  - worker never crashes on a per-id error (catch-log-continue)
-  - atexit flush+stop
-  - flush(timeout) and stop() for lifecycle management
-
-Durability: best-effort-drop only, for every write type this queue carries
-(reinforcement, hebbian pairs, profile-modulation pairs) — each is a derived,
-self-correcting signal, never primary/verbatim content, so a hard process
-kill losing in-flight items is an accepted trade-off, never a correctness
-bug. No durable spool.
-"""
 from __future__ import annotations
 
 import atexit
@@ -43,14 +22,6 @@ _WORKER_IDLE_POLL_S = 5.0
 
 
 class ReinforceWriteQueue:
-    """Deferred, background reinforce writer.
-
-    Accepts batches of record ids via enqueue() and drains them on a single
-    daemon thread, calling store.reinforce_record(rid, is_retrieval=True)
-    per id.  The caller is never blocked — on queue overflow the batch is
-    dropped with a stderr marker (reinforcement is best-effort).
-    """
-
     def __init__(
         self,
         store: "MemoryStore",
@@ -119,13 +90,6 @@ class ReinforceWriteQueue:
     def enqueue_pairs(
         self, pairs: list, delta: float, edge_type: str = "hebbian",
     ) -> None:
-        """Enqueue edge pairs for deferred potentiation (coactivation by
-        default; callers pass edge_type for other tagged pair writes).
-
-        Same contract as enqueue(): non-blocking, best-effort, dropped with a
-        marker on overflow. Keeps edge writes (which scan the matching
-        edge_type set) off the synchronous recall path.
-        """
         if not pairs:
             return
         try:
@@ -143,36 +107,26 @@ class ReinforceWriteQueue:
                         "edge_type": edge_type,
                     }) + "\n"
                 )
-            except Exception:  # noqa: BLE001 -- stderr emission is best-effort
+            except Exception:  # noqa: BLE001
                 pass
 
     def enqueue(self, record_ids: "list[UUID]") -> None:
-        """Enqueue record ids for deferred reinforcement.
-
-        Non-blocking: on a full queue the batch is dropped with a log/stderr
-        marker.  Reinforcement is best-effort — a missed boost degrades
-        gracefully (the edge weight is not updated, labile_until is not set
-        for this recall, but the store remains consistent).
-        """
         if not record_ids:
             return
         batch = list(record_ids)
         try:
             self._q.put_nowait(batch)
-            # Emit a deferred-enqueue signal so the eventual-consistency window
-            # is observable (stderr JSON line, one per batch).
             try:
                 sys.stderr.write(
                     '{"event":"reinforce_deferred","n_ids":'
                     + str(len(batch))
                     + "}\n"
                 )
-            except Exception:  # noqa: BLE001 -- stderr emission is best-effort
+            except Exception:  # noqa: BLE001
                 pass
             return
         except queue.Full:
             pass
-        # Queue overflow: log + drop.  Reinforcement is best-effort.
         logger.debug(
             "reinforce_queue_overflow",
             extra={"n_ids": len(batch)},
@@ -183,7 +137,7 @@ class ReinforceWriteQueue:
                 + str(len(batch))
                 + "}\n"
             )
-        except Exception:  # noqa: BLE001 -- stderr emission is best-effort
+        except Exception:  # noqa: BLE001
             pass
 
     def _run(self) -> None:
@@ -191,23 +145,16 @@ class ReinforceWriteQueue:
             try:
                 item = self._q.get(timeout=_WORKER_IDLE_POLL_S)
             except queue.Empty:
-                # A stop requested while the queue was empty (the _STOP sentinel
-                # was already consumed, e.g. drained behind a _FLUSH) must still
-                # end the worker rather than idle forever.
                 if self._stop_requested:
                     return
                 continue
-            except Exception:  # noqa: BLE001 -- worker must never die
+            except Exception:  # noqa: BLE001
                 logger.debug("reinforce_queue_get_error", exc_info=True)
                 continue
             if item is _STOP:
                 self._drain_remaining()
                 return
             if item is _FLUSH:
-                # A _STOP may be sitting behind this _FLUSH (stop() enqueues
-                # _STOP right after flush() enqueues _FLUSH).  _drain_remaining
-                # reports whether it consumed that _STOP so the worker exits
-                # instead of swallowing the stop and idling forever.
                 saw_stop = self._drain_remaining()
                 self._flush_event.set()
                 if saw_stop:
@@ -246,10 +193,6 @@ class ReinforceWriteQueue:
     def _accumulate(item, ids: list, pairs: list) -> None:
         if isinstance(item, tuple) and item and item[0] == "pairs":
             if len(item) != 4:
-                # enqueue_pairs is the sole producer of "pairs" items and
-                # always emits a 4-tuple; a different length means a
-                # malformed item -- log loudly and drop it rather than
-                # silently guessing edge_type.
                 logger.error(
                     "reinforce_queue_malformed_pairs_item",
                     extra={"item_len": len(item)},
@@ -261,10 +204,6 @@ class ReinforceWriteQueue:
             ids.extend(item)
 
     def _drain_remaining(self) -> bool:
-        """Drain pending items, running any queued batches.  Returns True if a
-        _STOP sentinel was consumed, so the caller can exit the worker loop
-        rather than discard the stop signal and idle forever.
-        """
         ids: list = []
         pairs: list = []
         saw_flush = False
@@ -290,9 +229,6 @@ class ReinforceWriteQueue:
         return saw_stop
 
     def _flush_pairs(self, pairs: list) -> None:
-        """Potentiate deferred edge pairs, grouped by (delta, edge_type), one
-        bounded write per group. Best-effort: a failed group is logged and
-        dropped, never retried into the foreground."""
         if not pairs:
             return
         by_key: dict = {}
@@ -301,21 +237,13 @@ class ReinforceWriteQueue:
         for (delta, edge_type), group in by_key.items():
             try:
                 self._store.boost_edges(group, delta=delta, edge_type=edge_type)
-            except Exception:  # noqa: BLE001 -- worker must never die
+            except Exception:  # noqa: BLE001
                 logger.debug(
                     "reinforce_queue_pairs_failed",
                     extra={"n_pairs": len(group), "edge_type": edge_type},
                     exc_info=True,
                 )
 
-    # Per-transaction chunk size for a reinforcement batch. Each chunk runs
-    # under ONE connection-lock hold and ONE commit, so a backlog of hundreds
-    # of queued reinforcements costs a handful of bounded lock windows (and
-    # fsyncs) instead of one lock/commit per record — a per-record cadence
-    # lets this background worker monopolize the shared writer connection in
-    # a lock ping-pong that starves concurrent foreground recalls for the
-    # whole backlog. Between chunks the worker yields the OS scheduler slot so
-    # a waiting recall acquires the lock promptly.
     _TXN_CHUNK = 16
 
     def _flush_ids(self, ids: list) -> None:
@@ -325,9 +253,7 @@ class ReinforceWriteQueue:
         for start in range(0, len(ids), self._TXN_CHUNK):
             chunk = ids[start : start + self._TXN_CHUNK]
             n_ok += self._reinforce_chunk(chunk)
-            time.sleep(0)  # real scheduler handoff between lock windows
-        # Emit a drain-completion signal so the eventual-consistency window
-        # close is observable.
+            time.sleep(0)
         try:
             sys.stderr.write(
                 '{"event":"reinforce_drained","n_drained":'
@@ -336,18 +262,10 @@ class ReinforceWriteQueue:
                 + str(len(ids))
                 + "}\n"
             )
-        except Exception:  # noqa: BLE001 -- stderr emission is best-effort
+        except Exception:  # noqa: BLE001
             pass
 
     def _reinforce_chunk(self, chunk: list) -> int:
-        """Reinforce one chunk under a single lock hold + transaction.
-
-        Falls back to the per-record path (own lock/commit per call) when the
-        batched transaction seam is unavailable or the wrapping itself fails —
-        reinforcement is best-effort and a batching problem must degrade to
-        the slower correct path, never drop the chunk. A per-record failure
-        inside the batch skips only that record.
-        """
         n_ok = 0
         try:
             from iai_mcp.hippo._db import _txn
@@ -359,22 +277,21 @@ class ReinforceWriteQueue:
                     try:
                         self._store.reinforce_record(rid, is_retrieval=True)
                         n_ok += 1
-                    except Exception:  # noqa: BLE001 -- worker must never die
+                    except Exception:  # noqa: BLE001
                         logger.debug(
                             "reinforce_queue_item_failed",
                             extra={"rid": str(rid)},
                             exc_info=True,
                         )
             return n_ok
-        except Exception:  # noqa: BLE001 -- batching seam failure: degrade to
-            # the per-record path below rather than dropping the chunk.
+        except Exception:  # noqa: BLE001
             logger.debug("reinforce_chunk_txn_failed", exc_info=True)
         n_ok = 0
         for rid in chunk:
             try:
                 self._store.reinforce_record(rid, is_retrieval=True)
                 n_ok += 1
-            except Exception:  # noqa: BLE001 -- worker must never die
+            except Exception:  # noqa: BLE001
                 logger.debug(
                     "reinforce_queue_item_failed",
                     extra={"rid": str(rid)},
@@ -387,5 +304,5 @@ class ReinforceWriteQueue:
             if self._started:
                 self.flush(timeout=2.0)
                 self.stop()
-        except Exception:  # noqa: BLE001 -- atexit must never raise
+        except Exception:  # noqa: BLE001
             pass

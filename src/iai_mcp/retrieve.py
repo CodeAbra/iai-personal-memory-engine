@@ -40,26 +40,10 @@ STALE_DOWNWEIGHT_FACTOR: float = 0.5
 _STALE_REASON_SUFFIX: str = " · stale"
 
 
-# The community graph is an enhancement layer over the index recall path: a
-# record is findable by cosine/ANN as soon as it lands in the index, before it
-# is ever folded into the community graph. So the community graph may lag the
-# corpus by a bounded number of records without losing recall correctness — the
-# lagging records are still returned by the index. This tolerance defines that
-# bound. While the corpus stays within tolerance of the cached node set, the
-# build reuses the cached graph and cached centrality and skips the heavy
-# betweenness recompute; only an over-tolerance drift triggers a full rebuild
-# (which then folds in every accumulated record at once). Without this bound a
-# single new record changes the corpus count and forces a full betweenness pass
-# on every write.
 _DRIFT_DEFAULT_ABS: int = 500
 _DRIFT_DEFAULT_FRAC: float = 0.05
 
 
-# Boot-rebuild back-pressure: the streaming loops run in a worker thread, but a
-# long uninterrupted pass can still starve a sibling foreground-recall thread
-# past a sub-second SLA. `time.sleep(0)` forces a real OS-scheduler yield;
-# yielding every `_GRAPH_STREAM_CHUNK_ROWS` rows bounds how long any single
-# slice runs. Operator-overridable; a non-positive override uses the default.
 _GRAPH_STREAM_CHUNK_ROWS_DEFAULT: int = 256
 
 
@@ -75,39 +59,21 @@ def _graph_stream_chunk_rows() -> int:
 
 
 def _yield_to_event_loop() -> None:
-    """Force an actual OS-level thread-scheduling yield at a streaming-loop
-    chunk boundary so a foreground recall in a sibling thread gets to run.
-
-    Also honours the foreground-activity beacon: while a live recall is in
-    flight the rebuild pauses here (bounded, fail-open) — background rebuild
-    work must never compete with an awake read.
-    """
     try:
         from iai_mcp.concurrency import foreground_backoff
 
         foreground_backoff(max_wait_s=0.5)
-    except Exception:  # noqa: BLE001 -- politeness is advisory
+    except Exception:  # noqa: BLE001
         pass
     time.sleep(0)
 
 
 def _payload_embedding(payload: dict) -> list:
-    # Graph-owned payloads carry a float32 buffer, which has no truth value; a
-    # bare `or []` on one raises instead of falling back.
     emb = payload.get("embedding")
     return [] if emb is None else list(emb)
 
 
 def _drift_tolerance(cached_count: int) -> int:
-    """Largest corpus/cache count delta the cached graph may absorb without a
-    full rebuild.
-
-    `max(abs_floor, ceil(frac * cached_count))` — an absolute floor for small
-    corpora plus a proportional band for large ones. Both bounds are
-    operator-overridable: `IAI_MCP_RGC_DRIFT_ABS` (int ≥ 0) and
-    `IAI_MCP_RGC_DRIFT_FRAC` (float ≥ 0). A malformed or negative override falls
-    back to the default rather than failing recall.
-    """
     abs_floor = _DRIFT_DEFAULT_ABS
     raw_abs = os.environ.get("IAI_MCP_RGC_DRIFT_ABS")
     if raw_abs is not None:
@@ -133,13 +99,6 @@ def _drift_tolerance(cached_count: int) -> int:
 
 
 def _within_drift_tolerance(cached_count: int, records_count: int) -> bool:
-    """True when the live corpus count is close enough to the cached node set
-    that the cached community graph + centrality remain serviceable.
-
-    Single source of truth for the drift decision so the lock-free
-    `_runtime_graph_rebuild_needed` probe and the in-build `use_cached_payload`
-    gate cannot diverge.
-    """
     return abs(int(records_count) - int(cached_count)) <= _drift_tolerance(
         int(cached_count)
     )
@@ -157,20 +116,6 @@ def recall(
     *,
     allow_cue_reembed: bool = True,
 ) -> RecallResponse:
-    # A missing, zero, wrong-dim or non-finite cue vector must be embedded
-    # HERE, not searched: the SLEEP/exception fallback dispatchers pad an
-    # absent cue_embedding with zeros, and ranking by distance to a zero or
-    # garbage vector returns cue-IRRELEVANT memories — the hippocampus must
-    # answer correctly on every path, not just the primary one. Embed
-    # failure keeps the caller's vector (degraded, never a crash into
-    # recall).
-    #
-    # allow_cue_reembed=False skips that re-embed attempt entirely: a caller
-    # that already knows no embedder is available within its own bound (a
-    # boot-window degrade backstop, not a plain missing-vector case) must not
-    # have this fallback silently reintroduce an unbounded wait on the same
-    # construction it already gave up sharing -- the caller's vector (however
-    # degraded) is searched as-is.
     from iai_mcp.embed import _valid_cue_vec
 
     _dim = getattr(store, "embed_dim", None) or len(cue_embedding or [])
@@ -181,20 +126,14 @@ def recall(
         from iai_mcp.embed import EmbedderConfigError, EmbedIdentityMismatch
         try:
             from iai_mcp.embed import embed_query, embedder_for_store
-            # Full cue, same as the primary path — the encoder truncates at
-            # its own token limit; a char slice here would rank differently.
             cue_embedding = list(embed_query(embedder_for_store(store), cue_text))
         except (EmbedderConfigError, EmbedIdentityMismatch):
-            # A vector-space refusal must surface — searching with the
-            # caller's (possibly zero) vector silently serves garbage.
             raise
-        except Exception as exc:  # noqa: BLE001 -- degraded beats dead
+        except Exception as exc:  # noqa: BLE001
             log.warning("recall cue re-embed failed, using caller vector: %s", exc)
 
     raw = store.query_similar(cue_embedding, k=k_hits + k_anti)
 
-    # Procedural tier is never served as visible text, in any mode --
-    # mirrors core._passes_mode_filter's unconditional exclusion.
     raw = [(rec, score) for rec, score in raw if rec.tier != "procedural"]
 
     if mode == "verbatim":
@@ -232,9 +171,6 @@ def recall(
             },
         ))
 
-    # provenance_pending is read-only input derived above (never fed back
-    # into hits/anti_hits), so suppressing this write changes zero bytes of
-    # the response.
     if provenance_pending and not recall_suppressed.get():
         try:
             store.queue_provenance_batch(provenance_pending)
@@ -242,11 +178,6 @@ def recall(
             log.warning("provenance_batch write failed: %s", exc)
 
     anti_hits: list[MemoryHit] = []
-    # The anti window must never overlap the hit window: with fewer than
-    # k_hits+k_anti survivors (small corpus, verbatim-filtered) the head and
-    # tail slices intersect, and a TOP memory would be served as a
-    # low-similarity anti-hit — anti_hits carry the same contractual weight
-    # as hits.
     hit_ids = {h.record_id for h in hits}
     tail = raw[-k_anti:] if len(raw) >= k_anti else []
     for record, score in reversed(tail):
@@ -324,9 +255,6 @@ def reinforce_edges(
 def emit_retrieval_reinforced(
     store: MemoryStore, *, session_id: str, ids: list[UUID],
 ) -> UUID:
-    """Feedback signal for the nightly tuner, joined against retrieval_used
-    by session_id. corrected/re_asked are derived at consume time, not here.
-    """
     return write_event(
         store,
         kind="retrieval_reinforced",
@@ -351,12 +279,6 @@ def potentiate_coactivation(
     ids: "list[UUID]",
     delta: float = WAKE_COACTIVATION_DELTA,
 ) -> int:
-    """Awake Hebbian plasticity: records recalled together get a bounded
-    pairwise potentiation, so the connective graph consolidation clusters
-    over reflects actual co-activation — without it the hebbian graph never
-    gains a cross-record edge and the semantic minter starves. The write is
-    DEFERRED through the reinforce queue — plasticity never runs on the
-    synchronous recall path. Kill-switch: IAI_MCP_WAKE_COACTIVATION=0."""
     import os
 
     if os.environ.get("IAI_MCP_WAKE_COACTIVATION", "1") == "0":
@@ -385,18 +307,11 @@ def contradict(
     epistemic_status: str = "unknown",
 ) -> ReconsolidationReceipt:
     flush_record_buffer(store)
-    # An out-of-enum caller value is coerced here, before MemoryRecord
-    # construction -- symmetric with the read-path coercion in _from_row.
     if epistemic_status not in EPISTEMIC_STATUS_ENUM:
         epistemic_status = "unknown"
     original = store.get(original_id)
     if original is None:
         raise ValueError(f"unknown record {original_id}")
-    # An absent or all-zero corrector vector must be embedded HERE (the
-    # dispatcher pads omissions with zeros and no MCP client sends one):
-    # a zero-embedded corrector is semantically invisible while the
-    # SUPERSEDED belief keeps surfacing — the inverse of what contradiction
-    # exists for. Same contract as recall's cue re-embed.
     if new_fact and (not new_embedding or not any(new_embedding)):
         from iai_mcp.embed import embedder_for_store
         new_embedding = list(embedder_for_store(store).embed(new_fact))
@@ -431,10 +346,6 @@ def contradict(
     enforce_english_raw(new_rec)
     new_rec.aaak_index = generate_aaak_index(new_rec)
     store.insert(new_rec)
-    # The insert dedup gate may fold a near-identical corrector into an
-    # existing record (rewriting new_rec.id to the winner). Folding into the
-    # CONTRADICTED record itself would wire a self-contradiction loop — the
-    # correction cannot be the belief it corrects.
     if new_rec.id == original_id:
         raise ValueError(
             "corrector text deduplicated into the contradicted record itself; "
@@ -446,12 +357,10 @@ def contradict(
             where=f"id = '{_uuid_literal(original_id)}'",
             values={"directive": False},
         )
-        # In-function so every caller refreshes the cache by construction,
-        # decoupled from the precache throttle.
         try:
             from iai_mcp.directive_cache import write_directives_cache
             write_directives_cache(store)
-        except Exception:  # noqa: BLE001 -- cache refresh must never break contradict
+        except Exception:  # noqa: BLE001
             log.debug("directive_cache_write_failed", exc_info=True)
     invalidate_temporal_validity_cache(store)
 
@@ -476,9 +385,6 @@ def _parse_created_ts(v: object) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
-# Weak-keyed on the store OBJECT, not id(store): an id can be reused by a
-# new store after the old one is collected (serving a dead store's maps),
-# and id-keyed entries never evict. Weak keys evict with the store.
 import weakref as _weakref
 
 _tv_cache: "_weakref.WeakKeyDictionary" = _weakref.WeakKeyDictionary()
@@ -489,7 +395,6 @@ def invalidate_temporal_validity_cache(store: "MemoryStore") -> None:
     try:
         _tv_cache_dirty[store] = True
     except TypeError:
-        # Non-weakrefable store stub (tests): no cache, nothing to dirty.
         pass
 
 
@@ -502,13 +407,6 @@ def build_temporal_validity_maps(
     except TypeError:
         pass
 
-    # Bounded by the number of CONTRADICTIONS, never the corpus: this runs on
-    # the awake fallback recall lane and is invalidated by every contradict —
-    # including sleep-time reconsolidation — so a full-table materialization
-    # here couples an awake recall's latency to corpus size. Only contradicts
-    # edges and the timestamps of the records they touch are needed;
-    # derive_temporal_validity falls back to the hit's own captured_at for
-    # valid_from.
     outgoing: dict[str, list[str]] = {}
     involved: set[str] = set()
     try:
@@ -572,8 +470,6 @@ def derive_temporal_validity(
             return hits
         outgoing, ts_by_id = built
 
-    # Bounded maps carry timestamps only for contradiction-involved records;
-    # the hits' own created_at is fetched here — at most k ids, one query.
     missing = [
         str(h.record_id) for h in hits if str(h.record_id) not in ts_by_id
     ]
@@ -592,7 +488,7 @@ def derive_temporal_validity(
                     except (TypeError, ValueError):
                         continue
             ts_by_id = filled
-        except Exception as exc:  # noqa: BLE001 -- validity derivation is best-effort
+        except Exception as exc:  # noqa: BLE001
             log.debug("temporal validity hit-timestamp fill failed: %s", exc)
 
     def _created_at(rid: UUID) -> datetime | None:
@@ -625,9 +521,6 @@ def derive_temporal_validity(
 
 
 def sort_served_hits(hits: list[MemoryHit]) -> list[MemoryHit]:
-    # record_id tiebreak: Python's sort is stable, so score-only ordering
-    # would let equal-scored hits inherit candidate scan order and the same
-    # cue could serve different orderings across calls.
     hits.sort(key=lambda h: (-h.score, str(h.record_id)))
     return hits
 
@@ -664,28 +557,12 @@ def apply_supersede_cap(
     cue_intent: str | None = None,
     window: int = SUPERSEDE_CAP_WINDOW,
 ) -> list[MemoryHit]:
-    """Ordering guarantee for current-intent cues: a superseded hit (past
-    valid_to) never outranks its best retrieved corrector.
-
-    Mirror image of the historical-verbatim anchor, which lifts the original
-    to just below its corrector; here the stale end is capped to just below
-    its best corrector. Multiplicative lexical boosts on the stale phrasing
-    cannot outbid the cap. Fixpoint loop covers correction chains (A
-    corrected by B, B corrected by C).
-
-    A corrector qualifies only while it ranks inside the top-`window` of the
-    current scores — the guarantee concerns the SERVED ordering. A corrector
-    that is irrelevant to the cue (ranked far below everything) must not drag
-    a legitimately matching hit under the noise floor; the dual-route
-    anti-hit channel still flags that contradiction.
-    """
+    """A corrector that is irrelevant to the cue (ranked far below everything) must not drag a legitimately matching hit under the noise floor; the dual-route anti-hit channel still flags that contradiction."""
     if cue_intent == "historical_verbatim" or not outgoing or not hits:
         return hits
     now_value = now or datetime.now(timezone.utc)
     by_id = {str(h.record_id): h for h in hits}
     for _ in range(len(hits)):
-        # record_id tiebreak: window membership decides who gets capped, so a
-        # score-only key would make served SCORES scan-order dependent at ties.
         top_ids = {
             str(h.record_id)
             for h in sorted(hits, key=lambda h: (-h.score, str(h.record_id)))[:window]
@@ -705,8 +582,6 @@ def apply_supersede_cap(
                 if dst_hit is not None and (best is None or dst_hit.score > best):
                     best = dst_hit.score
             if best is not None and src_hit.score >= best:
-                # The served score is replaced wholesale — the reason must
-                # say so instead of describing the old arithmetic.
                 src_hit.score = best - _SUPERSEDE_CAP_EPSILON
                 if not src_hit.reason.endswith(" | capped-below-superseder"):
                     src_hit.reason += " | capped-below-superseder"
@@ -717,9 +592,6 @@ def apply_supersede_cap(
 
 
 def _make_graph_sync_hook(graph, store=None):
-    """`store` feeds the resident Rust rank index in step with the graph --
-    optional so a caller building a graph with no store handy (tests,
-    isolated graph construction) still gets the graph-sync behavior alone."""
     def _hook(op: str, record) -> None:
         nid = record.id
         nid_str = str(nid)
@@ -732,9 +604,6 @@ def _make_graph_sync_hook(graph, store=None):
                 "pinned": bool(record.pinned),
                 "tags": list(getattr(record, "tags", []) or []),
                 "language": str(getattr(record, "language", "en") or "en"),
-                # Rank inputs: without these the graph-pool lane scores every
-                # record with an empty anchor index, a fresh timestamp and
-                # default stability — the aaak and age terms go dead.
                 "aaak_index": str(getattr(record, "aaak_index", "") or ""),
                 "created_at": (
                     record.created_at.isoformat()
@@ -756,7 +625,7 @@ def _make_graph_sync_hook(graph, store=None):
             try:
                 from iai_mcp import runtime_graph_cache as _rgc
                 _rgc.increment_dirty_counter()
-            except Exception:  # noqa: BLE001 -- never break a record write
+            except Exception:  # noqa: BLE001
                 pass
             if store is not None:
                 try:
@@ -764,17 +633,15 @@ def _make_graph_sync_hook(graph, store=None):
                     _rank_handle = rank_index_for(store)
                     _rank_handle.feed(op, record)
                     _rank_handle.resident.evict(record.id)
-                    # Write-time-only: never call maybe_fold() from a recall
-                    # read path (see _RankIndexHandle.maybe_fold's docstring).
                     _rank_handle.maybe_fold()
-                except Exception as exc:  # noqa: BLE001 -- rank-index feed isolation, never break a record write
+                except Exception as exc:  # noqa: BLE001
                     log.debug("rank_index_feed_failed op=%s: %s", op, exc)
         elif op == "delete":
             graph.remove_node(nid)
             try:
                 from iai_mcp import runtime_graph_cache as _rgc
                 _rgc.increment_dirty_counter()
-            except Exception:  # noqa: BLE001 -- never break a record delete
+            except Exception:  # noqa: BLE001
                 pass
             if store is not None:
                 try:
@@ -783,33 +650,12 @@ def _make_graph_sync_hook(graph, store=None):
                     _rank_handle.feed(op, record)
                     _rank_handle.resident.evict(record.id)
                     _rank_handle.maybe_fold()
-                except Exception as exc:  # noqa: BLE001 -- rank-index feed isolation, never break a record delete
+                except Exception as exc:  # noqa: BLE001
                     log.debug("rank_index_feed_failed op=%s: %s", op, exc)
     return _hook
 
 
 def _detect_communities_isolated(store: MemoryStore, graph, *, with_centrality: bool = False):
-    """Run community detection without retaining the kernel arenas in-parent.
-
-    The detection kernel's JIT compilation reserves large allocator arenas that
-    the long-lived process never hands back. Running it in a short-lived
-    spawn-context child confines those arenas to that child, which the OS
-    reclaims on exit, keeping the parent footprint flat.
-
-    The child receives only node ids, float32 embeddings, and edges — never the
-    storage handle or the encryption key. The returned partition (which nodes
-    share a community) is identical to the in-process call; only the community
-    identifiers may differ, and callers compare partitions, not identifiers.
-
-    When `with_centrality` is True the same child also computes the full
-    betweenness centrality and the function returns `(assignment,
-    centrality_map)`; on the in-process fallback the centrality map is returned
-    as `None` so the caller computes centrality on its own path. When False the
-    function returns just the assignment.
-
-    If the child path fails for any reason, detection falls back to running
-    in-process so recall is never blocked.
-    """
     from iai_mcp import runtime_graph_cache
 
     try:
@@ -838,32 +684,10 @@ def _detect_communities_isolated(store: MemoryStore, graph, *, with_centrality: 
 
         assignment = detect_communities(graph, prior=None, prior_mode="seeded")
         if with_centrality:
-            # Signal the caller to compute centrality on its own path (the
-            # in-parent fallback) — the child never produced it.
             return assignment, None
         return assignment
 
 
-# Bounds worst-case boot-time lock contention across the whole background
-# fleet (graph rebuild, sigma, foraging, deferred-capture drain), not just the
-# graph-rebuild callers the lock above already dedups. On a freshly migrated
-# large corpus every one of these tasks can independently hold the storage
-# engine's writer connection for seconds at a time; letting several of them run
-# concurrently at boot serializes them anyway (they all fight over the same
-# connection lock) while ALSO fragmenting the executor's thread pool and
-# starving the event loop's own scheduling turns (including the socket
-# server's bind and the daemon's own liveness-probe roundtrip). A single
-# low-priority semaphore around each task's heavy body bounds concurrent
-# lock-holders to 1, freeing the executor sooner without changing what any
-# task does. Recall never acquires this gate — reader isolation (the RO pool)
-# already keeps recall off the writer path entirely, so recall always
-# preempts the background fleet by construction, not by priority inversion.
-#
-# Bounded-wait + retry-with-backoff, never indefinite deferral: a task that
-# cannot acquire the gate after every retry runs ANYWAY (fail-open) rather
-# than being silently skipped or starved forever — every boot task must still
-# complete. A gate bug (acquire always raising) degrades the same way:
-# the task still runs, just without the serialization benefit.
 _BACKGROUND_STORE_WORK_GATE = threading.BoundedSemaphore(1)
 
 _BACKGROUND_GATE_MAX_WAIT_SEC_DEFAULT = 5.0
@@ -879,22 +703,7 @@ def background_store_work(
     max_retries: int = _BACKGROUND_GATE_MAX_RETRIES_DEFAULT,
     backoff_base_s: float = _BACKGROUND_GATE_BACKOFF_BASE_SEC_DEFAULT,
 ):
-    """Low-priority single-flight gate around one boot-fleet task's heavy body.
-
-    Acquires ``_BACKGROUND_STORE_WORK_GATE`` with a bounded wait; on a timeout,
-    sleeps with linear backoff and retries up to ``max_retries`` times. Yields
-    True when the gate is held (or when acquisition itself raised — a gate bug
-    must never block a boot task). Yields False when the gate stayed busy: the
-    caller must SKIP its heavy body and retry on its next cadence. Running
-    anyway was tried and disproven — every gate-timeout task piling on at once
-    summed resident sets past the watchdog's hard cap and the SIGKILL lost all
-    of them; a deferred task completes later, a killed daemon completes nothing.
-
-    Intended to wrap only the synchronous, heavy store-work body of a boot
-    task inside its own ``asyncio.to_thread`` call — never the async
-    scheduling wrapper itself, and never any part of the recall/dispatch path
-    (recall is reader-isolated and must never acquire this gate).
-    """
+    """Yields False when the gate stayed busy: the caller must SKIP its heavy body and retry on its next cadence."""
     acquired = False
     gate_broken = False
     waited_total = 0.0
@@ -902,7 +711,7 @@ def background_store_work(
         for attempt in range(max_retries + 1):
             try:
                 acquired = _BACKGROUND_STORE_WORK_GATE.acquire(timeout=max_wait_s)
-            except Exception as exc:  # noqa: BLE001 -- a broken gate must never block boot
+            except Exception as exc:  # noqa: BLE001
                 log.warning(
                     "background_store_work gate acquire raised for %s "
                     "(attempt %d): %s -- running without the gate",
@@ -935,61 +744,20 @@ def background_store_work(
             _BACKGROUND_STORE_WORK_GATE.release()
 
 
-# Serializes the cache-MISS rebuild of the runtime graph across concurrent
-# callers. The rebuild streams the whole corpus and spawns a child for community
-# detection plus centrality; under a stale or absent cache several callers can
-# fire at once and each run the full rebuild, spawning redundant children.
-# A single-flight guard around the rebuild
-# section collapses them to one: the first caller rebuilds and saves the
-# cache, the rest re-check the freshly-saved cache and take the light path. The
-# daemon's callers run in `asyncio.to_thread` worker threads, so a threading
-# lock serializes them. The cheap cache-hit probe runs OUTSIDE this lock, so the
-# common warm path stays lock-free.
 _RUNTIME_GRAPH_REBUILD_LOCK = threading.Lock()
 
 
 def _runtime_graph_rebuild_needed(store: MemoryStore) -> bool:
-    """Cheap probe: does a full runtime-graph rebuild need to run?
-
-    Returns False only when the cache holds the expensive results — a non-empty
-    community assignment AND a cached centrality map — for a corpus whose size is
-    within drift tolerance of the live count. That is the exact condition under
-    which `_build_runtime_graph_impl` reconstructs the graph by streaming the
-    cheap node_payload from the store and applies the cached centrality, spawning
-    no detection or centrality child. Any other state (no cache, size drift, or
-    no cached centrality) means a child-spawning rebuild is required.
-
-    Crucially this gates on the compact `payload_record_count` + cached
-    `centrality` map, NOT on the large `node_payload`. The node_payload is shed
-    when the cache exceeds its size cap (at production-scale corpora it always
-    is), so gating on its presence would force a betweenness recompute on every
-    warm. The expensive centrality survives the cap and is what the warm path
-    reuses.
-
-    Mirrors the in-function `cache_results_fresh` logic so the single-flight
-    decision and the rebuild decision cannot diverge. Performs only a disk read
-    (`try_load_cache_results`) and a COUNT(*) (`active_records_count`) — no
-    rebuild, no child spawn — so it is safe to call lock-free and again under the
-    lock for the double check.
-    """
     from iai_mcp import runtime_graph_cache
 
     results = runtime_graph_cache.try_load_cache_results(store)
     if results is None:
         return True
     cached_centrality, payload_record_count = results
-    # An empty centrality map means the cache carries no expensive result to
-    # reuse — rebuild so the betweenness pass actually runs once.
     if not cached_centrality:
         return True
-    # A payload built from an all-zero centrality set is not a usable warm result
-    # (e.g. a single isolated node). Treat it as needing a rebuild.
     if not any(value != 0.0 for value in cached_centrality.values()):
         return True
-    # Drift tolerance: a corpus that has grown/shrunk by a bounded number of
-    # records since the cache was built still reuses the cached graph — the
-    # lagging records remain index-findable, so no rebuild is forced for small
-    # drift. Only an over-tolerance delta requires a full child-spawning rebuild.
     if not _within_drift_tolerance(
         payload_record_count, store.active_records_count()
     ):
@@ -1007,18 +775,6 @@ def _rgc_disk_mtime_ns(store: MemoryStore) -> "int | None":
 
 
 def _warm_graph_bundle_if_valid(store: MemoryStore):
-    """Return the last-built (graph, assignment, rich_club) when still valid.
-
-    Every build registers a graph_sync_hook, so record writes land on the
-    memoized graph LIVE — the bundle stays node-fresh between builds. Validity
-    reuses exactly the staleness signals the design already blesses: the
-    on-disk cache file is unchanged (every invalidate unlinks it, every rebuild
-    rewrites it), the corpus is within the persisted-cache drift tolerance, and
-    the freshness fuse has not tripped (dirty-counter delta and age within the
-    same bounds the snapshot overlay enforces). Without this memo every recall
-    re-streams the whole corpus: the shed node_payload makes the "warm" path a
-    full scan.
-    """
     from iai_mcp import runtime_graph_cache
 
     memo = getattr(store, "_warm_graph_bundle", None)
@@ -1027,8 +783,6 @@ def _warm_graph_bundle_if_valid(store: MemoryStore):
     bundle, cache_key, mtime_ns, dirty_at_build, built_mono = memo
     if mtime_ns != _rgc_disk_mtime_ns(store):
         return None
-    # Same windowed key the persisted cache uses: a window-crossing write set
-    # invalidates the memo exactly when it invalidates the disk cache.
     if cache_key != runtime_graph_cache._cache_key(store):
         return None
     dirty_delta = runtime_graph_cache.get_dirty_counter() - dirty_at_build
@@ -1071,18 +825,6 @@ def _refresh_cooldown_s() -> float:
 
 
 def _refresh_graph_bundle_async(store: MemoryStore) -> "threading.Thread | None":
-    """Single-flight background rebuild + re-memoization of the warm bundle.
-
-    Rate-limited: a full-corpus refresh costs seconds of CPU, and ambient
-    write churn re-keys the memo far more often than the graph meaningfully
-    changes. Between refreshes the stale-while-revalidate serve stays correct
-    (the sync hook keeps nodes live; recall reads the index). An EXPLICIT
-    freshness demand is never throttled — invalidation unlinks the disk cache,
-    which routes the next build INLINE, bypassing this refresher entirely.
-
-    Returns the refresher thread (for deterministic joins in tests), or None
-    when a refresh is already in flight or inside the cooldown window.
-    """
     now_mono = time.monotonic()
     last = getattr(store, "_graph_refresh_last_mono", 0.0)
     if now_mono - last < _refresh_cooldown_s():
@@ -1100,7 +842,7 @@ def _refresh_graph_bundle_async(store: MemoryStore) -> "threading.Thread | None"
             with store.count_memo(), _RUNTIME_GRAPH_REBUILD_LOCK:
                 if _warm_graph_bundle_if_valid(store) is None:
                     _memoize_graph_bundle(store, _build_runtime_graph_impl(store))
-        except Exception:  # noqa: BLE001 -- refresh must never kill its host
+        except Exception:  # noqa: BLE001
             log.warning("background graph refresh failed", exc_info=True)
         finally:
             latch.release()
@@ -1112,19 +854,14 @@ def _refresh_graph_bundle_async(store: MemoryStore) -> "threading.Thread | None"
 
 
 def _flush_buffered_edges_for_build(store: MemoryStore) -> None:
-    """Flush-before-read barrier for graph builds: edge INSERTs buffer
-    in-process (flushed by size or the daemon's periodic tick), so a table
-    stream in a non-daemon process can otherwise miss edges this same process
-    just wrote — the graph would silently diverge from the corpus."""
     try:
         from iai_mcp.store import flush_edge_buffer
         flush_edge_buffer(store)
-    except Exception as exc:  # noqa: BLE001 -- a failed flush degrades to the pre-barrier lag, never a failed build
+    except Exception as exc:  # noqa: BLE001
         log.debug("edge-buffer flush before graph build failed: %s", exc)
 
 
 def _replay_runtime_edge(graph, row: dict) -> None:
-    """Replay an edge only when both endpoints are active graph nodes."""
     src = UUID(row["src"])
     dst = UUID(row["dst"])
     if not graph.has_node(src) or not graph.has_node(dst):
@@ -1138,14 +875,6 @@ def _replay_runtime_edge(graph, row: dict) -> None:
 
 
 def _shed_reconstruct_is_expensive(store: MemoryStore) -> bool:
-    """True when the lock-free shed branch is about to take the expensive
-    full-stream sub-path (`use_cached_payload` would be False inside
-    `_build_runtime_graph_impl`).
-
-    Mirrors that function's own `use_cached_payload` gate exactly (disk-cache
-    read + the shared `_within_drift_tolerance` check, no O(edges) work) so
-    the single-flight decision below cannot diverge from the branch it guards.
-    """
     from iai_mcp import runtime_graph_cache
 
     cached = runtime_graph_cache.try_load(store)
@@ -1160,30 +889,11 @@ def _shed_reconstruct_is_expensive(store: MemoryStore) -> bool:
 
 
 def build_runtime_graph(store: MemoryStore):
-    # Memoize the corpus COUNT(*) probes for the duration of this one build. The
-    # cache-key derivation, the drift gate, and the impl each ask for the active
-    # / pending / edges counts; on the lilli engine each filtered COUNT re-scans
-    # every leaf page, so without the memo a single warm build pays a dozen
-    # full-corpus scans. The scope is operation-local — torn down on return — so
-    # no count is ever cached across a write.
     with store.count_memo():
         warm = _warm_graph_bundle_if_valid(store)
         if warm is not None:
             return warm
 
-        # Stale-while-revalidate: background churn (consolidation cycles saving
-        # the disk cache, window-crossing write bursts) constantly re-keys the
-        # memo, and rebuilding INLINE would put a full corpus stream on the
-        # awake read path every time — the exact cost this cache exists to
-        # remove. A bundle inside the freshness fuse is served immediately
-        # (its sync-hook has kept nodes live; new records stay index-findable
-        # — the same bounded lag the persisted-cache drift gate blesses) while
-        # a single-flight refresher rebuilds behind it. Two states refuse the
-        # stale serve and force the inline rebuild below: a bundle past the
-        # fuse age, and a MISSING disk cache — churn REWRITES the cache file,
-        # only an explicit invalidation (invalidate / invalidate_at_root, e.g.
-        # the pending-embedding wake sequence) UNLINKS it, and that caller has
-        # demanded that the next build see the new rows.
         memo = getattr(store, "_warm_graph_bundle", None)
         if memo is not None and _rgc_disk_mtime_ns(store) is not None:
             from iai_mcp import runtime_graph_cache
@@ -1191,10 +901,8 @@ def build_runtime_graph(store: MemoryStore):
                 _refresh_graph_bundle_async(store)
                 return memo[0]
 
-        # Cheap small-corpus reconstruct stays lock-free (warm recall must not
-        # block on a peer's rebuild). The shed-expensive sub-path MUST take the
-        # SAME _RUNTIME_GRAPH_REBUILD_LOCK as the cache-miss branch, or
-        # concurrent callers stop collapsing to one materialization.
+        # Cheap small-corpus reconstruct stays lock-free (warm recall must not block on
+        # a peer's rebuild).
         if not _runtime_graph_rebuild_needed(store):
             if _shed_reconstruct_is_expensive(store):
                 with _RUNTIME_GRAPH_REBUILD_LOCK:
@@ -1208,13 +916,6 @@ def build_runtime_graph(store: MemoryStore):
             _memoize_graph_bundle(store, bundle)
             return bundle
 
-        # Cache miss: single-flight the rebuild so concurrent callers don't each
-        # spawn a redundant child fleet on the same graph. Double-checked — a
-        # peer that held the lock may have rebuilt and saved a fresh cache while
-        # this caller waited, in which case the re-probe passes and the impl
-        # takes the light cache-hit branch, spawning no child of its own.
-        # Otherwise this caller is the single-flight winner and performs the one
-        # rebuild.
         with _RUNTIME_GRAPH_REBUILD_LOCK:
             warm = _warm_graph_bundle_if_valid(store)
             if warm is not None:
@@ -1239,11 +940,6 @@ def _build_runtime_graph_impl(store: MemoryStore):
     if cached is not None:
         assignment, rich_club, cached_node_payload, cached_max_degree, _ = cached
 
-    # The compact results (community assignment + centrality) survive the size
-    # cap even when the large node_payload is shed; at production-scale corpora
-    # the payload is always shed, so this is the only signal that the expensive
-    # betweenness was already computed. Decoupling it from node_payload presence
-    # is what keeps the betweenness recompute off the warm path.
     cache_results = runtime_graph_cache.try_load_cache_results(store)
     cached_centrality: dict | None = None
     cached_payload_record_count = 0
@@ -1251,13 +947,6 @@ def _build_runtime_graph_impl(store: MemoryStore):
         cached_centrality, cached_payload_record_count = cache_results
 
     records_count = store.active_records_count()
-    # The expensive results are fresh — a non-empty assignment plus a cached
-    # centrality map for a corpus within drift of the live count. When fresh, the
-    # graph is rebuilt cheaply (streaming the node_payload) and the cached
-    # centrality is applied directly: neither community detection nor the
-    # betweenness child fires. Records added since the cache was built are absent
-    # from the community graph until the next over-tolerance rebuild, but stay
-    # findable via the index recall path, so recall correctness holds.
     cache_results_fresh = (
         assignment is not None
         and cached_centrality is not None
@@ -1265,11 +954,6 @@ def _build_runtime_graph_impl(store: MemoryStore):
         and _within_drift_tolerance(cached_payload_record_count, records_count)
     )
 
-    # Fast path: the full node_payload is still present (small-corpus cache that
-    # was not shed) and within drift — reuse it verbatim, no re-streaming. When
-    # the payload was shed (large corpus) this is False and the graph is rebuilt
-    # by streaming below, but the cached centrality is still applied so the warm
-    # path stays betweenness-free.
     use_cached_payload = (
         cached_node_payload is not None
         and len(cached_node_payload) > 0
@@ -1299,10 +983,6 @@ def _build_runtime_graph_impl(store: MemoryStore):
     else:
         decrypt_fail_events = 0
         decrypt_fail_unique: set[str] = set()
-        # Stream the corpus column-by-column in bounded batches instead of
-        # materializing the whole records table into one DataFrame. Only the
-        # columns the graph needs are projected; the embedding blob is decoded
-        # to a float list by the streaming reader, matching the prior decode.
         stream_cols = [
             "id",
             "embedding",
@@ -1319,13 +999,6 @@ def _build_runtime_graph_impl(store: MemoryStore):
             "stability",
             "valence",
         ]
-        # Stream only ACTIVE records — tombstoned (deleted) records are not graph
-        # nodes. This matches the active-records predicate used everywhere else
-        # (active_records_count, the read-only graph export, and recall), so the
-        # node set built here equals active_records_count exactly. Aligning the
-        # two is what lets the drift gate recognise a freshly-built cache as fresh
-        # (otherwise payload_record_count is inflated by the tombstone count and
-        # the cache is rejected as stale on every boot, forcing a cold rebuild).
         active_where = (
             "tombstoned_at IS NULL AND COALESCE(embedding_pending, 0) = 0"
         )
@@ -1354,7 +1027,7 @@ def _build_runtime_graph_impl(store: MemoryStore):
                 from iai_mcp.crypto import is_encrypted
                 if is_encrypted(literal_raw):
                     literal_raw = store._decrypt_for_record(rid, literal_raw)
-            except Exception:  # noqa: BLE001 -- InvalidTag / OSError / ValueError / RuntimeError
+            except Exception:  # noqa: BLE001
                 rid_s = str(rid)
                 decrypt_fail_events += 1
                 decrypt_fail_unique.add(rid_s)
@@ -1412,10 +1085,6 @@ def _build_runtime_graph_impl(store: MemoryStore):
                 },
             )
 
-    # Stream the edges table as batched row dicts over a read-only snapshot
-    # connection instead of materializing it into one DataFrame — avoids a
-    # full-table pandas round-trip under the shared connection lock. Row order
-    # is irrelevant to the resulting graph (the edge set is order-insensitive).
     _flush_buffered_edges_for_build(store)
     edges_query = (
         store.db.open_table("edges")
@@ -1442,18 +1111,11 @@ def _build_runtime_graph_impl(store: MemoryStore):
     graph._max_degree = int(max_degree)
 
     def _apply_centrality_map(centrality_map) -> None:
-        """Write a node->value centrality map into the graph payload."""
         for rid, cval in centrality_map.items():
             nid_str = str(rid)
             if nid_str in graph._node_payload:
                 graph.set_node_centrality(rid, float(cval))
 
-    # `child_centrality` carries the centrality map when the detection child
-    # computed it on the same graph build (cache-miss path) — avoiding both a
-    # second child spawn and the in-parent betweenness intermediate. The rich
-    # club is deferred until the centrality is resolved (child / cached / neutral)
-    # so it can rank from that map rather than triggering its own in-parent
-    # betweenness pass on the long-lived process.
     child_centrality = None
     recompute_rich_club = False
     if assignment is None:
@@ -1462,15 +1124,6 @@ def _build_runtime_graph_impl(store: MemoryStore):
         )
         recompute_rich_club = True
 
-    # Warm path: the expensive results (community partition + centrality) were
-    # already computed and survived the cache size cap. Apply the cached
-    # centrality to the freshly-streamed (or cache-reused) graph and skip the
-    # betweenness child entirely. Nodes absent from the cached map — the bounded
-    # drift delta — keep the centrality their row carried (or 0.0 by default),
-    # which is the same bounded staleness the community graph already tolerates.
-    # The centrality map this cycle resolved to (child / cached / neutral), in
-    # the same node->value shape `graph.centrality()` would return. The rich club
-    # ranks from it so the parent never runs a second exact betweenness pass.
     resolved_centrality: dict = {}
     if cache_results_fresh and cached_centrality is not None:
         _apply_centrality_map(cached_centrality)
@@ -1489,21 +1142,12 @@ def _build_runtime_graph_impl(store: MemoryStore):
                     UUID(nid): float(p.get("centrality") or 0.0)
                     for nid, p in cached_node_payload.items()
                 }
-    # Set when the centrality for this cycle is a bounded degrade (last-good
-    # cached map, or a neutral all-zero map) rather than a freshly-computed
-    # result. A degraded result is never persisted under the current key — that
-    # would mask the retry and let a stale signal masquerade as fresh — so the
-    # prior good cache stays on disk and the next warm cycle recomputes.
     centrality_degraded = False
     if needs_centrality:
         if child_centrality is not None:
-            # The detection child already produced centrality on this graph.
             _apply_centrality_map(child_centrality)
             resolved_centrality = dict(child_centrality)
         else:
-            # Either the cache-hit path (no fresh detection) or the in-process
-            # detection fallback (child crashed). Compute centrality in a child
-            # so the betweenness intermediate stays out of the parent.
             try:
                 centrality_map = runtime_graph_cache.compute_centrality_in_child(
                     graph
@@ -1519,17 +1163,6 @@ def _build_runtime_graph_impl(store: MemoryStore):
                 RuntimeError,
                 ValueError,
             ) as exc:
-                # Bounded degrade. The child centrality timed out or failed.
-                # Computing exact betweenness in this long-lived process is an
-                # unbounded O(V*E) compute that, at scale, spikes the resident
-                # set toward the watchdog cap, never completes, never caches, and
-                # is retried every cycle — the over-cap kill loop. So the warm
-                # path NEVER recomputes centrality in-parent here. It serves the
-                # last-good cached centrality when one survives on disk, else a
-                # neutral (zero) centrality for this cycle. Recall stays correct
-                # under either: seeds rank by 0.6*cos + 0.4*centrality, so a
-                # stale or neutral centrality term degrades to cosine-led seeds,
-                # never a crash or an empty recall.
                 last_good = runtime_graph_cache.load_last_good_centrality(store)
                 if last_good:
                     log.warning(
@@ -1553,18 +1186,11 @@ def _build_runtime_graph_impl(store: MemoryStore):
                         resolved_centrality[nid] = 0.0
                 centrality_degraded = True
 
-    # Rich club from the resolved centrality, never a fresh in-parent betweenness
-    # pass. Only the cache-miss path (where detection ran in the child) needs it
-    # recomputed; the cache-hit path already carries the cached rich club.
     if recompute_rich_club:
         rich_club = rich_club_nodes(
             graph, percent=0.10, centrality=resolved_centrality
         )
 
-    # A bounded degrade is never persisted: leaving the prior good cache intact
-    # both preserves the last-good signal for the next cycle's degrade and forces
-    # the retry (the freshly-recomputed result will overwrite it once a child
-    # succeeds).
     if not centrality_degraded and (cached_node_payload is None or needs_centrality):
         runtime_graph_cache.save(
             store, assignment, rich_club,
@@ -1580,26 +1206,12 @@ def _build_runtime_graph_impl(store: MemoryStore):
     if not hasattr(graph, "_max_degree"):
         graph._max_degree = 0
 
-    # Centrality has been resolved through exactly one of the branches above
-    # (cached-fresh, cached-payload-nonzero, child map, child recompute,
-    # last-good degrade, or neutral all-zero degrade). All converge here, so the
-    # map carried by the graph is final for this build. Stamp it resolved once so
-    # the recall path reads this map instead of recomputing betweenness per
-    # recall. A legitimately all-zero (edgeless) map and a neutral-degrade map are
-    # both RESOLVED — those are precisely the states a value-based guard would
-    # mistake for "needs recompute" and loop on every recall.
     graph._centrality_resolved = True
 
     return graph, assignment, rich_club
 
 
 def _parse_record_timestamp(raw: Any) -> "datetime | None":
-    """Parse a records/edges `updated_at` cell (the store's own
-    `str(datetime.now(timezone.utc))` or a driver-native datetime) into a
-    tz-aware ``datetime``. Returns ``None`` on anything unparseable rather than
-    raising -- a delta build treats an unparseable timestamp as "changed"
-    (falls into the delta set) so it is never silently dropped.
-    """
     if raw is None:
         return None
     if isinstance(raw, datetime):
@@ -1615,28 +1227,6 @@ def _parse_record_timestamp(raw: Any) -> "datetime | None":
 
 
 def build_runtime_graph_incremental(store: MemoryStore):
-    """Delta-only runtime-graph rebuild: update just the records/edges changed
-    since the last saved cache, instead of re-streaming the whole corpus.
-
-    This is the chunked/incremental path the boot rebuild uses so a small
-    drift never pays a whole-corpus rebuild even off the loop. It is additive
-    to (never a replacement for) `build_runtime_graph`'s existing warm-cache
-    behaviour: the drift-tolerance gate's "reuse the cached graph verbatim,
-    tolerate bounded staleness" contract is untouched (recall stays correct via
-    the index regardless of which graph-build path ran last).
-
-    Falls back to a full rebuild (`build_runtime_graph`) whenever the delta
-    cannot be safely computed: no cache to diff against, the cached
-    node_payload was shed (production-scale caches always shed it -- the
-    compact centrality survives but the per-node embedding/surface needed to
-    patch in a delta does not), or the drift is large enough that streaming
-    the delta would touch most of the corpus anyway (no cheaper than a full
-    rebuild). When a delta IS applied, the result is topology-equivalent to a
-    full rebuild over the same corpus state: every node changed after the
-    cache's `saved_at` is refreshed from the live row, every node tombstoned
-    since is removed, and the full edge set is re-applied (edges carry their
-    own `updated_at` and are cheap relative to the decrypt-heavy record scan).
-    """
     from iai_mcp import runtime_graph_cache
     from iai_mcp.graph import MemoryGraph
 
@@ -1651,18 +1241,11 @@ def build_runtime_graph_incremental(store: MemoryStore):
             return build_runtime_graph(store)
         cached_centrality, cached_payload_record_count = cache_results
 
-        # The delta path patches the per-node embedding/surface payload; a
-        # shed payload (the production-scale norm) leaves nothing to patch, so
-        # fall back to the full rebuild rather than serving a delta built on an
-        # incomplete node set.
         if not cached_node_payload:
             return build_runtime_graph(store)
 
         records_count = store.active_records_count()
         if not _within_drift_tolerance(cached_payload_record_count, records_count):
-            # Large/mismatched drift: a delta stream would touch most of the
-            # corpus anyway, so the full rebuild is no more expensive and stays
-            # the single source of truth for a cache this stale.
             return build_runtime_graph(store)
 
         cache_saved_at: "datetime | None" = None
@@ -1670,7 +1253,7 @@ def build_runtime_graph_incremental(store: MemoryStore):
             raw_cache_data = runtime_graph_cache._load_and_decrypt_cache(store)
             if raw_cache_data is not None:
                 cache_saved_at = _parse_record_timestamp(raw_cache_data.get("saved_at"))
-        except Exception:  # noqa: BLE001 -- a saved_at read failure forces a full delta scan
+        except Exception:  # noqa: BLE001
             cache_saved_at = None
 
         graph = MemoryGraph()
@@ -1696,11 +1279,6 @@ def build_runtime_graph_incremental(store: MemoryStore):
         node_payload_for_cache = dict(cached_node_payload)
         cached_ids = set(node_payload_for_cache.keys())
 
-        # ---- Delta 1: records changed (added/updated/tombstoned) since the
-        # cache was saved. When `cache_saved_at` cannot be resolved, every row
-        # is treated as "changed" -- degrading to the same corpus size as a
-        # full stream, but still cheaper than a full rebuild (no community
-        # detection / betweenness child is spawned).
         stream_cols = [
             "id",
             "embedding",
@@ -1764,7 +1342,7 @@ def build_runtime_graph_incremental(store: MemoryStore):
                 from iai_mcp.crypto import is_encrypted
                 if is_encrypted(literal_raw):
                     literal_raw = store._decrypt_for_record(rid, literal_raw)
-            except Exception:  # noqa: BLE001 -- InvalidTag / OSError / ValueError / RuntimeError
+            except Exception:  # noqa: BLE001
                 decrypt_fail_events += 1
                 continue
 
@@ -1808,20 +1386,11 @@ def build_runtime_graph_incremental(store: MemoryStore):
                 extra={"total_skip_events": decrypt_fail_events},
             )
 
-        # A cached node absent from this live scan (should not happen under a
-        # correct active-records predicate, but the corpus can shrink between
-        # the cache-key probe and this stream) is dropped defensively so the
-        # graph never carries a phantom node the store no longer has.
         for stale_id in cached_ids - seen_active_ids:
             if stale_id in node_payload_for_cache:
                 graph.remove_node(stale_id)
                 node_payload_for_cache.pop(stale_id, None)
 
-        # ---- Delta 2: re-apply the full edge set. Edges are cheap relative to
-        # the decrypt-heavy record scan (no per-row decrypt), so re-streaming
-        # them in full keeps the edge set exactly correct without needing a
-        # second timestamp-diff pass; still chunked/yielding so the corpus
-        # stream never dominates a single uninterrupted slice.
         _flush_buffered_edges_for_build(store)
         edges_query = (
             store.db.open_table("edges")
@@ -1847,12 +1416,6 @@ def build_runtime_graph_incremental(store: MemoryStore):
             max_degree = cached_max_degree
         graph._max_degree = int(max_degree)
 
-        # Centrality: apply the cached map to every surviving node; a delta
-        # node absent from the cached map (newly added since the cache was
-        # built) gets a neutral 0.0 until the next full rebuild recomputes
-        # betweenness -- the same bounded-staleness degrade the warm cache-hit
-        # path already tolerates (seeds rank 0.6*cos + 0.4*centrality, so a
-        # neutral term degrades to cosine-led ranking, never a crash).
         resolved_centrality: dict = {}
         for nid_s in node_payload_for_cache:
             try:

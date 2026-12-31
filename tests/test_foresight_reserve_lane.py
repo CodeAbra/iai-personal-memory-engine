@@ -1,13 +1,3 @@
-"""Proves the salience/directive existence-based reserve lane: it admits a
-record raw cosine excludes from the primary admission window, stays capped
-to its own slot budget, degrades to empty on a forced discovery failure
-without breaking the pack, respects the same-session exclusion every other
-lane already honors, and is a no-op on a corpus with no signal at all.
-
-Real embedder, real refresh_pack throughout -- store.query_similar is never
-monkeypatched; only the lane's own discovery call is forced to fail in the
-degrade-to-empty case.
-"""
 from __future__ import annotations
 
 from uuid import UUID
@@ -44,11 +34,6 @@ _SIGNALLED_TEXTS = [
 
 
 def _build_corpus(store: MemoryStore, *, session_id: str = SESSION_KNOWLEDGE) -> "list[UUID]":
-    """Captures every _SIGNALLED_TEXTS entry as a real, salience-tagged
-    record plus _DISTRACTOR_COUNT register-matched distractors, and returns
-    the signalled records' ids. Each signalled text is deliberately far
-    from the vague query's own vocabulary, mirroring the admission-window
-    baseline -- raw cosine alone must not admit any of them."""
     ids = []
     for text in _SIGNALLED_TEXTS:
         result = capture_turn(
@@ -84,11 +69,6 @@ def _assert_excluded_from_primary_window(store: MemoryStore, cue_embedding, ids)
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_reserve_lane_admits_excluded_record_and_stays_capped(driver, tmp_path):
-    """Non-vacuous rescue + bounded-slot proof in one measurement: three
-    salience-tagged records all sit outside the real admission window, but
-    only foresight.FORESIGHT_RESERVE_LANE_CAP_DEFAULT of them are served --
-    the lane admits by existence, not cosine, and never more than its own
-    slot budget."""
     mp = pytest.MonkeyPatch()
     _select_driver(driver, mp)
     try:
@@ -125,10 +105,6 @@ def test_reserve_lane_admits_excluded_record_and_stays_capped(driver, tmp_path):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_reserve_lane_degrades_to_empty_on_discovery_failure(driver, tmp_path, monkeypatch):
-    """A forced failure in the lane's own discovery call must never break
-    the pack -- refresh_pack still returns a well-formed report, exactly
-    the degrade-to-empty discipline the other three reserve lanes already
-    honor."""
     mp = pytest.MonkeyPatch()
     _select_driver(driver, mp)
     try:
@@ -160,11 +136,6 @@ def test_reserve_lane_degrades_to_empty_on_discovery_failure(driver, tmp_path, m
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_reserve_lane_never_bleeds_across_sessions(driver, tmp_path):
-    """A signalled record captured under session A must never surface in
-    session A's own served pack (the same current-session exclusion every
-    other lane already honors), yet remains discoverable from a different
-    session -- proving the lane routes through the existing guard rather
-    than adding a new, possibly divergent one."""
     mp = pytest.MonkeyPatch()
     _select_driver(driver, mp)
     try:
@@ -206,11 +177,6 @@ def test_reserve_lane_never_bleeds_across_sessions(driver, tmp_path):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_reserve_lane_is_no_op_without_any_signal(driver):
-    """On a corpus with no salience/directive signal at all, the reserve
-    lane's indexed discovery finds nothing, so the served pack is exactly
-    the pre-lane admission-window-narrow outcome: the excluded knowledge
-    record stays excluded and a register-matched distractor is served in
-    its place."""
     result = _get_admission_window_probe(driver)
     assert result["outcome"] == "constructed", (
         f"[{driver}] the unflagged construction this no-op proof depends "

@@ -1,12 +1,3 @@
-"""Regression for the O(tree-height) max-key descent used by INSERT key derivation.
-
-``BtreeCursor.max_key()`` must return the largest key in the tree (or ``None``
-when empty) by descending the rightmost spine, never by materialising every row.
-The INSERT path derives the next AUTOINCREMENT/rowid key from it, so it must
-agree exactly with the old ``max(k for k, _ in full_scan())`` across an empty
-tree, a single-leaf tree, a multi-level tree (post leaf/interior split), and
-after deletes (keys are reusable, matching plain-rowid semantics).
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -61,8 +52,6 @@ def test_max_key_single_leaf(lilli_driver: None, tmp_path: Path) -> None:
 def test_max_key_multilevel_tree_after_splits(
     lilli_driver: None, tmp_path: Path
 ) -> None:
-    # Large payloads force leaf splits and eventually an interior split, so the
-    # rightmost-child descent is exercised across more than one tree level.
     pager, cursor = _fresh_cursor(tmp_path / "multi.db")
     try:
         big = b"x" * 3000
@@ -72,7 +61,6 @@ def test_max_key_multilevel_tree_after_splits(
         pager.commit()
         assert cursor.max_key() == 299
         assert cursor.max_key() == _scan_max(cursor)
-        # Inserting out of order must not change the maximum.
         pager.begin_write()
         cursor.insert(150, big)
         pager.commit()
@@ -95,8 +83,6 @@ def test_max_key_after_delete_of_current_max(
         cursor.delete(49)
         cursor.delete(48)
         pager.commit()
-        # The maximum drops to the new rightmost cell — keys are reusable, which
-        # is exactly the plain-rowid next-key behaviour the INSERT path relies on.
         assert cursor.max_key() == 47
         assert cursor.max_key() == _scan_max(cursor)
     finally:

@@ -9,11 +9,9 @@ import logging
 import math
 import os
 
-# resource exists only on POSIX; used solely for the fd-limit raise, which is
-# a no-op on Windows.
 try:
     import resource
-except ImportError:  # Windows
+except ImportError:
     resource = None  # type: ignore[assignment]
 import shutil
 import signal
@@ -28,7 +26,7 @@ from typing import Any, Awaitable, Callable
 log = logging.getLogger(__name__)
 
 from iai_mcp import s4
-from iai_mcp.concurrency import serve_control_socket  # noqa: F401 -- re-exported here for the test suite; the function lives in concurrency.py
+from iai_mcp.concurrency import serve_control_socket  # noqa: F401
 from iai_mcp.daemon_state import load_state, save_state, update_state
 from iai_mcp.dream import run_rem_cycle
 from iai_mcp.events import (
@@ -81,19 +79,12 @@ S4_FIRST_ITER_GRACE_SEC: float = float(
 )
 
 SESSION_START_CACHE_PATH = Path.home() / ".iai-mcp" / ".session-start-payload.cached.md"
-from iai_mcp.session import SESSION_START_CACHE_MAX_CHARS  # noqa: E402 -- placed after PATH constant for readability
+from iai_mcp.session import SESSION_START_CACHE_MAX_CHARS  # noqa: E402
 
-#: Live tuned wake_depth, refreshed every lifecycle tick -- $HOME-fixed like
-#: SESSION_START_CACHE_PATH, not store-scoped. Read by the SessionStart hook
-#: to detect a cache whose embedded wake_depth trails the current tuning.
 WAKE_DEPTH_SIDECAR_PATH = Path.home() / ".iai-mcp" / ".session-wake-depth"
 
 INTERRUPT_RECENT_ACTIVITY_WINDOW_SEC: float = 30.0
 
-#: Cooldown after a failed sleep-pipeline run before the next attempt. Each
-#: run escalates the store lock to EXCLUSIVE; without a cooldown a persistent
-#: step failure re-escalates every tick and starves SHARED clients all night.
-#: An explicit force-rem bypasses the cooldown (operator intent wins).
 SLEEP_FAIL_BACKOFF_SEC: float = float(
     os.environ.get("IAI_MCP_SLEEP_FAIL_BACKOFF_SEC", "600")
 )
@@ -178,44 +169,24 @@ def _should_drain_before_sleep(prev, current) -> bool:
     return prev is not _L.SLEEP and current is _L.SLEEP
 
 
-#: Post-read courtesy tail for the sleep pipeline: a foreground read that
-#: finished this recently still defers the next chunk (a turn usually issues
-#: several reads back to back). Kept short on purpose — pipeline steps now
-#: yield between ~1-2s chunks, so a read arriving mid-grind waits at most one
-#: chunk; a long tail here only starves consolidation on a busy machine.
 SLEEP_FOREGROUND_RECENT_WINDOW_SEC: float = 5.0
 
 
 def _sleep_interrupt_predicate() -> bool:
-    # Module-level so it is directly unit-testable without assembling the
-    # daemon. Sleep yields to the USER: a foreground read in flight, or one
-    # stamped within the courtesy tail. Ambient socket traffic (capture
-    # hooks, refresh polls, status probes) never defers a chunk.
     from iai_mcp.concurrency import foreground_recent
 
     return foreground_recent(SLEEP_FOREGROUND_RECENT_WINDOW_SEC)
 
 
 def _sleep_pipeline_gate(daemon_state: dict | None) -> bool:
-    # Module-level so it is directly unit-testable without assembling the
-    # daemon. Returns False (pipeline must NOT run) when scheduler_paused is
-    # truthy; True otherwise, including when daemon_state is None/missing the
-    # key -- fail-open to the pre-existing always-run behavior.
-    #
-    # An explicit force-rem is an intentional operator request and overrides
-    # the pause gate: a manual `iai-mcp daemon force-rem` must actually run
-    # the consolidation pipeline, never be silently swallowed by a standing
-    # pause. (Idle-driven auto-sleep, which sets no force_rem_request, still
-    # obeys the pause.)
+    # Returns False (pipeline must NOT run) when scheduler_paused is truthy; True otherwise,
+    # including when daemon_state is None/missing the key -- fail-open to always-run.
     ds = daemon_state or {}
     if bool((ds.get("force_rem_request") or {}).get("pending")):
         return True
     return not bool(ds.get("scheduler_paused"))
 
 
-#: A live external request this recent counts as demand to leave
-#: HIBERNATION: wide enough to bridge two lifecycle ticks, narrow enough
-#: that a long-gone client does not keep resurrecting the engine.
 HIBERNATION_DEMAND_WINDOW_SEC: float = 90.0
 
 
@@ -226,13 +197,6 @@ def _hibernation_demand_reason(
     now_mono: float,
     window_sec: float = HIBERNATION_DEMAND_WINDOW_SEC,
 ) -> str | None:
-    # Module-level so it is directly unit-testable without assembling the
-    # daemon. A booted process that finds persisted HIBERNATION must not
-    # shut down while a live session demands the engine — the wake-signal
-    # file is not the only admissible evidence of demand.
-    # last_activity_ts initializes to construction time, so a bare recency
-    # check would read every boot as demand: demand requires an external op
-    # strictly after boot.
     if (
         socket_last_activity_mono > boot_activity_mono
         and (now_mono - socket_last_activity_mono) < window_sec
@@ -246,9 +210,6 @@ def _hibernation_demand_reason(
 def _sleep_backoff_active(
     daemon_state: dict | None, backoff_until: float, now: float
 ) -> bool:
-    # Module-level so it is directly unit-testable without assembling the
-    # daemon. force-rem is explicit operator intent and always wins over the
-    # failure cooldown.
     if bool(((daemon_state or {}).get("force_rem_request") or {}).get("pending")):
         return False
     return now < backoff_until
@@ -267,18 +228,6 @@ def _sleep_cooldown_active(
     now: float,
     last_clean_cycle_wall: float = 0.0,
 ) -> bool:
-    # Module-level so it is directly unit-testable without assembling the
-    # daemon. A completed CLEAN cycle opens a refractory window: consolidation
-    # already ran to completion, and re-running it back-to-back only taxes the
-    # awake path — an active user blocks the hibernation exit, so without
-    # this gate the pipeline loops continuously for as long as the user works
-    # (observed: 117 cycles in one night, the awake socket starved to
-    # timeout). force-rem is explicit operator intent and always wins — and
-    # because the tick CONSUMES the pending flag (stamping honored_at) before
-    # this gate runs, an honored force must keep the gate open until ITS
-    # cycle completes (a clean completion newer than honored_at closes it, or
-    # the forced cycle would re-open the continuous loop for the whole
-    # honored-recency window).
     for req_key in ("force_rem_request", "user_sleep_request"):
         req = (daemon_state or {}).get(req_key) or {}
         if bool(req.get("pending")):
@@ -303,26 +252,18 @@ def _sleep_cooldown_active(
     return (now - last_clean_cycle_mono) < _sleep_cycle_cooldown_sec()
 
 
-#: Heartbeat-idle age past which a tick may consider SLEEP entry.
 SLEEP_HEARTBEAT_IDLE_SEC: float = float(
     os.environ.get("LIFECYCLE_SLEEP_HEARTBEAT_IDLE_SEC", "1800")
 )
 
-#: Minutes of continuous OS-level input idle (HID/logind) past which a
-#: starved daemon may consolidate outside the window; <=0 disables.
 DEEP_IDLE_OVERRIDE_ENV = "IAI_MCP_DEEP_IDLE_OVERRIDE_MIN"
 
-#: The override arms only after this long without a clean sleep cycle —
-#: it is a starvation backstop, not an everyday entry path.
 DEEP_IDLE_STARVATION_SEC = 48 * 3600.0
 
 
 def _deep_idle_override(
     os_idle_sec: "float | None", last_clean_cycle_wall: float
 ) -> bool:
-    # os_idle_sec must be the OS-level input idle: heartbeat idle only says
-    # no Claude session is running, which is true on most working machines
-    # most of the day and must never put the pipeline on a machine in use.
     if os_idle_sec is None:
         return False
     raw = os.environ.get(DEEP_IDLE_OVERRIDE_ENV, "")
@@ -334,12 +275,9 @@ def _deep_idle_override(
         minutes = 90.0
     if minutes <= 0:
         return False
-    # Floor at the sleep_eligible HID threshold: an override armed below it
-    # would suppress the wrapper scanner while sleep stays structurally
-    # ineligible — a DROWSY dead end with every exit dropped.
     minutes = max(minutes, 30.0)
-    # Unknown last-cycle time reads as NOT starved: the override must never
-    # fire on ignorance, only on a demonstrated 48h gap.
+    # Unknown last-cycle time reads as NOT starved: the override must never fire on
+    # ignorance, only on a demonstrated 48h gap.
     if last_clean_cycle_wall <= 0.0:
         return False
     if (time.time() - last_clean_cycle_wall) < DEEP_IDLE_STARVATION_SEC:
@@ -347,20 +285,10 @@ def _deep_idle_override(
     return float(os_idle_sec) >= minutes * 60.0
 
 
-#: Minutes of continuous OS-level input idle past which the nightly window
-#: admits SLEEP while agent sessions keep the wrapper heartbeat fresh;
-#: <=0 disables. Night-only: this arm never fires outside the effective
-#: consolidation window.
 WINDOW_DEEP_IDLE_ENV = "IAI_MCP_WINDOW_DEEP_IDLE_MIN"
 
 
 def _window_membership_core(daemon_state: "dict | None") -> bool:
-    """Membership in the effective consolidation window.
-
-    The ONE holder of the window-key contract shared by the fail-open and
-    fail-closed predicates; raises on a gate error so each caller applies
-    its own failure contract.
-    """
     if daemon_state is None:
         from iai_mcp.daemon_state import load_state as _gate_load
         daemon_state = _gate_load()
@@ -375,22 +303,13 @@ def _window_membership_core(daemon_state: "dict | None") -> bool:
 
 
 def _window_membership(daemon_state: "dict | None") -> bool:
-    """Window membership, fail-CLOSED.
-
-    Unlike _in_consolidation_window this carries no force-request clauses
-    and reads any gate error as "outside": its callers suppress the live
-    wrapper scanner, and a broken gate must never suppress it in daytime.
-    """
     try:
         return _window_membership_core(daemon_state)
-    except Exception:  # noqa: BLE001 -- fail-closed, see docstring
+    except Exception:  # noqa: BLE001
         return False
 
 
 def _force_consolidation_active(daemon_state: "dict | None") -> bool:
-    """An explicit force admits consolidation: a pending request, or one
-    honored within the last two hours so an in-flight forced cycle is
-    never cut off mid-run. Malformed stamps read as no force."""
     if not isinstance(daemon_state, dict):
         return False
     now_utc = datetime.now(timezone.utc)
@@ -416,10 +335,6 @@ def _force_consolidation_active(daemon_state: "dict | None") -> bool:
 def _window_deep_idle_arm(
     os_idle_sec: "float | None", daemon_state: "dict | None"
 ) -> bool:
-    # Same source discipline as the starvation override: only OS-level
-    # input idle proves the human is away — heartbeat idle merely says no
-    # Claude session is open, and open sessions are exactly what this arm
-    # exists to see past. Unknown idle reads as present.
     if os_idle_sec is None:
         return False
     raw = os.environ.get(WINDOW_DEEP_IDLE_ENV, "")
@@ -431,8 +346,6 @@ def _window_deep_idle_arm(
         minutes = 30.0
     if minutes <= 0:
         return False
-    # Floor at the sleep_eligible HID threshold — armed below it would
-    # suppress the scanner while sleep stays structurally ineligible.
     minutes = max(minutes, 30.0)
     if float(os_idle_sec) < minutes * 60.0:
         return False
@@ -440,15 +353,7 @@ def _window_deep_idle_arm(
 
 
 def _seed_starvation_clock(state: dict) -> "tuple[float, str | None]":
-    """Wall-clock reference the deep-idle starvation gate measures from.
-
-    Fallback chain, all real completion evidence: the last recorded clean
-    cycle, else the last overnight digest shown, else a baseline stamped at
-    the first boot that finds neither — the gate then arms only a full
-    starvation period after that boot, never on pure ignorance. Returns
-    (wall_ts, fresh_baseline_iso); the iso is non-None only when the caller
-    must persist the newly minted baseline.
-    """
+    """Returns (wall_ts, fresh_baseline_iso); the iso is non-None only when the caller must persist the newly minted baseline."""
     for key in (
         "last_clean_cycle_at",
         "last_digest_shown_at",
@@ -461,8 +366,6 @@ def _seed_starvation_clock(state: dict) -> "tuple[float, str | None]":
             dt = datetime.fromisoformat(str(raw))
         except (TypeError, ValueError):
             continue
-        # Older state files circulate tz-naive stamps; every sibling reader
-        # of these keys normalizes to UTC before comparing.
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp(), None
@@ -470,17 +373,12 @@ def _seed_starvation_clock(state: dict) -> "tuple[float, str | None]":
     return now.timestamp(), now.isoformat()
 
 
-#: Below this idle age a tick stamps the current half-hour bucket as busy.
 PRESENCE_BUSY_IDLE_SEC = 300.0
 
 
 def _effective_os_idle(
     os_idle_raw: "int | float | None", os_idle_source: "str | None"
 ) -> "float | None":
-    # Tri-state: a reachable source that reports "not idle" (logind
-    # IdleHint=false) means the user is active NOW — idle 0, never a
-    # fallback to the wrapper heartbeat. Only a truly absent source
-    # (both None) may fall back.
     if os_idle_raw is not None:
         return float(os_idle_raw)
     if os_idle_source is not None:
@@ -494,14 +392,6 @@ def _stamp_activity_presence(
     *,
     os_idle_sec: "float | None",
 ) -> bool:
-    """Stamp the current half-hour bucket for the quiet-window learner.
-
-    Busy is judged by OS-level input idle (HID/logind) when the source is
-    reachable; the wrapper-heartbeat idle is only the fallback. Returns
-    True when the masks changed (bucket newly busy or old days pruned) —
-    the caller persists only then, at most ~48 writes a day plus the
-    daily prune.
-    """
     masks = state.get("activity_presence")
     if not isinstance(masks, dict):
         masks = {}
@@ -518,11 +408,6 @@ def _stamp_activity_presence(
 
 
 def _reset_unsourced_quiet_window(state: dict) -> bool:
-    """Drop a stored window that the presence learner did not produce.
-
-    The night default applies until the learner has enough observed days.
-    Returns True when the window was reset.
-    """
     if state.get("quiet_window") is None:
         return False
     if state.get("quiet_window_source") == "presence":
@@ -540,23 +425,10 @@ def _may_enter_sleep(
     os_idle_sec: "float | None",
     last_clean_cycle_wall: float,
 ) -> bool:
-    # A starved daemon on a human-idle machine may consolidate even while
-    # agent sessions keep the wrapper heartbeat fresh — those sessions are
-    # exactly what starves the pipeline, readers are isolated from the
-    # sleeping writer by the RO pool, and per-step interrupt checks yield
-    # to foreground demand. Gating the override on heartbeat idle would
-    # make the backstop unreachable on an always-driven machine.
     if _deep_idle_override(os_idle_sec, last_clean_cycle_wall):
         return sleep_eligible
-    # Inside the nightly window a human-idle machine may consolidate even
-    # while open sessions keep the wrapper heartbeat fresh — the wrapper
-    # refreshes it on a timer, so heartbeat idle proves nothing about the
-    # human. Same isolation argument as the starvation override, but
-    # night-only and without the starvation precondition.
     if _window_deep_idle_arm(os_idle_sec, daemon_state):
         return sleep_eligible
-    # Night-only consolidation: idle alone never enters SLEEP outside the
-    # effective window.
     return (
         idle_elapsed_sec >= SLEEP_HEARTBEAT_IDLE_SEC
         and sleep_eligible
@@ -570,19 +442,12 @@ def _must_leave_sleep(
     os_idle_sec: "float | None",
     last_clean_cycle_wall: float,
 ) -> bool:
-    # Symmetric with entry: a sleep entered under the starvation override
-    # must not be kicked awake by the same window the override outranked.
+    # Symmetric with entry: a sleep entered under the starvation override must not be kicked
+    # awake by the same window the override outranked.
     if _deep_idle_override(os_idle_sec, last_clean_cycle_wall):
         return False
     if not _in_consolidation_window(daemon_state):
         return True
-    # In-window, the human back at the keyboard ends the nap: entry needed
-    # the human away, so exit honors the same evidence — an interrupted
-    # cycle otherwise resumes every tick until the window closes, paying
-    # the lock-escalate dance against a live user. An explicit force is
-    # the user's own request and keeps the machine; unknown idle reads as
-    # away (never kick on ignorance). WAL resume finishes the cycle on
-    # the next entry.
     if _force_consolidation_active(
         daemon_state if isinstance(daemon_state, dict) else None
     ):
@@ -590,16 +455,9 @@ def _must_leave_sleep(
     return os_idle_sec is not None and float(os_idle_sec) < PRESENCE_BUSY_IDLE_SEC
 
 
-#: Label -> (LifecycleEvent name, dispatch reason, extra kwargs). One table
-#: for the tick's idle transitions so the decision function's outputs and
-#: the dispatched events cannot drift apart unpinned.
 TRANSITION_DISPATCH: "dict[str, tuple[str, str, dict]]" = {
     "wake_refresh": ("HEARTBEAT_REFRESH", "heartbeat_refresh_active_wrapper", {}),
     "sleep": ("IDLE_30MIN", "sleep_on_idle_30min", {"sleep_eligible": True}),
-    # The reason strings are persisted (s2_transition_attempt events) and are
-    # the morning-after evidence of WHICH path admitted the entry — an armed
-    # entry happens with the wrapper heartbeat FRESH, so labeling it
-    # idle_30min would be a lie the events log repeats forever.
     "sleep_starved": (
         "IDLE_30MIN", "sleep_on_starvation_override", {"sleep_eligible": True},
     ),
@@ -622,20 +480,7 @@ def _idle_transition_event(
     drowsy_after_sec: float,
     current_state: "Any | None" = None,
 ) -> "str | None":
-    """The tick's idle-transition decision as one pure function.
-
-    The tick maps the returned label to an FSM dispatch; keeping the whole
-    branch here lets the truth table be tested without assembling a tick.
-    """
-    # A live wrapper heartbeat must not hold an ARMED entry hostage. Two
-    # arms suppress it: the starvation backstop (48h without a clean cycle,
-    # any hour), and the nightly-window arm (inside the effective window
-    # with the human demonstrably away by OS input idle) — the wrapper
-    # refreshes its heartbeat on a timer, so an open-but-idle session
-    # would otherwise block sleep every night. Outside both arms the
-    # scanner keeps its priority — and it is suppressed ONLY when the arm
-    # can actually lead somewhere: armed with sleep_eligible False would
-    # strand the daemon in DROWSY with every exit dropped.
+    # A live wrapper heartbeat must not hold an ARMED entry hostage.
     _override = _deep_idle_override(os_idle_sec, last_clean_cycle_wall)
     _window_armed = _window_deep_idle_arm(os_idle_sec, daemon_state)
     _armed = _override or _window_armed
@@ -648,15 +493,6 @@ def _idle_transition_event(
         os_idle_sec=os_idle_sec,
         last_clean_cycle_wall=last_clean_cycle_wall,
     ):
-        # The FSM accepts IDLE_30MIN only from DROWSY: a sleep decision
-        # taken while still in WAKE must climb one rung first or the
-        # dispatched event is dropped and the entry never happens — under
-        # an armed entry the heartbeat may never age, so the ladder cannot
-        # be left to the drowsy branch below. Compared by enum NAME:
-        # identity breaks when a test reloads the lifecycle modules and
-        # two class objects coexist. Label precedence mirrors
-        # _may_enter_sleep's branch order so the persisted reason names
-        # the path that actually admitted the entry.
         if getattr(current_state, "name", None) == "WAKE":
             return "drowsy_armed" if _armed else "drowsy"
         if _override:
@@ -670,16 +506,7 @@ def _idle_transition_event(
 
 
 def _in_consolidation_window(daemon_state: "dict | None") -> bool:
-    """May consolidation run right now?
-
-    True inside the effective window — the learned user-rhythm quiet window,
-    an explicit env override, or the fixed night default — and ALWAYS for an
-    explicit force (pending, or honored within the last two hours so an
-    in-flight forced cycle is never cut off mid-run). Consolidation must
-    never share the machine with an active user outside that window.
-    Fail-open on any error: a broken gate must not stop consolidation
-    forever.
-    """
+    """Fail-open on any error: a broken gate must not stop consolidation forever."""
     try:
         if daemon_state is None:
             from iai_mcp.daemon_state import load_state as _gate_load
@@ -689,20 +516,13 @@ def _in_consolidation_window(daemon_state: "dict | None") -> bool:
         if _force_consolidation_active(daemon_state):
             return True
         return _window_membership_core(daemon_state)
-    except Exception:  # noqa: BLE001 -- gate errors must never stop consolidation
+    except Exception:  # noqa: BLE001
         log.debug("consolidation window gate failed; allowing", exc_info=True)
         return True
 
 
 async def _consume_force_wake(ds: dict, state_machine: Any) -> dict:
-    """Consume a pending dashboard/MCP force-wake request.
-
-    Module-level so it is directly unit-testable without assembling the
-    daemon. WAKE_SIGNAL wakes SLEEP/HIBERNATION; in WAKE/DROWSY there is
-    nothing to wake, and the request is STILL marked honored — a stale
-    pending flag must never re-fire every tick forever. Returns the updated
-    (saved) state dict, or the input unchanged when nothing was pending.
-    """
+    """WAKE_SIGNAL wakes SLEEP/HIBERNATION; in WAKE/DROWSY there is nothing to wake, and the request is STILL marked honored — a stale pending flag must never re-fire every tick forever."""
     if not bool((ds.get("force_wake_request") or {}).get("pending")):
         return ds
 
@@ -718,9 +538,6 @@ async def _consume_force_wake(ds: dict, state_machine: Any) -> dict:
     try:
         await state_machine.dispatch(_Ev.WAKE_SIGNAL, reason="force_wake_request")
     except (_Conflict, _Blocked):
-        # S2 refused (oscillation guard / min-interval). Marking honored here
-        # would be the control lying about success again — leave the request
-        # pending so the next tick retries after the interval clears.
         return ds
 
     def _honor(d: dict) -> None:
@@ -759,8 +576,6 @@ def _capture_drain_budget_sec() -> float | None:
 
 
 def _run_bounded_capture_queue_drain(store, *, write_event_fn, phase: str = "drowsy") -> None:
-    """One bounded pass over the persistent capture queue. Same bounds as the
-    boot pass, so a backlog the boot pass left behind converges edge by edge."""
     try:
         from iai_mcp.capture import capture_turn as _capture_turn
         from iai_mcp.capture_queue import CaptureQueue
@@ -798,14 +613,14 @@ def _run_bounded_capture_queue_drain(store, *, write_event_fn, phase: str = "dro
                 },
                 severity="info",
             )
-    except Exception as e:  # noqa: BLE001 -- lifecycle_tick MUST NOT crash
+    except Exception as e:  # noqa: BLE001
         log.warning("bounded capture-queue drain failed: %s", e, exc_info=True)
 
 
 def _run_drowsy_drain(store, *, drain_fn, write_event_fn, phase: str = "drowsy") -> None:
     try:
         result = drain_fn(store)
-    except Exception as e:  # noqa: BLE001 -- lifecycle_tick MUST NOT crash
+    except Exception as e:  # noqa: BLE001
         log.warning("drowsy drain failed: %s", e, exc_info=True)
         try:
             write_event_fn(
@@ -814,7 +629,7 @@ def _run_drowsy_drain(store, *, drain_fn, write_event_fn, phase: str = "drowsy")
                 {"error": str(e)[:200], "phase": phase},
                 severity="warning",
             )
-        except Exception:  # noqa: BLE001 -- event write inside boundary guard
+        except Exception:  # noqa: BLE001
             log.debug("failed to write deferred_drain_failed event: %s", e)
         return
     if not isinstance(result, dict):
@@ -827,7 +642,7 @@ def _run_drowsy_drain(store, *, drain_fn, write_event_fn, phase: str = "drowsy")
                 {**result, "phase": phase},
                 severity="info",
             )
-        except Exception:  # noqa: BLE001 -- event write non-critical
+        except Exception:  # noqa: BLE001
             log.debug("failed to write deferred_drain_%s event", phase)
 
 
@@ -840,14 +655,6 @@ async def _maybe_drain_on_lifecycle_edge(
     write_event_fn,
     queue_drain_fn,
 ) -> bool:
-    """Drain the deferred-capture spool on the WAKE->DROWSY edge (natural
-    dwell) and on every entry into SLEEP (natural DROWSY->SLEEP and the
-    forced WAKE->SLEEP collapse from force_rem/user_sleep_request dispatching
-    FORCE_SLEEP twice in one tick). Bare (not wrapped by
-    background_store_work) on purpose: that gate can skip-and-retry-next-
-    cadence, and SLEEP has no periodic sweep to retry on -- wrapping here
-    would reopen the stranding this fixes.
-    """
     is_drowsy_edge = _should_drain_on_drowsy_edge(prev, current)
     is_sleep_edge = _should_drain_before_sleep(prev, current)
     if not (is_drowsy_edge or is_sleep_edge):
@@ -867,7 +674,7 @@ async def _maybe_drain_on_lifecycle_edge(
             write_event_fn=write_event_fn,
             phase=phase,
         )
-    except Exception:  # noqa: BLE001 -- drain (drowsy/sleep edge) non-fatal
+    except Exception:  # noqa: BLE001
         log.debug("lifecycle_tick drain (drowsy/sleep edge) failed", exc_info=True)
     return True
 
@@ -887,8 +694,6 @@ def _precache_refresh_min_sec() -> float:
 
 
 def _spool_signature(spool_dir: Path) -> tuple[int, int, int] | None:
-    """Cheap change detector for the capture spool: (file count, newest mtime_ns,
-    total bytes). None when the directory is absent."""
     try:
         with os.scandir(spool_dir) as it:
             count = 0
@@ -918,7 +723,6 @@ def _wake_sweep_window_open(
     inflight: bool,
     interval_sec: float,
 ) -> bool:
-    """Cheap gates only — evaluated before the spool is stat-sampled."""
     from iai_mcp.lifecycle_state import LifecycleState as _L
 
     return (
@@ -953,10 +757,9 @@ def _should_run_wake_spool_sweep(
 
 
 def _run_wake_spool_sweep(store, *, drain_fn, write_event_fn) -> dict:
-    """Returns the drain counts, or ``{"error": ...}`` when the drain raised."""
     try:
         result = drain_fn(store)
-    except Exception as e:  # noqa: BLE001 -- sweep MUST NOT crash the daemon
+    except Exception as e:  # noqa: BLE001
         log.warning("wake spool sweep failed: %s", e, exc_info=True)
         try:
             write_event_fn(
@@ -965,7 +768,7 @@ def _run_wake_spool_sweep(store, *, drain_fn, write_event_fn) -> dict:
                 {"error": str(e)[:200], "phase": "wake"},
                 severity="warning",
             )
-        except Exception:  # noqa: BLE001 -- event write inside boundary guard
+        except Exception:  # noqa: BLE001
             log.debug("failed to write deferred_drain_failed event: %s", e)
         return {"error": str(e)[:200]}
     return result if isinstance(result, dict) else {}
@@ -974,7 +777,6 @@ def _run_wake_spool_sweep(store, *, drain_fn, write_event_fn) -> dict:
 def _wake_sweep_report(status: str, result: dict | None = None, *, error: str = "") -> dict:
     report = {"at": datetime.now(timezone.utc).isoformat(), "status": status}
     if result:
-        # Both promotion lanes: rotated/deferred files and still-open live spools.
         report["files_drained"] = int(result.get("files_drained", 0) or 0) + int(
             result.get("live_files_drained", 0) or 0
         )
@@ -1006,7 +808,7 @@ def _kick_drowsy_rgc_rebuild(store) -> None:
         try:
             import iai_mcp.runtime_graph_cache as _rgc
             _rgc._rebuild_and_save_rgc(store)
-        except Exception:  # noqa: BLE001 -- best-effort; cache stays cold on failure
+        except Exception:  # noqa: BLE001
             log.debug("drowsy-edge graph-cache rebuild failed", exc_info=True)
         finally:
             try:
@@ -1029,27 +831,17 @@ def _wake_hook_rebuild_if_cold(store) -> None:
         import iai_mcp.runtime_graph_cache as _rgc
         _, _, _, _src, _ = _rgc.load_recall_structural(store)
         if _src in ("cold_degrade", "last_good"):
-            # This site only fires when the cache is already cold, so the gate's
-            # own coldness term would rebuild here anyway; force makes the intent
-            # explicit at the wake-if-cold edge.
             _rgc._rebuild_and_save_rgc(store, force=True)
-    except Exception:  # noqa: BLE001 -- best-effort, never crash the wake hook
+    except Exception:  # noqa: BLE001
         log.debug("wake-hook graph-cache rebuild failed", exc_info=True)
     try:
-        # Warm the topology snapshot off the awake path: the process-local
-        # cache is empty after every restart, and status_light never computes
-        # (by design), so without this `iai status` reports regime=unknown
-        # until someone happens to call the deep topology verb.
         from iai_mcp import core as _core
         _core.dispatch(store, "topology", {})
-    except Exception:  # noqa: BLE001 -- best-effort, never crash the wake hook
+    except Exception:  # noqa: BLE001
         log.debug("wake-hook topology warm failed", exc_info=True)
 
 
 def _persist_keys(state: dict, *keys: str) -> None:
-    # Copy only the named keys from the long-held in-memory dict to disk
-    # under the state write lock. A whole-dict save_state of that dict
-    # erases every key another writer persisted since it was loaded.
     def _apply(d: dict) -> None:
         for k in keys:
             if k in state:
@@ -1120,12 +912,8 @@ def _update_pending_digest(state: dict, cycle_result: dict) -> None:
     if cycle_result.get("claude_call_used"):
         digest["claude_call_used"] = True
         digest["main_insight_text"] = cycle_result.get("main_insight_text")
-        # A success supersedes any earlier cycle's skip reason — leaving it
-        # would present a used call and a skip explanation side by side.
         digest.pop("insight_skip_reason", None)
     elif cycle_result.get("insight_skip_reason"):
-        # A digest that says only claude_call_used=false is indistinguishable
-        # from a gated night — the WHY must survive the fold.
         digest["insight_skip_reason"] = str(
             cycle_result.get("insight_skip_reason")
         )[:200]
@@ -1166,16 +954,11 @@ def _last_rem_completed_age_sec(store) -> "float | None":
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         return (datetime.now(timezone.utc) - ts).total_seconds()
-    except Exception:  # noqa: BLE001 -- age probe must never block the pass
+    except Exception:  # noqa: BLE001
         return None
 
 
 async def _maybe_run_rem(store, ds: dict) -> "dict | None":
-    """One REM pass after a clean pipeline cycle. The claude insight call is
-    subscription- and daily-budget-gated inside generate_overnight_insight;
-    this gate only spaces routine cycles so REM keeps a nightly rhythm while
-    a fresh force-rem always runs it. `daemon configure disable-claude` gates
-    the insight call; IAI_MCP_REM_DISABLED=1 disables the pass entirely."""
     if os.environ.get("IAI_MCP_REM_DISABLED") == "1":
         return None
     if not _recent_force_rem_honored(ds):
@@ -1193,20 +976,18 @@ async def _maybe_run_rem(store, ds: dict) -> "dict | None":
             _update_pending_digest(d, result)
 
         await asyncio.to_thread(_update_ds, _fold_digest)
-    except Exception:  # noqa: BLE001 -- digest fold is best-effort
+    except Exception:  # noqa: BLE001
         log.debug("pending_digest update after REM failed", exc_info=True)
     return result
 
 
 def _write_session_start_cache(store, *, cache_path: Path | None = None) -> None:
-    # Resolved at call time -- see directive_cache.write_directives_cache for
-    # why a bound default would ignore a monkeypatched SESSION_START_CACHE_PATH.
     if cache_path is None:
         cache_path = SESSION_START_CACHE_PATH
     try:
         from iai_mcp.directive_cache import write_directives_cache
         write_directives_cache(store)
-    except Exception:  # noqa: BLE001 -- directive cache write must never block the session cache
+    except Exception:  # noqa: BLE001
         log.debug("directive cache precache write failed", exc_info=True)
 
     try:
@@ -1218,8 +999,8 @@ def _write_session_start_cache(store, *, cache_path: Path | None = None) -> None
         )
 
         _profile_core.ensure_profile_hydrated(store)
-        # dict(...) copy is load-bearing: prevents this call from mutating
-        # the daemon's shared profile singleton through this reference.
+        # Must stay a copy: this call would otherwise mutate the daemon's shared profile
+        # singleton.
         profile_state = dict(_profile_core._profile_state)
         if profile_state.get("wake_depth") not in ("minimal", "standard", "deep"):
             profile_state["wake_depth"] = "minimal"
@@ -1239,8 +1020,6 @@ def _write_session_start_cache(store, *, cache_path: Path | None = None) -> None
             rendered = rendered[:SESSION_START_CACHE_MAX_CHARS]
 
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        # Writer-unique tmp: the wake sweep and the post-sleep wake hook may
-        # both refresh the cache; a shared tmp name would interleave them.
         tmp_path = cache_path.with_suffix(
             f"{cache_path.suffix}.tmp{os.getpid()}.{threading.get_ident()}"
         )
@@ -1257,7 +1036,7 @@ def _write_session_start_cache(store, *, cache_path: Path | None = None) -> None
                     tmp_path.unlink()
                 except OSError:
                     pass
-    except Exception as exc:  # noqa: BLE001 -- cache write MUST NOT crash the REM loop
+    except Exception as exc:  # noqa: BLE001
         log.warning("session start cache write failed: %s", exc, exc_info=True)
         try:
             write_event(
@@ -1266,13 +1045,11 @@ def _write_session_start_cache(store, *, cache_path: Path | None = None) -> None
                 {"error": str(exc)[:200]},
                 severity="warning",
             )
-        except Exception:  # noqa: BLE001 -- event write inside boundary guard
+        except Exception:  # noqa: BLE001
             log.debug("failed to write session_start_cache_write_failed event")
 
 
 def _write_wake_depth_sidecar(store, *, sidecar_path: Path | None = None) -> None:
-    # Cheap per-tick refresh, independent of the rate-limited cache rebuild:
-    # a depth change between cache refreshes must be observable to the hook.
     if sidecar_path is None:
         sidecar_path = WAKE_DEPTH_SIDECAR_PATH
     try:
@@ -1300,7 +1077,7 @@ def _write_wake_depth_sidecar(store, *, sidecar_path: Path | None = None) -> Non
                     tmp_path.unlink()
                 except OSError:
                     pass
-    except Exception as exc:  # noqa: BLE001 -- sidecar write MUST NOT crash the tick
+    except Exception as exc:  # noqa: BLE001
         log.debug("wake depth sidecar write failed: %s", exc, exc_info=True)
 
 
@@ -1325,7 +1102,7 @@ async def _tick_body(
                     prune_first_turn_pending(d, now=datetime.now(timezone.utc))
 
                 await asyncio.to_thread(update_state, _persist_prune)
-            except (OSError, ValueError) as exc:  # noqa: BLE001 -- state save non-critical
+            except (OSError, ValueError) as exc:  # noqa: BLE001
                 log.debug("save_state after prune failed: %s", exc)
             try:
                 await asyncio.to_thread(
@@ -1340,9 +1117,9 @@ async def _tick_body(
                     },
                     severity="info",
                 )
-            except (OSError, RuntimeError) as exc:  # noqa: BLE001 -- event write non-critical
+            except (OSError, RuntimeError) as exc:  # noqa: BLE001
                 log.debug("first_turn_pending_expired event write failed: %s", exc)
-    except Exception:  # noqa: BLE001 -- tick step MUST NOT crash
+    except Exception:  # noqa: BLE001
         log.warning("tick step 0.5 (prune first_turn_pending) failed", exc_info=True)
 
     try:
@@ -1364,7 +1141,7 @@ async def _tick_body(
 
             if await asyncio.to_thread(_s4_body):
                 state["_last_s4bg_ts"] = _now_iso
-    except Exception:  # noqa: BLE001 -- tick step MUST NOT crash
+    except Exception:  # noqa: BLE001
         log.debug("tick step 0.6 (s4_background_scan) failed", exc_info=True)
 
     try:
@@ -1405,7 +1182,7 @@ async def _tick_body(
                     )
             else:
                 log.debug("tick step 0.7 (foraging) skipped: canonical FSM in SLEEP")
-    except Exception:  # noqa: BLE001 -- tick step MUST NOT crash
+    except Exception:  # noqa: BLE001
         log.debug("tick step 0.7 (foraging) failed", exc_info=True)
 
     try:
@@ -1417,7 +1194,7 @@ async def _tick_body(
 
         if should_flush_by_time(id(store), _last_flush_at.get(id(store))):
             await asyncio.to_thread(flush_event_buffer, store)
-    except Exception as e:  # noqa: BLE001 -- periodic flush MUST NOT crash tick
+    except Exception as e:  # noqa: BLE001
         log.debug("events buffer periodic flush skipped: %s", str(e)[:120])
 
     try:
@@ -1429,7 +1206,7 @@ async def _tick_body(
 
         if should_flush_record_buffer_by_time(id(store), _record_last_flush_at.get(id(store))):
             await asyncio.to_thread(flush_record_buffer, store)
-    except Exception as e:  # noqa: BLE001 -- periodic flush MUST NOT crash tick
+    except Exception as e:  # noqa: BLE001
         log.debug("records buffer periodic flush skipped: %s", str(e)[:120])
 
     try:
@@ -1441,7 +1218,7 @@ async def _tick_body(
 
         if should_flush_edge_buffer_by_time(id(store), _edge_last_flush_at.get(id(store))):
             await asyncio.to_thread(flush_edge_buffer, store)
-    except Exception as e:  # noqa: BLE001 -- periodic flush MUST NOT crash tick
+    except Exception as e:  # noqa: BLE001
         log.debug("edges buffer periodic flush skipped: %s", str(e)[:120])
 
 
@@ -1484,8 +1261,6 @@ async def _tick_body(
         except (TypeError, ValueError):
             last_learned_dt = None
     if should_relearn(last_learned_dt, now):
-        # Until the presence masks cover enough observed days, the
-        # learner returns None and the fixed night default applies.
         try:
             window = learn_quiet_window_from_presence(
                 state.get("activity_presence")
@@ -1528,7 +1303,7 @@ async def _scheduler_tick(
                 await body(store, state)
             except asyncio.CancelledError:
                 break
-            except Exception as exc:  # noqa: BLE001 -- daemon tick boundary
+            except Exception as exc:  # noqa: BLE001
                 log.warning("tick failed (legacy body): %s", exc, exc_info=True)
                 try:
                     write_event(
@@ -1537,11 +1312,11 @@ async def _scheduler_tick(
                         {"error": str(exc), "type": type(exc).__name__},
                         severity="warning",
                     )
-                except Exception:  # noqa: BLE001 -- event write inside boundary guard
+                except Exception:  # noqa: BLE001
                     log.debug("tick_error event write failed")
         except asyncio.CancelledError:
             break
-        except Exception as exc:  # noqa: BLE001 -- daemon must never die mid-tick
+        except Exception as exc:  # noqa: BLE001
             log.warning("tick failed: %s", exc, exc_info=True)
             try:
                 write_event(
@@ -1550,7 +1325,7 @@ async def _scheduler_tick(
                     {"error": str(exc), "type": type(exc).__name__},
                     severity="warning",
                 )
-            except Exception:  # noqa: BLE001 -- event write inside boundary guard
+            except Exception:  # noqa: BLE001
                 log.debug("tick_error event write failed")
         try:
             await asyncio.sleep(TICK_INTERVAL_SEC)
@@ -1570,7 +1345,7 @@ async def _s4_offline_loop(store: MemoryStore, shutdown: asyncio.Event) -> None:
     while not shutdown.is_set():
         try:
             await asyncio.to_thread(s4.run_offline_pass, store)
-        except Exception as exc:  # noqa: BLE001 -- never die on offline-pass failure
+        except Exception as exc:  # noqa: BLE001
             log.warning("S4 offline pass failed: %s", exc, exc_info=True)
             try:
                 await asyncio.to_thread(
@@ -1580,7 +1355,7 @@ async def _s4_offline_loop(store: MemoryStore, shutdown: asyncio.Event) -> None:
                     {"error": str(exc)[:500]},
                     severity="warning",
                 )
-            except Exception:  # noqa: BLE001 -- event write inside boundary guard
+            except Exception:  # noqa: BLE001
                 log.debug("s4_offline_pass_error event write failed")
         try:
             await asyncio.wait_for(
@@ -1592,8 +1367,6 @@ async def _s4_offline_loop(store: MemoryStore, shutdown: asyncio.Event) -> None:
 
 
 from iai_mcp.daemon_config import (  # noqa: E402
-    ErasureConfig,
-    _load_erasure_config,
     PatSepConfig,
     _load_patsep_config,
     S2Config,
@@ -1627,9 +1400,6 @@ def _clear_user_shutdown_sentinel(state: dict) -> None:
 
 
 def _new_efs_holder() -> dict:
-    # The one owner of the holder shape shared between main() and the
-    # install thread; construct it only here so a malformed hand-built
-    # dict cannot silently disable the warm hold.
     return {
         "orig": None,
         "installed": False,
@@ -1638,12 +1408,8 @@ def _new_efs_holder() -> dict:
     }
 
 
-#: Budget for the pre-bind WARM window (embedder construction + embed_identity
-#: + warm_dispatch_surface), anchored to _daemon_started_monotonic. It bounds
-#: the warm WAIT before the bind, not the preamble that precedes it (profile
-#: hydration is itself unbounded). Must stay under the wrapper's 3.0s
-#: single-probe timeout; a restart loop is separately prevented by the
-#: pid-keyed liveness guards, not by this value.
+# Must stay under the wrapper's 3.0s single-probe timeout; a restart loop is separately
+# prevented by the pid-keyed liveness guards, not by this value.
 _PRE_SERVE_WARM_DEADLINE_SEC = 2.5
 
 
@@ -1651,23 +1417,12 @@ def _install_warm_embedder_override(store, holder: dict | None = None) -> tuple[
     import iai_mcp.embed as _embed_mod
 
     orig_efs = _embed_mod.embedder_for_store
-    # This runs on an executor thread and a cancelled await never receives
-    # the return tuple — the caller's finally restores from the holder.
-    # holder["orig"] must be set before the warm build; the swap happens
-    # under holder["lock"] and is skipped once the caller has marked the
-    # holder abandoned, so a cancel during the build can never leak an
-    # unrestorable swap landing after the finally already ran.
     if holder is not None:
         holder["orig"] = orig_efs
-        # Outside the try below: a holder without a lock is a programming
-        # error and must fail loudly, never degrade into the prewarm path.
         _holder_lock = holder["lock"]
     try:
         warm = orig_efs(store)
         def _held_embedder_for_store(_store, **_kwargs):
-            # The held embedder already passed the identity guard at boot;
-            # kwargs (allow_identity_mismatch) are accepted for signature
-            # parity with the real embedder_for_store.
             return warm
 
         if holder is not None:
@@ -1680,16 +1435,12 @@ def _install_warm_embedder_override(store, holder: dict | None = None) -> tuple[
         _embed_mod.embedder_for_store = _held_embedder_for_store
         return orig_efs, True
     except _embed_mod.EmbedIdentityMismatch:
-        # Identity-guard refusal: the store's vectors belong to a different
-        # embedder. Serving would answer every recall with cross-generation
-        # noise while looking healthy — refuse to boot instead. Every other
-        # embed-layer ValueError keeps the prewarm degrade path below.
         raise
-    except Exception as exc:  # noqa: BLE001 -- prewarm/hold failure is non-fatal
+    except Exception as exc:  # noqa: BLE001
         log.warning("embedder prewarm/hold failed: %s", exc, exc_info=True)
         try:
             write_event(store, "prewarm_failed", {"error": str(exc)}, severity="warning")
-        except Exception:  # noqa: BLE001 -- event write inside boundary guard
+        except Exception:  # noqa: BLE001
             log.debug("prewarm_failed event write failed")
         return orig_efs, False
 
@@ -1701,14 +1452,11 @@ def _restore_embedder_funnel(orig_efs: object, installed: bool) -> None:
         import iai_mcp.embed as _embed_mod
 
         _embed_mod.embedder_for_store = orig_efs
-    except Exception:  # noqa: BLE001 -- shutdown must never crash on restore
+    except Exception:  # noqa: BLE001
         log.debug("embedder funnel restore failed", exc_info=True)
 
 
 def _set_process_title() -> None:
-    # The store-scoped title is what the stop verb's orphan sweep matches
-    # by equality; setproctitle absence leaves the sweep inert for this
-    # process, never wrong.
     try:
         from setproctitle import setproctitle as _setproctitle
 
@@ -1724,15 +1472,6 @@ STDERR_LOG_CAP_ENV = "IAI_MCP_STDERR_LOG_CAP_MB"
 
 
 def _rotate_launchd_stderr(log_path: "Path | None" = None) -> bool:
-    """Cap the append-only service stderr log at boot.
-
-    launchd holds an O_APPEND fd to a fixed path, so rename-rotation would
-    keep future writes going into the renamed file — the only rotation that
-    works is copying the content aside and truncating the original in place.
-    """
-    # The WHOLE body is fail-soft: rotation is a hygiene step and no
-    # failure in it — parsing, path resolution, copy, truncate, or the
-    # notice write — may ever take the boot down.
     try:
         import math
 
@@ -1741,8 +1480,6 @@ def _rotate_launchd_stderr(log_path: "Path | None" = None) -> bool:
             cap_mb = float(raw) if raw else 5.0
         except (TypeError, ValueError):
             cap_mb = 5.0
-        # Guard the PRODUCT, not just the input: a huge finite cap (1e308)
-        # overflows to inf at the multiply and would crash at int().
         cap_product = cap_mb * 1024 * 1024
         if not math.isfinite(cap_product) or cap_product <= 0:
             return False
@@ -1769,21 +1506,14 @@ def _rotate_launchd_stderr(log_path: "Path | None" = None) -> bool:
 
 
 def _install_boot_signal_trace() -> None:
-    """Record a termination signal that lands before the graceful handlers.
-
-    The handler restores the default disposition and re-raises, so the exit
-    semantics are exactly what they were; the only change is that the death
-    stops being anonymous.
-    """
     from iai_mcp.daemon._watchdog import _watchdog_log_path
 
-    # Resolved at install time: the handler should be syscalls only.
     try:
         path = _watchdog_log_path()
-    except Exception:  # noqa: BLE001 -- no breadcrumb path, no trace
+    except Exception:  # noqa: BLE001
         return
 
-    def _trace(signum, _frame):  # noqa: ANN001 -- signal handler signature
+    def _trace(signum, _frame):  # noqa: ANN001
         try:
             line = (
                 f"{datetime.now(timezone.utc).isoformat()} "
@@ -1794,16 +1524,14 @@ def _install_boot_signal_trace() -> None:
                 os.write(fd, line)
             finally:
                 os.close(fd)
-        except Exception:  # noqa: BLE001 -- tracing must never mask the signal
+        except Exception:  # noqa: BLE001
             pass
         try:
             signal.signal(signum, signal.SIG_DFL)
             os.kill(os.getpid(), signum)
-        except Exception:  # noqa: BLE001 -- re-raise is best-effort
+        except Exception:  # noqa: BLE001
             os._exit(128 + int(signum))
 
-    # SIGHUP is absent on some platforms; resolve it lazily so the tuple
-    # literal itself never raises before the per-iteration guard runs.
     for _sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
         if _sig is None:
             continue
@@ -1814,8 +1542,6 @@ def _install_boot_signal_trace() -> None:
 
 
 def _resolve_gc_taming(env: dict) -> bool:
-    """Kill-switch polarity: taming is on by default; ``IAI_MCP_GC_TAMING_OFF=1``
-    reverts to unmanaged GC, matching the project's ``*_OFF`` convention."""
     return env.get("IAI_MCP_GC_TAMING_OFF") != "1"
 
 
@@ -1825,10 +1551,6 @@ def _apply_gc_taming(
     disable: Callable[[], None] = gc.disable,
     freeze: Callable[[], None] = gc.freeze,
 ) -> None:
-    """Disable automatic collection and freeze the current object set.
-
-    A no-op when ``tamed`` is false, so the OFF flag reverts byte-for-byte.
-    Both hooks fire together, exactly once, at the caller's chosen point."""
     if not tamed:
         return
     disable()
@@ -1836,11 +1558,6 @@ def _apply_gc_taming(
 
 
 def _log_store_format(store: object) -> None:
-    """Record the resolved store format and its root path once at boot.
-
-    A diagnostic, not a precondition: a store object missing the expected
-    attributes emits nothing rather than aborting boot.
-    """
     try:
         driver = store.db.storage_driver  # type: ignore[attr-defined]
         root = store.root  # type: ignore[attr-defined]
@@ -1853,23 +1570,10 @@ def _log_store_format(store: object) -> None:
 
 
 def _rebuild_session_caches_on_boot(store: object) -> None:
-    """Boot-time invalidation of the per-session staleness surfaces:
-    deletes stale .working-tier.<sid>.cached.md and
-    .session-clear-continuation.<sid> files, and forces the continuity
-    live-state block empty via write_continuity_cache(allow_downgrade=True),
-    bypassing its default preserve-guard (that guard is for /clear
-    reconstruction, not this path). The agent-registry block is
-    independently recomputed from daemon_state.json, unaffected. Fail-soft
-    per file: a cache-cleanup error must never abort boot.
-    """
+    """Fail-soft per file: a cache-cleanup error must never abort boot."""
     try:
         from iai_mcp import working_tier
 
-        # Both run, unconditionally: the env-override path (when set) escapes
-        # the base-relative glob below and needs its own direct unlink; the
-        # glob sweep still runs regardless of the override so an orphan left
-        # by a PRIOR non-override deployment is not stranded (idempotent --
-        # unlink(missing_ok=True) and an empty glob are both no-ops).
         env_override = os.environ.get(working_tier.WORKING_TIER_CACHE_ENV)
         if env_override:
             try:
@@ -1888,7 +1592,7 @@ def _rebuild_session_caches_on_boot(store: object) -> None:
                     log.debug(
                         "boot working-tier sweep: unlink failed for %s: %s", path, exc,
                     )
-    except Exception as exc:  # noqa: BLE001 -- boot must never fail on cache cleanup
+    except Exception as exc:  # noqa: BLE001
         log.debug("boot working-tier sweep failed: %s", exc)
 
     try:
@@ -1904,14 +1608,14 @@ def _rebuild_session_caches_on_boot(store: object) -> None:
                         "boot clear-continuation sweep: unlink failed for %s: %s",
                         path, exc,
                     )
-    except Exception as exc:  # noqa: BLE001 -- boot must never fail on cache cleanup
+    except Exception as exc:  # noqa: BLE001
         log.debug("boot clear-continuation sweep failed: %s", exc)
 
     try:
         from iai_mcp import session
 
         session.write_continuity_cache(store, allow_downgrade=True)
-    except Exception as exc:  # noqa: BLE001 -- boot must never fail on cache cleanup
+    except Exception as exc:  # noqa: BLE001
         log.debug("boot continuity cache rebuild failed: %s", exc)
 
 
@@ -1920,28 +1624,14 @@ async def main() -> int:
     _rotate_launchd_stderr()
     _require_native()
     _raise_fd_limit()
-    # Resolved once, at boot -- GC state does not toggle per-call.
     _gc_taming_tamed = _resolve_gc_taming(os.environ)
-    # kill -USR2 <pid> dumps every thread's stack to stderr — the sanctioned
-    # way to see where a live daemon is stuck without root or a debugger.
     try:
         faulthandler.register(signal.SIGUSR2, all_threads=True)
     except (AttributeError, ValueError, OSError):
         pass
 
-    # Boot-window signal trace: the graceful handlers are installed only
-    # after the store opens and the embedder warms, a window that spans
-    # minutes at prod scale. A termination signal arriving in it would kill
-    # the process under the default disposition and leave NO evidence — no
-    # stamp, no breadcrumb, an unexplained exit code. This handler records
-    # who asked and when, then restores the default so the semantics are
-    # unchanged; the graceful handlers replace it once they exist.
     _install_boot_signal_trace()
 
-    # Refuse to open a store root carrying an in-progress swap marker --
-    # this is the ONE point every start path converges on (supervisor
-    # KeepAlive, self-heal, wrapper wake), so it must sit BEFORE the store
-    # open, not after.
     from iai_mcp.migrate import refuse_if_marker_present
     from iai_mcp.tz import store_root as _resolve_boot_store_root
 
@@ -2041,10 +1731,9 @@ async def main() -> int:
                 "doctor_action",
                 {"action": "daemon_respawned_by_doctor", "respawned_by": _respawn_by},
             )
-        except Exception:  # noqa: BLE001 -- audit write must not block boot
+        except Exception:  # noqa: BLE001
             log.debug("failed to write respawn audit event")
 
-    _load_erasure_config()
     _load_patsep_config()
     _load_s2_config()
     _load_sleep_overhaul_config()
@@ -2053,11 +1742,6 @@ async def main() -> int:
     _load_dmn_config()
     _load_pask_config()
 
-    # Shared with the install thread: asyncio cannot stop a running
-    # executor thread and a cancelled await loses the return tuple, so the
-    # finally below restores from this holder — and first marks it
-    # abandoned under the lock, which forbids a still-running build from
-    # swapping the funnel after the restore already happened.
     _efs_holder = _new_efs_holder()
 
     from iai_mcp.lifecycle_lock import LifecycleLock, LifecycleLockConflict
@@ -2069,8 +1753,8 @@ async def main() -> int:
         sys.stderr.write(f"daemon already running: {exc}\n")
         return 1
 
-    # The warm-embedder override installs AFTER the socket binds (below):
-    # a cold model build must never make a healthy process read as dead.
+    # The warm-embedder override installs AFTER the socket binds (below): a cold model build
+    # must never make a healthy process read as dead.
     try:
         try:
             from iai_mcp.daemon_state import daemon_state_path as _drp_daemon_state_path
@@ -2096,16 +1780,16 @@ async def main() -> int:
                         severity="warning",
                         domain="ops",
                     )
-                except Exception:  # noqa: BLE001 -- fail-safe
+                except Exception:  # noqa: BLE001
                     log.debug("fsm_drift_detected event write failed")
-        except Exception:  # noqa: BLE001 -- fail-safe boundary
+        except Exception:  # noqa: BLE001
             log.debug("fsm_reconcile failed", exc_info=True)
 
         try:
             from iai_mcp.archive_backups import archive_stuck_backups
 
             archive_stuck_backups()
-        except Exception:  # noqa: BLE001 -- fail-safe boundary
+        except Exception:  # noqa: BLE001
             log.debug("archive_stuck_backups failed", exc_info=True)
 
         def _boot_stamp(d: dict) -> None:
@@ -2119,8 +1803,6 @@ async def main() -> int:
                 )
 
         state = await asyncio.to_thread(update_state, _boot_stamp)
-        # Served by the status handler while the embedder is still building;
-        # replaced with the real identity block right after the build.
         state["embed_identity"] = {"state": "warming"}
         global _daemon_started_monotonic
         _daemon_started_monotonic = time.monotonic()
@@ -2136,7 +1818,7 @@ async def main() -> int:
                 write_event(
                     store, "wake_signal_consumed", {"phase": "startup"}, severity="info"
                 )
-        except Exception:  # noqa: BLE001 -- boot MUST NOT block on wake-handler
+        except Exception:  # noqa: BLE001
             log.debug("wake signal consume failed", exc_info=True)
 
         try:
@@ -2157,9 +1839,8 @@ async def main() -> int:
                 }
                 _capture_turn(store, **kwargs)
 
-            # Boot drain is bounded: an arbitrary backlog must never own the
-            # startup path. The remainder stays pending and converges through
-            # the same bounded pass on every drowsy edge.
+            # Boot drain is bounded: an arbitrary backlog must never own the startup
+            # path.
             ingested = await asyncio.to_thread(
                 lambda: _capture_queue.ingest_pending(
                     _capture_handler,
@@ -2179,7 +1860,7 @@ async def main() -> int:
                     },
                     severity="info",
                 )
-        except Exception as exc:  # noqa: BLE001 -- never block boot on queue drain
+        except Exception as exc:  # noqa: BLE001
             log.warning("capture queue drain failed at startup: %s", exc, exc_info=True)
             try:
                 write_event(
@@ -2188,7 +1869,7 @@ async def main() -> int:
                     {"phase": "startup", "error": str(exc)[:200]},
                     severity="warning",
                 )
-            except Exception:  # noqa: BLE001 -- event write inside boundary guard
+            except Exception:  # noqa: BLE001
                 log.debug("capture_queue_drain_failed event write failed")
 
         try:
@@ -2219,7 +1900,7 @@ async def main() -> int:
                     )
                 except (OSError, RuntimeError) as exc:
                     log.debug("first_turn_pending_expired (startup) event write failed: %s", exc)
-        except Exception:  # noqa: BLE001 -- boot MUST NOT block on startup prune
+        except Exception:  # noqa: BLE001
             log.debug("startup prune first_turn_pending failed", exc_info=True)
 
         try:
@@ -2237,14 +1918,12 @@ async def main() -> int:
                     {"count": len(pending), "phase": "startup"},
                     severity="info",
                 )
-        except Exception:  # noqa: BLE001 -- WAL check MUST NOT crash boot
+        except Exception:  # noqa: BLE001
             log.exception("daemon startup: sleep_wal pending check failed")
 
 
         shutdown = asyncio.Event()
         loop = asyncio.get_running_loop()
-        # SIGHUP resolved lazily: absent on Windows, where the loop-signal
-        # registration is a no-op anyway.
         _shutdown_signals = [signal.SIGTERM, signal.SIGINT]
         _sighup = getattr(signal, "SIGHUP", None)
         if _sighup is not None:
@@ -2267,11 +1946,11 @@ async def main() -> int:
         except Exception:  # noqa: BLE001
             log.debug("hippo boot health check failed", exc_info=True)
 
-        # Before the socket accepts any per-turn hook read -- a stale
-        # pre-restart focal-task cache must never be served to a fresh turn.
+        # Before the socket accepts any per-turn hook read -- a stale pre-restart
+        # focal-task cache must never be served to a fresh turn.
         try:
             await asyncio.to_thread(_rebuild_session_caches_on_boot, store)
-        except Exception:  # noqa: BLE001 -- boot must never fail on cache cleanup
+        except Exception:  # noqa: BLE001
             log.debug("boot session cache rebuild failed", exc_info=True)
 
         if os.environ.get("IAI_MCP_ASYNC_WRITES_OFF", "").strip() not in (
@@ -2279,7 +1958,7 @@ async def main() -> int:
         ):
             try:
                 await store.enable_async_writes()
-            except Exception:  # noqa: BLE001 -- boot must never fail on this optimization
+            except Exception:  # noqa: BLE001
                 log.warning(
                     "enable_async_writes failed; using sync reinforce fallback",
                     exc_info=True,
@@ -2289,59 +1968,44 @@ async def main() -> int:
             from iai_mcp import core as _profile_core
 
             await asyncio.to_thread(_profile_core.ensure_profile_hydrated, store)
-        except Exception:  # noqa: BLE001 -- boot must never fail on profile hydration
+        except Exception:  # noqa: BLE001
             log.debug("profile hydration failed at boot", exc_info=True)
 
         mcp_socket = SocketServer(store, state=state)
-        # Demand baseline for the HIBERNATION exit check: captured BEFORE
-        # serve() is scheduled — last_activity_ts starts at construction
-        # time, and a snapshot taken any later would swallow real requests
-        # served during the boot window.
         _boot_socket_activity_mono: list[float] = [mcp_socket.last_activity_ts]
 
-        # Bind never waits past the total pre-bind deadline: on overflow
-        # serve anyway; a late identity/config refusal still refuses boot
-        # via the install task's done-callback.
         import iai_mcp.embed as _embed_mod
 
         _boot_refuse_exc: list[BaseException | None] = [None]
         _warm_deadline = _daemon_started_monotonic + _PRE_SERVE_WARM_DEADLINE_SEC
 
         async def _finish_prebind_warm(*, already_awaited: bool) -> None:
-            """Warm the structural memo and compute embed_identity once the
-            embedder construction resolves, whichever arm resolved it.
-            Shared by the in-budget and serve-anyway arms so this work runs
-            exactly once regardless of which one resolves the install."""
             if not already_awaited:
                 try:
                     await install_task
                 except (_embed_mod.EmbedIdentityMismatch, _embed_mod.EmbedderConfigError):
-                    # Refuse-boot already recorded by the done-callback below;
-                    # a surface built on a rejected/misconfigured embedder
-                    # must not be warmed.
+                    # Refuse-boot already recorded by the done-callback
+                    # below; a surface built on a rejected/misconfigured
+                    # embedder must not be warmed.
                     return
-                except Exception:  # noqa: BLE001 -- non-fatal prewarm outcome
+                except Exception:  # noqa: BLE001
                     pass
-            # Computed ONCE at boot and served from state by the status
-            # handler: the status path is the liveness watchdog's signal and
-            # must never block on _conn_lock behind a consolidating writer.
+            # Computed ONCE at boot and served from state by the status handler: the
+            # status path is the liveness watchdog's signal and must never block on
+            # _conn_lock behind a consolidating writer.
             try:
                 from iai_mcp.concurrency import _status_embed_identity
 
                 state["embed_identity"] = await asyncio.to_thread(
                     _status_embed_identity, store
                 )
-            except Exception:  # noqa: BLE001 -- diagnostic block must not fail boot
+            except Exception:  # noqa: BLE001
                 log.debug("boot embed_identity compute failed", exc_info=True)
                 state["embed_identity"] = None
 
-            # Bounded so a pathological store cannot stall the boot tail.
             try:
                 from iai_mcp.daemon._boot_warmup import warm_dispatch_surface
 
-                # Shield keeps the worker alive: asyncio cannot cancel a
-                # running thread, and retaining the task makes that
-                # continuation explicit and observable until shutdown.
                 _wds_task = asyncio.create_task(
                     asyncio.to_thread(warm_dispatch_surface, store)
                 )
@@ -2350,7 +2014,7 @@ async def main() -> int:
                     "dispatch surface warmed in %.0fms",
                     _wds_summary.get("elapsed_ms", -1.0),
                 )
-            except Exception:  # noqa: BLE001 -- warm-up must never block boot
+            except Exception:  # noqa: BLE001
                 log.debug("dispatch surface warm-up failed", exc_info=True)
 
         install_task = asyncio.create_task(
@@ -2358,10 +2022,6 @@ async def main() -> int:
         )
 
         def _install_refuse_boot_cb(task: "asyncio.Task") -> None:
-            # Retained-task done-callback: the only path that can still
-            # observe an identity/config refusal once it surfaces AFTER the
-            # bind (a refusal surfacing within the budget is re-raised
-            # directly through the await below instead).
             if task.cancelled():
                 return
             exc = task.exception()
@@ -2384,8 +2044,6 @@ async def main() -> int:
         install_task.add_done_callback(_install_refuse_boot_cb)
 
         def _finish_task_done_cb(task: "asyncio.Task") -> None:
-            # Retrieves the exception so a timeout-orphaned finish_task never
-            # emits an "exception was never retrieved" warning.
             if task.cancelled():
                 return
             exc = task.exception()
@@ -2398,16 +2056,9 @@ async def main() -> int:
                 asyncio.shield(install_task), timeout=max(0.0, _remaining),
             )
         except asyncio.TimeoutError:
-            # SERVE-ANYWAY: the embedder construction alone already overflowed
-            # the total deadline. finish_task still runs the rest of the warm
-            # work post-bind, single-flight, in the background — never gated
-            # on remaining budget, only its WAIT is.
             finish_task = asyncio.create_task(_finish_prebind_warm(already_awaited=False))
             finish_task.add_done_callback(_finish_task_done_cb)
         else:
-            # Resolved within the budget: an identity/config refusal already
-            # propagated out of this await (refuse boot, caught by the
-            # caller's outer exception handling).
             finish_task = asyncio.create_task(_finish_prebind_warm(already_awaited=True))
             finish_task.add_done_callback(_finish_task_done_cb)
             _remaining = _warm_deadline - time.monotonic()
@@ -2417,7 +2068,6 @@ async def main() -> int:
                         asyncio.shield(finish_task), timeout=_remaining,
                     )
                 except asyncio.TimeoutError:
-                    # finish_task keeps running post-bind, shielded above.
                     pass
 
         mcp_socket_task = asyncio.create_task(mcp_socket.serve())
@@ -2430,11 +2080,11 @@ async def main() -> int:
             async def _boot_warmup_task() -> None:
                 try:
                     await asyncio.to_thread(run_boot_warmup, store, warm_dispatch=False)
-                except Exception as _exc:  # noqa: BLE001 -- warm-up must never crash the daemon
+                except Exception as _exc:  # noqa: BLE001
                     log.debug("boot_warmup failed: %s", _exc, exc_info=True)
 
             _boot_warmup_task_handle = asyncio.create_task(_boot_warmup_task())
-        except Exception:  # noqa: BLE001 -- scheduling failure must not block boot
+        except Exception:  # noqa: BLE001
             log.debug("boot_warmup scheduling failed", exc_info=True)
 
         _boot_preload_task_handle: "asyncio.Task | None" = None
@@ -2445,18 +2095,9 @@ async def main() -> int:
                 import time as _time
 
                 from iai_mcp import retrieve as _retrieve_preload
-                # Boot-once task: on a busy gate keep waiting in bounded
-                # rounds instead of piling on; if the gate never frees, the
-                # graph builds lazily on the first recall that needs it.
                 for _ in range(20):
                     with _retrieve_preload.background_store_work("boot_preload") as _gate_ok:
                         if _gate_ok:
-                            # Route through the memory-disciplined DB->child
-                            # streaming rebuild (never a full in-parent graph),
-                            # then reconstruct in this same thread so the
-                            # persisted centrality + payload_record_count make
-                            # the reconstruct child-free and store._warm_graph_bundle
-                            # is populated before preload_ready fires.
                             _rgc_mod._rebuild_and_save_rgc(store)
                             _retrieve_preload.build_runtime_graph(store)
                             return
@@ -2469,13 +2110,13 @@ async def main() -> int:
             async def _boot_preload() -> None:
                 try:
                     await asyncio.to_thread(_boot_preload_body)
-                except Exception as _exc:  # noqa: BLE001 -- preload MUST NOT crash daemon
+                except Exception as _exc:  # noqa: BLE001
                     log.debug("boot_preload failed: %s", _exc, exc_info=True)
                 finally:
                     _rgc_mod.preload_ready.set()
 
             _boot_preload_task_handle = asyncio.create_task(_boot_preload())
-        except Exception:  # noqa: BLE001 -- scheduling failure must not block boot
+        except Exception:  # noqa: BLE001
             log.debug("boot_preload scheduling failed", exc_info=True)
             try:
                 import iai_mcp.runtime_graph_cache as _rgc_fallback
@@ -2485,10 +2126,6 @@ async def main() -> int:
 
         if _gc_taming_tamed:
             async def _gc_taming_after_boot_resident() -> None:
-                # Waits for both boot-resident builders (corpus warm-up +
-                # runtime graph) so freeze() moves them into the frozen
-                # generation instead of exempting them mid-build; a missing
-                # handle (scheduling failed above) is skipped, not awaited.
                 _pending = [
                     _t for _t in (_boot_warmup_task_handle, _boot_preload_task_handle)
                     if _t is not None
@@ -2522,7 +2159,7 @@ async def main() -> int:
                             drain_counts,
                             severity="info",
                         )
-                except Exception as e:  # noqa: BLE001 -- drain MUST NOT crash daemon
+                except Exception as e:  # noqa: BLE001
                     log.warning("startup deferred drain failed: %s", e, exc_info=True)
                     try:
                         await asyncio.to_thread(
@@ -2532,7 +2169,7 @@ async def main() -> int:
                             {"error": str(e)[:200], "phase": "startup"},
                             severity="warning",
                         )
-                    except Exception:  # noqa: BLE001 -- event write inside boundary guard
+                    except Exception:  # noqa: BLE001
                         log.debug("deferred_drain_failed (startup) event write failed")
 
             _drain_task = asyncio.create_task(_drain_and_report())
@@ -2540,7 +2177,7 @@ async def main() -> int:
                 mcp_socket._test_drain_task = _drain_task  # type: ignore[attr-defined]
             except (AttributeError, TypeError) as exc:
                 log.debug("test drain task attach failed: %s", exc)
-        except Exception:  # noqa: BLE001 -- scheduling failure must not block boot
+        except Exception:  # noqa: BLE001
             log.debug("startup drain scheduling failed", exc_info=True)
 
 
@@ -2560,8 +2197,8 @@ async def main() -> int:
         )
         from iai_mcp.lilli.cycle.sleep_pipeline import SleepPipeline as _SleepPipeline
 
-        # Must stay adjacent to the import above: the stamp has to describe the
-        # bytes THIS process loaded, not bytes that landed later.
+        # Must stay adjacent to the import above: the stamp has to describe the bytes
+        # THIS process loaded, not bytes that landed later.
         try:
             from iai_mcp.code_stamp import compute_code_stamp as _compute_code_stamp
 
@@ -2572,7 +2209,7 @@ async def main() -> int:
                 d["code_stamp"] = _code_stamp
 
             await asyncio.to_thread(update_state, _persist_code_stamp)
-        except Exception:  # noqa: BLE001 -- boot MUST NOT fail on a health stamp
+        except Exception:  # noqa: BLE001
             log.debug("code stamp failed", exc_info=True)
 
         from pathlib import Path as _PathHere
@@ -2623,16 +2260,13 @@ async def main() -> int:
         if _wake_was_pending:
             _boot_wake_reason = "wake_on_signal_consumed"
         else:
-            # A boot that finds persisted HIBERNATION with a live wrapper
-            # session attached is demand, signal file or not — without this
-            # the daemon exits after one tick and every restart repeats it.
             try:
                 if _state_machine.current_state is _LifecycleState.HIBERNATION and (
                     await asyncio.to_thread(_heartbeat_scanner.is_active)
                 ):
                     _boot_wake_event = _LifecycleEvent.REQUEST_ARRIVED
                     _boot_wake_reason = "wake_on_live_wrapper_heartbeat"
-            except Exception:  # noqa: BLE001 -- boot MUST NOT block on the demand probe
+            except Exception:  # noqa: BLE001
                 log.debug("hibernation demand probe failed", exc_info=True)
         if _boot_wake_reason is not None:
             try:
@@ -2642,7 +2276,7 @@ async def main() -> int:
                 )
             except (S2OscillationConflict, S2OscillationBlocked):
                 pass
-            except Exception:  # noqa: BLE001 -- boot MUST NOT block on wake dispatch
+            except Exception:  # noqa: BLE001
                 log.debug("wake signal dispatch failed", exc_info=True)
 
         global _cascade_executor
@@ -2689,28 +2323,16 @@ async def main() -> int:
         )
 
         _last_active_monotonic: list[float] = [time.monotonic()]
-        # Below the 6h probe threshold at boot: the first version check
-        # happens on the first tick, then every 6h.
         _last_version_probe_mono: list[float] = [
             time.monotonic() - 7 * 3600.0
         ]
         _prev_lifecycle_state: list = [_LifecycleState.WAKE]
         _lock_downgraded_to_shared: list[bool] = [False]
-        # A failing pipeline must not re-escalate to EX every tick — that
-        # starves every SHARED client (dashboard, CLI) for as long as the
-        # failure persists. One failure buys a cooldown before the next try.
+        # A failing pipeline must not re-escalate to EX every tick — that starves every
+        # SHARED client (dashboard, CLI) for as long as the failure persists.
         _sleep_fail_backoff_until: list[float] = [0.0]
         _last_clean_cycle_mono: list[float] = [0.0]
         _last_clean_cycle_wall: list[float] = [0.0]
-        # Seed the starvation clock from persisted state: process-local zero
-        # would otherwise read as "never completed" after every restart —
-        # and a store that never recorded a clean cycle would leave the
-        # deep-idle backstop unarmed forever on exactly the machine that
-        # starves it.
-        # Two clocks with different meanings: _last_clean_cycle_wall is a
-        # REAL completion only (the cooldown gate treats it as one), while
-        # the starvation reference may be a digest timestamp or a minted
-        # boot baseline and feeds ONLY the deep-idle gate.
         _seeded_wall, _new_baseline_iso = _seed_starvation_clock(state)
         _starvation_ref_wall: list[float] = [_seeded_wall]
         if _new_baseline_iso is not None:
@@ -2723,7 +2345,7 @@ async def main() -> int:
                         "sleep_cycle_baseline_at", _new_baseline_iso
                     )
                 )
-            except Exception:  # noqa: BLE001 -- baseline persist is best-effort
+            except Exception:  # noqa: BLE001
                 log.debug("sleep_cycle_baseline_at persist failed", exc_info=True)
         _last_pending_embed_mono: list[float] = [0.0]
         _pending_embed_inflight: list[bool] = [False]
@@ -2739,12 +2361,10 @@ async def main() -> int:
             from iai_mcp import runtime_graph_cache as _rgc
             from iai_mcp.embed import embedder_for_store
 
-            # warning level: the daemon runs with the root logger's WARNING
-            # default, so anything quieter is invisible in launchd-stderr.
             log.warning("pending_embed_pass: start")
             try:
                 _emb = embedder_for_store(store)
-            except Exception as _emb_exc:  # noqa: BLE001 -- embed-less pass still heals sidecars
+            except Exception as _emb_exc:  # noqa: BLE001
                 _emb = None
                 log.warning("pending_embed_pass: embedder unavailable: %s", _emb_exc)
             result = store.db.pending_embeddings_wake_sequence(embedder=_emb)
@@ -2754,22 +2374,16 @@ async def main() -> int:
                     from iai_mcp.foresight import refresh_from_anchor
 
                     refresh_from_anchor(store, _emb)
-                except Exception:  # noqa: BLE001 -- anticipation is additive
+                except Exception:  # noqa: BLE001
                     log.debug("pending-embed pack refresh failed", exc_info=True)
             if isinstance(result, dict) and result.get("action") != "skip":
                 try:
-                    # Ambient churn, not an operator demand for freshness: drop
-                    # only the persisted cache and let the kicked rebuild
-                    # refresh behind the live bundle (stale-while-revalidate).
-                    # The hard invalidate also nulled the in-process warm
-                    # bundle, so every daytime heal degraded the recall hop
-                    # stages to whole-table edge SQL until the rebuild landed.
                     _rgc.invalidate_at_root(store.root)
                 except Exception:  # noqa: BLE001
                     pass
                 try:
                     _kick_drowsy_rgc_rebuild(store)
-                except Exception:  # noqa: BLE001 -- best-effort
+                except Exception:  # noqa: BLE001
                     log.debug("pending-embed rgc kick failed", exc_info=True)
 
         async def _pending_embed_pass() -> None:
@@ -2807,7 +2421,7 @@ async def main() -> int:
                                     severity="warning",
                                 )
                             await asyncio.to_thread(_emit_expiry)
-                        except Exception:  # noqa: BLE001 -- ledger emit failure non-fatal
+                        except Exception:  # noqa: BLE001
                             log.debug(
                                 "crisis_mode_auto_expired emit failed",
                                 exc_info=True,
@@ -2815,7 +2429,7 @@ async def main() -> int:
                     elif _ctx.get("backfilled_since_ts"):
                         _lc_state["crisis_mode_since_ts"] = _ctx["backfilled_since_ts"]
                         await asyncio.to_thread(_save_lc, _lc_state)
-                except Exception:  # noqa: BLE001 -- expiry check MUST NOT crash lifecycle_tick
+                except Exception:  # noqa: BLE001
                     log.debug(
                         "lifecycle_tick crisis_mode expiry check failed",
                         exc_info=True,
@@ -2823,17 +2437,12 @@ async def main() -> int:
 
                 try:
                     await asyncio.to_thread(_write_wake_depth_sidecar, store)
-                except Exception:  # noqa: BLE001 -- sidecar refresh MUST NOT crash lifecycle_tick
+                except Exception:  # noqa: BLE001
                     log.debug(
                         "lifecycle_tick wake depth sidecar refresh failed",
                         exc_info=True,
                     )
 
-                # Notify-only version probe, throttled tick-side to every 6h
-                # (refresh_cache adds its own 24h TTL on the actual fetch).
-                # wait_for bounds the tick's exposure: urlopen's timeout does
-                # not cover a black-holed DNS resolve, and the tick must not
-                # stall idle detection behind a PyPI lookup.
                 if time.monotonic() - _last_version_probe_mono[0] > 6 * 3600.0:
                     _last_version_probe_mono[0] = time.monotonic()
                     try:
@@ -2843,7 +2452,7 @@ async def main() -> int:
                             await asyncio.wait_for(
                                 asyncio.to_thread(refresh_cache), timeout=5.0,
                             )
-                    except Exception:  # noqa: BLE001 — version probe must never crash the tick
+                    except Exception:  # noqa: BLE001
                         log.debug("version check refresh failed", exc_info=True)
 
                 try:
@@ -2853,15 +2462,13 @@ async def main() -> int:
                     heartbeat_idle = await asyncio.to_thread(
                         _heartbeat_scanner.heartbeat_idle_30min,
                     )
-                    # One OS-idle read per tick: sleep_eligible and the
-                    # presence stamp must judge the same instant.
                     _os_idle_raw: "int | None" = None
                     _os_idle_source: "str | None" = None
                     try:
                         _os_idle_raw, _os_idle_source = await asyncio.to_thread(
                             _idle_detector.os_idle_time_sec,
                         )
-                    except Exception:  # noqa: BLE001 -- idle source is best-effort
+                    except Exception:  # noqa: BLE001
                         _os_idle_raw, _os_idle_source = None, None
                     os_idle_sec = _effective_os_idle(_os_idle_raw, _os_idle_source)
                     sleep_eligible = await asyncio.to_thread(
@@ -2877,8 +2484,6 @@ async def main() -> int:
                         if _stamp_activity_presence(
                             state, idle_elapsed, os_idle_sec=os_idle_sec,
                         ):
-                            # Snapshot: the live masks dict keeps mutating on
-                            # the loop while the writer thread serialises.
                             await asyncio.to_thread(
                                 _persist_keys,
                                 {
@@ -2888,7 +2493,7 @@ async def main() -> int:
                                 },
                                 "activity_presence",
                             )
-                    except Exception:  # noqa: BLE001 -- presence is advisory
+                    except Exception:  # noqa: BLE001
                         log.debug("activity presence stamp failed", exc_info=True)
 
                     _ds: dict = {}
@@ -2931,19 +2536,15 @@ async def main() -> int:
                                         d["user_sleep_request"] = req
 
                                 from iai_mcp.daemon_state import update_state as _update_ds
-                                # Later consumers in this tick must see the
-                                # honored flags, not the stale pre-save dict.
                                 _ds = await asyncio.to_thread(
                                     _update_ds, _honor_sleep_reqs,
                                 )
-                    except Exception:  # noqa: BLE001 -- FORCE_SLEEP dispatch is best-effort
+                    except Exception:  # noqa: BLE001
                         log.debug("lifecycle_tick FORCE_SLEEP dispatch failed", exc_info=True)
 
                     try:
-                        # Processed after the force-sleep block so the wake —
-                        # the user's manual escape hatch — wins a same-tick tie.
                         _ds = await _consume_force_wake(_ds, _state_machine)
-                    except Exception:  # noqa: BLE001 -- force-wake is best-effort
+                    except Exception:  # noqa: BLE001
                         log.debug("lifecycle_tick force_wake dispatch failed", exc_info=True)
 
                     try:
@@ -2957,7 +2558,7 @@ async def main() -> int:
                             legacy_path=_tick_daemon_state_path(_store_root),
                             auto_correct=True,
                         )
-                    except Exception:  # noqa: BLE001 -- reconcile is best-effort
+                    except Exception:  # noqa: BLE001
                         pass
 
                     transition = _idle_transition_event(
@@ -2975,7 +2576,8 @@ async def main() -> int:
                             _last_active_monotonic[0] = now_mono
                         dispatch_row = TRANSITION_DISPATCH.get(transition)
                         if dispatch_row is None:
-                            # An unlisted label must not crash the tick loop.
+                            # An unlisted label must not crash the
+                            # tick loop.
                             log.error(
                                 "no dispatch entry for transition %r — "
                                 "skipping this tick", transition,
@@ -3007,23 +2609,9 @@ async def main() -> int:
                         try:
                             _last_pending_embed_mono[0] = now_mono
                             await _pending_embed_pass()
-                        except Exception:  # noqa: BLE001 -- wake sequence non-fatal
+                        except Exception:  # noqa: BLE001
                             log.debug("lifecycle_tick pending_embeddings_wake_sequence failed", exc_info=True)
 
-                    # A pending-embed backlog must never wait on the drowsy
-                    # edge alone: a daemon that boots straight into SLEEP (or
-                    # keeps getting restarted) never crosses that edge, and
-                    # captured rows would stay invisible to semantic recall
-                    # forever. The floor pass is windowed + RSS-bounded, and
-                    # runs as a task guarded by an in-flight latch — a pass
-                    # crawling on store-lock contention must not stall the
-                    # lifecycle tick or stack a second pass on top of itself.
-                    # FSM guard: no floor pass while the FSM is in SLEEP — the
-                    # sleep pipeline owns the store then (its own steps run the
-                    # wake sequence), and the rebuild serialization must not be
-                    # contended by a background pass racing consolidation. The
-                    # night-only window means daytime backlogs still drain on
-                    # the 300s cadence.
                     if (
                         (now_mono - _last_pending_embed_mono[0]) >= PENDING_EMBED_FLOOR_SEC
                         and not _pending_embed_inflight[0]
@@ -3033,14 +2621,10 @@ async def main() -> int:
                         _pending_embed_inflight[0] = True
 
                         def _floor_pending_embed() -> None:
-                            # Dedicated thread, NOT asyncio.to_thread: the
-                            # shared default executor saturates under the
-                            # daemon's recurring background work and a queued
-                            # pass can wait there forever without running.
                             try:
                                 if store.db.has_pending_rows():
                                     _pending_embed_pass_sync()
-                            except Exception as _floor_exc:  # noqa: BLE001 -- floor pass non-fatal
+                            except Exception as _floor_exc:  # noqa: BLE001
                                 log.warning(
                                     "pending-embed floor pass failed: %s",
                                     _floor_exc,
@@ -3055,9 +2639,6 @@ async def main() -> int:
                             name="pending-embed-floor",
                             daemon=True,
                         ).start()
-                    # Awake spool promotion: cheap gates before the spool
-                    # stat-sample, single-flight, never in SLEEP (the pipeline
-                    # owns the store), heavy body only under the store gate.
                     _spool_sig = None
                     if _wake_sweep_window_open(
                         current,
@@ -3069,7 +2650,7 @@ async def main() -> int:
                         try:
                             from iai_mcp.capture import deferred_captures_dir as _spool_dir_fn
                             _spool_sig = _spool_signature(_spool_dir_fn())
-                        except Exception:  # noqa: BLE001 -- signature is best-effort
+                        except Exception:  # noqa: BLE001
                             _spool_sig = None
                     if _should_run_wake_spool_sweep(
                         current,
@@ -3093,9 +2674,6 @@ async def main() -> int:
                                     "wake_spool_sweep"
                                 ) as _gate_ok:
                                     if not _gate_ok:
-                                        # Gate busy: forget the signature so the
-                                        # next tick retries instead of waiting
-                                        # for the spool to change again.
                                         _last_spool_signature[0] = None
                                         _last_wake_sweep_report[0] = _wake_sweep_report(
                                             "gate_busy"
@@ -3113,8 +2691,6 @@ async def main() -> int:
                                     )
                                     if _sweep_inserted_records(result):
                                         log.debug("wake spool sweep: %s", result)
-                                    # Precache rebuild streams the corpus: heavy
-                                    # store work, so it stays inside the gate.
                                     _sweep_now = time.monotonic()
                                     if _should_refresh_precache_after_sweep(
                                         result,
@@ -3124,7 +2700,7 @@ async def main() -> int:
                                     ):
                                         _last_precache_refresh_mono[0] = _sweep_now
                                         _write_session_start_cache(store)
-                            except Exception as _sweep_exc:  # noqa: BLE001 -- sweep non-fatal
+                            except Exception as _sweep_exc:  # noqa: BLE001
                                 log.warning(
                                     "wake spool sweep failed: %s", _sweep_exc, exc_info=True
                                 )
@@ -3140,7 +2716,7 @@ async def main() -> int:
                                 name="wake-spool-sweep",
                                 daemon=True,
                             ).start()
-                        except Exception as _start_exc:  # noqa: BLE001 -- thread start non-fatal
+                        except Exception as _start_exc:  # noqa: BLE001
                             _wake_sweep_inflight[0] = False
                             _last_spool_signature[0] = None
                             _last_wake_sweep_report[0] = _wake_sweep_report(
@@ -3163,9 +2739,6 @@ async def main() -> int:
 
                     _prev_lifecycle_state[0] = current
 
-                    # Publish the ANN/pool health counters into the live
-                    # status surface every tick — a write-only counter
-                    # observes nothing. Read via `iai-mcp daemon status`.
                     try:
                         _hp_pool = getattr(store.db, "_ro_pool", None)
                         state["ann_pool_health"] = {
@@ -3183,7 +2756,7 @@ async def main() -> int:
                         await asyncio.to_thread(
                             _persist_keys, state, "ann_pool_health", "wake_spool_sweep",
                         )
-                    except Exception:  # noqa: BLE001 -- health publish is best-effort
+                    except Exception:  # noqa: BLE001
                         pass
 
                     if current is _LifecycleState.SLEEP and not _sleep_pipeline_gate(_ds):
@@ -3195,13 +2768,6 @@ async def main() -> int:
                         os_idle_sec=os_idle_sec,
                         last_clean_cycle_wall=_starvation_ref_wall[0],
                     ):
-                        # Night-only consolidation: outside the (learned) quiet
-                        # window no cycle starts, whatever the idle state, and a
-                        # daemon that finds itself in SLEEP out of hours (boot
-                        # restored the pre-restart state, or the window closed
-                        # mid-sleep) transitions back to WAKE so the awake path
-                        # keeps the machine to itself. Explicit force bypasses
-                        # via the gate's own force check.
                         log.debug(
                             "lifecycle_tick: SLEEP outside consolidation window — waking",
                         )
@@ -3212,7 +2778,7 @@ async def main() -> int:
                             )
                         except (S2OscillationConflict, S2OscillationBlocked):
                             pass
-                        except Exception:  # noqa: BLE001 -- wake-out must not crash the tick
+                        except Exception:  # noqa: BLE001
                             log.debug("out-of-window wake dispatch failed", exc_info=True)
                     elif current is _LifecycleState.SLEEP and _sleep_backoff_active(
                         _ds, _sleep_fail_backoff_until[0], time.monotonic()
@@ -3236,16 +2802,6 @@ async def main() -> int:
                             - time.monotonic(),
                         )
                     elif current is _LifecycleState.SLEEP:
-                        # Consolidation is NEVER on the awake critical path:
-                        # every step yields the moment a USER read is being
-                        # served, even for a force-rem. The yield signal is the
-                        # foreground beacon (stamped by recall/search dispatch),
-                        # NOT raw socket traffic: ambient machinery — per-turn
-                        # capture hooks, session-refresh polls, status probes
-                        # from every open client session — keeps the socket
-                        # warm around the clock, and a predicate keyed to it
-                        # starves consolidation forever (a cycle that defers at
-                        # its first chunk and never resumes, any hour of day).
                         def _interrupt_check() -> bool:
                             return _sleep_interrupt_predicate()
 
@@ -3259,14 +2815,7 @@ async def main() -> int:
                             result = await asyncio.to_thread(
                                 _sleep_pipeline.run, _interrupt_check,
                             )
-                        except Exception:  # noqa: BLE001 -- a raising pipeline must not hold EX
-                            # run() is designed not to raise; if it ever does,
-                            # falling into the outer tick handler would skip
-                            # the downgrade AND the backoff — the daemon would
-                            # hold EXCLUSIVE while FSM=SLEEP and retry every
-                            # tick, locking out every SHARED client. Synthesize
-                            # a failed result so the normal downgrade + backoff
-                            # path below runs.
+                        except Exception:  # noqa: BLE001
                             log.warning(
                                 "sleep pipeline raised — treating as failed step",
                                 exc_info=True,
@@ -3277,25 +2826,19 @@ async def main() -> int:
                                 "completed_steps": [],
                             }
 
-                        # REM after a clean cycle: nightly insight synthesis
-                        # (subscription/budget-gated inside the call) plus the
-                        # rem-event/digest contract. Interval-gated so routine
-                        # daytime cycles don't re-run it; a fresh force-rem
-                        # always does. Runs BEFORE the session-start precache
-                        # so the payload carries the new digest.
                         if (
                             result.get("failed_step") is None
                             and not result.get("interrupted")
                         ):
                             try:
                                 await _maybe_run_rem(store, _ds)
-                            except Exception:  # noqa: BLE001 -- REM MUST NOT block wake
+                            except Exception:  # noqa: BLE001
                                 log.debug("post-cycle REM failed", exc_info=True)
 
                         # --- WAKE hook (UNDER LOCK_EX, BEFORE downgrade) ---
                         try:
                             await asyncio.to_thread(_write_session_start_cache, store)
-                        except Exception:  # noqa: BLE001 -- precache MUST NOT crash
+                        except Exception:  # noqa: BLE001
                             log.debug("lifecycle_tick _write_session_start_cache failed", exc_info=True)
                         try:
                             from iai_mcp.memory_bank import write_processed_salience_top_n
@@ -3312,7 +2855,7 @@ async def main() -> int:
                                     write_event, store, "active_live_drain_wake",
                                     _live_drain, severity="info",
                                 )
-                        except Exception as _exc:  # noqa: BLE001 -- drain MUST NOT crash
+                        except Exception as _exc:  # noqa: BLE001
                             log.debug("lifecycle_tick active_live_drain failed: %s", _exc)
                         try:
                             from iai_mcp.provenance_buffer import flush_deferred_provenance
@@ -3324,11 +2867,11 @@ async def main() -> int:
                                     write_event, store, "deferred_provenance_flush_wake",
                                     {"count": _prov_count}, severity="info",
                                 )
-                        except Exception as _exc:  # noqa: BLE001 -- flush MUST NOT crash
+                        except Exception as _exc:  # noqa: BLE001
                             log.debug("lifecycle_tick flush_deferred_provenance failed: %s", _exc)
                         try:
                             await asyncio.to_thread(_wake_hook_rebuild_if_cold, store)
-                        except Exception as _exc:  # noqa: BLE001 -- best-effort
+                        except Exception as _exc:  # noqa: BLE001
                             log.debug("lifecycle_tick wake-hook rebuild-if-cold failed: %s", _exc)
 
                         # Downgrade EX → SH after the consolidation window.
@@ -3366,7 +2909,7 @@ async def main() -> int:
                                 await asyncio.to_thread(
                                     _persist_keys, state, "last_clean_cycle_at",
                                 )
-                            except Exception:  # noqa: BLE001 -- clock persist is advisory
+                            except Exception:  # noqa: BLE001
                                 log.debug(
                                     "last_clean_cycle_at persist failed",
                                     exc_info=True,
@@ -3391,15 +2934,11 @@ async def main() -> int:
                         current is _LifecycleState.HIBERNATION
                         and not _state_machine.shadow_run
                     ):
-                        # Re-scan at the decision point: the tick-start
-                        # snapshot is stale after a multi-minute pipeline
-                        # run and can contradict the still_idle value that
-                        # just entered HIBERNATION.
                         try:
                             _hb_active_now = await asyncio.to_thread(
                                 _heartbeat_scanner.is_active,
                             )
-                        except Exception:  # noqa: BLE001 -- probe failure is not demand
+                        except Exception:  # noqa: BLE001
                             _hb_active_now = False
                         _demand_reason = _hibernation_demand_reason(
                             _hb_active_now,
@@ -3408,10 +2947,6 @@ async def main() -> int:
                             time.monotonic(),
                         )
                         if _demand_reason is not None:
-                            # Live demand: wake instead of exiting. On a
-                            # blocked dispatch the state stays HIBERNATION
-                            # and the next tick retries — never shut down
-                            # while a live session is attached.
                             _last_active_monotonic[0] = time.monotonic()
                             try:
                                 write_event(
@@ -3432,7 +2967,7 @@ async def main() -> int:
                                 )
                             except (S2OscillationConflict, S2OscillationBlocked):
                                 pass
-                            except Exception:  # noqa: BLE001 -- demand wake must not crash the tick
+                            except Exception:  # noqa: BLE001
                                 log.debug(
                                     "hibernation demand wake dispatch failed",
                                     exc_info=True,
@@ -3452,7 +2987,7 @@ async def main() -> int:
                                 log.debug("lifecycle_hibernation_exit event write failed: %s", exc)
                             shutdown.set()
                             return
-                except Exception:  # noqa: BLE001 -- lifecycle tick must NEVER crash
+                except Exception:  # noqa: BLE001
                     log.warning("lifecycle tick iteration failed", exc_info=True)
 
         lifecycle_tick_task = asyncio.create_task(lifecycle_tick())
@@ -3484,7 +3019,7 @@ async def main() -> int:
             await asyncio.gather(*_cancel_targets, return_exceptions=True)
             try:
                 await store.disable_async_writes()
-            except Exception as exc:  # noqa: BLE001 -- shutdown MUST complete
+            except Exception as exc:  # noqa: BLE001
                 log.debug("disable_async_writes on shutdown failed: %s", exc, exc_info=True)
             try:
                 from iai_mcp.events import flush_event_buffer
@@ -3492,7 +3027,7 @@ async def main() -> int:
                 events_count = flush_event_buffer(store)
                 if events_count > 0:
                     log.info("events buffer flushed on shutdown: count=%d", events_count)
-            except Exception as e:  # noqa: BLE001 -- shutdown MUST complete
+            except Exception as e:  # noqa: BLE001
                 log.warning("events buffer shutdown flush failed: %s", e, exc_info=True)
             try:
                 from iai_mcp.store import flush_record_buffer
@@ -3500,7 +3035,7 @@ async def main() -> int:
                 records_count = flush_record_buffer(store)
                 if records_count > 0:
                     log.info("records buffer flushed on shutdown: count=%d", records_count)
-            except Exception as e:  # noqa: BLE001 -- shutdown MUST complete
+            except Exception as e:  # noqa: BLE001
                 log.warning("records buffer shutdown flush failed: %s", e, exc_info=True)
             try:
                 from iai_mcp.store import flush_edge_buffer
@@ -3508,7 +3043,7 @@ async def main() -> int:
                 edges_count = flush_edge_buffer(store)
                 if edges_count > 0:
                     log.info("edges buffer flushed on shutdown: count=%d", edges_count)
-            except Exception as e:  # noqa: BLE001 -- shutdown MUST complete
+            except Exception as e:  # noqa: BLE001
                 log.warning("edges buffer shutdown flush failed: %s", e, exc_info=True)
             try:
                 write_event(store, "daemon_stopped", {"state": state.get("fsm_state")})
@@ -3534,7 +3069,7 @@ async def main() -> int:
         try:
             if getattr(store, "_write_queue", None) is not None:
                 await store.disable_async_writes()
-        except Exception as exc:  # noqa: BLE001 -- cancellation cleanup must finish
+        except Exception as exc:  # noqa: BLE001
             log.debug("outer async-write cleanup failed: %s", exc, exc_info=True)
         try:
             if lifecycle_lock.is_held_by_self():
@@ -3545,16 +3080,12 @@ async def main() -> int:
             _efs_holder["abandoned"] = True
             _efs_installed = _efs_holder["installed"]
         _restore_embedder_funnel(_efs_holder["orig"], _efs_installed)
-    # A post-bind identity/config refusal (recorded by the serve-anyway
-    # install's done-callback) refuses boot AFTER the graceful teardown
-    # above completes, not instead of it — re-raising here still exits
-    # non-zero, the same outcome an in-budget refusal produces directly.
     if _boot_refuse_exc[0] is not None:
         raise _boot_refuse_exc[0]
     return 0
 
 
-from iai_mcp.daemon._watchdog import (  # noqa: E402 -- re-exported after main() so the package namespace is the single patchable source of truth
+from iai_mcp.daemon._watchdog import (  # noqa: E402
     HIPPEA_CASCADE_POLL_SEC,
     HIPPEA_CASCADE_MIN_INTERVAL_SEC,
     _last_cascade_completed_at,
@@ -3610,7 +3141,6 @@ from iai_mcp.daemon._watchdog import (  # noqa: E402 -- re-exported after main()
 )
 
 __all__ = [
-    # lifecycle / main
     "main",
     "transition",
     "log",
@@ -3644,7 +3174,6 @@ __all__ = [
     "_tick_body",
     "_scheduler_tick",
     "_s4_offline_loop",
-    # FSM + tick constants
     "STATE_WAKE",
     "STATE_TRANSITIONING",
     "STATE_SLEEP",
@@ -3658,9 +3187,6 @@ __all__ = [
     "SESSION_START_CACHE_MAX_CHARS",
     "INTERRUPT_RECENT_ACTIVITY_WINDOW_SEC",
     "_DAEMON_NOFILE_FLOOR_DEFAULT",
-    # daemon_config
-    "ErasureConfig",
-    "_load_erasure_config",
     "PatSepConfig",
     "_load_patsep_config",
     "S2Config",
@@ -3679,7 +3205,6 @@ __all__ = [
     "_load_dmn_config",
     "PaskConfig",
     "_load_pask_config",
-    # watchdog
     "HIPPEA_CASCADE_POLL_SEC",
     "HIPPEA_CASCADE_MIN_INTERVAL_SEC",
     "_last_cascade_completed_at",

@@ -1,14 +1,3 @@
-"""Structural guard for the AES boundary.
-
-The storage engine (Rust crates + the legacy pure-Python engine) must only
-ever see ciphertext BLOBs: no crypto capability may exist below the
-MemoryStore encryption seam. This test makes the boundary a mechanism instead
-of a convention — it scans the engine surfaces for crypto imports and crypto
-crate dependencies and fails on any hit.
-
-Detector functions are pure so the guard itself is testable against planted
-synthetic violations (the tree stays clean).
-"""
 from __future__ import annotations
 
 import re

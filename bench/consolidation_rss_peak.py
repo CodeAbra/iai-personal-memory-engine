@@ -299,10 +299,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="consolidation_rss_peak",
         description=(
-            "Hermetic full-sleep-pipeline RSS-peak sampler. Seeds N "
-            "synthetic records into a throwaway store, drives one in-process "
-            "sleep cycle, and reports the peak RSS so a memory watchdog cap "
-            "can be set above the legitimate consolidation peak."
+            "Peak resident memory of one consolidation cycle. Seeds N "
+            "synthetic records into a throwaway store and runs one sleep "
+            "cycle in this process."
         ),
     )
     parser.add_argument(

@@ -1,7 +1,3 @@
-"""Resident-candidate cache: capped, LRU, write-evicted, decrypt-skip
-residency for the live recall path -- replaces the unbounded, never-evicted
-per-store builder graph.
-"""
 from __future__ import annotations
 
 import sys
@@ -18,7 +14,7 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.store._rank_index import _ResidentCandidates, _ResidentFields, rank_index_for
 from iai_mcp.types import MemoryRecord
 
-_DIM = 16  # small synthetic dim -- keeps this a single-file, native-embedder-free test
+_DIM = 16
 
 
 @pytest.fixture(autouse=True)
@@ -83,10 +79,6 @@ def _store(tmp_path: Path) -> MemoryStore:
     return MemoryStore(path=tmp_path / "store")
 
 
-# ---------------------------------------------------------------------------
-# Unit-level: the LRU itself, independent of any store or Rust index.
-# ---------------------------------------------------------------------------
-
 def test_cache_disabled_at_cap_zero():
     cache = _ResidentCandidates(capacity=0)
     rec = _make_rec(uuid4(), "x", _unit_vec(1))
@@ -102,8 +94,6 @@ def test_cap_eviction_is_lru_order():
         cache.put(rec)
     assert len(cache) == 3
 
-    # Touch recs[0] so it becomes most-recently-used; recs[1] stays the
-    # oldest untouched entry and must be evicted first on overflow.
     assert cache.get(recs[0].id) is not None
     cache.put(_make_rec(uuid4(), "newcomer", _unit_vec(9)))
 
@@ -140,14 +130,14 @@ def test_concurrent_get_put_smoke():
         try:
             for rec in recs:
                 cache.put(rec)
-        except Exception as exc:  # noqa: BLE001 -- surfaced via `errors`, not a bare thread crash
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     def _reader() -> None:
         try:
             for rec in recs:
                 cache.get(rec.id)
-        except Exception as exc:  # noqa: BLE001 -- surfaced via `errors`, not a bare thread crash
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     threads = [threading.Thread(target=_writer) for _ in range(4)] + [
@@ -162,11 +152,8 @@ def test_concurrent_get_put_smoke():
 
 
 def test_per_entry_bytes_stay_bounded_not_corpus_shaped():
-    """Falsifies the O(cap) claim: an entry with a realistic surface length
-    stays well under a pinned per-entry ceiling, so cap * ceiling bounds
-    total residency independent of corpus size."""
     cache = _ResidentCandidates(capacity=1)
-    surface = "a realistic captured memory surface sentence. " * 6  # ~288 chars
+    surface = "a realistic captured memory surface sentence. " * 6
     rec = _make_rec(uuid4(), surface, _unit_vec(1))
     rec.aaak_index = "idx-marker"
     rec.tags = ["alpha", "beta", "gamma"]
@@ -200,10 +187,6 @@ def test_per_entry_bytes_stay_bounded_not_corpus_shaped():
     )
 
 
-# ---------------------------------------------------------------------------
-# Write-time eviction through the real hook.
-# ---------------------------------------------------------------------------
-
 def test_hook_evicts_on_update_and_delete(_store: MemoryStore):
     rec = _make_rec(uuid4(), "hook-eviction target", _unit_vec(1))
     _store.insert(rec)
@@ -223,11 +206,6 @@ def test_hook_evicts_on_update_and_delete(_store: MemoryStore):
     _store.delete(rec.id)
     assert handle.resident.get(rec.id) is None, "a delete must evict the resident entry"
 
-
-# ---------------------------------------------------------------------------
-# Embedding exactness: the resident hit's vector, sourced from
-# published_view(), matches a fresh store decode exactly.
-# ---------------------------------------------------------------------------
 
 def test_resident_embedding_matches_store_decode_exactly(_store: MemoryStore):
     from iai_mcp.core import _resident_feed
@@ -252,22 +230,15 @@ def test_resident_embedding_matches_store_decode_exactly(_store: MemoryStore):
     )
 
 
-# ---------------------------------------------------------------------------
-# Miss on an id absent from the published slot_map -- never a fabricated
-# zero vector.
-# ---------------------------------------------------------------------------
-
 def test_miss_on_id_absent_from_published_slot_map(_store: MemoryStore):
-    """An id resident in the cache but fed THIS call (not yet drained by a
-    real snapshot()) must resolve as a miss."""
     from iai_mcp.core import _resident_hit_views
 
     handle = rank_index_for(_store)
-    handle.snapshot()  # builds against the (empty) corpus
+    handle.snapshot()
 
     rec = _make_rec(uuid4(), "undrained resident probe", _unit_vec(3))
     handle.resident.put(rec)
-    handle.feed("upsert", rec)  # queued into the overlay, never drained
+    handle.feed("upsert", rec)
 
     assert handle.resident.get(rec.id) is not None, (
         "fixture self-check: the id must be cache-resident"
@@ -282,11 +253,6 @@ def test_miss_on_id_absent_from_published_slot_map(_store: MemoryStore):
 
 
 def test_pending_resident_hit_excluded_never_served_zero_vector(_store: MemoryStore):
-    """A record still `embedding_pending` (no real embedding computed yet)
-    that reaches residency through hop-neighbor discovery must resolve as
-    a miss on a later resident-cache hit -- never as a hit serving
-    `_build()`'s fabricated zero-vector row from `published_view()`'s
-    matrix."""
     from iai_mcp.core import _resident_feed, _resident_hit_views
 
     now = datetime.now(timezone.utc).isoformat()
@@ -304,10 +270,8 @@ def test_pending_resident_hit_excluded_never_served_zero_vector(_store: MemorySt
     handle = rank_index_for(_store)
     fetched = _store.get_batch([pending_id], decode="rank")
     assert fetched, "fixture self-check: the pending row must be fetchable"
-    _resident_feed(handle, fetched)  # caches into handle.resident; feed() is
-    # a pre-build no-op, matching a real first-discovery miss.
-    handle.snapshot()  # _build()'s pending second-source path publishes
-    # this id into the index with a fabricated zero-vector row.
+    _resident_feed(handle, fetched)
+    handle.snapshot()
 
     assert handle.resident.get(pending_id) is not None, (
         "fixture self-check: the pending id must be cache-resident after "
@@ -332,10 +296,6 @@ def test_pending_resident_hit_excluded_never_served_zero_vector(_store: MemorySt
 
 
 def test_hit_view_source_returns_aligned_triple_at_one_generation(_store: MemoryStore):
-    """`hit_view_source()` must return a (matrix, slot_map, pending) triple
-    whose three parts describe the same generation, and a pending resident
-    id must route to miss through `_resident_hit_views` when resolved via
-    that single accessor."""
     from iai_mcp.core import _resident_feed, _resident_hit_views
 
     rec = _make_rec(uuid4(), "aligned triple probe", _unit_vec(4))
@@ -382,7 +342,6 @@ def test_hit_view_source_returns_aligned_triple_at_one_generation(_store: Memory
 
 
 def test_no_resident_ids_never_calls_published_view(_store: MemoryStore, monkeypatch):
-    """A miss-only batch must never pay a published_view() export."""
     from iai_mcp.core import _resident_hit_views
 
     handle = rank_index_for(_store)

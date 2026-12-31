@@ -1,5 +1,3 @@
-"""Shared directive budget module: constants and conservative token projector."""
-
 from __future__ import annotations
 
 from iai_mcp.directive_budget import (
@@ -40,7 +38,5 @@ def test_projector_is_conservative_against_further_render_time_shortening():
     projected = projected_directive_tokens([text])
 
     capped = text[:DIRECTIVE_LINE_CHAR_CAP]
-    # A render step that additionally marker-strips/collapses only shortens
-    # the capped text -- simulate that with a strictly shorter substring.
     shortened = capped[: len(capped) // 2]
     assert projected >= _approx_tokens(shortened)

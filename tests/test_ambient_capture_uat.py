@@ -1,8 +1,3 @@
-"""End-to-end witness for ambient capture: a correction turn survives the
-no-save path and is recallable, while a short chit-chat turn is dropped by
-the drain's length floor -- neither requires the user (or Claude) to call
-an explicit "save" tool, and no daemon source is touched.
-"""
 from __future__ import annotations
 
 import json
@@ -20,15 +15,12 @@ def _write_transcript(path: Path, turns: list[dict]) -> None:
 
 
 def test_correction_survives_no_save_chit_chat_dropped(tmp_path, monkeypatch):
-    # _spool_root() resolves Path.home()/".iai-mcp" unconditionally -- a
-    # scratch HOME isolates the deferred-captures spool from the real
-    # operator home.
     home_dir = tmp_path / "home"
     home_dir.mkdir()
     monkeypatch.setenv("HOME", str(home_dir))
 
     correction_text = "actually, use bge-small not e5, alice decided"
-    chit_chat_text = "lol ok"  # 6 chars, below the 12-char capture-length floor
+    chit_chat_text = "lol ok"
 
     transcript_path = tmp_path / "transcript.jsonl"
     _write_transcript(
@@ -49,16 +41,9 @@ def test_correction_survives_no_save_chit_chat_dropped(tmp_path, monkeypatch):
     store = MemoryStore(path=tmp_path / "store")
     counts = drain_deferred_captures(store)
 
-    # The correction is genuinely new content -> inserted. The chit-chat
-    # line clears the noise filter (it's not a structural marker) but is
-    # too short to carry signal -- the drain's MIN_CAPTURE_LEN floor skips
-    # it as "intentional", proving the drop happened by design, not by
-    # accident.
     assert counts.get("events_inserted", 0) >= 1, counts
     assert counts.get("events_skipped_intentional", 0) >= 1, counts
 
-    # Direct store scan: prove the chit-chat text never landed as a record,
-    # rather than inferring the drop from an unrelated recall cue's miss.
     stored_ids = store.db.open_table("records").to_pandas()["id"].tolist()
     stored_surfaces = [store.get(UUID(rid)).literal_surface for rid in stored_ids]
     assert correction_text in stored_surfaces, (
@@ -68,9 +53,6 @@ def test_correction_survives_no_save_chit_chat_dropped(tmp_path, monkeypatch):
         f"chit-chat {chit_chat_text!r} leaked into store records: {stored_surfaces!r}"
     )
 
-    # Belt-and-suspenders: the ambient drain writes an unembedded pending
-    # row (served through recency independent of the embedding); fill the
-    # real vector so the ANN-backed recall witness is exercised too.
     store.db.reembed_pending_rows(embedder_for_store(store))
 
     response = core.dispatch(

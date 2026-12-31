@@ -1,7 +1,3 @@
-"""The per-host wrapper scripts inherit the core skew contract: any failure
-degrades to empty stdout + exit 0, and a successful recall is wrapped in the
-host's envelope with nothing else on stdout."""
-
 from __future__ import annotations
 
 import json
@@ -33,7 +29,6 @@ WRAPPERS = (
 
 
 def _stage(tmp_path: Path, core_script: str | None, core_name: str) -> Path:
-    """Copy one wrapper + a stub core into an isolated dir."""
     staged = tmp_path / "hooks"
     staged.mkdir()
     for name in WRAPPERS:
@@ -89,8 +84,6 @@ class TestCursorWrapper:
     def test_turn_capture_wrapper_swallows_core_envelope(
         self, tmp_path: Path,
     ) -> None:
-        # beforeSubmitPrompt cannot inject: even a core that prints a
-        # Claude-shaped envelope must reach Cursor as silence.
         staged = _stage(
             tmp_path,
             "#!/usr/bin/env bash\n"
@@ -158,9 +151,6 @@ class TestAntigravityRecallWrapper:
     def test_unknown_counter_uses_marker_not_durable_reinjection(
         self, tmp_path: Path,
     ) -> None:
-        # No parseable invocation counter: the first run for a conversation
-        # may emit the durable brief, every later run must degrade to the
-        # ephemeral slice — never a durable userMessage per turn.
         staged = _stage(
             tmp_path, "#!/usr/bin/env bash\nprintf 'brief'\n",
             "iai-mcp-session-recall.sh",
@@ -180,8 +170,6 @@ class TestAntigravityRecallWrapper:
         }
 
     def test_multi_megabyte_payload_survives(self, tmp_path: Path) -> None:
-        # The payload rides stdin, not an env var — env strings hit ARG_MAX
-        # (128 KiB per string on Linux) and would silently drop the recall.
         staged = _stage(
             tmp_path, "#!/usr/bin/env bash\nprintf 'brief'\n",
             "iai-mcp-session-recall.sh",
@@ -199,8 +187,6 @@ class TestAntigravityRecallWrapper:
     def test_unknown_counter_and_unknown_conversation_stays_ephemeral(
         self, tmp_path: Path,
     ) -> None:
-        # No conversation id at all: no marker is possible, so the durable
-        # path must never be chosen.
         staged = _stage(
             tmp_path, "#!/usr/bin/env bash\nprintf 'brief'\n",
             "iai-mcp-session-recall.sh",
@@ -320,7 +306,6 @@ class TestHermesCaptureWrapper:
         deferred = home / ".iai-mcp" / ".deferred-captures"
         spools = list(deferred.glob("h-sess.live-*.jsonl"))
         assert len(spools) == 1
-        # The spool must appear only complete: no .tmp sibling survives.
         assert not list(deferred.glob("*.tmp"))
         lines = [json.loads(x) for x in spools[0].read_text().splitlines()]
         assert lines[0]["version"] == 1
@@ -329,7 +314,6 @@ class TestHermesCaptureWrapper:
             ("user", "question one"), ("assistant", "answer one"),
         ]
         assert all(e["tier"] == "episodic" for e in events)
-        # Watermark makes the second run a no-op.
         proc2 = subprocess.run(
             ["bash", str(staged / "iai-mcp-hermes-capture.sh")],
             input=json.dumps({"session_id": "h-sess"}),

@@ -31,14 +31,6 @@ def _rust_lib_path() -> Path:
 @pytest.mark.skipif(not _rust_available(), reason="iai_mcp_native wheel not installed")
 @pytest.mark.skipif(platform.system() != "Darwin", reason="otool is macOS-only")
 def test_accelerate_src_not_in_default_features():
-    """Verify accelerate-src crate is NOT compiled into the default build.
-
-    Note: Accelerate.framework may still appear via gemm's macOS BLAS
-    auto-detection — that's expected and harmless (it's a system framework,
-    not the opt-in accelerate-src crate). The important invariant is that
-    the accelerate-src build.rs (which hard-fails on Linux) is not in the
-    default dependency tree.
-    """
     lib = _rust_lib_path()
     result = subprocess.run(["nm", str(lib)], capture_output=True, text=True)
     assert result.stdout, f"nm produced no output for {lib}"
@@ -62,10 +54,6 @@ def test_no_metal_symbols():
         if re.search(r"metal|MTL", line, flags=re.IGNORECASE)
         and "dummy_metal_backend" not in line
         and "CustomOp" not in line
-        # candle Device::is_metal is an API method (returns whether device is Metal),
-        # not a backend symbol — present in any candle build regardless of the
-        # (disabled) metal feature; the real Metal-linkage guard is
-        # test_no_metal_framework_linked (otool Metal.framework check)
         and "is_metal" not in line
     ]
     assert not offenders, (

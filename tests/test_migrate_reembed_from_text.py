@@ -1,15 +1,3 @@
-"""Hermetic tests for the re-embed-from-text migration.
-
-The capture path embedded the provenance cue label instead of the message
-content, collapsing the stored vector space. This migration rebuilds each
-episodic record's embedding from its intact ``literal_surface`` text and
-rebuilds the recall index.
-
-These tests build a throwaway store, seed records whose stored embedding is a
-deliberate label-embedding (reproducing the defect), run the migration, and
-prove: vectors match ``embed(literal_surface)``, the random-pair cosine drops
-materially, idempotency holds, and ``literal_surface`` is never modified.
-"""
 from __future__ import annotations
 
 import itertools
@@ -21,8 +9,6 @@ import pytest
 from iai_mcp.write import cosine
 
 
-# Distinct, semantically-unrelated contents so correct embeddings spread out
-# in vector space and the collapsed-vs-corrected cosine gap is unambiguous.
 _CONTENTS = [
     "The migration must rebuild embeddings from the verbatim message text.",
     "Sourdough fermentation depends on wild yeast and ambient temperature.",
@@ -32,7 +18,6 @@ _CONTENTS = [
     "Coral reefs bleach when ocean temperatures stay elevated for too long.",
 ]
 
-# The single positional cue label every record was wrongly embedded from.
 _CUE_LABEL = "session sess-test turn 0"
 
 
@@ -55,12 +40,6 @@ def _open_store():
 
 
 def _seed_broken(store, embedder) -> list[UUID]:
-    """Insert episodic records whose stored embedding is the cue-label vector.
-
-    literal_surface is the real distinct content; embedding is deliberately
-    embed(cue_label) for every record -- exactly the collapsed state the bug
-    produced. Returns the inserted ids in content order.
-    """
     from iai_mcp.types import MemoryRecord
 
     label_vec = list(embedder.embed(_CUE_LABEL))
@@ -122,8 +101,6 @@ def test_reembed_corrects_vectors_and_drops_collapsed_cosine(reembed_home):
     embedder = embedder_for_store(store)
     ids = _seed_broken(store, embedder)
 
-    # Pre-migration: every record carries the same label vector -> mean
-    # pairwise cosine is ~1.0 (the collapsed state).
     pre_vecs = [_stored_embedding(store, rid) for rid in ids]
     pre_cos = _mean_pairwise_cosine(pre_vecs)
     assert pre_cos > 0.99, (
@@ -136,7 +113,6 @@ def test_reembed_corrects_vectors_and_drops_collapsed_cosine(reembed_home):
     assert result["skipped"] == 0, result
     assert result["total"] == len(ids), result
 
-    # Each record's new embedding equals embed(its own literal_surface).
     for rid, content in zip(ids, _CONTENTS):
         new_vec = _stored_embedding(store, rid)
         expected = list(embedder.embed(content))
@@ -145,11 +121,8 @@ def test_reembed_corrects_vectors_and_drops_collapsed_cosine(reembed_home):
             f"(cosine vs embed(literal_surface) = "
             f"{cosine(new_vec, expected):.6f})"
         )
-        # literal_surface must be byte-identical -- never modified.
         assert store.get(rid).literal_surface == content
 
-    # Post-migration: distinct contents spread out, so mean pairwise cosine
-    # drops materially from the collapsed ~1.0 baseline.
     post_vecs = [_stored_embedding(store, rid) for rid in ids]
     post_cos = _mean_pairwise_cosine(post_vecs)
     assert post_cos < pre_cos - 0.2, (
@@ -189,9 +162,6 @@ def test_reembed_skips_records_with_empty_text(reembed_home):
     embedder = embedder_for_store(store)
     ids = _seed_broken(store, embedder)
 
-    # Blank out literal_surface on one record at the storage layer (encrypted
-    # empty string). The migration must skip it -- never fabricate a vector --
-    # while re-embedding the rest.
     blanked = ids[0]
     tbl = store.db.open_table(RECORDS_TABLE)
     ct = store._encrypt_for_record(blanked, "")
@@ -207,11 +177,6 @@ def test_reembed_skips_records_with_empty_text(reembed_home):
 
 
 def test_reembed_invalidates_exact_index(reembed_home, monkeypatch):
-    """The migration rewrites embeddings in place; the resident exact-cosine
-    matrix (if warm) must be invalidated alongside the hnsw rebuild and the
-    runtime graph cache drop, so a subsequent exact_top_k call rebuilds from
-    the corrected vectors rather than serving a stale pre-correction
-    snapshot."""
     from iai_mcp.embed import embedder_for_store
     from iai_mcp.migrate import migrate_reembed_from_text
 
@@ -258,9 +223,6 @@ def test_reembed_dry_run_changes_nothing(reembed_home):
 
 
 def test_reembed_uses_batch_embed_once_per_window(reembed_home, monkeypatch):
-    """The window path must call embed_batch once per id-window, never the
-    per-record embed() for the corpus loop. With 6 records and a window of 3,
-    that is exactly 2 batch calls of 3 texts each and zero per-record calls."""
     from iai_mcp.embed import Embedder, embedder_for_store
     from iai_mcp.migrate import migrate_reembed_from_text
 
@@ -300,9 +262,6 @@ def test_reembed_uses_batch_embed_once_per_window(reembed_home, monkeypatch):
 
 
 def test_reembed_resume_skips_committed_windows(reembed_home, monkeypatch):
-    """Interrupt after the first window commits, then resume: the resumed run
-    must not re-read or re-embed window 1, must finish the rest, and the final
-    state must equal a clean full run (every vector == embed(its own text))."""
     from iai_mcp.embed import embedder_for_store
     from iai_mcp.migrate import migrate_reembed_from_text
 
@@ -311,18 +270,12 @@ def test_reembed_resume_skips_committed_windows(reembed_home, monkeypatch):
     ids = _seed_broken(store, embedder)
     assert len(ids) == 6
 
-    # Window size 3 -> two windows. Interrupt window 2 at its encode step
-    # (before its transaction opens): window 1 has already committed its write
-    # and saved its checkpoint, window 2 raises before any write -- a faithful
-    # crash after window 1 committed but before window 2 landed. The raise
-    # propagates (the migration's fail-safe wraps only embed_batch, not encode).
     import iai_mcp.hippo as _hippo
 
     real_encode = _hippo._encode_embedding
     encode_windows: list[int] = []
 
     def fail_on_window2_encode(vec):
-        # First three encode calls = window 1; raise on the fourth (window 2).
         encode_windows.append(1)
         if len(encode_windows) > 3:
             raise RuntimeError("simulated interrupt at window 2 encode")
@@ -335,7 +288,6 @@ def test_reembed_resume_skips_committed_windows(reembed_home, monkeypatch):
 
     monkeypatch.setattr(_hippo, "_encode_embedding", real_encode)
 
-    # Window 1 (the first three ids, id-ordered) is corrected; window 2 is not.
     ordered = sorted(ids, key=lambda r: str(r))
     win1, win2 = ordered[:3], ordered[3:]
     for rid in win1:
@@ -346,7 +298,6 @@ def test_reembed_resume_skips_committed_windows(reembed_home, monkeypatch):
             f"window-1 record {rid} should be corrected after the interrupt"
         )
 
-    # Resume with the encode restored; window 1 must NOT be re-read.
     reread: list[str] = []
     real_decrypt = store._decrypt_for_record
 
@@ -365,7 +316,6 @@ def test_reembed_resume_skips_committed_windows(reembed_home, monkeypatch):
         f"resume re-read already-committed window-1 ids: {win1_ids & set(reread)}"
     )
 
-    # Final state: every record == embed(its own literal_surface).
     for rid in ids:
         content = _CONTENTS[ids.index(rid)]
         got = _stored_embedding(store, rid)

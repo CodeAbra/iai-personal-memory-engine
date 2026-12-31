@@ -3,14 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from uuid import uuid4
 
-import pytest
-
 from iai_mcp.events import write_event
 from iai_mcp.profile import SIGNAL_WEIGHT, bayesian_update
 from iai_mcp.store import MemoryStore
 from iai_mcp.types import MemoryRecord
 
-def test_signal_weights_d20():
+def test_signal_weights():
     assert SIGNAL_WEIGHT["implicit"] == 0.3
     assert SIGNAL_WEIGHT["inferred"] == 0.5
     assert SIGNAL_WEIGHT["explicit"] == 1.0
@@ -81,9 +79,6 @@ def test_bayesian_update_dict_per_key():
     assert "gardening" in state["monotropism_depth"]
     assert abs(state["monotropism_depth"]["coding"] - 0.8) < 0.01
     assert abs(state["monotropism_depth"]["gardening"] - 0.3) < 0.01
-
-def test_bayesian_update_int_range():
-    pytest.skip("no int_range knob in the registry (all knobs are float/dict/enum/bool)")
 
 def test_trajectory_m4_computed():
     state = {"interest_boost": 0.0}

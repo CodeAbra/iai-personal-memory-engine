@@ -1,11 +1,3 @@
-"""The Rust scorer's `now` comes from `pipeline._rank_now()`.
-
-This proves the seam is injectable: frozen, two Rust-scored recalls over an
-unchanged store/graph are byte-identical; advanced, they differ; and
-unfrozen, the seam returns the real wall clock so production is unaffected.
-The Rust scorer's own call counter proves it fired on every recall in both
-arms, so byte-identity is never trivially true via the Python reference path.
-"""
 from __future__ import annotations
 
 import dataclasses
@@ -46,8 +38,6 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 
 
 class _DeterministicEmbedder:
-    """One deterministic unit vector per cue text, sha256-seeded for cross-process reproducibility."""
-
     def __init__(self, dim: int) -> None:
         self.DIM = dim
 
@@ -81,7 +71,6 @@ def _build_fixture(tmp_path: Path):
 
 
 def _wrap_score_counter(monkeypatch: pytest.MonkeyPatch) -> list:
-    """Counts `_RankIndexHandle.score` calls at the class level; proves the Rust scorer fired."""
     original = _RankIndexHandle.score
     calls: list = []
 

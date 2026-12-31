@@ -1,9 +1,3 @@
-"""Drift-gated automatic goal re-anchor: sustained pivot fires, continuous
-topic and single stray turns never do. All vectors here are SYNTHETIC and
-pinned via a monkeypatched ``working_tier._goal_embedding`` seam -- the real
-embedder is never touched (mirrors test_capture_dedup_never_merge.py's
-synthetic-cosine discipline).
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -17,9 +11,6 @@ import pytest
 
 
 def _pinned_vec(axis: int) -> list[float]:
-    """Unit vector with all mass on one axis -- any two distinct axes are
-    exactly orthogonal (cosine 0, distance 1.0), comfortably clear of the
-    drift threshold on both sides."""
     vec = [0.0] * EMBED_DIM
     vec[axis] = 1.0
     return vec
@@ -72,10 +63,6 @@ def _make(
 
 
 class _FakeRealStore:
-    """A store shim with a truthy .db so update_from_record's store-realness
-    gate calls the (monkeypatched) _goal_embedding seam -- never a real
-    Hippo/embedder."""
-
     def __init__(self, root: object = None):
         self.root = root
         self.db = object()
@@ -115,18 +102,18 @@ def test_continuous_topic_never_reanchors(tmp_path):
 
 def test_sustained_cooled_pivot_reanchors(tmp_path):
     store = _FakeRealStore(tmp_path)
-    _feed(TOPIC_A_TEXT, TOPIC_A_VEC, store=store)  # primes goal_embedding post-lock
-    for _ in range(4):  # cooldown 2..5
+    _feed(TOPIC_A_TEXT, TOPIC_A_VEC, store=store)
+    for _ in range(4):
         _feed(f"{TOPIC_A_TEXT} continuing", TOPIC_A_VEC, store=store)
     assert wt.read_task().goal == TOPIC_A_TEXT
 
-    for _ in range(2):  # pivot turns 1..2 -- run below minimum, must not fire yet
+    for _ in range(2):
         _feed(TOPIC_B_TEXT, TOPIC_B_VEC, store=store)
     assert wt.read_task().goal == TOPIC_A_TEXT, (
         "an under-minimum run must not fire even past cooldown"
     )
 
-    _feed(TOPIC_B_TEXT, TOPIC_B_VEC, store=store)  # pivot turn 3 -- run + cooldown both satisfied
+    _feed(TOPIC_B_TEXT, TOPIC_B_VEC, store=store)
     entry = wt.read_task()
     assert entry.goal == TOPIC_B_TEXT, (
         "a sustained, cooled-down pivot must re-anchor to the pivot turn's own verbatim text"
@@ -140,12 +127,8 @@ def test_sustained_cooled_pivot_reanchors(tmp_path):
 
 
 def test_explicit_goal_set_rebaselines_drift_gate(tmp_path):
-    """An explicit update_task(goal=...) must reset the staleness fence just
-    like an automatic fire -- otherwise the drift gate keeps comparing
-    against the OLD goal's vector and can silently overwrite the just-set
-    goal a few turns later."""
     store = _FakeRealStore(tmp_path)
-    _feed(TOPIC_A_TEXT, TOPIC_A_VEC, store=store)  # primes goal_embedding on TOPIC_A_VEC
+    _feed(TOPIC_A_TEXT, TOPIC_A_VEC, store=store)
 
     wt.update_task(goal=TOPIC_B_TEXT, session_id="sess-a", store=store)
     entry = wt.read_task()
@@ -157,7 +140,7 @@ def test_explicit_goal_set_rebaselines_drift_gate(tmp_path):
     assert entry.goal_drift_run == 0
     assert entry.goal_drift_cooldown == 0
 
-    for _ in range(6):  # continuous topic on the NEW goal must never re-anchor
+    for _ in range(6):
         _feed(f"{TOPIC_B_TEXT} continuing", TOPIC_B_VEC, store=store)
     assert wt.read_task().goal == TOPIC_B_TEXT, (
         "sustained continuous-topic turns on the newly-set goal must never "
@@ -169,13 +152,9 @@ def test_explicit_goal_set_rebaselines_drift_gate(tmp_path):
 
 
 def test_update_task_same_goal_text_does_not_reset_drift_counters(tmp_path):
-    """Re-sending the identical goal text (no actual change) must leave the
-    drift gate's counters and cached vector untouched -- otherwise a caller
-    that echoes the current goal back every turn would silently disable the
-    gate by resetting the cooldown/run counters on every single turn."""
     store = _FakeRealStore(tmp_path)
     _feed(TOPIC_A_TEXT, TOPIC_A_VEC, store=store)
-    for _ in range(2):  # run 1..2, below the fire minimum -- must not fire
+    for _ in range(2):
         _feed(TOPIC_B_TEXT, TOPIC_B_VEC, store=store)
 
     before = wt.read_task()
@@ -202,19 +181,16 @@ def test_rendered_snapshot_never_leaks_drift_internals(tmp_path):
     assert str(TOPIC_A_VEC) not in snapshot
 
 
-# --- Anti-feature fence: fail-open and no-thrash gates ---
-
-
 def test_single_stray_turn_never_reanchors(tmp_path):
     store = _FakeRealStore(tmp_path)
     _feed(TOPIC_A_TEXT, TOPIC_A_VEC, store=store)
     for _ in range(5):
         _feed(f"{TOPIC_A_TEXT} more", TOPIC_A_VEC, store=store)
 
-    _feed(TOPIC_B_TEXT, TOPIC_B_VEC, store=store)  # ONE stray off-topic turn
+    _feed(TOPIC_B_TEXT, TOPIC_B_VEC, store=store)
     assert wt.read_task().goal == TOPIC_A_TEXT
 
-    for _ in range(5):  # topic resumes -- run counter must have reset
+    for _ in range(5):
         _feed(f"{TOPIC_A_TEXT} resumed", TOPIC_A_VEC, store=store)
     assert wt.read_task().goal == TOPIC_A_TEXT, (
         "a single stray off-topic turn amid a continuous topic must never re-anchor"
@@ -232,13 +208,13 @@ def test_second_pivot_waits_out_cooldown(tmp_path):
     assert entry.goal == TOPIC_B_TEXT, "first sustained pivot must fire"
     assert entry.goal_drift_cooldown == 0
 
-    for _ in range(3):  # second pivot: run satisfied, cooldown NOT yet (0..3 < 5)
+    for _ in range(3):
         _feed(TOPIC_C_TEXT, TOPIC_C_VEC, store=store)
     assert wt.read_task().goal == TOPIC_B_TEXT, (
-        "a second genuine pivot must not fire before the cooldown minimum elapses"
+        "a second real pivot must not fire before the cooldown minimum elapses"
     )
 
-    for _ in range(2):  # cooldown now reaches the minimum; run stays sustained
+    for _ in range(2):
         _feed(TOPIC_C_TEXT, TOPIC_C_VEC, store=store)
     assert wt.read_task().goal == TOPIC_C_TEXT, (
         "the second pivot must fire once the cooldown minimum has elapsed"
@@ -255,7 +231,7 @@ def test_missing_embedding_is_fail_open(tmp_path):
         provenance=[{"session_id": "sess-a"}],
         created_at=datetime.now(timezone.utc),
     )
-    wt.update_from_record(record, store=store)  # must not raise
+    wt.update_from_record(record, store=store)
 
     assert wt.read_task().goal == original_goal
 
@@ -265,7 +241,7 @@ def test_store_none_is_fail_open():
     for _ in range(4):
         _feed(f"{TOPIC_A_TEXT} more", TOPIC_A_VEC, store=None)
     for _ in range(3):
-        _feed(TOPIC_B_TEXT, TOPIC_B_VEC, store=None)  # must not raise even without a store
+        _feed(TOPIC_B_TEXT, TOPIC_B_VEC, store=None)
     entry = wt.read_task()
     assert entry is not None
     assert entry.goal == TOPIC_A_TEXT, (
@@ -281,5 +257,5 @@ def test_open_task_then_drift_eligible_turn_does_not_crash(tmp_path):
     entry = wt.read_task()
     assert entry.goal_embedding is None
 
-    _feed(f"{TOPIC_A_TEXT} first turn after open", TOPIC_A_VEC, store=store)  # must not raise
+    _feed(f"{TOPIC_A_TEXT} first turn after open", TOPIC_A_VEC, store=store)
     assert wt.read_task() is not None

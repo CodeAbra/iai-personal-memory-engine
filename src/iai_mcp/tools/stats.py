@@ -1,11 +1,4 @@
-"""On-disk aggregation glue backing `iai-tools stats`.
-
-No native aggregate function exists for this -- every count here is derived
-by walking the same on-disk stores the rest of the tools subsystem already
-writes (code-index segment files, the session JSONL store, the executor
-artifacts directory). Imports only the standard library and the tools/
-session glue at call time -- must never pull in a brain module.
-"""
+"""Imports only the standard library and the tools/ session glue at call time -- must never pull in a brain module."""
 
 from __future__ import annotations
 
@@ -14,21 +7,10 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Retention bound on the redirect savings log: past this many well-formed
-# lines, the reader-side trim rewrites the file to its last N lines. Pinned
-# to the read side, not the hook -- the hook only ever appends.
 _SAVINGS_LOG_MAX_LINES = 10000
 
 
 def _lane_stats(root: "Path | None", suffix: str) -> dict:
-    """Segment count, total bytes, and latest mtime for one code-index lane.
-
-    Matches by the lane's own segment-file suffix (`.lcidx`/`.lsidx`/`.lxidx`,
-    see `rust/iai_mcp_tools_core/src/index.rs` and its symbol/xref siblings)
-    rather than excluding the manifest by name -- a positive allowlist, so a
-    stray non-segment file dropped into the store root (e.g. a filesystem
-    marker file) is never miscounted as a segment.
-    """
     if root is None or not root.is_dir():
         return {"segment_count": 0, "total_bytes": 0, "latest_modified": None}
 
@@ -47,14 +29,6 @@ def _lane_stats(root: "Path | None", suffix: str) -> dict:
 
 
 def _session_stats(sessions_root: "Path | None") -> dict:
-    """Session count, total event count, and per-category event totals.
-
-    Session ids are discovered from the store's own `<id>.jsonl` file
-    names (there is no native "list sessions" call); each session's
-    events are then read through `query_events`, the same choke point
-    every other session read goes through -- never a hand-parsed JSONL
-    read here.
-    """
     if sessions_root is None or not sessions_root.is_dir():
         return {"session_count": 0, "total_events": 0, "events_by_category": {}}
 
@@ -78,7 +52,6 @@ def _session_stats(sessions_root: "Path | None") -> dict:
 
 
 def _executor_stats(artifacts_root: "Path | None") -> dict:
-    """Run count from the executor's `artifacts/<run_id>/` subdirectories."""
     if artifacts_root is None or not artifacts_root.is_dir():
         return {"run_count": 0}
     run_count = sum(1 for p in artifacts_root.iterdir() if p.is_dir())
@@ -86,13 +59,6 @@ def _executor_stats(artifacts_root: "Path | None") -> dict:
 
 
 def _trim_savings_log(savings_log: Path, retained_lines: "list[str]") -> None:
-    """Rewrites the savings log to exactly `retained_lines`, via a tmp file
-    plus atomic `os.replace` -- a single Python writer, never a bash
-    read-modify-write. Not atomic against a concurrent hook append: a line
-    appended between the read above and this replace lands in the
-    replaced-away copy and is undercounted, never corrupted or torn. Rare
-    and best-effort -- fires only once the log exceeds the retention cap.
-    """
     try:
         tmp = savings_log.with_name(f"{savings_log.name}.trim-{os.getpid()}.tmp")
         tmp.write_text("\n".join(retained_lines) + "\n", encoding="utf-8")
@@ -102,10 +68,6 @@ def _trim_savings_log(savings_log: Path, retained_lines: "list[str]") -> None:
 
 
 def _redirect_savings(savings_log: "Path | None") -> dict:
-    """Counts hook-fired redirect events from the append-only savings log
-    the enforce hook writes. Absent log -> zero, never raises. Malformed or
-    blank lines are skipped, never counted. Past the retention cap, trims
-    the on-disk log to its last N lines and counts from those."""
     if savings_log is None or not savings_log.is_file():
         return {"redirect_count": 0}
     try:
@@ -132,10 +94,6 @@ def _redirect_savings(savings_log: "Path | None") -> dict:
 
 
 def _bytes_captured(artifacts_root: "Path | None") -> dict:
-    """Sums stdout_offset+stderr_offset across every run's meta.json -- the
-    exact bytes the executor kept in its sandbox rather than returning to
-    the model. Reuses `_iter_run_metas`. Honest secondary measurement,
-    never conflated with redirect_count under a single 'savings' label."""
     metas = _iter_run_metas(artifacts_root)
     total = 0
     for meta in metas:
@@ -155,11 +113,6 @@ def gather_stats(
     artifacts_root: "Path | None" = None,
     savings_log: "Path | None" = None,
 ) -> dict:
-    """Aggregates counts across every on-disk store the tools subsystem
-    already writes. Every argument defaults to the canonical default-root
-    helper already defined for that store; an absent store reports zeros
-    and never raises.
-    """
     from iai_mcp.tools import (
         default_store_root,
         default_symbol_store_root,
@@ -190,12 +143,6 @@ def gather_stats(
 
 
 def _iter_run_metas(artifacts_root: "Path | None") -> list[dict]:
-    """Reads every completed run's `meta.json` under `artifacts_root`.
-
-    A missing/corrupt/unreadable `meta.json`, or one that does not parse
-    to a JSON object, is skipped rather than raised -- mirrors
-    `_executor_stats`' zeros-on-absent contract.
-    """
     if artifacts_root is None or not artifacts_root.is_dir():
         return []
 
@@ -213,17 +160,6 @@ def _iter_run_metas(artifacts_root: "Path | None") -> list[dict]:
 
 
 def gather_command_insight(*, artifacts_root: "Path | None" = None) -> dict:
-    """Actionable aggregate over the executor's own per-run metadata.
-
-    Ships ONLY the fields a recorded measurement found actionable --
-    naming a failing command, never a bare count of runs. `failing_runs`
-    lists every non-zero-exit run's cmd/args/exit_code/run_id; a
-    background run whose `exit_code` is still null is excluded (not yet
-    finished, not a failure). `most_recent_failure` is the newest entry
-    of that list by `started_at`, or None when there are no failures.
-    An absent/empty `artifacts_root` returns a well-formed empty report
-    and never raises.
-    """
     from iai_mcp.tools.session import default_session_store_root
 
     root = artifacts_root or (default_session_store_root().parent / "artifacts")

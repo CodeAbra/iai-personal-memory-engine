@@ -1,32 +1,3 @@
-"""Parity harness for the eager-vs-lazy candidate-decode ordering invariant.
-
-There are two decode paths: the eager, full ``_from_row`` decode, and the
-cheap ``RankCandidateView`` decode (``_from_row_rank_view``) used by
-candidate-gathering call sites. ``IAI_MCP_LAZY_DECODE_OFF=1`` forces the
-eager path so both paths can be measured on the same store/graph within one
-process, following the project's existing bench-kill-switch convention
-(``IAI_MCP_ANN_FAST_DECODE_OFF``).
-
-``_recall_core``/``recall_for_response`` do not exercise the rank-view
-decode tier at all on the default path. This file's coverage of that decode
-tier lives entirely in two other places, both still live and exercised here: the
-direct per-field decode comparison (``test_per_field_decode_level_completeness``,
-``test_rank_view_language_legacy_schema_v1_parity``,
-``test_per_field_score_level_load_bearing``,
-``test_per_field_score_level_detection_not_reachable``), and the
-dispatch-site tests, which exercise ``core.dispatch``'s own
-``query_similar(decode="rank")``/``get_batch(decode="rank")`` call sites
-(the rank-builder ephemeral-graph construction) directly.
-
-Eager-vs-lazy comparisons tolerate a small absolute `score` delta
-(``_SCORE_TOLERANCE``): a pre-existing ~1e-8-relative-magnitude float
-non-determinism exists in the scoring pipeline, reproducible even between
-two consecutive EAGER runs with the decode tier held fixed (unrelated to
-this file's mechanism; hit ordering is unaffected). Every other
-``MemoryHit`` field, and hit order itself, must stay byte-identical.
-
-Dual-driver: parametrizes ``LILLI_STORAGE_DRIVER``.
-"""
 from __future__ import annotations
 
 import collections
@@ -52,14 +23,8 @@ from iai_mcp.types import EMBED_DIM, STRUCTURE_HV_BYTES, MemoryRecord
 from tests._helpers import stub_embedder_for_store
 from tests.test_recall_core_unit import _build_store_and_graph, _flat_assignment
 
-# Kill-switch this phase's mechanism plan will wire; documented here so the
-# parity assertions below have a stable name to skip-guard against.
 LAZY_DECODE_KILL_SWITCH_ENV = "IAI_MCP_LAZY_DECODE_OFF"
 
-# Locked rank-view column set (subset of _RECORD_COLS) -- see
-# 255-SCORE-FIELD-LIST.md section 5. Every field the score/reason formula
-# reads pre-rank; the per-field non-vacuity control below parametrizes over
-# this exact list once the mechanism exists.
 RANK_VIEW_COLUMNS = (
     "id", "embedding", "literal_surface", "aaak_index", "created_at",
     "community_id", "structure_hv", "stability", "tags", "tier",
@@ -85,21 +50,11 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(autouse=True)
 def _lex_fusion_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Defeats the cold-index/warm-index differential: lexical_query_warm
-    # answers only from an already-built, generation-current index. Without
-    # this, a cold-first/warm-second call pair produces a false differential
-    # that has nothing to do with the decode-path change under test.
     monkeypatch.setenv("IAI_MCP_LEX_FUSION_OFF", "true")
 
 
 @pytest.fixture
 def _frozen_age_penalty(monkeypatch: pytest.MonkeyPatch):
-    """Pin _age_penalty's wall-clock read to one instant for the duration of
-    the fixture. _age_penalty calls datetime.now() fresh on every scoring
-    pass (by design -- recency decay), so two recall_for_response calls at
-    different real instants never score bit-identically on the age term
-    regardless of decode tier. Freezing only this one function isolates the
-    comparison to the decode-tier change under test."""
     from iai_mcp import pipeline as _pipeline_mod
 
     frozen_now = datetime.now(timezone.utc)
@@ -127,9 +82,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _NullEmbedder:
-    """Never called: every recall in this harness supplies cue_embedding
-    directly, so text->vector embedding is bypassed entirely."""
-
     DIM = EMBED_DIM
 
     def embed(self, text: str) -> list[float]:
@@ -168,10 +120,6 @@ def _add_to_graph(graph: MemoryGraph, rec: MemoryRecord) -> None:
 
 
 class _CueMix:
-    """The four load-bearing cue fixtures, layered onto a base pool built
-    via _build_store_and_graph so the driver x size parametrize scales a
-    genuine corpus, not a fixed handful of records."""
-
     def __init__(self, store: MemoryStore, graph: MemoryGraph, recs: list[MemoryRecord]) -> None:
         self.store = store
         self.graph = graph
@@ -184,16 +132,8 @@ class _CueMix:
         self.salience_target_id: UUID | None = None
 
     def build(self) -> None:
-        # Low-confidence: a fresh random direction with no near-match in the
-        # pool (the one-hot base pool and the cluster above are both ~
-        # orthogonal to a distinct random high-dim seed).
         self.low_conf_vec = _seeded_unit_vec(9001)
 
-        # Trigram/fts boost: a low-cosine record (orthogonal-ish embedding)
-        # whose literal_surface trigram-matches the cue TEXT -- the cosine
-        # alone would not surface it; the x2.0/x3.0 boost must. The cue
-        # vector and the record's embedding are deliberately DIFFERENT seeds
-        # (near-orthogonal) so cosine stays low; only the boost surfaces it.
         self.trigram_cue_text = "the quick brown fox jumps over the lazy dog"
         self.trigram_vec = _seeded_unit_vec(7500)
         trigram_rec = _make_rec(
@@ -205,7 +145,6 @@ class _CueMix:
         self.trigram_target_id = trigram_rec.id
         _add_to_graph(self.graph, trigram_rec)
 
-        # Salience-flagged record.
         self.salience_cue_vec = self.low_conf_vec
         salience_vec = _seeded_unit_vec(8001)
         salience_rec = _make_rec(
@@ -235,10 +174,6 @@ def _recall(
     mix: _CueMix, cue_text: str, cue_vec: np.ndarray,
     assignment: "CommunityAssignment | None" = None,
 ) -> object:
-    # _flat_assignment mints a fresh random community_id per call; callers
-    # comparing MemoryHit equality across repeated calls on the same mix
-    # MUST pass one fixed assignment, or community_id alone breaks equality
-    # for reasons unrelated to whatever the calls are actually comparing.
     if assignment is None:
         assignment = _flat_assignment(mix.recs)
     return recall_for_response(
@@ -248,11 +183,6 @@ def _recall(
     )
 
 
-# Absolute score tolerance for eager-vs-lazy / eager-vs-eager comparisons --
-# absorbs the pre-existing ~1e-8-relative-magnitude float non-determinism in
-# recall_for_response's scoring pipeline (see module docstring), never
-# decode-tier drift: every non-score MemoryHit field, and hit order, stay
-# asserted byte-identical.
 _SCORE_TOLERANCE = 1e-6
 
 
@@ -292,10 +222,6 @@ def _assert_responses_match_within_score_tolerance(a: "object", b: "object", *, 
 
 @pytest.fixture
 def _from_row_call_counter(monkeypatch: pytest.MonkeyPatch):
-    """The same caller-tracking technique used to pin the decode split:
-    records the immediate caller of every _from_row call,
-    split by BUILD vs RECALL phase, so a future full-decode-call-count-drop
-    assertion can diff eager vs lazy without a second measurement pass."""
     counts_build: collections.Counter = collections.Counter()
     counts_recall: collections.Counter = collections.Counter()
     phase = ["build"]
@@ -335,19 +261,6 @@ def _onehot_vec(idx: int, dim: int = EMBED_DIM) -> list[float]:
 def _build_anti_hit_overlap_store(
     driver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[MemoryStore, "object", "object", list, UUID, UUID]:
-    """An anchor hit and a contradicts-edge neighbour that is ALSO a graph
-    node -- already present in records_cache as a
-    SimpleRecordView (provenance=[]) by the time _find_anti_hits runs,
-    regardless of decode tier or escalation. Mirrors
-    test_epistemic_status_recall_render.py's proven
-    test_recall_for_response_anti_hit_from_graph_cache_carries_epistemic_status
-    fixture shape (real build_runtime_graph, exactly-orthogonal onehot
-    embeddings, a filler pool sized so relevance ranking -- not budget
-    headroom -- excludes the contradicting neighbour from hits): a flat
-    hand-built graph or a too-small filler pool lets every record clear
-    the generous token budget regardless of relevance, which would make
-    the anti-hit path trivially unreachable.
-    """
     from iai_mcp import retrieve
 
     _select_driver(driver, monkeypatch)
@@ -388,14 +301,6 @@ def _build_anti_hit_overlap_store(
 def test_anti_hit_overlap_session_id_captured_at_backfilled(
     driver, tmp_path, monkeypatch, _frozen_age_penalty,
 ):
-    """An anti-hit id that is ALSO a graph node sits in
-    records_cache as a SimpleRecordView (provenance=[]) by the time
-    _find_anti_hits runs -- unlike hits, anti_hits are minted later, inside
-    _apply_post_rank_pipeline, and never pass through recall_for_response's
-    own _enrich_ids/_enrich_batch pass. record_id/score/reason equality
-    would NOT catch this gap: both are identical on the broken code too.
-    Only session_id/captured_at equality -- and non-None-ness -- catch it.
-    """
     store, g, a, rc, anchor_id, contra_id = _build_anti_hit_overlap_store(
         driver, tmp_path, monkeypatch,
     )
@@ -448,9 +353,6 @@ def test_anti_hit_overlap_session_id_captured_at_backfilled(
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 @pytest.mark.parametrize("n", [12, 200, 1000])
 def test_from_row_call_counter_hook_present(driver, n, _cue_mix, _from_row_call_counter):
-    """Sanity: the caller-tracking counter fixture is wired and observes
-    real _from_row activity during a recall -- the hook the mechanism and
-    guards plans will diff eager-vs-lazy call counts against."""
     mix = _cue_mix(driver, n)
     _from_row_call_counter.start_recall_phase()
 
@@ -462,17 +364,8 @@ def test_from_row_call_counter_hook_present(driver, n, _cue_mix, _from_row_call_
     )
 
 
-# Fields the rank-view decoder is a strict decomposition of _from_row for,
-# but which never reach _recall_core's scoring loop through records_cache --
-# confirmed empirically: dispatch()'s ephemeral-graph payload builder
-# (core/__init__.py, pinned by test_dispatch_candidate_payload_keys_unchanged)
-# never propagates these three. Proven complete at the DECODE level
-# (test_per_field_decode_level_completeness) instead of the score level.
 _DECODE_ONLY_FIELDS = ("community_id", "structure_hv", "salience_level", "valence")
 
-# Fields that flow rank-view -> dispatch()'s ephemeral-graph payload ->
-# SimpleRecordView -> _recall_core's scoring loop -- provably load-bearing
-# via an observable score/reason change (test_per_field_score_level_load_bearing).
 _SCORE_LEVEL_FIELDS = (
     "embedding", "literal_surface", "aaak_index", "created_at",
     "stability", "tags", "tier",
@@ -480,10 +373,6 @@ _SCORE_LEVEL_FIELDS = (
 
 
 def _rank_view_field_drop_sentinel(rv: "object", field: str) -> None:
-    """Mutate `rv` (a RankCandidateView) to the value _from_row_rank_view
-    would produce if it stopped reading `field`'s SQL column -- the class's
-    own "not decoded" default for every field except created_at (whose
-    default_factory produces a fresh, not fixed, sentinel)."""
     if field == "embedding":
         rv.embedding = []
     elif field == "literal_surface":
@@ -511,11 +400,6 @@ def _rank_view_field_drop_sentinel(rv: "object", field: str) -> None:
 
 
 def _make_field_complete_rec() -> MemoryRecord:
-    """A record whose value for every RANK_VIEW_COLUMNS field is distinct
-    from that field's rank-view "not decoded" sentinel -- a drop that lands
-    on the real value by coincidence would falsely pass the negative
-    control, so every value here must differ from _rank_view_field_drop_sentinel's
-    default."""
     now = datetime.now(timezone.utc) - timedelta(days=3)
     return MemoryRecord(
         id=uuid4(), tier="semantic", literal_surface="decode completeness probe surface",
@@ -532,21 +416,6 @@ def _make_field_complete_rec() -> MemoryRecord:
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 @pytest.mark.parametrize("field", [c for c in RANK_VIEW_COLUMNS if c != "id"])
 def test_per_field_decode_level_completeness(driver, field, tmp_path, monkeypatch):
-    """Per-field non-vacuity control, decode level: proves RankCandidateView
-    is a strict per-field decomposition of _from_row for every locked
-    column, and that removing a field from that decomposition is
-    DETECTABLE, not silently absorbed.
-
-    Positive control: the unmodified rank-view decode agrees with full
-    decode on `field`, for a record whose value is distinct from the
-    field's "not decoded" sentinel (_make_field_complete_rec) -- proves the
-    field is normally decoded correctly.
-
-    Negative control: with _from_row_rank_view patched to force `field` to
-    its not-decoded sentinel, the rank-view decode now DISAGREES with full
-    decode -- proves the comparison is sensitive to this field's absence,
-    not a gate that could pass regardless of what the decoder does.
-    """
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / f"decode-complete-{driver}-{field}")
     rec = _make_field_complete_rec()
@@ -588,18 +457,6 @@ def test_per_field_decode_level_completeness(driver, field, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_rank_view_language_legacy_schema_v1_parity(driver, tmp_path, monkeypatch):
-    """Pins M-1 (255-REVIEW.md): `language` is not in RANK_VIEW_COLUMNS --
-    it was added to RankCandidateView unilaterally, needed only because
-    dispatch()'s ephemeral-graph payload builder reads `_rec.language`, and
-    never went through the phase's locked-column process. That means
-    test_per_field_decode_level_completeness does not parametrize over it,
-    so nothing else in this file would catch a regression of
-    _from_row_rank_view's legacy-schema-v1 language handling. A record with
-    schema_version=1 and an empty language column must decode to the SAME
-    value ("") on both tiers, mirroring _from_row's __LEGACY_EMPTY__
-    special case verbatim -- before the fix, the rank-view silently
-    produced "en" instead.
-    """
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / f"lang-legacy-{driver}")
     rec = _make_field_complete_rec()
@@ -634,14 +491,6 @@ def test_rank_view_language_legacy_schema_v1_parity(driver, tmp_path, monkeypatc
 def _build_score_level_field_store(
     driver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str,
 ) -> tuple[MemoryStore, UUID, list[float], str]:
-    """A target record + filler pool, sized like the dispatch-site fixture,
-    with `field` set to a value that makes its own score/reason contribution
-    observable -- the OTHER score-affecting fields stay at rank-view
-    defaults so only `field`'s own drop is exercised (e.g. the tags case
-    uses tier="episodic" so tier itself contributes nothing, isolating the
-    xtier boost to the doc: tag alone; the tier case uses tags without a
-    doc: tag so xtier is driven by tier="semantic" alone).
-    """
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(_DISPATCH_DIM))
     store = MemoryStore(path=tmp_path / f"field-detect-{driver}-{field}")
@@ -659,9 +508,6 @@ def _build_score_level_field_store(
         tags=["capture"], language="en",
     )
     if field == "embedding":
-        # A DIFFERENT record supplies the top-cosine match today; forcing
-        # this record's embedding to the drop sentinel ([]) at decode time
-        # collapses its cosine to 0 -- detectable via its own score/rank.
         pass
     elif field == "literal_surface":
         kwargs["literal_surface"] = cue_text
@@ -690,16 +536,6 @@ def _build_score_level_field_store(
 def _recall_via_hand_built_ephemeral_graph(
     store: MemoryStore, target_id: UUID, cue_vec: list[float], cue_text: str,
 ) -> "object":
-    """Mirrors dispatch()'s own candidate-gathering + ephemeral-graph
-    construction (core/__init__.py: query_similar(decode=...) -> graph.add_node
-    + graph.set_node_payload with the SAME 9-key payload dispatch() writes)
-    but calls recall_for_response directly instead of going through
-    dispatch()'s authority-merge/exact-cosine wrapper -- that wrapper has a
-    pre-existing centrality/ordering non-determinism on a fresh ephemeral
-    graph, unrelated to decode tier, that would make a byte-exact score
-    comparison here flaky for reasons having nothing to do with the field
-    under test.
-    """
     decode = "full" if os.environ.get(LAZY_DECODE_KILL_SWITCH_ENV) == "1" else "rank"
     pairs = store.query_similar(cue_vec, k=30, decode=decode)
     cand = {r.id: r for r, _s in pairs}
@@ -733,16 +569,9 @@ def _recall_via_hand_built_ephemeral_graph(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 @pytest.mark.parametrize("field", _SCORE_LEVEL_FIELDS)
-def test_per_field_score_level_load_bearing(
+def test_each_score_field_changes_the_score(
     driver, field, tmp_path, monkeypatch, _frozen_age_penalty,
 ):
-    """Per-field non-vacuity control, score level, for the 7 fields that
-    flow rank-view -> dispatch()'s ephemeral-graph payload -> scoring
-    (_SCORE_LEVEL_FIELDS): dropping `field` from the rank-view decode must
-    change the target's observable score/reason in recall_for_response's
-    real scoring loop, proving the field is load-bearing for ranking, not
-    merely present in the decoder's output tuple.
-    """
     store, target_id, cue_vec, cue_text = _build_score_level_field_store(
         driver, tmp_path, monkeypatch, field,
     )
@@ -760,15 +589,6 @@ def test_per_field_score_level_load_bearing(
     def _patched(self, row, _field=field, _orig=orig):
         rv = _orig(self, row)
         if _field == "embedding":
-            # _collect_graph_pool's own bounded fallback treats an EMPTY
-            # graph-node embedding as "missing" and self-heals with a full
-            # (non-rank) store.get_batch re-fetch -- the correct defensive
-            # behavior in production, but it would silently repair the
-            # standard "not decoded" ([]) sentinel before scoring ever sees
-            # it, making the drop undetectable here for a reason that has
-            # nothing to do with whether embedding is load-bearing. A
-            # non-empty WRONG vector bypasses that fallback and reaches
-            # scoring, which is what this control needs to prove.
             rv.embedding = _seeded_unit_vec(9999, dim=_DISPATCH_DIM).tolist()
         else:
             _rank_view_field_drop_sentinel(rv, _field)
@@ -783,7 +603,7 @@ def test_per_field_score_level_load_bearing(
     assert dropped_shape != baseline_shape, (
         f"dropping {field!r} from the rank-view decode did not change the "
         f"target's score/reason -- baseline={baseline_shape!r} "
-        f"dropped={dropped_shape!r} (field not load-bearing on this path, "
+        f"dropped={dropped_shape!r} (field not used on this path, "
         f"or the fixture failed to isolate it)"
     )
 
@@ -791,10 +611,6 @@ def test_per_field_score_level_load_bearing(
 def _build_decode_only_field_store(
     driver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str,
 ) -> tuple[MemoryStore, UUID, list[float], str]:
-    """Same shape as _build_score_level_field_store, for the 3 fields the
-    dispatch-site ephemeral-graph payload never propagates -- the target
-    carries a real, distinct, non-default value for `field` so a genuine
-    score effect (if the field DID reach scoring) would be observable."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(_DISPATCH_DIM))
     store = MemoryStore(path=tmp_path / f"decode-only-{driver}-{field}")
@@ -845,13 +661,6 @@ def _build_decode_only_field_store(
 def test_per_field_score_level_detection_not_reachable(
     field, tmp_path, monkeypatch, _frozen_age_penalty,
 ):
-    """Empirically confirms (not just asserts) that structural_weight>0-style
-    score-level detection is NOT achievable today for
-    community_id/structure_hv/salience_level: reactivate once a
-    payload-builder change lets these fields reach records_cache -- an
-    unexpected pass fails the suite, forcing the marker to be removed
-    deliberately.
-    """
     store, target_id, cue_vec, cue_text = _build_decode_only_field_store(
         driver="stdlib", tmp_path=tmp_path, monkeypatch=monkeypatch, field=field,
     )
@@ -950,11 +759,6 @@ class _DispatchStubEmbedder:
 
 
 def _build_dispatch_store(driver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[MemoryStore, list[UUID], list[float]]:
-    """A corpus sized past K_CANDIDATES, plus hebbian edges to a same-target
-    neighbour beyond the ANN window and a two-hop chain -- so dispatch()'s
-    own query_similar + hop1 + hop2 fetches all reach decode, not just the
-    ANN seed.
-    """
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / f"dispatch-{driver}")
 
@@ -990,9 +794,6 @@ def _dispatch_recall(store: MemoryStore, cue_vec: list[float]) -> dict:
     })
 
 
-# The fields the ephemeral graph payload builder in dispatch() actually
-# reads off each candidate record (core/__init__.py set_node_payload call) --
-# the same set test_dispatch_candidate_payload_keys_unchanged pins statically.
 _DISPATCH_PAYLOAD_FIELDS = (
     "embedding", "literal_surface", "aaak_index", "created_at", "stability",
     "tier", "tags", "language",
@@ -1002,15 +803,6 @@ _DISPATCH_PAYLOAD_FIELDS = (
 def _dispatch_fetch_field_snapshot(
     store: MemoryStore, cue_vec: list[float], monkeypatch: pytest.MonkeyPatch,
 ) -> dict:
-    """Snapshots _DISPATCH_PAYLOAD_FIELDS for every candidate returned by
-    query_similar/get_batch during one dispatch() call -- the exact fields
-    the ephemeral graph payload builder consumes, independent of whatever
-    centrality/seed-pick/spread scoring later does with them. Comparing
-    this snapshot across decode tiers isolates the rank-view decoder's
-    correctness from the graph-ranking pipeline's own pre-existing,
-    decode-tier-independent non-reproducibility (age-penalty wall clock,
-    centrality on an ephemeral graph -- see module docstring).
-    """
     snap: dict = {}
 
     def _record(rid, rec) -> None:
@@ -1046,22 +838,8 @@ def _dispatch_fetch_field_snapshot(
 def test_dispatch_candidate_fetch_fields_match_eager_lazy(
     driver, tmp_path, monkeypatch, _from_row_call_counter,
 ):
-    """A dominant real-store decode-cost site: dispatch()'s own
-    query_similar(k=K_CANDIDATES) plus hop1/hop2/rich-club get_batch.
-    Field-level parity (not full-response equality -- see
-    _dispatch_fetch_field_snapshot) between eager and lazy for every
-    candidate either fetch site returns, with a full-_from_row call-count
-    drop.
-    """
     store, _ids, cue_vec = _build_dispatch_store(driver, tmp_path, monkeypatch)
 
-    # _collect_graph_pool recomputes fresh every call (no cross-call
-    # memoization) and its store-fallback resolution jitters by a small id
-    # count call-to-call, independent of the decode-tier kill-switch --
-    # confirmed via same-arm repeated calls during this test's development.
-    # Retry bounded 5x, accepting the first attempt where both arms fetch
-    # the identical candidate id set; a genuine decode-tier divergence
-    # reproduces on every attempt, this background noise does not.
     eager_snap: dict = {}
     lazy_snap: dict = {}
     eager_from_row_calls = 0
@@ -1100,13 +878,6 @@ def test_dispatch_candidate_fetch_fields_match_eager_lazy(
 
 
 def test_dispatch_candidate_payload_keys_unchanged():
-    """Static shape guard: dispatch()'s ephemeral graph payload builder
-    must keep reading exactly today's field set from each candidate. A new
-    key here (e.g. salience_level, community_id, structure_hv) would start
-    silently propagating a field the rank-view decoder defers to finalist
-    hydration, on a path this plan's dynamic tests do not cover -- this
-    guard catches that shape change directly.
-    """
     src = inspect.getsource(core_mod)
     m = re.search(r"graph\.set_node_payload\(_rec\.id, \{(.*?)\}\)", src, re.DOTALL)
     assert m, "set_node_payload({...}) call not found in dispatch() -- guard scan went stale"
@@ -1121,11 +892,6 @@ def test_dispatch_candidate_payload_keys_unchanged():
 def test_dispatch_finalist_hydration_still_backfills_session_id(
     driver, tmp_path, monkeypatch, _frozen_age_penalty,
 ):
-    """recall_for_response's existing _enrich_ids/get_batch finalist
-    hydration must still fire and backfill session_id even though most
-    candidates now arrive as rank-views with session_id=None -- it was
-    written assuming only a graph-native minority needed it.
-    """
     store, _ids, cue_vec = _build_dispatch_store(driver, tmp_path, monkeypatch)
     monkeypatch.delenv(LAZY_DECODE_KILL_SWITCH_ENV, raising=False)
 

@@ -161,10 +161,6 @@ def test_hd_shorter_transcript_restarts_at_the_new_stream():
         assert rc == 0
         final_offset = _read_offset(state_dir, sid)
 
-        # Unified rotation policy: a stream shorter than the stored offset
-        # is a new stream — restart at zero and capture it, never hold the
-        # dead offset until the new stream outgrows it (that is silent
-        # capture loss); replays land on the same idempotency keys.
         assert final_offset == 50, (
             f"expected a full re-walk of the new 50-line stream, "
             f"final offset {final_offset}"
@@ -234,7 +230,7 @@ def test_stale_path_scan_fallback_captures_turns():
         deferred_dir = home / ".iai-mcp" / ".deferred-captures"
         deferred_dir.mkdir(parents=True, exist_ok=True)
 
-        project_dir = home / ".claude" / "projects" / "-Users-areg-Desktop-Claude"
+        project_dir = home / ".claude" / "projects" / "-Users-alice-projects-demo"
         project_dir.mkdir(parents=True, exist_ok=True)
         real_transcript = project_dir / f"{sid}.jsonl"
         _make_transcript(real_transcript, 12)
@@ -255,10 +251,6 @@ def test_stale_path_scan_fallback_captures_turns():
         )
 
 def test_missing_transcript_everywhere_exits_cleanly():
-    """No transcript resolvable anywhere (no prompt_id supplied either): the
-    walk has nothing to do, equivalent to a run with a transcript but zero
-    new lines — offset is still published (0, a no-op value), but no turn
-    is written to the live spool."""
     py_script = _extract_py_script()
     sid = "test-missing-everywhere"
 
@@ -290,7 +282,7 @@ def test_present_but_empty_stdin_uses_canonical_and_writes_nonce():
         deferred_dir = home / ".iai-mcp" / ".deferred-captures"
         deferred_dir.mkdir(parents=True, exist_ok=True)
 
-        project_dir = home / ".claude" / "projects" / "-Users-areg-Desktop-Claude"
+        project_dir = home / ".claude" / "projects" / "-Users-alice-projects-demo"
         project_dir.mkdir(parents=True, exist_ok=True)
         canonical_transcript = project_dir / f"{sid}.jsonl"
         _make_transcript_with_nonce(canonical_transcript, 35, nonce)
@@ -304,7 +296,7 @@ def test_present_but_empty_stdin_uses_canonical_and_writes_nonce():
 
         assert _live_contains_text(deferred_dir, sid, nonce), (
             f"nonce '{nonce}' not found in live file — canonical-first fallback did not fire. "
-            f"This is the 7173b585 regression."
+            f"An empty stdin transcript must never win over the canonical one."
         )
 
         final_offset = _read_offset(state_dir, sid)
@@ -325,7 +317,7 @@ def test_present_but_wrong_session_stdin_uses_canonical_not_stdin():
         deferred_dir = home / ".iai-mcp" / ".deferred-captures"
         deferred_dir.mkdir(parents=True, exist_ok=True)
 
-        project_dir = home / ".claude" / "projects" / "-Users-areg-Desktop-Claude"
+        project_dir = home / ".claude" / "projects" / "-Users-alice-projects-demo"
         project_dir.mkdir(parents=True, exist_ok=True)
         canonical_transcript = project_dir / f"{sid}.jsonl"
         _make_transcript_with_nonce(canonical_transcript, 35, nonce)
@@ -454,9 +446,6 @@ def test_codex_filtered_user_turn_clears_pending_in_hook(tmp_path):
 
 
 def test_matching_fingerprint_never_resets_a_growing_stream(tmp_path):
-    """The false-positive direction: a snapshot carrying the CORRECT fp of
-    a stream that merely grew must continue from the stored offset with
-    zero re-emission of already-captured lines."""
     import hashlib
 
     py_script = _extract_py_script()
@@ -498,10 +487,6 @@ def test_matching_fingerprint_never_resets_a_growing_stream(tmp_path):
 
 
 def test_hook_then_cli_share_one_fingerprint(tmp_path, monkeypatch):
-    """Cross-carrier pin: the hook publishes the fp, the deferred CLI reads
-    it back on the SAME stream — the offset must advance monotonically with
-    zero re-emission (a decode-skewed fingerprint would reset every
-    alternation and replay the whole transcript each time)."""
     import argparse
 
     from iai_mcp.cli import cmd_capture_turn_deferred
@@ -514,7 +499,7 @@ def test_hook_then_cli_share_one_fingerprint(tmp_path, monkeypatch):
 
     rows = [
         {"type": "user", "message": {"role": "user",
-         "content": f"один общий поток строка {i} с не-ASCII"}}  # non-English fixture data: ru round-trip under test
+         "content": f"один общий поток строка {i} с не-ASCII"}}
         for i in range(2)
     ]
     transcript = tmp_path / "t.jsonl"
@@ -531,7 +516,7 @@ def test_hook_then_cli_share_one_fingerprint(tmp_path, monkeypatch):
     transcript.write_text(
         transcript.read_text(encoding="utf-8") + json.dumps(
             {"type": "user", "message": {"role": "user",
-             "content": "хвост потока для второго носителя"}},  # non-English fixture data: ru round-trip under test
+             "content": "хвост потока для второго носителя"}},
             ensure_ascii=False,
         ) + "\n",
         encoding="utf-8",
@@ -548,20 +533,12 @@ def test_hook_then_cli_share_one_fingerprint(tmp_path, monkeypatch):
     deferred_dir = home / ".iai-mcp" / ".deferred-captures"
     live = deferred_dir / "s-xc.live.jsonl"
     body = live.read_text(encoding="utf-8") if live.exists() else ""
-    assert body.count("строка 0") <= 1, "re-emission across carriers"  # non-English fixture data: ru round-trip under test
+    assert body.count("строка 0") <= 1, "re-emission across carriers"
 
 
 def test_py_script_heredoc_contains_no_apostrophes():
-    """The PY_SCRIPT block lives in a single-quoted shell heredoc: one
-    apostrophe anywhere inside terminates the quoting and bash executes the
-    remainder as shell. This has broken the hook once; the extraction finds
-    the same terminator the shell does."""
     py_script = _extract_py_script()
     assert py_script.strip(), "PY_SCRIPT block must extract non-empty"
-    # The extraction regex is non-greedy: an end-of-line apostrophe inside
-    # the script would truncate the match and the scan below would pass on
-    # the clean prefix. Anchoring the real final lines makes truncation
-    # fail loudly first.
     assert py_script.rstrip().endswith("except Exception:\n    pass"), (
         "PY_SCRIPT extraction truncated - an apostrophe ended a line early"
     )
@@ -574,10 +551,6 @@ def test_py_script_heredoc_contains_no_apostrophes():
 
 
 def test_rotate_and_regrow_past_old_offset_is_caught_by_fingerprint(tmp_path):
-    """The length fence is blind when the replacement stream already grew
-    past the dead offset: only the first-line fingerprint distinguishes the
-    streams, and without it the first lines of the new stream are silently
-    lost while stale pending survives."""
     import hashlib
 
     py_script = _extract_py_script()
@@ -707,9 +680,6 @@ def _run_full_hook_shell(payload: dict, home: Path, extra_env: dict | None = Non
 
 
 def test_full_hook_shell_immediate_capture_multiline_prompt(tmp_path):
-    """Bash-level: a multi-line prompt with an embedded tab must survive the
-    shell's stdin extraction verbatim — a naive tab-joined single-line read
-    of .prompt would truncate or shift fields on this input."""
     home = tmp_path / "home"
     home.mkdir()
     (home / ".iai-mcp" / ".capture-state").mkdir(parents=True)
@@ -741,8 +711,6 @@ def test_full_hook_shell_immediate_capture_multiline_prompt(tmp_path):
 
 
 def test_full_hook_shell_immediate_capture_without_jq(tmp_path):
-    """Same multi-line/tab prompt through the python-fallback extraction
-    path (PATH stripped of jq)."""
     home = tmp_path / "home"
     home.mkdir()
     (home / ".iai-mcp" / ".capture-state").mkdir(parents=True)
@@ -772,10 +740,6 @@ def test_full_hook_shell_immediate_capture_without_jq(tmp_path):
 
 
 def test_full_hook_shell_immediate_capture_first_fire_no_transcript(tmp_path):
-    """First fire of a brand new session: no canonical transcript under
-    ~/.claude/projects and a nonexistent transcript_path. The immediate
-    stdin-prompt capture needs no transcript and must still write the
-    prompt_id-keyed line the same turn it lands."""
     home = tmp_path / "home"
     home.mkdir()
     (home / ".iai-mcp" / ".capture-state").mkdir(parents=True)
@@ -821,9 +785,6 @@ def test_rotation_clears_stale_pending_from_dead_stream(tmp_path):
     transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     rc, _ = _run_py_script(py_script, "s-rot", transcript, home)
     assert rc == 0
-    # Unified rotation policy: the shrunken stream is a NEW stream — capture
-    # restarts at zero and walks it, never waits for it to outgrow the dead
-    # offset (silent loss); replays land on the same idempotency keys.
     assert _read_offset(state_dir, "s-rot") == 2
 
     rows = [

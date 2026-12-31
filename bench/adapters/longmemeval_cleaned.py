@@ -9,6 +9,7 @@ from bench.adapters.longmemeval import LMESession
 
 CLEANED_DATASET_ID: str = "xiaowu0162/longmemeval-cleaned"
 CLEANED_FILENAME: str = "longmemeval_s_cleaned.json"
+CLEANED_REVISION: str = "98d7416c24c778c2fee6e6f3006e7a073259d48f"
 
 
 class CleanedLongMemEvalAdapter:
@@ -16,18 +17,7 @@ class CleanedLongMemEvalAdapter:
     DATASET_ID: str = CLEANED_DATASET_ID
 
     def __init__(self, revision: str | None = None) -> None:
-        if revision is not None:
-            self.revision = revision
-            return
-        try:
-            from huggingface_hub import repo_info
-        except ImportError as exc:  # pragma: no cover — dev extra
-            raise RuntimeError(
-                "huggingface_hub not installed; run "
-                "`pip install 'datasets>=2.18' huggingface_hub`"
-            ) from exc
-        info = repo_info(repo_id=CLEANED_DATASET_ID, repo_type="dataset")
-        self.revision = info.sha
+        self.revision = revision or CLEANED_REVISION
 
     def load_dataset(self, split: str = "S") -> Iterable[LMESession]:
         if split != "S":
@@ -38,10 +28,10 @@ class CleanedLongMemEvalAdapter:
 
         try:
             from huggingface_hub import hf_hub_download
-        except ImportError as exc:  # pragma: no cover — dev extra
+        except ImportError as exc:  # pragma: no cover
             raise RuntimeError(
-                "huggingface_hub not installed; run "
-                "`pip install 'datasets>=2.18' huggingface_hub`"
+                "huggingface_hub is not installed; run "
+                "`pip install huggingface_hub`"
             ) from exc
 
         print(
@@ -92,5 +82,6 @@ class CleanedLongMemEvalAdapter:
 __all__ = [
     "CLEANED_DATASET_ID",
     "CLEANED_FILENAME",
+    "CLEANED_REVISION",
     "CleanedLongMemEvalAdapter",
 ]

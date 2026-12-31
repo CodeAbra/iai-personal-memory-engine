@@ -1,22 +1,3 @@
-"""Daemon-independent cold start: index-to-index parity + recorded
-cold-build time + cold-build salience_level backfill.
-
-Every test in this file constructs its store and graph in-process with no
-daemon involved (the CLI/bank-fallback shape) -- pytest never runs the
-daemon, so that half of IDX-04 is automatically satisfied by construction.
-The interesting half is index-to-index PARITY: `_RankIndexHandle` has
-exactly two ways a record can enter the resident index -- the bulk
-`_build()` cold path (reads an already-populated store in one shot, what
-CLI/bank-fallback does on process start) and the incremental `feed()` path
-(what a long-lived daemon does as writes stream in one at a time through
-the live hook). This file builds the SAME corpus through both paths in two
-separate stores and asserts the resulting index CONTENTS match, id-keyed --
-proving a daemon-down cold start reproduces what a warm, continuously-fed
-daemon index would hold. Recall-output parity would test the unchanged
-Python recall path and prove nothing about the index; this is the honest
-substitute given nothing reads the index on the recall path yet.
-"""
-
 from __future__ import annotations
 
 import time
@@ -49,8 +30,6 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 
 
 def _record_specs(n: int, salient_index: "int | None" = None):
-    """Deterministic (id, text, vec_seed, tags, salience_level) specs shared
-    verbatim by both stores -- id-keyed parity requires identical ids."""
     specs = []
     for i in range(n):
         salience = "critical" if i == salient_index else "unflagged"
@@ -87,10 +66,6 @@ def _record_from_spec(store: MemoryStore, spec) -> MemoryRecord:
 
 
 def _cold_store_and_handle(tmp_path: Path, name: str, specs):
-    """The CLI/bank-fallback shape: every record already resident in the
-    store BEFORE the graph or the rank index is ever constructed -- the
-    handle's first snapshot() is a single bulk `_build()` over the whole
-    corpus at once."""
     store = MemoryStore(path=tmp_path / name / "lancedb")
     store.root = tmp_path / name
     for spec in specs:
@@ -101,15 +76,11 @@ def _cold_store_and_handle(tmp_path: Path, name: str, specs):
 
 
 def _warm_store_and_handle(tmp_path: Path, name: str, specs):
-    """The long-lived-daemon shape: the graph and rank index exist FIRST
-    (empty), then every record streams in one at a time through the live
-    per-write feed() hook -- the incremental path a daemon actually
-    exercises as writes arrive."""
     store = MemoryStore(path=tmp_path / name / "lancedb")
     store.root = tmp_path / name
     graph, _assignment, _rc = retrieve.build_runtime_graph(store)
     handle = rank_index_for(store)
-    handle.snapshot([])  # trivial empty build, establishes the handle
+    handle.snapshot([])
     for spec in specs:
         store.insert(_record_from_spec(store, spec))
     return store, graph, handle
@@ -169,10 +140,6 @@ def test_cold_start_build_time_is_measured_and_recorded(tmp_path: Path):
         store.root = tmp_path / f"timing{i}"
         for spec in specs:
             store.insert(_record_from_spec(store, spec))
-        # build_runtime_graph is excluded from the timed window: it is
-        # pre-existing infra outside 264's scope. Only the rank-index cold
-        # build (_RankIndexHandle._build, triggered by the first snapshot())
-        # is measured.
         graph, _assignment, _rc = retrieve.build_runtime_graph(store)
         handle = rank_index_for(store)
 

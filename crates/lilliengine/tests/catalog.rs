@@ -1,12 +1,7 @@
-//! Catalog parity tests: affinity derivation, PK detection (single + composite),
-//! column constraints, ALTER/DROP/CREATE INDEX, and PRAGMA table_info shape,
-//! exercised against the six Hippo table DDLs.
-
 use lillibrain::Value;
 use lilliengine::catalog::{coerce_affinity, render_float_text, Catalog, ColumnMeta};
 use lilliengine::parser::parse;
 
-/// Parse one DDL string and apply it to the catalog.
 fn apply(cat: &mut Catalog, sql: &str) {
     let stmt = parse(sql).expect("parse DDL");
     cat.apply_ddl(&stmt).expect("apply_ddl");
@@ -21,7 +16,6 @@ fn col(cat: &Catalog, table: &str, name: &str) -> ColumnMeta {
         .clone()
 }
 
-// The six Hippo DDLs, verbatim from src/iai_mcp/hippo/_table.py.
 const DDL_RECORDS: &str = "\
 CREATE TABLE IF NOT EXISTS records (
     vec_label       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,30 +90,22 @@ fn records_columns_affinity_and_pk() {
     assert_eq!(names.first().map(String::as_str), Some("vec_label"));
     assert_eq!(names.len(), 14);
 
-    // INTEGER PRIMARY KEY AUTOINCREMENT. A column-level PRIMARY KEY marks the
-    // pk flag; nullability tracks only an explicit NOT NULL (reference parity:
-    // the table-level PK path is where NOT NULL is implied).
     let vl = col(&cat, "records", "vec_label");
     assert_eq!(vl.affinity, "INTEGER");
     assert!(vl.primary_key);
 
-    // TEXT NOT NULL UNIQUE.
     let id = col(&cat, "records", "id");
     assert_eq!(id.affinity, "TEXT");
     assert!(!id.nullable);
     assert!(!id.primary_key);
 
-    // BLOB NOT NULL.
     let emb = col(&cat, "records", "embedding");
     assert_eq!(emb.affinity, "BLOB");
     assert!(!emb.nullable);
 
-    // REAL.
     assert_eq!(col(&cat, "records", "centrality").affinity, "REAL");
-    // INTEGER nullable.
     assert_eq!(col(&cat, "records", "detail_level").affinity, "INTEGER");
 
-    // DEFAULT values.
     assert_eq!(
         col(&cat, "records", "schema_version").default,
         Some(Value::Int(1))
@@ -132,7 +118,6 @@ fn records_columns_affinity_and_pk() {
         col(&cat, "records", "hv_tier").default,
         Some(Value::Text("bsc".to_string()))
     );
-    // x'' empty-blob default.
     assert_eq!(
         col(&cat, "records", "structure_hv_payload").default,
         Some(Value::Blob(Vec::new()))
@@ -153,7 +138,6 @@ fn edges_composite_primary_key() {
         assert!(c.primary_key, "{pk} should be part of the composite PK");
         assert!(!c.nullable, "{pk} PRIMARY KEY implies NOT NULL");
     }
-    // weight is not a PK column.
     assert!(!col(&cat, "edges", "weight").primary_key);
     assert_eq!(col(&cat, "edges", "weight").affinity, "REAL");
     assert_eq!(
@@ -161,7 +145,6 @@ fn edges_composite_primary_key() {
         Some(Value::Float(0.0))
     );
 
-    // primary_key_columns reports the composite in declaration order.
     assert_eq!(
         cat.primary_key_columns("edges").unwrap(),
         vec![
@@ -194,21 +177,15 @@ fn all_six_hippo_schemas_register() {
     ] {
         apply(&mut cat, ddl);
     }
-    // budget_ledger has no PK.
     assert!(cat.primary_key_columns("budget_ledger").unwrap().is_empty());
     assert_eq!(col(&cat, "budget_ledger", "usd_spent").affinity, "REAL");
     assert_eq!(
         col(&cat, "ratelimit_ledger", "status_code").affinity,
         "INTEGER"
     );
-    // _hippo_meta key TEXT PRIMARY KEY.
     assert!(col(&cat, "_hippo_meta", "key").primary_key);
 }
 
-/// Count the enforceable key-sets: every tracked UNIQUE/PK key-set except a lone
-/// AUTOINCREMENT `vec_label` PK, which the engine injects fresh per row and can
-/// never collide (mirrors exec's auto-injected-only filter for the common INSERT
-/// that does not name `vec_label`).
 fn enforceable_keysets(keysets: &[Vec<String>]) -> usize {
     keysets
         .iter()
@@ -216,12 +193,6 @@ fn enforceable_keysets(keysets: &[Vec<String>]) -> usize {
         .count()
 }
 
-/// The plain-INSERT UNIQUE/PK enforcement path reuses ONE conflict index per
-/// INSERT and records no key-set identity on it, so it can enforce at most one
-/// key-set. This locks the schema-level precondition: every canonical table
-/// presents at most one enforceable (non-auto-injected) key-set. Adding a second
-/// UNIQUE / PRIMARY KEY to any of these turns this RED — the signal to generalize
-/// the conflict cache to a per-key-set map before the engine can enforce it.
 #[test]
 fn canonical_tables_present_at_most_one_enforceable_keyset() {
     for ddl in [
@@ -246,9 +217,6 @@ fn canonical_tables_present_at_most_one_enforceable_keyset() {
     }
 }
 
-/// Positive control for the invariant above: a PRIMARY KEY plus a separate
-/// column-level UNIQUE surfaces two enforceable key-sets, so the assertion
-/// would fire — proving it is not vacuously green.
 #[test]
 fn two_enforceable_keysets_are_visible() {
     let mut cat = Catalog::new();
@@ -290,7 +258,7 @@ fn affinity_map_matches_sqlite_rules() {
         ("m", "TEXT"),
         ("n", "TEXT"),
         ("o", "TEXT"),
-        ("p", "TEXT"), // unknown -> TEXT
+        ("p", "TEXT"),
     ];
     for (name, aff) in want {
         assert_eq!(col(&cat, "t", name).affinity, aff, "affinity for {name}");
@@ -322,7 +290,6 @@ fn drop_table_if_exists() {
     apply(&mut cat, DDL_BUDGET);
     apply(&mut cat, "DROP TABLE budget_ledger");
     assert!(cat.get("budget_ledger").is_err());
-    // IF EXISTS on an absent table is a no-op (must not panic / error).
     apply(&mut cat, "DROP TABLE IF EXISTS budget_ledger");
 }
 
@@ -337,7 +304,6 @@ fn drop_table_missing_without_if_exists_errors() {
 fn create_index_records_but_no_scan_path() {
     let mut cat = Catalog::new();
     apply(&mut cat, DDL_RECORDS);
-    // CREATE INDEX is accepted; it must not alter the column set.
     let before = cat.column_names("records").unwrap();
     apply(&mut cat, "CREATE INDEX IF NOT EXISTS idx_r ON records(id)");
     let after = cat.column_names("records").unwrap();
@@ -349,8 +315,6 @@ fn create_unique_index_records_correct_metadata() {
     let mut cat = Catalog::new();
     apply(&mut cat, DDL_RECORDS);
     apply(&mut cat, "CREATE UNIQUE INDEX ix ON records(id)");
-    // The UNIQUE keyword must be consumed so the index records its real name,
-    // table, and column — not the keywords INDEX / ON.
     let idx_row = cat
         .sqlite_master_rows()
         .into_iter()
@@ -374,16 +338,12 @@ fn create_unique_index_records_correct_metadata() {
 #[test]
 fn alter_rename_of_quoted_identifier_rewrites_stored_ddl() {
     let mut cat = Catalog::new();
-    // A bracket-quoted table name. The lexer unwraps `[t]` -> `t`, so the catalog
-    // tracks it under `t`, but the stored DDL still carries the quoted form.
     apply(&mut cat, "CREATE TABLE [t] ( id TEXT , n INTEGER )");
     apply(&mut cat, "ALTER TABLE [t] RENAME TO u");
 
     assert!(cat.get("t").is_err(), "the old name is gone");
     assert!(cat.get("u").is_ok(), "the table is now u");
 
-    // The stored DDL must name the new table (vs reverting to the old quoted name
-    // on a reopen that replays this DDL).
     let table_row = cat
         .sqlite_master_rows()
         .into_iter()
@@ -409,7 +369,6 @@ fn pragma_table_info_shape() {
     let mut cat = Catalog::new();
     apply(&mut cat, DDL_EDGES);
     let info = cat.table_info("edges").unwrap();
-    // (cid, name, type, notnull, dflt_value, pk)
     assert_eq!(info.len(), 5);
     let (cid, name, ty, notnull, _dflt, pk) = &info[0];
     assert_eq!(*cid, 0);
@@ -417,7 +376,6 @@ fn pragma_table_info_shape() {
     assert_eq!(ty, "TEXT");
     assert_eq!(*notnull, 1);
     assert_eq!(*pk, 1);
-    // weight: notnull, not pk.
     let weight = info.iter().find(|r| r.1 == "weight").unwrap();
     assert_eq!(weight.3, 1);
     assert_eq!(weight.5, 0);
@@ -425,10 +383,6 @@ fn pragma_table_info_shape() {
 
 #[test]
 fn coerce_real_into_text_keeps_decimal_point_like_sqlite3() {
-    // sqlite3 stores a whole-valued REAL coerced into a TEXT column with its
-    // trailing ".0" ("1.0" -> "1.0", not "1"); Rust's default {} formatting drops
-    // it. The coercion must keep the decimal point so a TEXT-affinity column round
-    // trips the same text sqlite3 produces.
     assert_eq!(
         coerce_affinity(Value::Float(1.0), "TEXT"),
         Value::Text("1.0".into())
@@ -453,10 +407,6 @@ fn coerce_real_into_text_keeps_decimal_point_like_sqlite3() {
 
 #[test]
 fn render_float_text_matches_sqlite3_decimal_forms() {
-    // Across the bounded decimal range the REAL columns (score / weight / valence /
-    // centrality / usd_spent) actually carry, the rendered text is byte-identical
-    // to sqlite3 / Python str(): a whole value keeps its trailing ".0", a
-    // fractional value renders its shortest round-tripping digits.
     assert_eq!(render_float_text(0.0), "0.0");
     assert_eq!(render_float_text(1.0), "1.0");
     assert_eq!(render_float_text(9.0), "9.0");
@@ -586,13 +536,8 @@ fn create_table_duplicate_column_rejected() {
     assert_eq!(err.to_string(), "duplicate column name: id");
 }
 
-// ---------------------------------------------------------------------------
-// unique_keysets — column-level UNIQUE tracking + PK/UNIQUE key-set exposure
-// ---------------------------------------------------------------------------
-
 #[test]
 fn unique_column_constraint_is_tracked() {
-    // The column-level UNIQUE keyword must no longer be silently discarded.
     let mut cat = Catalog::new();
     apply(&mut cat, DDL_RECORDS);
     let id = col(&cat, "records", "id");
@@ -604,7 +549,6 @@ fn unique_column_constraint_is_tracked() {
     );
 }
 
-/// Order-insensitive comparison of two key-set lists.
 fn assert_keysets_eq(mut got: Vec<Vec<String>>, mut want: Vec<Vec<String>>) {
     got.sort();
     want.sort();

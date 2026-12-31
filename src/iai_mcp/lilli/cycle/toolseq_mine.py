@@ -1,20 +1,3 @@
-"""Signal-B miner: sleep-time tool-call-sequence bigrams -> gated directed-pair
-candidates, feeding the same signal-agnostic chunk/transition sink Signal A
-(proc_mine.py) built.
-
-Reads only the `[tools: ...]` trailer riding an assistant turn's own verbatim
-surface -- producer-appended provenance text, never a retrieval artifact and
-never rewritten by this module.
-
-Trailer text is not structurally verified: a zero-tool-call turn whose own
-generated text happens to end with `\n[tools: X, Y]` is byte-indistinguishable
-from a genuine producer-appended trailer -- no field on the record
-cross-checks parsed tool names against an actual tool-call log. Impact is
-bounded to an inert chunk label (`literal_surface` is never touched) and
-needs a sustained repeated pattern to clear the mint gate; prefer a
-structured tool-call log over trailer-text parsing for anything that mints
-durable state, if one is ever added.
-"""
 from __future__ import annotations
 
 import json
@@ -34,27 +17,21 @@ from iai_mcp.store._store import _parse_ts_field
 
 TOOLSEQ_MINE_SOURCE: str = "tool_sequence"
 
-# \Z-anchored so a mid-text `[tools: ...]`-shaped decoy cannot match.
 _TRAILER_RE = re.compile(r"\n\[tools: ([^\]]+)\]\Z")
 
 _ASSISTANT_WHERE = "tags_json LIKE '%role:assistant%' AND tombstoned_at IS NULL"
 
 
 def parse_tool_sequence(literal_surface: str) -> list[str]:
-    """Read-only regex parse of the trailing `[tools: ...]` trailer. Never a
-    write; returns names, never assigns back onto its input."""
     match = _TRAILER_RE.search(literal_surface or "")
     if not match:
         return []
     body = re.sub(r" \+\d+\Z", "", match.group(1))
     names = [n.strip() for n in body.split(", ") if n.strip()]
-    return names[:80]  # defensive bound -- never trust the producer's own cap blindly
+    return names[:80]
 
 
 def _normalize_created_at(value: Any) -> "datetime | None":
-    """None on a missing or unparseable value -- never raises. A turn with
-    no valid created_at cannot be ordered, so mine_tool_ngrams excludes it
-    from sequence grouping rather than let the whole step abort on it."""
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
     if value is None:
@@ -67,25 +44,6 @@ def _normalize_created_at(value: Any) -> "datetime | None":
 
 
 def load_assistant_turns(store: Any) -> list[dict]:
-    """Every assistant-tagged record's provenance/created_at/literal_surface.
-
-    Reads via store.iter_record_columns -- a keyset-paginated column
-    projection over the primary key (id > last_id ORDER BY id),
-    fence-resumable across a concurrent WAL checkpoint. The projection is
-    narrower than a full MemoryRecord row (no embedding/metadata overhead),
-    but this function still returns one list with every matching turn's
-    decrypted literal_surface resident at once -- it is not a streaming
-    consumer.
-
-    A column projection is NOT decrypted automatically (unlike
-    store.iter_records, whose row->record path decrypts internally) -- this
-    loader decrypts literal_surface/provenance_json itself via
-    is_encrypted + store._decrypt_for_record, the exact pair of calls
-    _store.py::_from_row makes for the same two fields, never a hand-rolled
-    scheme. Reconciles the loaded count against SELECT COUNT(*) on the same
-    WHERE clause before returning -- a truncated read must raise, never pass
-    silently, mirroring proc_mine.load_cofired_events.
-    """
     with store.db._conn_lock:
         count_row = store.db._conn.execute(
             f"SELECT COUNT(*) FROM records WHERE {_ASSISTANT_WHERE}"
@@ -115,8 +73,6 @@ def load_assistant_turns(store: Any) -> list[dict]:
                 "literal_surface": literal_raw,
             }
         )
-    # A writer landing between the two reads above can only grow the row
-    # count; only fewer rows than counted is a genuine truncated read.
     if len(out) < expected:
         raise RuntimeError(
             f"assistant turns load truncated: table has {expected} "
@@ -131,24 +87,6 @@ def mine_tool_ngrams(
     min_count: int = PAIR_COUNT_FLOOR,
     min_distinct_sessions: int = MIN_DISTINCT_SESSIONS,
 ) -> list[CofirePairCandidate]:
-    """Intra-turn tool-name bigrams (N=2), gated on intra-turn count AND
-    distinct-session spread (both inclusive) -- the structural twin of
-    proc_mine.mine_cofired_pairs, bound to TOOLSEQ_MINE_SOURCE at candidate
-    construction rather than mine_cofired_pairs' COFIRE_MINE_SOURCE.
-
-    A turn captured twice under the same (session_id, created_at) key is
-    deduped before its trailer is parsed. Turns are ordered by created_at
-    within the whole population before pairing so first_ts/last_ts reflect
-    genuine occurrence order.
-
-    Inter-turn boundary pairs (last tool of one turn -> first tool of the
-    NEXT turn in the SAME session, ordered by created_at) are reported as
-    boundary_count on an already-eligible pair only -- mirroring
-    mine_cofired_pairs' inter-event rule. They never feed count or
-    session_count: gating on cross-turn pairs would widen the counted
-    population past the intra-turn census the count-floor was calibrated
-    against.
-    """
     seen_turns: set[tuple[str, str]] = set()
     deduped: list[dict] = []
     for turn in turns:
@@ -158,10 +96,6 @@ def mine_tool_ngrams(
             try:
                 session_id = provenance[0].get("session_id", "-")
             except (AttributeError, TypeError, KeyError):
-                # provenance[0] parsed but is not a dict (e.g. a bare string,
-                # int, or a top-level dict indexed like a list) -- unusable
-                # for grouping, so this turn is excluded rather than aborting
-                # the whole step, same disposition as an unparseable created_at.
                 continue
         created_at = _normalize_created_at(turn.get("created_at"))
         if created_at is None:

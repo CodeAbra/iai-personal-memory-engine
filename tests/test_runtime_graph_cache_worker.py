@@ -1,11 +1,3 @@
-"""Unit tests for the spawn-context graph-rebuild worker.
-
-The tests drive `_worker_entry` directly with an in-process Pipe end to verify
-the recv-then-compute-then-stream protocol without paying the spawn cost.
-The import-surface guard test (`test_worker_module_does_not_import_aes_surface`)
-spawns a clean subprocess and asserts the AES-key-carrying modules are absent
-from `sys.modules` even after the worker's unconditional late imports execute.
-"""
 from __future__ import annotations
 
 import multiprocessing as mp
@@ -45,12 +37,6 @@ def _seed_minimal(n: int = 5, seed: int = 7) -> tuple[list[tuple[str, bytes]], l
 
 
 def _drive_worker(node_chunks, edge_chunks):
-    """Run `_worker_entry` against an in-process pipe, return the messages drained.
-
-    The worker runs in a daemon thread (same process, so the abort/raise path
-    is observable). Sends and drains happen concurrently so neither side
-    blocks on a full kernel pipe buffer.
-    """
     parent_conn, child_conn = mp.Pipe(duplex=True)
     worker_error: list = []
     messages: list = []
@@ -66,7 +52,6 @@ def _drive_worker(node_chunks, edge_chunks):
             try:
                 if not parent_conn.poll(1.0):
                     if not th.is_alive():
-                        # Worker finished; drain anything left.
                         while parent_conn.poll(0.1):
                             try:
                                 messages.append(parent_conn.recv())
@@ -122,7 +107,6 @@ def _build_reference(node_chunks, edge_chunks):
 
 
 def _decode_result(messages):
-    """Reassemble a streamed worker result from drained messages."""
     community_table_uuids: list[UUID] = []
     community_centroids: dict[UUID, list[float] | None] = {}
     assignments: dict[UUID, int] = {}
@@ -216,9 +200,6 @@ def test_worker_empty_graph_round_trip():
 
 
 def test_worker_degree_map_counts_earned_edges_only():
-    # Hub with one hebbian edge and two pattern-separation seeds: the
-    # cached ranking-degree map must count the earned edge only, matching
-    # the cold recall path's exclusion.
     ids = [uuid4() for _ in range(4)]
     nodes = [(str(uid), _emb_bytes(31 + i)) for i, uid in enumerate(ids)]
     hub, a, b, c = ids
@@ -263,7 +244,6 @@ def test_worker_aborts_on_unknown_kind():
     parent_conn.send(("garbage", None))
     with pytest.raises(RuntimeError, match="unknown chunk kind"):
         runtime_graph_cache_worker._worker_entry(child_conn)
-    # Drain any error message the worker sent before raising.
     if parent_conn.poll(0.1):
         kind, payload = parent_conn.recv()
         assert kind == "error"
@@ -284,7 +264,6 @@ def test_worker_chunked_assignment_envelope():
             chunk = []
     if chunk:
         node_chunks.append(chunk)
-    # A linear chain so detection isn't trivial.
     edges = [(str(ids[i]), str(ids[i + 1]), 1.0) for i in range(n - 1)]
     messages = _drive_worker(node_chunks, [edges])
 

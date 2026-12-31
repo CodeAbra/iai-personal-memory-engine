@@ -1,4 +1,3 @@
-"""IAI-MCP -- autistic-style persistent memory MCP server."""
 __author__ = "Areg Noya"
 
 from importlib.metadata import PackageNotFoundError, version
@@ -15,8 +14,6 @@ from iai_mcp.types import (
 )
 
 def _distribution_version() -> str:
-    """Resolve the installed version from wheel metadata. The distribution
-    is `iai-pme`; the old name keeps pre-rename editable installs honest."""
     for _dist in ("iai-pme", "iai-mcp"):
         try:
             return version(_dist)

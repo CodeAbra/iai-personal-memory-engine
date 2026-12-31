@@ -44,7 +44,7 @@ def write_processed_salience_top_n(store: Any, n: int = 1000) -> None:
         target = processed_dir / "salience-top-N.jsonl"
 
         entries: list[tuple[float, dict[str, Any]]] = []
-        for rec in store.iter_records():
+        for rec in store.iter_records(where="tombstoned_at IS NULL"):
             embedding = getattr(rec, "embedding", None)
             if embedding is None or len(embedding) != embed_dim:
                 actual_len = -1 if embedding is None else len(embedding)
@@ -109,7 +109,7 @@ def write_processed_salience_top_n(store: Any, n: int = 1000) -> None:
             except OSError:
                 pass
             raise
-    except Exception as exc:  # noqa: BLE001 -- best-effort fail-safe boundary
+    except Exception as exc:  # noqa: BLE001
         log.warning("processed salience writer failed: %s", exc)
 
 
@@ -162,13 +162,6 @@ def append_recent_record(
         try:
             if hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o600)
-            # Cross-PROCESS exclusive lock around the whole line: the thread
-            # lock above only serializes this process, and a ciphertext line
-            # is several KB — an interleaved or short write tears it into an
-            # undecryptable AES-GCM frame (observed: mid-file lines of a
-            # window failing InvalidTag under concurrent daemon + offline
-            # drain appends). The short-write loop finishes a partial write
-            # for the same reason.
             from iai_mcp import _flock as _fl
 
             _fl.flock(fd, _fl.LOCK_EX)
@@ -295,8 +288,6 @@ def read_recent_records(*, key: bytes | None = None) -> Iterator[dict[str, Any]]
                     line, resolved_key, associated_data=window_aad
                 )
             except (InvalidTag, ValueError):
-                # Torn lines from the pre-flock concurrent-append era fail in
-                # bulk; one summary per file, not thousands of lines per read.
                 undecryptable += 1
                 continue
             try:

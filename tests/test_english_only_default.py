@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -35,9 +34,6 @@ def test_types_embed_dim_defaults_to_384():
 
 
 def test_model_registry_default_is_english_and_optin_is_explicit():
-    """English-only stays the default; the ONE multilingual entry is an
-    explicit opt-in that only a config-file switch can select — never the
-    environment, never an implicit fallback."""
     from iai_mcp.embed import (
         DEFAULT_MODEL_KEY,
         MODEL_REGISTRY,
@@ -54,7 +50,6 @@ def test_model_registry_default_is_english_and_optin_is_explicit():
     assert bge["hf"] == "BAAI/bge-small-en-v1.5"
     assert bge["dim"] == 384
     assert MODEL_REGISTRY[MULTILINGUAL_MODEL_KEY]["dim"] == 384
-    # With no config present, resolution lands on the English default.
     assert _resolve_model_key() == DEFAULT_MODEL_KEY
 
 
@@ -65,15 +60,6 @@ def test_embedder_for_store_picks_bge_small_for_384d_store():
     e = embedder_for_store(store)
     assert e.model_key == "bge-small-en-v1.5"
     assert e.DIM == 384
-
-
-def test_project_md_still_pins_bge_small_constraint():
-    p = Path(__file__).resolve().parents[1] / ".planning" / "PROJECT.md"
-    if not p.exists():
-        pytest.skip(".planning is gitignored; PROJECT.md not present in this checkout")
-    content = p.read_text()
-    assert "bge-small-en-v1.5" in content
-    assert "384d embeddings" in content or "384d" in content
 
 
 def test_import_embed_does_not_pull_sentence_transformers():

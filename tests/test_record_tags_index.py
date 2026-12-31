@@ -1,16 +1,3 @@
-"""Differential + seam + backfill + drain-integration coverage for the
-``record_tags`` indexed tag lookup (replaces the ``tags_json LIKE '%...%'``
-full-table scan in ``MemoryStore.find_record_by_tag``).
-
-Every test in this file runs under both storage drivers: the default stdlib
-driver and, where explicitly noted, ``LILLI_STORAGE_DRIVER=lilli``. Tests that
-depend on the lilli engine's scan-counter introspection (``full_scan_count``)
-skip cleanly under stdlib rather than failing, mirroring the project's
-standing "both drivers, single file" testing convention.
-
-Every store here lives under ``tmp_path`` — never a real or prod store.
-"""
-
 from __future__ import annotations
 
 import json
@@ -100,7 +87,6 @@ def _open_store(tmp_path: Path):
 
 
 def _get_lilli_conn(db):
-    """Return the underlying lilli engine Connection, or None if unavailable."""
     conn = getattr(db, "_conn", None)
     if conn is None:
         return None
@@ -109,17 +95,7 @@ def _get_lilli_conn(db):
     return conn
 
 
-# ---------------------------------------------------------------------------
-# 1. DIFFERENTIAL — new indexed lookup vs. the old LIKE+post-filter reference
-# ---------------------------------------------------------------------------
-
-
 def _old_find_record_by_tag_reference(store, tag: str) -> UUID | None:
-    """The exact pre-index LIKE-scan semantics, reproduced independently of
-    ``MemoryStore._find_record_by_tag_like_scan`` (which is production code
-    kept as the backfill-failure fallback) so the differential has a truly
-    independent oracle.
-    """
     with store.db._conn_lock:
         rows = store.db._conn.execute(
             "SELECT id, tags_json FROM records WHERE tags_json LIKE :pat",
@@ -143,13 +119,6 @@ def _old_find_record_by_tag_reference(store, tag: str) -> UUID | None:
 
 
 def test_differential_overlapping_multi_unicode_substring_tags(rtag_env: Path) -> None:
-    """~300 records with overlapping/multi/unicode/JSON-special-char tags —
-    every probed tag must resolve identically between the new indexed lookup
-    and the independent LIKE-scan reference, including the adversarial
-    substring case a naive LIKE '%"tag"%' pattern exists to guard against
-    (``json.dumps`` framing with quotes prevents a bare-substring false
-    match, e.g. tag "ab" must not match a stored tag "xaby").
-    """
     store = _open_store(rtag_env)
     try:
         rng_tags: list[str] = []
@@ -161,12 +130,9 @@ def test_differential_overlapping_multi_unicode_substring_tags(rtag_env: Path) -
             if i % 7 == 0:
                 tag_variants.append("shared-substring-tag")
             if i % 11 == 0:
-                # adversarial: a tag that is a naive substring of another tag
-                # below (a bare (non-json-framed) LIKE '%foo%' would conflate
-                # these; json.dumps-framed LIKE '%"foo"%' should not)
                 tag_variants.append("ab")
             if i % 13 == 0:
-                tag_variants.append("xaby")  # contains "ab" as a raw substring
+                tag_variants.append("xaby")
             if i % 5 == 0:
                 tag_variants.append("unicode-tag-é中文-\U0001F600")
             if i % 3 == 0:
@@ -215,9 +181,6 @@ def test_differential_none_case_absent_tag(rtag_env: Path) -> None:
 
 
 def test_differential_first_match_ordering(rtag_env: Path) -> None:
-    """A tag shared by multiple records must resolve to the SAME record id
-    under both implementations (first-match-by-insertion-order parity).
-    """
     store = _open_store(rtag_env)
     try:
         from iai_mcp.store._buffers import flush_record_buffer
@@ -236,11 +199,6 @@ def test_differential_first_match_ordering(rtag_env: Path) -> None:
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# 2. SEAM MAINTENANCE — sync buffered, async flush, tombstone/delete parity
-# ---------------------------------------------------------------------------
-
-
 def test_seam_sync_buffered_insert_immediately_findable(rtag_env: Path) -> None:
     store = _open_store(rtag_env)
     try:
@@ -256,11 +214,6 @@ def test_seam_sync_buffered_insert_immediately_findable(rtag_env: Path) -> None:
 
 
 def test_seam_insert_pending_row_immediately_findable(rtag_env: Path) -> None:
-    """``insert_pending_row`` is a separate direct-SQL write path (not
-    ``HippoTable.add``) — its own record_tags maintenance seam must make the
-    pending row immediately tag-findable, matching the two-phase drain's
-    dedup expectation.
-    """
     store = _open_store(rtag_env)
     try:
         rid = str(uuid.uuid4())
@@ -282,10 +235,6 @@ def test_seam_insert_pending_row_immediately_findable(rtag_env: Path) -> None:
 
 
 def test_seam_async_write_queue_flush_immediately_findable(rtag_env: Path) -> None:
-    """The async write-queue path (``enable_async_writes``) routes through the
-    SAME ``HippoTable.add`` choke point as the sync buffered path — its
-    record must also become tag-findable once flushed.
-    """
     import asyncio
 
     store = _open_store(rtag_env)
@@ -295,8 +244,6 @@ def test_seam_async_write_queue_flush_immediately_findable(rtag_env: Path) -> No
         def _run_async() -> None:
             asyncio.run(store.enable_async_writes(coalesce_ms=10, max_batch=8))
 
-        # enable_async_writes spins its own background loop/thread internally;
-        # call it from a throwaway coroutine runner so this test stays sync.
         asyncio.run(store.enable_async_writes(coalesce_ms=10, max_batch=8))
 
         r = _make_record("async queued insert", tags=["role:user", "async-idem-tag"])
@@ -317,10 +264,6 @@ def test_seam_async_write_queue_flush_immediately_findable(rtag_env: Path) -> No
 
 
 def test_seam_update_by_id_does_not_touch_tags(rtag_env: Path) -> None:
-    """``MemoryStore.update`` never mutates ``tags_json`` — confirming no
-    additional maintenance seam is needed there (the original tag remains
-    findable after an unrelated field update).
-    """
     store = _open_store(rtag_env)
     try:
         from iai_mcp.store._buffers import flush_record_buffer
@@ -362,12 +305,6 @@ def test_seam_hard_delete_purges_record_tags_rows(rtag_env: Path) -> None:
 
 
 def test_seam_soft_tombstone_does_not_purge_record_tags(rtag_env: Path) -> None:
-    """Soft-tombstoning (``tombstoned_at`` set, row stays in ``records``) must
-    NOT remove the record from the tag index — this matches the pre-index
-    LIKE-scan, which never filtered on ``tombstoned_at``
-    (``test_find_record_by_tag_no_tombstone_filter`` in
-    ``test_find_record_by_tag_rss.py`` pins this exact behavior).
-    """
     store = _open_store(rtag_env)
     try:
         from iai_mcp.store._buffers import flush_record_buffer
@@ -392,11 +329,6 @@ def test_seam_soft_tombstone_does_not_purge_record_tags(rtag_env: Path) -> None:
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# 3. BACKFILL — pre-table store simulation + idempotence
-# ---------------------------------------------------------------------------
-
-
 def test_backfill_repopulates_wiped_record_tags_on_reopen(rtag_env: Path) -> None:
     store = _open_store(rtag_env)
     try:
@@ -406,8 +338,6 @@ def test_backfill_repopulates_wiped_record_tags_on_reopen(rtag_env: Path) -> Non
         flush_record_buffer(store)
         assert store.find_record_by_tag("backfill-idem-tag") == r.id
 
-        # Simulate a store that predates the record_tags table/backfill:
-        # wipe the table and its idempotency stamp.
         with store.db._conn_lock:
             store.db._conn.execute("DELETE FROM record_tags")
             store.db._conn.execute(
@@ -454,19 +384,11 @@ def test_backfill_reopen_twice_is_idempotent(rtag_env: Path) -> None:
                 "SELECT COUNT(*) c FROM record_tags WHERE record_id = ?",
                 (str(r.id),),
             ).fetchone()["c"]
-        # The record carries 2 tags ("role:user", "idempotent-tag") -> 2
-        # record_tags rows. The invariant under test is stability across
-        # reopens, not the absolute count.
         assert count_after_second_reopen == count_after_first_reopen == 2, (
             "re-running the backfill/open sequence must never duplicate tag rows"
         )
     finally:
         store3.close()
-
-
-# ---------------------------------------------------------------------------
-# 4. DRAIN INTEGRATION — find_record_by_tag -> reinforce_record, zero full scans
-# ---------------------------------------------------------------------------
 
 
 def test_drain_shaped_lookup_then_reinforce_end_to_end(rtag_env: Path) -> None:
@@ -491,13 +413,6 @@ def test_drain_shaped_lookup_then_reinforce_end_to_end(rtag_env: Path) -> None:
 
 @pytest.mark.skipif(not _LILLI, reason="full_scan_count is a lilli-engine-only diagnostic")
 def test_drain_shaped_lookup_performs_zero_full_scans_on_lilli(rtag_env: Path) -> None:
-    """Warm-repeated-calls discipline: a fresh table's very first touch pays a
-    one-time engine index-metadata load (measured 2 scans, independent of
-    corpus size or query shape — confirmed by probing ``record_tags`` and
-    ``records`` in isolation before any lookup has run). That one-time cost is
-    NOT what this test guards; the oracle is that a WARM indexed lookup never
-    re-triggers a scan, across an arbitrary number of subsequent warm calls.
-    """
     store = _open_store(rtag_env)
     try:
         from iai_mcp.store._buffers import flush_record_buffer
@@ -509,7 +424,6 @@ def test_drain_shaped_lookup_performs_zero_full_scans_on_lilli(rtag_env: Path) -
         if lconn is None:
             pytest.skip("full_scan_count not available on this connection type")
 
-        # Pay the one-time cold-index-load cost outside the measured window.
         store.find_record_by_tag("warm-tag-0")
 
         lconn.reset_full_scan_count()
@@ -526,20 +440,9 @@ def test_drain_shaped_lookup_performs_zero_full_scans_on_lilli(rtag_env: Path) -
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# 5. UNIQUE SAFETY — concurrent duplicate-tag upserts
-# ---------------------------------------------------------------------------
-
-
 def test_concurrent_duplicate_tag_upserts_no_integrity_error_no_lost_rows(
     rtag_env: Path,
 ) -> None:
-    """Two threads inserting records that share an overlapping tag set must
-    never raise IntegrityError (the record_tags UNIQUE(record_id, tag)
-    constraint is upsert-safe via merge_insert-shaped
-    ``ON CONFLICT DO NOTHING``) and must never lose a row: every inserted
-    record's tags must resolve correctly afterward.
-    """
     store = _open_store(rtag_env)
     try:
         from iai_mcp.store._buffers import flush_record_buffer
@@ -557,7 +460,7 @@ def test_concurrent_duplicate_tag_upserts_no_integrity_error_no_lost_rows(
                     )
                     store.insert(r)
                     record_ids[thread_idx].append(r.id)
-            except BaseException as exc:  # noqa: BLE001 -- capture for the assertion below
+            except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
 
         threads = [threading.Thread(target=_worker, args=(idx,)) for idx in range(2)]

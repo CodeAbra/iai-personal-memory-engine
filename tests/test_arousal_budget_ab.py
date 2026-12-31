@@ -26,11 +26,10 @@ def _inline_production_route(cue: str) -> tuple[str, str]:
 
 def test_route_determinism(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("IAI_MCP_AROUSAL_USE_SHADOW", raising=False)
-    from bench import contradiction_longitudinal_claude as bench
+    from bench import contradiction_longitudinal as bench
 
     helper = bench._bench_arousal_route_for_cue  # noqa: SLF001
 
-    # non-English fixture data: multilingual behavior under test — keep
     cues = ["one", "two", "three", "русский cue", "x" * 100]
     for cue in cues:
         r1, h1 = helper(cue)
@@ -41,7 +40,7 @@ def test_route_determinism(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_route_split_balance(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("IAI_MCP_AROUSAL_USE_SHADOW", raising=False)
-    from bench import contradiction_longitudinal_claude as bench
+    from bench import contradiction_longitudinal as bench
 
     helper = bench._bench_arousal_route_for_cue  # noqa: SLF001
 
@@ -54,7 +53,7 @@ def test_route_split_balance(monkeypatch: pytest.MonkeyPatch) -> None:
             real += 1
         elif route == "arousal_shadow":
             shadow += 1
-        else:  # pragma: no cover — sanity guard
+        else:  # pragma: no cover
             pytest.fail(f"unexpected route {route!r}")
     expected_per_arm = n / 2
     tolerance = n * 0.02
@@ -66,7 +65,7 @@ def test_env_override_shadow_forces_all_to_shadow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_AROUSAL_USE_SHADOW", "1")
-    from bench import contradiction_longitudinal_claude as bench
+    from bench import contradiction_longitudinal as bench
 
     helper = bench._bench_arousal_route_for_cue  # noqa: SLF001
 
@@ -79,13 +78,11 @@ def test_env_override_shadow_forces_all_to_shadow(
         assert cue_hash == expected_hash
 
 
-# non-English fixture data: multilingual behavior under test — keep
 @pytest.mark.parametrize(
     "cue",
     [
         "alpha", "beta", "gamma", "delta",
         "Quote the original launch announcement.",
-        # non-English fixture data: multilingual behavior under test — keep
         "русский cue",
         "ceo_name probe",
         "x",
@@ -95,7 +92,7 @@ def test_bench_production_route_parity(
     cue: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("IAI_MCP_AROUSAL_USE_SHADOW", raising=False)
-    from bench import contradiction_longitudinal_claude as bench
+    from bench import contradiction_longitudinal as bench
 
     bench_route, bench_hash = bench._bench_arousal_route_for_cue(cue)  # noqa: SLF001
     prod_route, prod_hash = _inline_production_route(cue)
@@ -346,7 +343,6 @@ def _build_synthetic_csv(
         "pipeline_hit_at_k", "cosine_hit_at_k",
         "s4_contradiction_emitted", "anti_hits_count", "hint_kinds",
         "pipeline_top1_text",
-        "route", "cue_hash",
         "arousal_route", "arousal_cue_hash",
     ]
     with csv_path.open("w", newline="") as fh:

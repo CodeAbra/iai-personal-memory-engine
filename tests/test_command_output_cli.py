@@ -1,8 +1,3 @@
-"""Consolidated `run`/`fetch`/`batch-run` CLI surface: --auto-index/--json
-on `run`, --json on `fetch`/`batch-run`, --store selector on `search`, and
-dual-surface parity between `iai-tools` and `iai-mcp tools`.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -98,11 +93,6 @@ def test_fetch_and_batch_json_shape(exec_env: dict, capsys: pytest.CaptureFixtur
 
 
 def test_dual_surface_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both `iai-tools` and `iai-mcp tools` delegate `run`/`fetch`/
-    `batch-run` to the SAME `iai_mcp.tools.exec_cli` entry points -- proven
-    by import identity: patching the shared module's function is observed
-    by both surfaces' dispatch functions.
-    """
     from iai_mcp import tools_cli
     from iai_mcp.cli import _tools as cli_tools
     from iai_mcp.tools import exec_cli as exec_cli_mod
@@ -136,11 +126,6 @@ def test_dual_surface_parity(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_search_store_root_shared_across_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both `search` command bodies delegate the `--store` selector to the
-    SAME `iai_mcp.tools.exec_cli.search_store_root` -- proven by import
-    identity: patching the shared function is observed by both surfaces,
-    and the store_root it returns is what actually reaches `search()`.
-    """
     import iai_mcp.tools as tools_mod
     from iai_mcp import tools_cli
     from iai_mcp.cli import _tools as cli_tools
@@ -172,12 +157,6 @@ def test_search_store_root_shared_across_surfaces(monkeypatch: pytest.MonkeyPatc
 
 
 def test_run_auto_index_cli_cycle(exec_env: dict, tmp_path: Path) -> None:
-    """Subprocess round trip with a fresh HOME/IAI_TOOLS_ROOT so the fresh
-    import binds `_DEFAULT_IAI_ROOT`/`default_command_output_store_root()`
-    under the tmp HOME -- an in-process monkeypatch of HOME would NOT
-    rebind the import-time default (mirrors
-    tests/test_tools_cli_session_stats.py:86-140).
-    """
     env = os.environ.copy()
     env["PYTHONPATH"] = str(REPO / "src") + os.pathsep + env.get("PYTHONPATH", "")
     home = tmp_path / "home"

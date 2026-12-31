@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 
 import pytest
 
-EXPECTED_VERSION = "3.3.0"
+EXPECTED_VERSION = "3.3.1"
 
 
 def test_canonical_version_is_expected():
@@ -16,7 +16,6 @@ def test_canonical_version_is_expected():
 
 
 def test_cli_version_is_single_sourced():
-    """The CLI must read the canonical version, not carry its own literal."""
     import iai_mcp
     from iai_mcp import iai_cli
 

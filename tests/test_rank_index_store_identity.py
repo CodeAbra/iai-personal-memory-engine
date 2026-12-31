@@ -1,14 +1,3 @@
-"""Two-store-in-process isolation for the rank-index adapter.
-
-Observable proof of the store-identity-keyed handle (`rank_index_for`
-stores the handle as an attribute of the `MemoryStore` instance, never a
-module-level cache) -- mirrors `_topology_cache_key`'s multi-store
-rationale. `test_rank_index_freshness.py` covers the initial-snapshot
-isolation case as part of its own suite; this file goes further: it also
-proves isolation survives an incremental write to one store after both
-handles already exist.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -126,9 +115,6 @@ def test_each_handle_serves_only_its_own_store_bulk_accessors(tmp_path: Path):
 
 
 def test_incremental_write_to_one_store_never_touches_the_other(tmp_path: Path):
-    """The isolation must hold not only for the initial cold build but also
-    for the per-write `feed()` path -- a shared underlying handle would leak
-    a later write from one store into the other's already-built index."""
     store_a, store_b = _two_stores(tmp_path)
     rec_a = _make_record(store_a, "alpha-seed", 0.11)
     store_a.insert(rec_a)

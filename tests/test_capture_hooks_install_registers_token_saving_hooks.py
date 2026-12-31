@@ -1,11 +1,3 @@
-"""Install/uninstall/status registration coverage for the two new
-token-saving sibling hooks: iai-tools-session-hierarchy.sh (SessionStart)
-and iai-tools-agent-inject.sh (PreToolUse, matcher Agent|Task).
-
-Both hooks are registered via a genuinely new marker constant so the
-absent-marker install branch fires on a fresh machine AND on a machine
-that already ran the prior enforce-hook install -- the upgrade path.
-"""
 from __future__ import annotations
 
 import argparse
@@ -43,8 +35,6 @@ def _entries(data: dict, event: str, marker: str) -> list:
         if any(marker in (h.get("command") or "") for h in (e.get("hooks") or []))
     ]
 
-
-# --- Fresh install ----------------------------------------------------
 
 def test_fresh_install_registers_session_hierarchy_hook(fake_home):
     from iai_mcp import cli as cli_mod
@@ -95,8 +85,6 @@ def test_reinstall_is_idempotent_single_entry_each(fake_home):
     assert len(_entries(data, "PreToolUse", "iai-tools-agent-inject.sh")) == 1
 
 
-# --- Upgrade path: machine already has the prior enforce hook installed --
-
 def test_install_on_settings_with_prior_enforce_entry_still_adds_new_hooks(fake_home):
     from iai_mcp import cli as cli_mod
     from iai_mcp.cli import _capture as capture_mod
@@ -116,18 +104,12 @@ def test_install_on_settings_with_prior_enforce_entry_still_adds_new_hooks(fake_
     assert rc == 0
 
     data = json.loads(settings.read_text())
-    # The prior enforce entry survives untouched.
     assert len(_entries(data, "PreToolUse", "iai-tools-enforce.sh")) == 1
-    # The two new sibling hooks are added by the absent-marker branch.
     assert len(_entries(data, "SessionStart", "iai-tools-session-hierarchy.sh")) == 1
     assert len(_entries(data, "PreToolUse", "iai-tools-agent-inject.sh")) == 1
 
 
 def test_status_reports_both_new_hooks_wired_after_upgrade_install(fake_home, capsys):
-    # Combines the upgrade-install scenario with a status check: confirms
-    # WIRED reporting both on a fresh install and on an install over
-    # settings.json that already has the prior enforce-hook entry, not
-    # just the settings.json content in isolation.
     from iai_mcp import cli as cli_mod
     from iai_mcp.cli import _capture as capture_mod
 
@@ -150,8 +132,6 @@ def test_status_reports_both_new_hooks_wired_after_upgrade_install(fake_home, ca
     assert re.search(r"session-hierarchy SessionStart:\s+\S+\s+WIRED", out), out
     assert re.search(r"agent-inject PreToolUse:\s+\S+\s+WIRED", out), out
 
-
-# --- Uninstall ----------------------------------------------------------
 
 def test_uninstall_removes_both_new_hooks_symmetrically(fake_home):
     from iai_mcp import cli as cli_mod
@@ -199,9 +179,6 @@ def test_uninstall_preserves_foreign_pretooluse_entry(fake_home):
 
 
 def test_uninstall_preserves_foreign_sessionstart_entry(fake_home):
-    # SessionStart now has multiple owned entries (recall, tools-index,
-    # session-hierarchy) each removed by its own reload-filter-write pass --
-    # a foreign, non-owned entry must survive all of them.
     from iai_mcp import cli as cli_mod
 
     settings = _settings_path(fake_home)
@@ -226,8 +203,6 @@ def test_uninstall_preserves_foreign_sessionstart_entry(fake_home):
     assert not _entries(data, "SessionStart", "iai-tools-session-hierarchy.sh")
 
 
-# --- Status ---------------------------------------------------------------
-
 def test_status_reports_both_new_hooks_wired(fake_home, capsys):
     from iai_mcp import cli as cli_mod
 
@@ -243,9 +218,6 @@ def test_status_reports_both_new_hooks_wired(fake_home, capsys):
 
 
 def test_status_reports_agent_inject_wired_without_enforce_entry(fake_home, capsys):
-    # Discriminates a wrong-list read: seed settings.json with ONLY the
-    # agent-inject PreToolUse entry (no enforce entry at all) and confirm
-    # status still reports agent-inject WIRED from the same pre_list.
     from iai_mcp import cli as cli_mod
     from iai_mcp.cli import _capture as capture_mod
 

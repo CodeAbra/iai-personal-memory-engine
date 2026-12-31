@@ -1,7 +1,3 @@
-//! Sidecar durability contract: journal/WAL creation surfaces a typed error
-//! when the containing directory is unusable, and the journal-mode commit
-//! point surfaces unlink failures instead of reporting a false success.
-
 use std::path::PathBuf;
 
 use lillibrain::consts::PAGE_SIZE;
@@ -16,7 +12,6 @@ fn temp_db() -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
-/// A path whose parent directory has been removed.
 fn orphan_db_path() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let sub = dir.path().join("gone");
@@ -73,8 +68,6 @@ fn commit_fails_when_journal_unlink_fails() {
     let pno = p.extend_file().unwrap();
     p.write_page(pno, &vec![0xA5u8; PAGE_SIZE]).unwrap();
 
-    // Replace the journal path with a directory: unlinking a directory fails
-    // on every supported platform, forcing the commit-point unlink error.
     let jp = journal_path_for(&db);
     std::fs::remove_file(&jp).unwrap();
     std::fs::create_dir(&jp).unwrap();

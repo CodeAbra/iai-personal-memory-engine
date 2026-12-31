@@ -1,8 +1,3 @@
-"""The shipped /iai-directive command artifact must invoke the CLI
-mechanism with the exact flag name -- pinned here so the wrapper can never
-silently drift from `iai capture --directive`.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

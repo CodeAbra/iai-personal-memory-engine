@@ -33,17 +33,17 @@ iai Sleep Daemon -- First Install Consent
 ==============================================================================
 
 The sleep daemon runs in the background between Claude Code sessions to
-perform neural consolidation (REM cycles, schema induction, drift detection).
+consolidate memory (REM cycles, schema induction, drift detection).
 
 Resource cost:
   - RAM: ~400 MB (bge-small-en-v1.5 embedding model kept warm to avoid cold-start)
   - CPU: brief bursts during REM cycles inside your learned quiet window
   - Disk: ~50MB/week in event logs + schema candidates
 
-Claude subscription impact:
-  - Max 1 `claude -p` call per night ("lucid moment" main insight)
-  - Hard cap: 1% of daily subscription quota, 7% weekly buffer
-  - ZERO API costs (no paid-API key -- uses your subscription only)
+Claude subscription use:
+  - At most one short `claude -p` call per night
+  - A fixed token budget: 10,000 a day, plus a weekly reserve
+  - No API costs (no API key: it runs on your subscription)
 
 Opt out anytime:
   iai-mcp daemon uninstall
@@ -448,8 +448,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dedupe-episodic",
         action="store_true",
         help=(
-            "Tombstone duplicate episodic records sharing an idem-tag (cleanup "
-            "for the capture_turn() check-then-insert race, fixed separately). "
+            "Tombstone duplicate episodic records sharing an idem-tag (left by "
+            "a capture_turn() check-then-insert race). "
             "One-time operation; idempotent. Soft-delete only -- literal_surface, "
             "provenance, and embeddings are never touched."
         ),
@@ -459,8 +459,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Recover torn .permanent-failed-*.jsonl files (drained mid-write "
-            "before the atomic-write fix). Trims each file to the last "
-            "newline-terminated record, re-deferres the salvageable prefix, "
+            "before writes were atomic). Trims each file to the last "
+            "newline-terminated record, re-defers the salvageable prefix, "
             "and quarantines the original. Idempotent; soft-recovery only."
         ),
     )
@@ -625,7 +625,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "recover-with-prior-key",
         help=(
             "stage all records, decrypt literal/provenance/gain with current "
-            "then prior key, re-encrypt under current key; atomic Lance swap"
+            "then prior key, re-encrypt under current key; atomic table swap"
         ),
     )
     rwpk.add_argument(
@@ -654,7 +654,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser(
         "trajectory",
-        help="aggregate M1..M6 trajectory events",
+        help="show how the memory metrics changed week by week",
     )
     t.add_argument(
         "--since",
@@ -673,8 +673,8 @@ def _build_parser() -> argparse.ArgumentParser:
     cap = sub.add_parser(
         "capture-transcript",
         help=(
-            "batch-capture a Claude Code JSONL transcript into episodic tier. "
-            "Used by the Stop hook for ambient WRITE-side observation capture."
+            "store the turns of a Claude Code JSONL transcript as episodic "
+            "memories"
         ),
     )
     cap.add_argument("transcript_path", help="path to the Claude Code JSONL transcript file")
@@ -686,10 +686,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Hook-only mode: try connect with 250ms timeout. On miss, write "
-            "transcript to ~/.iai-mcp/.deferred-captures/ and exit 0 within 2s. "
-            "NEVER spawn daemon. Used by ~/.claude/hooks/iai-mcp-session-capture.sh "
-            "to eliminate spawn vector."
+            "hook mode: never start the daemon. If it does not answer within "
+            "250 ms, write the transcript to ~/.iai-mcp/.deferred-captures/ "
+            "and exit 0"
         ),
     )
     cap.set_defaults(func=cmd_capture_transcript)
@@ -852,8 +851,8 @@ def _build_parser() -> argparse.ArgumentParser:
     audit_sub = a.add_subparsers(dest="audit_sub")
     for name, helptext in (
         ("shield", "shield-only audit (match counts redacted)"),
-        ("drift", "detect M4 drift anomaly and surface it"),
-        ("identity", "s5_* identity events only"),
+        ("drift", "detect a settings drift anomaly and surface it"),
+        ("identity", "identity events only"),
     ):
         sp = audit_sub.add_parser(name, help=helptext)
         sp.add_argument("--since", type=int, default=None)
@@ -891,7 +890,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     du = daemon_sub.add_parser(
         "uninstall",
-        help="C4 clean uninstall: remove plist/unit + 3 state files",
+        help="clean uninstall: remove plist/unit + 3 state files",
     )
     du.add_argument("--yes", "-y", action="store_true")
     du.set_defaults(func=cmd_daemon_uninstall)
@@ -961,7 +960,7 @@ def _build_parser() -> argparse.ArgumentParser:
     daemon_sub.add_parser(
         "stats",
         help=(
-            "VAL-02 longitudinal metrics: session_start_tokens_p90 over the "
+            "Longitudinal metrics: session_start_tokens_p90 over the "
             "most recent 100 session_started events (persisted in the events table)"
         ),
     ).set_defaults(func=cmd_daemon_stats)
@@ -1101,8 +1100,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "blob-quarantine",
         help=(
             "tombstone machine-notification blobs (task notifications, "
-            "system notices, command envelopes) captured before the noise "
-            "filter existed. Default mode is --dry-run; --apply snapshots "
+            "system notices, command envelopes) captured by versions without "
+            "the noise filter. Default mode is --dry-run; --apply snapshots "
             "the store dir first. Idempotent."
         ),
     )
@@ -1133,8 +1132,8 @@ def _build_parser() -> argparse.ArgumentParser:
     dsw = sub.add_parser(
         "directive-sweep",
         help=(
-            "retire phantom standing-order directives -- live directive "
-            "records with no explicit-declaration provenance stamp. "
+            "retire standing orders that carry no record of an explicit "
+            "declaration. "
             "Default mode is --dry-run; --apply snapshots the store dir "
             "first. Idempotent."
         ),
@@ -1166,12 +1165,10 @@ def _build_parser() -> argparse.ArgumentParser:
     tps = sub.add_parser(
         "template-pollution-sweep",
         help=(
-            "tombstone internal-prompt/template-pollution records, plus any "
-            "--explicit-id-listed leak record. Default mode is --dry-run; "
-            "--apply snapshots the store dir first, sweeps orphan edges "
-            "store-wide (not scoped to the tombstoned rows -- the same "
-            "routine the nightly cycle runs), and rebuilds the ANN index "
-            "synchronously. Idempotent."
+            "tombstone captured prompt-template text, plus any record listed "
+            "with --explicit-id. Default mode is --dry-run; --apply snapshots "
+            "the store dir first, sweeps orphan edges store-wide, and rebuilds "
+            "the vector index. Idempotent."
         ),
     )
     tps_mode = tps.add_mutually_exclusive_group()
@@ -1179,7 +1176,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         default=False,
-        help="(default) count the pollution records without mutating the store",
+        help="(default) count the matching records without mutating the store",
     )
     tps_mode.add_argument(
         "--apply",
@@ -1324,15 +1321,15 @@ def _build_parser() -> argparse.ArgumentParser:
     mtn = sub.add_parser(
         "maintenance",
         help=(
-            "one-shot maintenance ops. Currently: compact-hippo "
-            "(PRAGMA wal_checkpoint + VACUUM + hnswlib rebuild)."
+            "one-shot maintenance operations: compact-hippo "
+            "(wal_checkpoint + VACUUM + vector index rebuild)"
         ),
     )
     mtn_sub = mtn.add_subparsers(dest="maintenance_cmd", required=True)
     mtn_compact = mtn_sub.add_parser(
         "compact-hippo",
         help=(
-            "compact Hippo storage: wal_checkpoint + VACUUM + hnswlib rebuild. "
+            "compact Hippo storage: wal_checkpoint + VACUUM + vector index rebuild. "
             "DAEMON MUST BE STOPPED. Default --dry-run; --apply requires "
             "--yes for non-tty."
         ),
@@ -1348,7 +1345,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--apply",
         action="store_true",
         default=False,
-        help="run wal_checkpoint + VACUUM + hnswlib rebuild on Hippo storage",
+        help="run wal_checkpoint + VACUUM + vector index rebuild on Hippo storage",
     )
     mtn_compact.add_argument(
         "--yes", "-y",
@@ -1362,13 +1359,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "IAI root directory (defaults to ~/.iai-mcp; Hippo data "
-            "lives at <store-path>/hippo). Mirrors `schema-cleanup` flag."
+            "lives at <store-path>/hippo)."
         ),
     )
     mtn_compact.set_defaults(func=cmd_maintenance_compact_hippo)
     mtn_compact_legacy = mtn_sub.add_parser(
         "compact-records",
-        help="Deprecated alias for compact-hippo (kept for one release).",
+        help="deprecated alias for compact-hippo",
     )
     mtn_compact_legacy_mode = mtn_compact_legacy.add_mutually_exclusive_group()
     mtn_compact_legacy_mode.add_argument(
@@ -1381,7 +1378,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--apply",
         action="store_true",
         default=False,
-        help="run wal_checkpoint + VACUUM + hnswlib rebuild on Hippo storage",
+        help="run wal_checkpoint + VACUUM + vector index rebuild on Hippo storage",
     )
     mtn_compact_legacy.add_argument(
         "--yes", "-y",
@@ -1395,7 +1392,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "IAI root directory (defaults to ~/.iai-mcp; Hippo data "
-            "lives at <store-path>/hippo). Mirrors `schema-cleanup` flag."
+            "lives at <store-path>/hippo)."
         ),
     )
     mtn_compact_legacy.set_defaults(func=cmd_maintenance_compact_records)
@@ -1433,7 +1430,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "IAI root directory (defaults to ~/.iai-mcp; Hippo data "
-            "lives at <store-path>/hippo). Mirrors compact-hippo flag."
+            "lives at <store-path>/hippo)."
         ),
     )
     mtn_symmetrize.set_defaults(func=cmd_maintenance_symmetrize_self_loops)
@@ -1441,10 +1438,8 @@ def _build_parser() -> argparse.ArgumentParser:
     mtn_sleep = mtn_sub.add_parser(
         "sleep-cycle",
         help=(
-            "run the 5-step sleep pipeline once: "
-            "schema_mine, knob_tune, dream_decay, optimize_hippo, "
-            "compact_records. 3-strike auto-quarantine; use --force "
-            "to override, --reset-quarantine to clear."
+            "run the sleep pipeline once. Three failures in a row quarantine "
+            "it for 24 hours: --force overrides, --reset-quarantine clears it."
         ),
     )
     mtn_sleep.add_argument(
@@ -1523,8 +1518,8 @@ def _build_parser() -> argparse.ArgumentParser:
     lc = sub.add_parser(
         "lifecycle",
         help=(
-            "inspect lifecycle state machine "
-            "(WAKE/DROWSY/SLEEP/HIBERNATION). Currently: status."
+            "inspect the lifecycle state (WAKE/DROWSY/SLEEP/HIBERNATION) or "
+            "clear a stale lock"
         ),
     )
     lc_sub = lc.add_subparsers(dest="lifecycle_cmd", required=True)
@@ -1574,7 +1569,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         default=True,
-        help="emit JSON to stdout (current default; --no-json is reserved)",
+        help="emit JSON to stdout (the default)",
     )
     br.set_defaults(func=cmd_bank_recall)
 
@@ -1637,13 +1632,9 @@ def _build_parser() -> argparse.ArgumentParser:
     tl = sub.add_parser(
         "tools",
         help=(
-            "code index, session store, and executor: index/embed-index/search/"
-            "search-symbol/search-xref/search-vector/search-fused/session-search/"
-            "stats/command-insight/run/fetch/batch-run -- a separate store under "
-            "~/.iai-mcp/tools/. This "
-            "alias still pays the Hippo/lilli import cost paid by every "
-            "`iai-mcp` invocation; for the genuinely brain-free path use "
-            "the standalone `iai-tools` console script or MCP server."
+            "code index, session-event store and command executor, kept in a "
+            "separate store under ~/.iai-mcp/tools/. The standalone "
+            "`iai-tools` command does the same and starts faster."
         ),
     )
     tools_sub = tl.add_subparsers(dest="tools_cmd", required=True)
@@ -1999,7 +1990,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     tl_session_search = tools_sub.add_parser(
         "session-search",
-        help="query one session's captured events, scoped by the session-id validation choke point",
+        help="query one session's captured events",
     )
     tl_session_search.add_argument("session_id", help="session id to query")
     tl_session_search.add_argument(

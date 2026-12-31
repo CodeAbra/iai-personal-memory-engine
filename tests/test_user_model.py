@@ -104,7 +104,7 @@ def _seed_records_for_communities(
         ids.append(rec.id)
     return ids
 
-def test_R1_persistence_roundtrip_chmod_default(
+def test_persistence_roundtrip_chmod_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     target = tmp_path / "user_model.json"
@@ -149,7 +149,7 @@ def test_R1_persistence_roundtrip_chmod_default(
         2026, 5, 16, 8, 42, 13, tzinfo=timezone.utc,
     )
 
-def test_R2_aggregator_computes_known_fields(
+def test_aggregator_computes_known_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = _make_store(tmp_path)
@@ -196,7 +196,7 @@ def test_R2_aggregator_computes_known_fields(
 
     assert model.aggregation_window_days == 30
 
-def test_R3_sleep_step_position_and_dispatch(tmp_path: Path) -> None:
+def test_sleep_step_position_and_dispatch(tmp_path: Path) -> None:
     assert SleepStep.USER_MODEL_UPDATE.value == 10
     assert STEP_PHASE[SleepStep.USER_MODEL_UPDATE] == SleepPhase.REM
 
@@ -228,7 +228,7 @@ def test_R3_sleep_step_position_and_dispatch(tmp_path: Path) -> None:
         SleepPipeline._step_user_model_update
     ), "USER_MODEL_UPDATE must dispatch to _step_user_model_update"
 
-def test_R4_prefetcher_returns_topic_matches(
+def test_prefetcher_returns_topic_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = _make_store(tmp_path)
@@ -276,7 +276,7 @@ def test_R4_prefetcher_returns_topic_matches(
             f"label_unmatched={label_unmatched!r}"
         )
 
-def test_R5_session_start_prefetch_integration_path(
+def test_session_start_prefetch_integration_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from iai_mcp import core as _core_mod  # noqa: F401
@@ -328,7 +328,7 @@ def test_R5_session_start_prefetch_integration_path(
             f"prefetcher returned non-seeded id {rid}; seeded={seeded_str}"
         )
 
-def test_R6_dry_run_skips_save_but_emits_event(
+def test_dry_run_skips_save_but_emits_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = _make_store(tmp_path)
@@ -396,14 +396,14 @@ def test_R6_dry_run_skips_save_but_emits_event(
         ("IAI_MCP_USER_MODEL_DRY_RUN", "banana"),
     ],
 )
-def test_R7_invalid_env_var_raises_ValueError_naming_var(
+def test_invalid_env_var_raises_ValueError_naming_var(
     monkeypatch: pytest.MonkeyPatch, env_var: str, bad_value: str,
 ) -> None:
     monkeypatch.setenv(env_var, bad_value)
     with pytest.raises(ValueError, match=env_var):
         _load_user_model_config()
 
-def test_R7_defaults_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_defaults_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in (
         "IAI_MCP_USER_MODEL_AGGREGATION_WINDOW_DAYS",
         "IAI_MCP_USER_MODEL_PREFETCH_TOP_K",
@@ -418,5 +418,5 @@ def test_R7_defaults_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.user_model_path == "~/.iai-mcp/user_model.json"
     assert cfg.dry_run is True
 
-if __name__ == "__main__":  # pragma: no cover -- direct-run convenience
+if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1,11 +1,3 @@
-"""Fast, pure integrity checks for the recall-quality fixture.
-
-No store, no embedder, no dispatch: every check here reads either the
-committed JSON fixture or a bench module's SOURCE TEXT directly. The
-heavier real-rebuild determinism check and the full corpus-build/dispatch
-pipeline are opt-in (``@pytest.mark.bench``), never collected by default.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -22,7 +14,7 @@ from bench.fhrr_verdict_membership import (
 )
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_FIXTURE_PATH = _REPO_ROOT / "bench" / "results" / "v28" / "recall_quality_fixture.json"
+_FIXTURE_PATH = _REPO_ROOT / "bench" / "results" / "recall_quality_fixture.json"
 _MODULE_PATHS = sorted((_REPO_ROOT / "bench").glob("recall_quality_*.py"))
 
 REQUIRED_CUE_KEYS = ("cue_id", "cue_text", "gold_record_id", "cluster_id", "quote", "split")
@@ -32,15 +24,11 @@ _FORBIDDEN_IMPORT_NAMES = (
     "recall_accuracy_real",
     "_copy_real_store",
     "_operator_home",
-    "proc_corpus_census",
 )
 _FORBIDDEN_INTENT_KEYS = {
     "intended_cause", "expected_cause", "intent", "cause", "target_cause",
 }
 _CUE_VAR_NAMES = {"cue", "c"}
-"""Variable names bound to a fixture-declared cue dict below and in
-bench/recall_quality_verdict.py -- add any new alias here or the bare
-``"cause"`` .get(...) guard silently narrows."""
 _UNAMBIGUOUS_INTENT_KEYS = _FORBIDDEN_INTENT_KEYS - {"cause"}
 
 
@@ -49,18 +37,9 @@ def _load_fixture() -> dict:
 
 
 def _validate_cue_schema(cue: dict) -> None:
-    """Local mirror of ``bench.recall_quality_fixture.validate_cue_schema``
-    (and, further back, ``_validate_verdict_fixture_dict``'s fail-loud
-    shape) -- reimplemented here so this test module never imports the
-    bench fixture/verdict modules at collection time."""
     for key in REQUIRED_CUE_KEYS:
         if key not in cue:
             raise ValueError(f"fixture cue missing required key {key!r}: {cue}")
-
-
-# ---------------------------------------------------------------------------
-# Schema
-# ---------------------------------------------------------------------------
 
 
 def test_fixture_file_exists() -> None:
@@ -82,18 +61,7 @@ def test_malformed_cue_raises_loud() -> None:
         _validate_cue_schema(malformed)
 
 
-# ---------------------------------------------------------------------------
-# Quotation-verbatim
-# ---------------------------------------------------------------------------
-
-
 def test_committed_quote_and_surface_fields_agree() -> None:
-    """Cheap default-lane sanity check: the committed JSON's own ``quote``
-    and ``gold_literal_surface`` fields are internally consistent. This
-    does NOT prove ``gold_literal_surface`` matches what the gold record
-    built by ``build_full_fixture_corpus`` actually contains -- see
-    ``test_quote_is_verbatim_in_freshly_rebuilt_gold_record`` below for
-    that check."""
     payload = _load_fixture()
     for cue in payload["cues"]:
         quote = cue["quote"]
@@ -106,11 +74,6 @@ def test_committed_quote_and_surface_fields_agree() -> None:
 
 @pytest.mark.bench
 def test_quote_is_verbatim_in_freshly_rebuilt_gold_record() -> None:
-    """The genuine fixture-to-store fidelity check: rebuild the corpus from
-    the committed fixture's own seed and assert every cue's ``quote`` is a
-    verbatim substring of the FRESHLY BUILT gold record's literal_surface
-    -- not the committed JSON's own (possibly stale or hand-edited)
-    ``gold_literal_surface`` field."""
     from bench.recall_quality_fixture import build_full_fixture_corpus
 
     payload = _load_fixture()
@@ -125,11 +88,6 @@ def test_quote_is_verbatim_in_freshly_rebuilt_gold_record() -> None:
             )
     finally:
         corpus.close()
-
-
-# ---------------------------------------------------------------------------
-# Cluster-level split disjointness
-# ---------------------------------------------------------------------------
 
 
 def test_no_cluster_straddles_dev_and_holdout() -> None:
@@ -147,11 +105,6 @@ def test_both_splits_are_non_empty() -> None:
     assert splits == {"dev", "holdout"}, f"expected both dev and holdout, got {splits}"
 
 
-# ---------------------------------------------------------------------------
-# All four causes provoked (structural: distinct cue_id prefixes)
-# ---------------------------------------------------------------------------
-
-
 def test_all_four_causes_represented_by_cue_id_prefix() -> None:
     from bench.fhrr_verdict_membership import ALL_CAUSES
 
@@ -159,12 +112,6 @@ def test_all_four_causes_represented_by_cue_id_prefix() -> None:
     prefixes = {cue["cue_id"].rsplit("_", 1)[0] for cue in payload["cues"]}
     for cause in ALL_CAUSES:
         assert cause in prefixes, f"cause {cause!r} has no cue in the committed fixture"
-
-
-# ---------------------------------------------------------------------------
-# Determinism (metadata-level, default lane) -- see the bench-marked
-# rebuild-and-compare variant below for the real check.
-# ---------------------------------------------------------------------------
 
 
 def test_metadata_internally_consistent() -> None:
@@ -187,9 +134,6 @@ def test_bench_rebuild_is_byte_identical_under_same_seed(tmp_path) -> None:
 
 
 def test_reload_guard_catches_cue_gold_pairing_swap(tmp_path, monkeypatch) -> None:
-    """A rebuild that preserves both the cue_id set and the gold_record_id
-    set, but reassigns which cue owns which gold record, must still be
-    rejected -- comparing the two sets independently would miss it."""
     import bench.recall_quality_fixture as fixture_mod
     from bench.recall_quality_verdict import run_full_fixture
 
@@ -223,13 +167,6 @@ def test_reload_guard_catches_cue_gold_pairing_swap(tmp_path, monkeypatch) -> No
         run_full_fixture(fixture_path, tmp_path / "out.json")
 
 
-# ---------------------------------------------------------------------------
-# Import fence: bench/recall_quality_*.py must never reference the
-# real-store copy path, directly or transitively (proc_corpus_census
-# module-level-imports recall_accuracy_real, so it is fenced too).
-# ---------------------------------------------------------------------------
-
-
 def _source_and_tree(path: Path) -> "tuple[str, ast.Module]":
     source = path.read_text(encoding="utf-8")
     return source, ast.parse(source, filename=str(path))
@@ -252,7 +189,7 @@ def _imported_names(tree: ast.Module) -> "set[str]":
 def test_import_fence_against_real_store_path() -> None:
     assert _MODULE_PATHS, "expected bench/recall_quality_*.py modules to exist"
     for path in _MODULE_PATHS:
-        assert path.name != "test_recall_quality_fixture.py"  # glob scope, defensive
+        assert path.name != "test_recall_quality_fixture.py"
         source, tree = _source_and_tree(path)
         for forbidden in _FORBIDDEN_IMPORT_NAMES:
             assert forbidden not in source, (
@@ -263,15 +200,7 @@ def test_import_fence_against_real_store_path() -> None:
         assert not hit, f"{path.name} imports forbidden real-store module(s): {hit}"
 
 
-# ---------------------------------------------------------------------------
-# Non-circularity of cause attribution
-# ---------------------------------------------------------------------------
-
-
 def test_ladder_flip_test_lexical_signal_changes_cause() -> None:
-    """Changing ONLY the observed lexical-lane signal changes the
-    classified cause -- proof the classification is a function of
-    OBSERVED lane state, not a fixture-declared intent."""
     membership = GoldMembership(
         gold_id="flip-test-gold",
         in_post_cap_pool=False,
@@ -302,13 +231,6 @@ def test_committed_fixture_carries_no_intended_cause_field() -> None:
 
 
 def test_runner_classification_call_site_reads_no_intent_key() -> None:
-    """AST-walk bench/recall_quality_verdict.py: no subscript access or
-    ``.get(...)`` call anywhere in the module uses a string key that names
-    an 'intended cause' -- the classification path may only consume
-    capture_discovery_membership / classify_miss_cause output. Bare
-    ``"cause"`` is only flagged on a cue-dict receiver, since
-    ``row.get("cause")`` in ``_cause_distribution`` legitimately reads the
-    runner's own computed output."""
     verdict_path = _REPO_ROOT / "bench" / "recall_quality_verdict.py"
     _source, tree = _source_and_tree(verdict_path)
 

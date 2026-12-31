@@ -1,6 +1,3 @@
-"""Pure classifier recognizes standing-order phrasings, including scoped
-always/never forms."""
-
 from __future__ import annotations
 
 from iai_mcp.directive_classify import classify_is_directive

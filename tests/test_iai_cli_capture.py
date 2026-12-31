@@ -20,7 +20,7 @@ def test_capture_success_prints_record_id(monkeypatch):
     fake_resp = {
         "jsonrpc": "2.0",
         "id": 1,
-        "result": {"id": "fed6d868-b1ba-401e-9e57-5e6b44679d44"},
+        "result": {"id": "33333333-4444-4555-8666-777777777777"},
     }
     monkeypatch.setattr("iai_mcp.cli._send_jsonrpc_request", lambda *a, **k: fake_resp)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
@@ -32,7 +32,7 @@ def test_capture_success_prints_record_id(monkeypatch):
     assert rc == 0
     out = buf.getvalue()
     assert "captured" in out.lower()
-    assert "fed6d868" in out
+    assert "33333333" in out
 
 
 def test_capture_daemon_down_returns_nonzero_with_message(monkeypatch):

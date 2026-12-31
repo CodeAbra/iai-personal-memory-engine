@@ -1,11 +1,5 @@
-//! Smoke tests for the StoreVerifier skeleton: a pending (unimplemented)
-//! dimension must NEVER pass the strict gate, dimension A green and red, and
-//! report serialization.
-
 use lilli_parity::{DimStatus, DimensionResult, StoreVerifier};
 
-/// An in-memory store standing in for a real candidate/reference pair. Only
-/// dimension A (row counts of two tables) is implemented; B–F are pending stubs.
 struct FixtureStore {
     src_count: i64,
     dst_count: i64,
@@ -44,8 +38,6 @@ impl StoreVerifier for FixtureStore {
     }
 }
 
-/// A store where every dimension is implemented and green. Only such a report
-/// may pass the strict gate.
 struct AllGreenStore;
 
 impl StoreVerifier for AllGreenStore {
@@ -71,10 +63,6 @@ impl StoreVerifier for AllGreenStore {
 
 #[test]
 fn all_stub_report_does_not_pass() {
-    // Dimension A is green, but B–F are pending. A pending (unimplemented)
-    // dimension is NOT a verified dimension, so the strict gate must stay red.
-    // This is the silent false-pass shape the verifier exists to prevent:
-    // a correct-but-incomplete run must never green the gate.
     let store = FixtureStore {
         src_count: 42,
         dst_count: 42,
@@ -107,7 +95,6 @@ fn report_passes_only_when_every_dimension_is_implemented_pass() {
         assert_eq!(dim.status, DimStatus::Pass, "{name} must be Pass");
     }
 
-    // The report must serialize without error.
     let json = serde_json::to_string(&report).expect("report serializes");
     assert!(json.contains("A_counts"));
 }

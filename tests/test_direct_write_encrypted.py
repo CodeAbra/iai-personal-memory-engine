@@ -1,11 +1,3 @@
-"""At-rest encryption guard for the daemon-down direct-write path.
-
-The direct write (`iai capture` while no daemon is up) must encrypt
-`literal_surface` and `provenance_json` at rest exactly like the normal
-MemoryStore path, so verbatim user content is never stored as plaintext in
-brain.sqlite3. Covers BOTH write branches: the deferred-embed branch
-(`insert_pending_row`) and the eager-embed branch (`_insert_row_with_embedding`).
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -32,7 +24,6 @@ def _raw_row_for(db_path: Path, fragment: str):
 
 
 def test_direct_write_deferred_encrypts_at_rest(hermetic_store: Path) -> None:
-    """Deferred-embed branch (insert_pending_row) stores ciphertext at rest."""
     from iai_mcp.direct_write import write_turn_direct
 
     result = write_turn_direct(
@@ -48,7 +39,6 @@ def test_direct_write_deferred_encrypts_at_rest(hermetic_store: Path) -> None:
     row = _raw_row_for(db_path, "top-secret direct-write")
     assert row is not None, "direct-written row not found at rest"
 
-    # At-rest content MUST be ciphertext, not the verbatim plaintext.
     assert row["literal_surface"].startswith("iai:enc:v1:"), (
         "literal_surface stored as PLAINTEXT at rest — AES-256-GCM bypassed"
     )
@@ -61,12 +51,9 @@ def test_direct_write_deferred_encrypts_at_rest(hermetic_store: Path) -> None:
 
 
 def test_direct_write_eager_encrypts_at_rest(hermetic_store: Path, monkeypatch) -> None:
-    """Eager-embed branch (_insert_row_with_embedding) stores ciphertext too."""
     import iai_mcp.direct_write as dw
     from iai_mcp.types import EMBED_DIM
 
-    # Force the eager path: hand write_turn_direct a real embedding so it routes
-    # through _insert_row_with_embedding instead of insert_pending_row.
     monkeypatch.setattr(
         dw, "_try_get_embedding_fast",
         lambda text, cue: [0.01] * EMBED_DIM,
@@ -104,7 +91,6 @@ def test_direct_write_eager_encrypts_at_rest(hermetic_store: Path, monkeypatch) 
 
 
 def test_direct_write_decrypts_back_byte_exact(hermetic_store: Path) -> None:
-    """A normal encrypted read decrypts the at-rest ciphertext back verbatim."""
     from iai_mcp.direct_write import write_turn_direct
     from iai_mcp.direct_recency import read_recent_user_turns_direct
 

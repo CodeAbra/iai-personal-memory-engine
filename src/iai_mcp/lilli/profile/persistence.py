@@ -1,13 +1,3 @@
-"""Durable home for the autistic-cognition profile: one AES-256-GCM
-encrypted JSON blob in the store's ``_hippo_meta`` table, plus in-place
-hydration of the live process mappings from it.
-
-Single-writer: the daemon is the only process that calls
-``save_profile_state``. Every reader (the CLI, tests, the brain view) only
-loads. A miss therefore never writes a default blob -- it leaves the caller's
-in-memory state untouched.
-"""
-
 from __future__ import annotations
 
 import json
@@ -91,10 +81,6 @@ def save_profile_state(store: Any, *, knobs: dict, posterior: dict, pins: dict) 
 
 
 def reencrypt_profile_blob(store: Any, old_keys: list[bytes], new_key: bytes) -> str:
-    """Re-encrypt the durable profile blob to `new_key`, trying each of
-    `old_keys` to open it. Returns 'rotated' | 'absent' | 'stranded'. Never
-    overwrites ciphertext it cannot open -- a decrypt failure across every
-    supplied key leaves the row untouched."""
     db = _hippo_db(store)
     if db is None:
         return "absent"
@@ -136,13 +122,11 @@ def _warn_unreadable(store: Any, reason: str) -> None:
             {"reason": reason},
             severity="warning",
         )
-    except Exception:  # noqa: BLE001 -- the audit write must not mask the original failure
+    except Exception:  # noqa: BLE001
         logger.debug("profile_state_unreadable event write failed", exc_info=True)
 
 
 def persist_after_user_set(store: Any, state: dict, knob: str) -> bool:
-    """Persist the whole live profile and mark `knob` as user-pinned. Read-modify-write of the
-    durable blob, preserving accumulated posterior. Daemon-process writer only."""
     blob = load_profile_state(store) or {}
     pins = dict(blob.get("pins", {}))
     pins[knob] = datetime.now(timezone.utc).isoformat()
@@ -217,12 +201,6 @@ def load_profile_state(store: Any) -> "dict | None":
 
 
 def hydrate_profile(store: Any, state: dict, posterior: dict) -> dict:
-    """Load the stored profile into *state* / *posterior* IN PLACE.
-
-    Read-only w.r.t. the store. Never rebinds either mapping -- callers that
-    alias ``state`` (e.g. ``core.LIVE_KNOBS``) must keep seeing the same
-    object after this call.
-    """
     blob = load_profile_state(store)
     if blob is None:
         return {"hydrated": False, "dropped": []}

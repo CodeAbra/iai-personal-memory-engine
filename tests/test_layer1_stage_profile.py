@@ -1,9 +1,3 @@
-"""Guards for the hydrate/fetch stage bucket and the repeat-seen candidate-id
-overlap counter (``IAI_MCP_STAGE_PROFILE=1``), added to candidate assembly in
-``core.dispatch``'s ``memory_recall`` branch (``core/__init__.py``). Mirrors
-the ``degree`` stage bucket pattern already covered for ``recall_for_response``
-in ``tests/test_stage_profile_instrumentation.py``.
-"""
 from __future__ import annotations
 
 import threading
@@ -20,12 +14,9 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim; avoids loading the Rust embedder
+_DIM = 16
 _FIXED_CREATED_AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-# The sub-stage timers threaded through RecallResponse.stage_timings ->
-# response["_stage_timings"]: t11_t12 (written directly in _recall_core's
-# rust-scorer branch) plus the 10 keys merged in from hydrate_stage_timings.
 NEW_SUBSTAGE_KEYS = frozenset({
     "t11_t12",
     "ann_scan", "ann_inlist", "ann_decode",
@@ -73,8 +64,6 @@ def _clear_authority_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder — a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -130,10 +119,6 @@ def _seed_corpus(store: MemoryStore, cue_vec: list[float]) -> None:
 
 
 def _seed_deterministic_corpus(store: MemoryStore, cue_vec: list[float], base: int) -> None:
-    """Same shape as ``_seed_corpus`` but with STABLE ids/timestamps, so two
-    separately-built stores produce byte-identical candidate content — used
-    by the flag-off-vs-flag-on differential, which must never confound
-    "the instrumentation changed nothing" with "two random corpora differ"."""
     target_id = UUID(int=base + 1)
     store.insert(_make_rec(target_id, seed=1, surface="associative target record", embedding=cue_vec))
     for i in range(6):
@@ -164,10 +149,6 @@ def _store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_hydrate_bucket_reports_ann_getbatch_split(driver, _store, monkeypatch):
-    """IAI_MCP_STAGE_PROFILE=1 MUST report a hydrate bucket split into the
-    ANN-seed decode (hydrate_ann) and the get_batch decode (hydrate_getbatch),
-    with hydrate the sum of both — mirrors the shape of the existing degree
-    stage bucket."""
     monkeypatch.setenv("IAI_MCP_STAGE_PROFILE", "1")
     store = _store(driver)
     cue_vec = _seeded_vec(1)
@@ -190,10 +171,6 @@ def test_hydrate_bucket_reports_ann_getbatch_split(driver, _store, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_overlap_fraction_zero_on_first_call_full_on_identical_repeat(driver, _store, monkeypatch):
-    """First call on a store has no prior candidate set -- overlap is 0.0.
-    An identical repeat call (same store, same cue, no inserts/deletes in
-    between) resolves to the SAME candidate id set, so overlap is 1.0. The
-    fraction stays in [0, 1] on both calls."""
     monkeypatch.setenv("IAI_MCP_STAGE_PROFILE", "1")
     store = _store(driver)
     cue_vec = _seeded_vec(2)
@@ -216,11 +193,6 @@ def test_overlap_fraction_zero_on_first_call_full_on_identical_repeat(driver, _s
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_stage_timings_surface_in_response(driver, _store, monkeypatch):
-    """IAI_MCP_STAGE_PROFILE=1 sub-stage timers (t11_t12, ann_*, ge_*,
-    hops_snapshot) must reach the memory_recall JSON-RPC response as
-    response["_stage_timings"], not just the in-process
-    pipeline._last_stage_timings_ms global that no out-of-process caller
-    can read."""
     monkeypatch.setenv("IAI_MCP_STAGE_PROFILE", "1")
     store = _store(driver)
     cue_vec = _seeded_vec(6)
@@ -235,24 +207,11 @@ def test_stage_timings_surface_in_response(driver, _store, monkeypatch):
     for key in NEW_SUBSTAGE_KEYS:
         assert key in st, (key, st)
         assert st[key] >= 0.0, (key, st)
-    # This single in-process call populated both the response's per-call
-    # copy and the legacy global identically -- the fix reproduces the
-    # global's content faithfully, it does not fork a second measurement.
     assert st == _pipeline_mod._last_stage_timings_ms
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_stage_timings_response_survives_global_clobber_not_torn(driver, _store, monkeypatch):
-    """response["_stage_timings"] must come from a per-call structure, not
-    a live read of the pipeline._last_stage_timings_ms module global --
-    the daemon's asyncio.to_thread concurrent-request fan-out means a
-    second in-flight recall can clear/overwrite that global before this
-    call's response is built. Reproduced by clobbering the global from
-    inside the last hook that still runs before the response is built
-    (_backfill_hit_metadata) -- exactly the race window a module-global
-    read at the response site would fall into. A response built from the
-    global would observe the clobbered sentinel values; one built from the
-    per-call structure must not."""
     monkeypatch.setenv("IAI_MCP_STAGE_PROFILE", "1")
     store = _store(driver)
     cue_vec = _seeded_vec(7)
@@ -279,11 +238,6 @@ def test_stage_timings_response_survives_global_clobber_not_torn(driver, _store,
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_stage_timings_no_cross_thread_leak_under_concurrent_dispatch(driver, _store, monkeypatch):
-    """Real concurrent dispatch (ThreadPoolExecutor with a synchronization
-    barrier, matching the daemon's asyncio.to_thread request fan-out shape):
-    two recalls in flight at once must each surface their own per-call
-    stage timings in their own response, never a torn mix with the other
-    call's."""
     monkeypatch.setenv("IAI_MCP_STAGE_PROFILE", "1")
 
     cue_a = _seeded_vec(11)
@@ -326,9 +280,6 @@ def test_stage_timings_no_cross_thread_leak_under_concurrent_dispatch(driver, _s
 
     for resp in (resp_a, resp_b):
         assert "_stage_timings" in resp, resp
-    # A coherent per-call invariant (hydrate == ann + getbatch) must hold
-    # independently in BOTH responses -- a torn read across the two
-    # concurrent calls would break this pairing in at least one of them.
     for resp in (resp_a, resp_b):
         st = resp["_stage_timings"]
         assert "hydrate_ann" in st and "hydrate_getbatch" in st and "hydrate" in st
@@ -337,15 +288,6 @@ def test_stage_timings_no_cross_thread_leak_under_concurrent_dispatch(driver, _s
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_stage_profile_off_reports_neither_bucket_and_results_byte_identical(driver, _store, monkeypatch):
-    """With the flag unset, neither the hydrate bucket nor the overlap
-    fraction is computed, and recall results are byte-identical to a
-    twin store/corpus run with the flag on -- the instrumentation must be
-    a pure observer, never a behavior change. Two separately-built,
-    deterministically-seeded stores are compared (rather than two sequential
-    calls on one store) so write-side effects on the recall path
-    (write_event/boost_edges/coactivation) never confound the comparison,
-    and `_age_penalty`'s wall-clock `now()` read is frozen so the two calls,
-    made microseconds apart, do not diverge on that alone."""
     monkeypatch.setattr(_pipeline_mod, "_age_penalty", lambda _created_at: 0.5)
 
     cue_vec = _seeded_vec(3)
@@ -375,8 +317,6 @@ def test_stage_profile_off_reports_neither_bucket_and_results_byte_identical(dri
     assert resp_off.get("ann_path_used") == resp_on.get("ann_path_used")
     assert resp_off.get("exact_authority_used") == resp_on.get("exact_authority_used")
 
-    # The response-surfaced stage timings follow the flag exactly: absent
-    # off, present (and carrying every sub-stage key) on.
     assert "_stage_timings" not in resp_off
     assert "_stage_timings" in resp_on
     for key in NEW_SUBSTAGE_KEYS:

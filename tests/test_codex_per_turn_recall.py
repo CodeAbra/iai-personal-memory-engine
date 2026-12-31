@@ -1,16 +1,3 @@
-"""Synthetic-Codex host acceptance for the installed per-turn-recall hook.
-
-Runs the shared hook through the real Codex installer path (install_codex_hooks
-writes the script + renderer companion under a throwaway codex home, hooks.json
-wires it under UserPromptSubmit) rather than invoking a copy of the script
-directly, so a deploy-path regression (missing companion, wrong hooks_dir,
-broken reinstall/uninstall) surfaces here even when the emitter unit coverage
-in test_per_turn_recall_safety.py stays green.
-
-Hermetic: throwaway HOME/IAI_MCP_STORE/IAI_MCP_CODEX_HOME and a local AF_UNIX
-listener under the test's own temp root. Never the owner's live store, real
-socket, or real ~/.codex.
-"""
 from __future__ import annotations
 
 import json
@@ -56,8 +43,6 @@ class _InstalledCodex:
 
 @pytest.fixture
 def installed_codex(monkeypatch: pytest.MonkeyPatch):
-    # Short root: the fake recall socket's AF_UNIX path has a ~104 byte limit,
-    # well below pytest's nested default tmp_path.
     root = Path(tempfile.mkdtemp(dir="/tmp", prefix="iai-cxpt-"))
     installed = _InstalledCodex(
         root=root, home=root / "home", codex_home=root / "codex-home",
@@ -116,8 +101,6 @@ def _run_installed_hook(
 
 
 class _RecallPeer:
-    """Minimal fake daemon: accept one connection, read to newline, reply once."""
-
     def __init__(self, path: Path, reply: bytes) -> None:
         self.path, self.reply = path, reply
         self.requests: "list[dict]" = []
@@ -204,9 +187,6 @@ def test_installed_hook_emits_working_tier_and_foresight_together(
 def test_installed_hook_emits_live_state_fallback_and_agent_registry(
     installed_codex: _InstalledCodex,
 ) -> None:
-    # No working-tier snapshot for this session -> emit_live_state and
-    # emit_working_tier stay silent; the eager continuity cache carries both
-    # the live-state and agent-registry blocks instead.
     (installed_codex.store / ".session-continuity.cached.md").write_text(
         "<iai-mcp-live-state>\n"
         "goal: recover the pending agent\n"
@@ -265,9 +245,6 @@ def test_installed_socket_recall_uses_deployed_renderer_companion(
 def test_installed_socket_recall_degrades_when_renderer_missing(
     installed_codex: _InstalledCodex,
 ) -> None:
-    # A prior installer regression dropped the renderer companion on deploy;
-    # deleting it here reproduces that failure mode and proves the socket
-    # path still degrades to a silent no-op instead of a crash.
     script = _recall_script_path(installed_codex)
     script.with_name(_RECALL_RENDER_HELPER).unlink()
     reply = json.dumps({

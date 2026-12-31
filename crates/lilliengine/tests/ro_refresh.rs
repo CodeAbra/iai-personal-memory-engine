@@ -1,8 +1,3 @@
-//! Read-only snapshot refresh: `refresh_read_view` re-arms an open reader to
-//! the newest committed state in place — the freshness path that replaces the
-//! close + reopen (and its whole-table lazy index rebuild) the RO pool
-//! otherwise pays after every commit.
-
 use lillibrain::Value;
 use lilliengine::conn::Connection;
 use tempfile::tempdir;
@@ -74,7 +69,6 @@ fn refresh_moves_reader_to_newest_committed_snapshot() {
 
     insert_committed(&mut writer, "s1", "d-fresh");
 
-    // Snapshot isolation until refresh: the reader's view must not move.
     assert_eq!(count_src(&mut reader, "s1"), before);
 
     assert!(
@@ -108,12 +102,9 @@ fn refresh_adopts_writer_published_pair_at_new_generation() {
     let path = path.to_str().unwrap();
     let mut writer = setup_writer(path);
 
-    // First reader misses (nothing published yet) and records demand.
     let mut reader = Connection::open_read_only(path, 0).unwrap();
     assert!(!reader.col_index_ready("edges"));
 
-    // Demand is live, so this commit publishes the writer's built pair at
-    // the post-commit generation.
     insert_committed(&mut writer, "s2", "d-pub");
 
     assert!(reader.refresh_read_view().unwrap());
@@ -121,7 +112,6 @@ fn refresh_adopts_writer_published_pair_at_new_generation() {
         reader.col_index_ready("edges"),
         "refresh must adopt the published pair — no lazy rebuild"
     );
-    // The adopted index must serve the refreshed data exactly.
     assert_eq!(count_src(&mut reader, "s2"), 7);
 }
 

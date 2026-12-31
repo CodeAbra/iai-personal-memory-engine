@@ -1,8 +1,3 @@
-"""The nightly re-exposure probe scheduler: opens at most once per interval
-on an unpinned blank_recall knob, resets the posterior durably, and clears
-its own marker after the run that consumed (or failed to consume) it.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -101,11 +96,6 @@ def _write_probe_session(
     )
 
 
-# ---------------------------------------------------------------------------
-# 1. DURABILITY: probe-open reset survives fresh-process hydration
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_probe_open_reset_survives_fresh_process_hydration(
     tmp_path, monkeypatch, driver,
@@ -149,11 +139,6 @@ def test_probe_open_reset_survives_fresh_process_hydration(
     )
 
 
-# ---------------------------------------------------------------------------
-# 2. PIN: a pinned task_support opens no probe
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_pinned_task_support_opens_no_probe(tmp_path, monkeypatch, driver) -> None:
     _set_driver(monkeypatch, driver)
@@ -169,11 +154,6 @@ def test_pinned_task_support_opens_no_probe(tmp_path, monkeypatch, driver) -> No
     assert done is True
     assert payload["knobs_skipped"]["task_support"] == "skipped_pinned_by_user"
     assert not query_events(store, kind="task_support_probe", limit=5)
-
-
-# ---------------------------------------------------------------------------
-# 3. CADENCE: cadence not elapsed => no new probe
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -229,12 +209,6 @@ def test_cadence_elapsed_after_interval_opens_a_new_probe(tmp_path, monkeypatch,
     assert len(events) == 2, "an elapsed cadence must open a fresh probe"
 
 
-# ---------------------------------------------------------------------------
-# 4. STEP-LEVEL RECOVERY: a closed probe with real follow-through moves the
-#    knob through the real step, and the marker is gone afterward
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_step_level_recovery_moves_knob_and_clears_marker(tmp_path, monkeypatch, driver) -> None:
     _set_driver(monkeypatch, driver)
@@ -245,7 +219,7 @@ def test_step_level_recovery_moves_knob_and_clears_marker(tmp_path, monkeypatch,
     knobs = default_state()
     knobs["task_support"] = "blank_recall"
     opened_at = now - timedelta(days=3)
-    active_until = opened_at + timedelta(hours=48)  # already expired
+    active_until = opened_at + timedelta(hours=48)
     posterior = {"task_support": {"probe_active_until": active_until.isoformat()}}
     save_profile_state(store, knobs=knobs, posterior=posterior, pins={})
     write_event(
@@ -253,9 +227,6 @@ def test_step_level_recovery_moves_knob_and_clears_marker(tmp_path, monkeypatch,
         data={"active_until": active_until.isoformat(), "opened_night": opened_at.isoformat()},
         severity="info", buffered=False,
     )
-    # The step reads the pending marker off core._posterior_state (the live
-    # global), not off the durable blob directly -- hydrate it in, the way
-    # a real process would have from the night the probe opened.
     assert core.ensure_profile_hydrated(store)["hydrated"] is True
 
     base = now - timedelta(hours=40)
@@ -275,11 +246,6 @@ def test_step_level_recovery_moves_knob_and_clears_marker(tmp_path, monkeypatch,
     blob = load_profile_state(store)
     assert blob["knobs"]["task_support"] == "cued_recognition"
     assert "probe_active_until" not in blob["posterior"].get("task_support", {})
-
-
-# ---------------------------------------------------------------------------
-# 5. RE-ARM after an EMPTY probe
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -302,7 +268,6 @@ def test_empty_probe_does_not_move_and_re_arms_incumbent_defense(tmp_path, monke
     )
     assert core.ensure_profile_hydrated(store)["hydrated"] is True
 
-    # Only one probe session -- below MIN_PROBE_FOLLOW_SESSIONS.
     base = now - timedelta(hours=40)
     _write_probe_session(store, prefix="empty", i=0, base=base, followed=True)
 
@@ -320,15 +285,11 @@ def test_empty_probe_does_not_move_and_re_arms_incumbent_defense(tmp_path, monke
         "the expired marker must be cleared post-loop even on an empty probe"
     )
 
-    # Re-arm: the marker's absence means seed_incumbent_posterior no longer
-    # early-returns, so the incumbent gets defended again.
     reseed_target = dict(ts_posterior)
     seeded = seed_incumbent_posterior("task_support", "blank_recall", reseed_target)
     assert seeded.get("alphas", {}).get("blank_recall") is not None, (
         "an empty posterior after the marker clear must re-arm the incumbent seed"
     )
 
-    # The stale-marker leak is closed: without the marker, apply structurally
-    # cannot up-set the knob on a thin/false cued_recognition observation.
     thin_verdict = _apply_task_support_tuning("blank_recall", "cued_recognition", ts_posterior)
     assert thin_verdict == "blank_recall"

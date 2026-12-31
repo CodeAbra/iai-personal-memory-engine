@@ -1,17 +1,3 @@
-"""Real-cue recall accuracy harness.
-
-Measures recall@k on real, owner-labelled cue text against an isolated,
-read-only COPY of the operator's own Hippo store. Every cue is dispatched
-through ``core.dispatch`` — the same production entry point the daemon
-serves recall through — so the D-A exact-authority merge, confidence-gated
-escalation, multi-seed widening, and the structural cleanup attractor are
-all exercised exactly as they run in production.
-
-Reads the labelled fixture at ``IAI_MCP_EVAL_FIXTURE_PATH`` (or the default
-local path below); never mines or writes it. The companion labelling
-script (``scripts/label_real_thread_cues.py``) produces that fixture.
-"""
-
 from __future__ import annotations
 
 import json
@@ -43,7 +29,6 @@ _AFTER_STRUCTURAL_WEIGHT = 0.8
 
 
 def fixture_path() -> Path:
-    """Resolve the labelled fixture path: env override, else the local default."""
     env_val = os.environ.get("IAI_MCP_EVAL_FIXTURE_PATH")
     if env_val:
         return Path(env_val).expanduser()
@@ -51,15 +36,6 @@ def fixture_path() -> Path:
 
 
 def _verify_graph_cache_copy(dest: Path) -> None:
-    """Fail loud when the copied graph-cache snapshot is torn or absent.
-
-    The live daemon rewrites ``runtime_graph_cache.json`` via an atomic
-    tmp+rename on its own rebuild cadence; a copy racing that rewrite can
-    observe a vanished or 0-byte file between the rename and the next
-    write. A structurally-cold eval copy produced by that race must raise
-    here rather than silently reach ``assert_graphcache_generation_parity``
-    already broken.
-    """
     if not dest.exists():
         raise RuntimeError(
             f"graph-cache copy vanished after shutil.copy2: {dest} -- the "
@@ -83,18 +59,6 @@ def _verify_graph_cache_copy(dest: Path) -> None:
 
 
 def _copy_real_store(dest: Path) -> Path:
-    """Copy the real Hippo store (db + WAL + key + graph cache) into ``dest``.
-
-    Read-only against the source: every step is ``shutil.copy2``, never an
-    open-for-write. Mirrors ``tests/test_migrate_to_lilli_dryrun.py:57-75``
-    (db + WAL sidecar) extended with the ``.crypto.key`` +
-    ``runtime_graph_cache.json`` pair from
-    ``bench/isolated_daemon_boot_proof.py:411-441`` — both live at the store
-    root (sibling of ``hippo/``), and both must travel with the copy: the
-    key so the copy decrypts against the same ciphertext, the graph cache so
-    the copy's community/soft-gate mechanism is structure-informed rather
-    than cold-degraded.
-    """
     real_root = _operator_home() / ".iai-mcp"
     real_db = real_root / "hippo" / "brain.sqlite3"
     if not real_db.exists():
@@ -134,12 +98,6 @@ def _copy_real_store(dest: Path) -> Path:
 
 
 def _open_copy_store_shared(copy_root: Path) -> MemoryStore:
-    """Open the copy in SHARED mode (builds the HNSW ANN index) and shim reinforce.
-
-    Reinforce-defer shim: dispatch's default reinforce path writes metadata
-    even on a copy; a no-op protects byte-reproducibility across repeated
-    runs (source: ``bench/recall_accuracy.py:1461``).
-    """
     os.environ["IAI_MCP_STORE"] = str(copy_root)
     store = MemoryStore(path=copy_root, access_mode=AccessMode.SHARED)
     store.queue_reinforce = lambda *_a, **_kw: None  # type: ignore[method-assign]
@@ -148,9 +106,6 @@ def _open_copy_store_shared(copy_root: Path) -> MemoryStore:
 
 @contextmanager
 def open_eval_copy_store(*, driver: str | None = None) -> Iterator[MemoryStore]:
-    """Open a fresh read-only-sourced copy of the real store for the duration
-    of the ``with`` block, closing it on exit. The temp copy directory is
-    removed on exit too (``TemporaryDirectory`` cleanup)."""
     if driver == "lilli":
         os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
     elif driver == "stdlib":
@@ -166,19 +121,6 @@ def open_eval_copy_store(*, driver: str | None = None) -> Iterator[MemoryStore]:
 
 
 def warm_eval_copy_store(store: MemoryStore) -> None:
-    """Force both in-RAM recall indexes warm, matching how a long-lived
-    production store stays warm across a session.
-
-    A freshly-opened copy starts cold on both: the recall-path entry points
-    (``lexical_query_warm``, ``exact_top_k(build_if_cold=False)``) silently
-    degrade a cold index to an empty or race-dependent result instead of
-    ever rebuilding it, so an unwarmed copy manufactures misses production
-    never serves. ``lexical_search`` builds unconditionally on a generation
-    mismatch regardless of the query text, and ``exact_top_k(...,
-    build_if_cold=True)`` builds the exact-cosine matrix synchronously --
-    both entry points already exist for exactly this purpose (the scoped-
-    search surface and the interactive-labelling precedent respectively).
-    """
     store.lexical_search("warm", k=1)
     from iai_mcp.embed import embedder_for_store
 
@@ -188,30 +130,6 @@ def warm_eval_copy_store(store: MemoryStore) -> None:
 
 
 def assert_graphcache_generation_parity(store: MemoryStore) -> None:
-    """Fail loud when the copied graph-cache snapshot cannot serve the
-    discovery-pool inputs (community assignment + rich-club) it was copied
-    with -- a generation mismatch changes candidate-pool MEMBERSHIP, not
-    merely a rank-fusion weight, so this must never degrade silently.
-
-    Reads via ``load_recall_structural`` FIRST: on a fresh process the
-    module-global generation counter starts at 0 and is bootstrapped from
-    the on-disk snapshot only inside that call, before it consults the
-    overlay internally. Calling ``consult_overlay`` standalone ahead of
-    this bootstrap compares the (still-zero) counter against the real
-    on-disk generation and raises on every single-store-per-process
-    invocation, independent of whether the copy is actually current.
-
-    An age/dirty-count freshness-fuse trip alone is not fatal here: the
-    fuse only bounds how long a snapshot may serve without a rebuild, and
-    the last-good/normal fallbacks it triggers still decode the SAME
-    copied file, so discovery-pool membership survives that bypass
-    reason. Every other bypass reason (epoch mismatch, parity mismatch,
-    absent snapshot, a failed invariant check) means the copy cannot
-    serve its own structural state and must raise -- including when the
-    fallback still resolves to the `normal`/`last_good` decode tiers
-    rather than the fully-warm overlay, since those tiers do not
-    guarantee the same generation the copy was taken at.
-    """
     _assignment, _rich_club, _max_degree, structural_source, _node_degrees = (
         runtime_graph_cache.load_recall_structural(store)
     )
@@ -237,7 +155,6 @@ def assert_graphcache_generation_parity(store: MemoryStore) -> None:
 
 @contextmanager
 def _toggles(**envs: str) -> Iterator[None]:
-    """Set env vars on enter, restore (or delete) the originals on exit."""
     originals: dict[str, str | None] = {}
     try:
         for key, value in envs.items():
@@ -254,13 +171,6 @@ def _toggles(**envs: str) -> Iterator[None]:
 
 @contextmanager
 def _structural(weight: float) -> Iterator[None]:
-    """Scope a ``structural_weight`` override onto the live profile_state global.
-
-    ``core._profile_state`` is the SAME dict object ``dispatch`` reads (and
-    ``LIVE_KNOBS`` aliases) — mutate the key in place and restore it on exit,
-    mirroring the direct-mutation pattern used across the test suite (e.g.
-    ``tests/test_hebbian.py:81``, ``tests/test_recall_verbatim_mode.py:417``).
-    """
     original = core._profile_state.get("structural_weight")
     core._profile_state["structural_weight"] = weight
     try:
@@ -293,16 +203,6 @@ def dispatch_cue_traced(
     structural_weight: float | None = None,
     store: MemoryStore | None = None,
 ) -> tuple[list[str], set[str]]:
-    """Dispatch ONE cue with ``IAI_MCP_RECALL_TRACE=1`` enabled.
-
-    If ``store`` is supplied, dispatches against it directly (the caller owns
-    the store's lifecycle — used when a test wants byte-identity checks
-    around the SAME open copy). Otherwise opens a fresh copy of the real
-    store for this one call and closes it before returning.
-
-    Returns ``(returned_ids, marks_set)`` where ``marks_set`` is the set of
-    ``_recall_trace_ms`` mark names that fired during the dispatch.
-    """
     weight = structural_weight if structural_weight is not None else (
         _AFTER_STRUCTURAL_WEIGHT if cue.get("expects_structural") else 0.0
     )
@@ -379,13 +279,6 @@ def _validate_fixture_dict(raw: dict) -> list[dict]:
 
 
 def run_both_passes(fixture: "dict | Path | None" = None, *, driver: str | None = None) -> dict:
-    """Run the baseline (mechanisms off) and after (shipped defaults) passes.
-
-    ``fixture`` accepts either an already-loaded fixture dict (``{"cues": [...]}``)
-    or a ``Path``/``None`` to a fixture JSON file (resolved via ``fixture_path()``
-    when ``None``). Both passes share the same store copy; reinforce is
-    shimmed to no-op before either pass runs so neither mutates the copy.
-    """
     if isinstance(fixture, dict):
         resolved_path = fixture.get("_source_path", "in-memory")
         cues = _validate_fixture_dict(fixture)
@@ -424,7 +317,7 @@ def run_both_passes(fixture: "dict | Path | None" = None, *, driver: str | None 
         "fixture_path": str(resolved_path),
         "cue_count": len(cues),
         "baseline": baseline_result,
-        "after_184": after_result,
+        "after": after_result,
     }
 
 
@@ -432,7 +325,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Measure real-cue recall accuracy against a read-only copy of the owner's Hippo store."
+        description="Measure real-cue recall accuracy against a read-only copy of a real Hippo store."
     )
     parser.add_argument("--fixture", type=Path, default=None)
     parser.add_argument("--driver", choices=["stdlib", "lilli"], default="stdlib")

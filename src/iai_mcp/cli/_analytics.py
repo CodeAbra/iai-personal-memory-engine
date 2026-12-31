@@ -1,5 +1,3 @@
-"""Analytics, query, build, and migrate commands for the iai-mcp CLI."""
-
 from __future__ import annotations
 
 import argparse
@@ -114,10 +112,6 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         if verbose:
             print(f"[{i + 1}/{n}] migrating...")
 
-    # --reembed-from-text owns --resume / --rollback when combined with it:
-    # resume continues the reembed from its last committed window, rollback
-    # discards the reembed checkpoint. Checked before the schema-migration
-    # resume/rollback so the two machines never cross wires.
     if bool(getattr(args, "reembed_from_text", False)):
         from iai_mcp.migrate import migrate_reembed_from_text
         from iai_mcp.migrate._reembed_from_text import _clear_resume_cursor
@@ -161,7 +155,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         )
         if result.get("restart_required"):
             print(
-                "restart IAE before recall so the vector indexes reopen at the new dimension"
+                "restart the daemon before recall so the vector indexes reopen at the new dimension"
             )
         return 0
 
@@ -262,14 +256,6 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
 
 def cmd_migrate_to_lilli(args: argparse.Namespace) -> int:
-    """Copy a SQLite Hippo store verbatim into a fresh lilli store, then verify.
-
-    Writes only to the explicit --dst root and NEVER swaps the live store.  The
-    migrator opens the source read-only; the verifier confirms byte-equality
-    across per-table counts, ciphertext/decrypt parity, recall, and temporal
-    recall.  Returns non-zero on any RED dimension so the operator never proceeds
-    to a cutover on a failed verify.
-    """
     import sys as _sys
     from pathlib import Path
 
@@ -295,9 +281,6 @@ def cmd_migrate_to_lilli(args: argparse.Namespace) -> int:
     prune_before = getattr(args, "prune_telemetry_before", None)
     verbose = bool(getattr(args, "verbose", False))
 
-    # Fail loud on an unparseable cutoff before any migration work begins --
-    # rejecting it only inside migrate_sqlite_to_lilli would still let a
-    # long copy of earlier tables run first.
     if prune_before is not None:
         try:
             prune_before = normalize_prune_cutoff(prune_before)
@@ -335,15 +318,6 @@ def cmd_migrate_to_lilli(args: argparse.Namespace) -> int:
 
 
 def cmd_migrate_to_lilli_swap(args: argparse.Namespace) -> int:
-    """Preview or perform the in-place swap of a verified native copy into the
-    live store root.
-
-    Dry-run (the default) reports the detected format, the resolved store
-    root, the backup directory an apply would create, and any blockers --
-    without writing anything. Apply requires --yes in addition to --apply;
-    the source argument stays required, so no invocation defaults to the
-    live store by accident.
-    """
     import sys as _sys
     from pathlib import Path as _Path
 
@@ -369,12 +343,6 @@ def cmd_migrate_to_lilli_swap(args: argparse.Namespace) -> int:
     try:
         summary = swap_migrated_store(src, apply=apply_mode, dst_root=dst, batch=batch)
     except OSError as exc:
-        # Reached only by a genuine mid-mutation failure (e.g. the second
-        # rename): lock-acquisition and post-success cleanup failures are
-        # both handled without raising. A raw traceback here would leave
-        # the operator with no pointer to the readable three-way state
-        # (backup + staging tree + marker) the swap's own crash safety
-        # left behind -- point at it explicitly instead.
         live_root = _Path(src).resolve().parent.parent
         print(
             f"error: the swap failed mid-mutation ({exc}). The store at "
@@ -437,9 +405,6 @@ def cmd_migrate_to_lilli_swap(args: argparse.Namespace) -> int:
 
 
 def cmd_deferred_unlock_dead_pids(args: argparse.Namespace) -> int:
-    """Unlock `.processing-<pid>.jsonl` files in the deferred-captures dir whose owner
-    PID is dead or differs from the live daemon's PID. Renames each back to `.jsonl`
-    so the next drain tick claims it. Idempotent; collision-safe."""
     import json as _json
     import sys as _sys
 
@@ -494,7 +459,7 @@ def cmd_bank_recall(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_topology(args: argparse.Namespace) -> int:  # noqa: ARG001 -- argparse contract
+def cmd_topology(args: argparse.Namespace) -> int:  # noqa: ARG001
     from iai_mcp import cli as _cli
 
     def _fmt(v) -> str:

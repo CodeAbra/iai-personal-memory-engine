@@ -1,27 +1,3 @@
-"""Dispatch-level byte differential: the byte-parity gate never enters
-`core.dispatch` (it calls `recall_for_response` directly), so this is the
-only coverage that proves a resident-cache hit reproduces a fresh fetch's
-served score through the real dispatch path.
-
-The target is reachable ONLY through a hop1 edge (a small `K_CANDIDATES`
-keeps it outside the ANN top-k) so every recall in this file actually
-resolves it through `_resident_split`/`_resident_hit_views` -- a target
-always found via ANN would never exercise the code this gate exists to
-cover (see `test_rank_index_live_path.py`'s identical hop-reachable shape).
-
-`IAI_MCP_W_DEGREE=0` neutralizes the degree term: this store never builds
-the corpus-wide warm bundle before the first recall (`_incident_edges_warm`
-degrades to a `store.incident_edges` scan), so the FIRST recall computes
-the hop target's degree from that cold scan while later recalls read a
-freshly-cached warm-graph degree -- a real but pre-existing input
-difference upstream of `_rank_index.py`/`core.py`'s hydrate block, not a
-residency-path regression, and it would otherwise perturb the very score
-this gate compares for a reason unrelated to what it tests. The remaining
-score delta across recalls is float32 ULP-level jitter (compared with
-`pytest.approx`), not something byte-parity's frozen-graph capture ever
-has to tolerate -- this gate exists precisely because `core.dispatch`'s
-live hydrate path does.
-"""
 from __future__ import annotations
 
 import logging
@@ -39,7 +15,7 @@ from iai_mcp.store import MemoryStore, flush_edge_buffer, flush_record_buffer
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim; avoids loading the Rust embedder
+_DIM = 16
 _FALLBACK_MARKER = "rank_index_snapshot_failed"
 
 
@@ -83,8 +59,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder -- a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -99,9 +73,6 @@ def _seeded_vec(seed: int) -> list[float]:
 
 
 def _orthogonal_vec(base: list[float], seed: int) -> list[float]:
-    """A unit vector with near-zero cosine to `base` -- far enough from the
-    cue that a small ANN k never surfaces it, so it is reachable ONLY via a
-    graph edge."""
     rng = np.random.default_rng(seed)
     noise = rng.standard_normal(_DIM).astype(np.float32)
     b = np.asarray(base, dtype=np.float32)
@@ -144,10 +115,6 @@ def _make_rec(
 
 
 def _seed_hop_reachable_corpus(store: MemoryStore, cue_vec: list[float]) -> MemoryRecord:
-    """A seed near the cue plus two near-cue fillers (so ANN k=3 fills on
-    cue-adjacent records only) and a hop target, reachable ONLY through a
-    hebbian edge from the seed, carrying the elevated valence/salience_level
-    this gate proves survive the resident-cache round trip."""
     seed = _make_rec(uuid4(), "seed near the cue", cue_vec)
     near_1 = _make_rec(uuid4(), "near-cue filler one", cue_vec)
     near_2 = _make_rec(uuid4(), "near-cue filler two", cue_vec)
@@ -179,8 +146,6 @@ def _dispatch_recall(store: MemoryStore, cue_vec: list[float], session_id: str) 
 
 
 def _target_hit(resp: dict, target_id: UUID) -> "tuple | None":
-    """The one hit this gate compares: the resident-candidate target's own
-    (id, score, reason)."""
     for h in resp.get("hits", []):
         if h["record_id"] == str(target_id):
             return (h["record_id"], h["score"], h["reason"])
@@ -191,15 +156,6 @@ _DEG_NORM_RE = re.compile(r"deg_norm [0-9.]+\*")
 
 
 def _normalize_reason(reason: str) -> str:
-    """Strips the raw `deg_norm` value the served reason prints even when
-    its weight is 0: with no warm bundle built before the first recall,
-    `_incident_edges_warm` degrades to a cold `store.incident_edges` scan
-    on that call only, so the hop target's computed degree (not its scoring
-    weight) differs between the first, cold recall and every later,
-    warm-bundle-backed one -- an input difference upstream of the resident
-    cache this gate is not testing. `IAI_MCP_W_DEGREE=0` already zeroes its
-    contribution to the score; this only keeps the volatile raw value from
-    also breaking reason-string equality."""
     return _DEG_NORM_RE.sub("deg_norm N*", reason)
 
 
@@ -215,17 +171,11 @@ def _store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_hop_target_reproduces_across_dispatches_rust_path(
     driver, _store, monkeypatch, caplog,
 ):
-    """Three `core.dispatch` recalls of the SAME cue: recall 1 fetches the
-    hop target fresh (a resident-cache MISS), an in-place write (unchanged
-    content) evicts it, recall 2 re-fetches it fresh again (another MISS),
-    recall 3 finally serves it from the resident cache (a HIT). The served
-    hit must reproduce across all three, and the Rust scorer must stay
-    engaged (no fallback marker)."""
     store = _store(driver)
     cue_vec = _seeded_vec(11)
     target = _seed_hop_reachable_corpus(store, cue_vec)
     stub_embedder_for_store(monkeypatch, _StubEmbedder(cue_vec))
-    retrieve.build_runtime_graph(store)  # registers the write-time sync hook
+    retrieve.build_runtime_graph(store)
 
     caplog.set_level(logging.DEBUG, logger="iai_mcp.core")
 
@@ -240,7 +190,7 @@ def test_hop_target_reproduces_across_dispatches_rust_path(
     fallback1 = [r for r in caplog.records if _FALLBACK_MARKER in r.getMessage()]
     assert not fallback1, f"recall 1 unexpectedly tripped the fallback: {[r.getMessage() for r in fallback1]}"
 
-    store.update(target)  # unchanged content -- evicts the resident entry
+    store.update(target)
     assert handle.resident.get(target.id) is None, "fixture self-check: the write must evict the resident entry"
 
     caplog.clear()
@@ -275,17 +225,12 @@ def test_hop_target_reproduces_across_dispatches_rust_path(
 def test_hop_target_reproduces_across_dispatches_python_fallback_path(
     driver, _store, monkeypatch,
 ):
-    """Same three-dispatch shape, forced onto the Python-fallback scorer
-    (`IAI_MCP_RECALL_RUST_SCORER_OFF=1`): the resident-cache HIT on recall
-    3 must reproduce recall 1/2's fresh-fetch score and reason -- including
-    the `xval` valence-multiplier term -- proving a resident hit on the
-    fallback path carries its real valence and salience_level (not 0.0)."""
     monkeypatch.setenv("IAI_MCP_RECALL_RUST_SCORER_OFF", "1")
     store = _store(driver)
     cue_vec = _seeded_vec(12)
     target = _seed_hop_reachable_corpus(store, cue_vec)
     stub_embedder_for_store(monkeypatch, _StubEmbedder(cue_vec))
-    retrieve.build_runtime_graph(store)  # registers the write-time sync hook
+    retrieve.build_runtime_graph(store)
 
     from iai_mcp.store._rank_index import rank_index_for
     handle = rank_index_for(store)
@@ -293,7 +238,7 @@ def test_hop_target_reproduces_across_dispatches_python_fallback_path(
     resp1 = _dispatch_recall(store, cue_vec, session_id="dispatch-diff-fallback")
     assert handle.resident.get(target.id) is not None
 
-    store.update(target)  # unchanged content -- evicts the resident entry
+    store.update(target)
     assert handle.resident.get(target.id) is None
 
     resp2 = _dispatch_recall(store, cue_vec, session_id="dispatch-diff-fallback")

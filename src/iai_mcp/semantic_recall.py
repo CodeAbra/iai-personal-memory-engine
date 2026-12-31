@@ -47,7 +47,7 @@ def _construct_with_budget(root: "str | Path") -> "tuple[Any, float]":
             emb = _embed_mod.embedder_for_store(None)
             emb.embed(_SMOKE_ENCODE_TEXT)
             box["emb"] = emb
-        except Exception as exc:  # noqa: BLE001 — construct/encode failure: stay floor
+        except Exception as exc:  # noqa: BLE001
             box["err"] = exc
             logger.debug("construct_with_budget_failed: %s", exc)
         finally:
@@ -65,8 +65,6 @@ def _construct_with_budget(root: "str | Path") -> "tuple[Any, float]":
             if isinstance(
                 _worker_err, (EmbedderConfigError, EmbedIdentityMismatch)
             ):
-                # A selection refusal is misconfiguration, not slowness —
-                # the recency floor would mask it as a degraded answer.
                 raise _worker_err
         return None, (_time.monotonic() - t0) * 1000.0
     return box["emb"], box.get("ms", (_time.monotonic() - t0) * 1000.0)
@@ -134,7 +132,7 @@ def _get_or_open_warm_local_store(store_root: Path) -> "Any":
         store = MemoryStore(str(store_root))
         _WARM_LOCAL_STORE = store
         return store
-    except Exception as exc:  # noqa: BLE001 — store open failure: fall back to ANN-only
+    except Exception as exc:  # noqa: BLE001
         logger.debug("local_store_open_failed: %s", exc)
         return None
 
@@ -169,11 +167,6 @@ def _recall_daemon_down_post_warm(
             store_root, list(_test_vec), n, cue, session_id, embedder=embedder
         )
 
-    # The budget-bounded constructor had no store handle, so the vector-space
-    # guards run HERE, on the freshly opened store: a cross-generation or
-    # wrong-dim answer served confidently is worse than no answer. Guard
-    # FAILURES (e.g. an unreadable meta table) keep the old recency-floor
-    # degrade; only genuine refusals propagate.
     from iai_mcp.embed import (
         REEMBED_RUNBOOK_HINT,
         EmbedderConfigError,
@@ -197,7 +190,7 @@ def _recall_daemon_down_post_warm(
         _enforce_store_embed_identity(local_store, embedder, allow_mismatch=False)
     except (EmbedderConfigError, EmbedIdentityMismatch):
         raise
-    except Exception as _guard_exc:  # noqa: BLE001 -- guard fault, not refusal
+    except Exception as _guard_exc:  # noqa: BLE001
         logger.debug("daemon_down_identity_guard_failed: %s", _guard_exc)
         rows = _degrade(store_root, cue, limit=n, session_id=session_id)
         return _stamp_degrade_source(rows)
@@ -211,17 +204,6 @@ def _recall_daemon_down_post_warm(
         def _injected_embedder_for_store(_store: "Any", **_kwargs: "Any") -> "Any":
             return _captured_embedder
 
-        # INVARIANT: single-process, single-recall-per-process only.
-        # The warm embedder is injected by swapping the module-global
-        # embedder_for_store because core.dispatch resolves the model via that
-        # global rather than an explicit parameter. This swap is NOT
-        # concurrency-safe: two recalls in the same process would race the
-        # global (one could observe the other's injected or restored binding,
-        # or see a torn binding while finally restores mid-dispatch). It is
-        # safe here because the sole caller is the short-lived daemon-down CLI,
-        # which runs exactly one recall per process. Do NOT call this path from
-        # the daemon or any threaded/concurrent context without first plumbing
-        # the embedder as an explicit argument through core.dispatch.
         _orig_efs = _embed_mod.embedder_for_store
         try:
             _embed_mod.embedder_for_store = _injected_embedder_for_store
@@ -245,12 +227,9 @@ def _recall_daemon_down_post_warm(
                 }
                 for h in hits_raw[:n]
             ]
-    except Exception as exc:  # noqa: BLE001 — structural path failure: ANN-only fallback
+    except Exception as exc:  # noqa: BLE001
         logger.debug("daemon_down_structural_path_failed: %s", exc)
 
-    # embedder threads through so the ANN rail's identity guard also covers
-    # this fallback; the guard already passed once on local_store above, but
-    # the rail re-opens its own DB handle and must verify what it serves from.
     return _ann_only_daemon_down(
         store_root, list(_test_vec), n, cue, session_id, embedder=embedder
     )
@@ -366,7 +345,7 @@ def _emit_recall_source(
             severity="info",
             session_id=session_id or "-",
         )
-    except Exception:  # noqa: BLE001 -- telemetry must never break recall
+    except Exception:  # noqa: BLE001
         try:
             logger.debug("recall_source_emit_failed source=%s", source)
         except Exception:  # noqa: BLE001
@@ -387,15 +366,10 @@ def _fetch_records_by_labels(
     root = Path(store_root)
     try:
         db = HippoDB(root, access_mode=AccessMode.SHARED, read_only=True, _lock_timeout_override=0.25)
-    except Exception:  # noqa: BLE001 -- store unopenable: nothing to serve
+    except Exception:  # noqa: BLE001
         return []
     try:
         if embedder is not None:
-            # The identity guard MUST run outside the row-serving try below:
-            # its swallow-all handler would convert a refusal into [], and a
-            # rail that cannot verify the vector space must never emit
-            # confident rows — refusals raise to the caller, guard faults
-            # return [] so the caller falls to the recency degrade.
             from types import SimpleNamespace as _NS
 
             from iai_mcp.embed import (
@@ -410,7 +384,7 @@ def _fetch_records_by_labels(
                 )
             except (EmbedderConfigError, EmbedIdentityMismatch):
                 raise
-            except Exception:  # noqa: BLE001 -- guard fault, not refusal
+            except Exception:  # noqa: BLE001
                 return []
 
         return _serve_rows_for_labels(root, db, vec_labels, n)
@@ -443,14 +417,6 @@ def _serve_rows_for_labels(
 
         results: list[dict] = []
         for label in vec_labels[:n]:
-            # This vec_label = ? equality is a second beneficiary of the records
-            # vec_label index: the engine serves it through the ColIndex
-            # ``col = <literal>`` branch (single-value probe + full-predicate
-            # re-apply), so it is index-served and scan-parity on migrated stores
-            # exactly like the ``vec_label IN (...)`` recall lookup.
-            # Recall read: route through the RO pool (lock-free on lilli,
-            # falls back to the shared writer conn on stdlib) so this read
-            # never serializes behind background write activity.
             with db.ro_conn() as _rc:
                 row = _rc.execute(
                     "SELECT id, literal_surface, created_at FROM records"

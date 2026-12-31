@@ -64,9 +64,6 @@ def backup(output: Path | None = None) -> Path:
 
     for name in [
         ".crypto.key",
-        # Retained pre-rotation generations: restoring a backup taken during
-        # an outstanding partial rotation without this file strands exactly
-        # the rows it exists to save.
         ".crypto.key.pre-rotate",
         "config.json",
         "lifecycle_state.json",
@@ -76,13 +73,6 @@ def backup(output: Path | None = None) -> Path:
         if p.exists():
             items_to_include.append((p, name))
 
-    # The memory database itself: everything under hippo/ except what is
-    # rebuilt from the DB at boot (RO snapshot, ANN index, column index),
-    # transient locks, and temp litter. The DB travels together with its
-    # WAL/SHM so a live-store snapshot stays crash-consistent — recovery
-    # replays it exactly like a power loss. Globbing the directory instead
-    # of hardcoding file names means an engine file rename can never again
-    # silently drop the database from the backup set.
     hippo_dir = store_dir / "hippo"
     if hippo_dir.exists():
         for p in sorted(hippo_dir.iterdir()):
@@ -129,8 +119,6 @@ def restore(archive: Path, target: Path | None = None) -> Path:
     with tarfile.open(str(archive), "r:gz") as tar:
         for member in tar.getmembers():
             member_path = (target / member.name).resolve()
-            # Containment check, not a string prefix: "/a/b-evil" shares the
-            # prefix of target "/a/b" but is a sibling escape.
             if not member_path.is_relative_to(target.resolve()):
                 raise ValueError(f"Path traversal detected in archive: {member.name}")
             if member.isdir():
@@ -140,8 +128,6 @@ def restore(archive: Path, target: Path | None = None) -> Path:
                 with tar.extractfile(member) as src, open(member_path, "wb") as dst:
                     shutil.copyfileobj(src, dst)
                 if member_path.name.startswith(".crypto.key"):
-                    # Key material lands 0600 regardless of the process
-                    # umask — the file-key reader refuses insecure modes.
                     os.chmod(member_path, 0o600)
 
     logger.info("Restored brain from %s to %s", archive, target)

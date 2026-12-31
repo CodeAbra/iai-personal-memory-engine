@@ -1,17 +1,3 @@
-"""Live-path proof for the store-resident rank index adapter.
-
-Guards, in one process against the exact `core.dispatch("memory_recall", ...)`
-construction sequence (ANN hydrate -> authority -> hop1/hop2 spread ->
-rich-club -> candidate-graph population, `core/__init__.py`):
-
-- the residency source the live recall path actually has available (no
-  warm, sync-hook-maintained graph reaches this dispatch branch -- see the
-  structural probe below);
-- that a second live recall reuses one persistent Rust index without a
-  Python-side rebuild;
-- that the whole-recall decrypt-call count strictly drops on a second call
-  once the resident index has hydrated a prior call's candidates.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -27,7 +13,7 @@ from iai_mcp.store._rank_index import _RankIndexHandle
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim -- keeps this a single-file, native-embedder-free test
+_DIM = 16
 
 
 @pytest.fixture(autouse=True)
@@ -53,16 +39,10 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(autouse=True)
 def _authority_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The exact-cosine authority backstop (k=10) is an EXACT scan: on a tiny
-    # corpus it would independently rediscover every record regardless of
-    # ANN rank, hydrating the hop-only candidate before hop1 ever sees it as
-    # "new" -- disabling it isolates the hop/rich-club residency path.
     monkeypatch.setenv("IAI_MCP_EXACT_AUTHORITY_OFF", "1")
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder -- a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -77,9 +57,6 @@ def _seeded_vec(seed: int) -> list[float]:
 
 
 def _orthogonal_vec(base: list[float], seed: int) -> list[float]:
-    """A unit vector with near-zero cosine to `base` -- far enough from the
-    cue that a small ANN k never surfaces it, so it is reachable ONLY via a
-    graph edge, matching the live path's hop-discovery shape."""
     rng = np.random.default_rng(seed)
     noise = rng.standard_normal(_DIM).astype(np.float32)
     b = np.asarray(base, dtype=np.float32)
@@ -119,11 +96,6 @@ def _make_rec(
 
 
 def _build_hop_reachable_corpus(store: MemoryStore, cue_vec: list[float]) -> dict[str, UUID]:
-    """A seed near the cue, two near-cue fillers (so a small ANN k=3 fills
-    on cue-adjacent records only), and a hop target reachable ONLY through a
-    hebbian edge from the seed -- production-shaped in structure (a real
-    multi-hop graph, not a single-record store), scoped small so this stays
-    a single-file test with no native embedder load."""
     ids = {
         "seed": uuid4(),
         "near_1": uuid4(),
@@ -173,28 +145,11 @@ def _prepare(store: MemoryStore, monkeypatch: pytest.MonkeyPatch):
     cue_vec = _seeded_vec(1)
     ids = _build_hop_reachable_corpus(store, cue_vec)
     stub_embedder_for_store(monkeypatch, _StubEmbedder(cue_vec))
-    # A small ANN k keeps hop_target/hop2_target OUTSIDE the ANN top-k, so
-    # they are discoverable ONLY through the hop1/hop2 edge traversal --
-    # exactly the residency path exercised below.
     monkeypatch.setattr(_pipeline_mod, "K_CANDIDATES", 3)
     return cue_vec, ids
 
 
-# ---------------------------------------------------------------------------
-# Residency-source structural probe, pinned so a later regression that
-# reroutes the live path onto build_runtime_graph's corpus-wide warm graph
-# fails loudly. This assertion is about SOURCE STRUCTURE, not the
-# presence/absence of a resident index, so it holds both before and after
-# the persistence/wiring changes below land.
-# ---------------------------------------------------------------------------
-
 def test_memory_recall_dispatch_never_calls_build_runtime_graph_residency_source():
-    """No warm, sync-hook-maintained `MemoryGraph` is reachable from the
-    live `memory_recall` dispatch branch -- `retrieve.build_runtime_graph`
-    is called only by the `topology` and `session_start_payload` branches,
-    never by `memory_recall`. Residency for the live recall path therefore
-    comes from the handle's bounded resident-candidate cache, never a
-    second `MemoryGraph` or the corpus-wide warm bundle."""
     import inspect
     from iai_mcp import core as _core
 
@@ -208,16 +163,10 @@ def test_memory_recall_dispatch_never_calls_build_runtime_graph_residency_source
         "path; residency here comes from the resident-candidate cache "
         "instead"
     )
-    # The construction this residency source relies on must still be present.
     assert "_resident_feed" in src
     assert "_resident_split" in memory_recall_branch
     assert "rank_index_for" in memory_recall_branch
 
-
-# ---------------------------------------------------------------------------
-# Persistence: a second recall reuses the same Rust index without a
-# Python-side rebuild.
-# ---------------------------------------------------------------------------
 
 def test_persistent_index_survives_second_recall(_store: MemoryStore, monkeypatch: pytest.MonkeyPatch):
     cue_vec, ids = _prepare(_store, monkeypatch)
@@ -252,11 +201,6 @@ def test_persistent_index_survives_second_recall(_store: MemoryStore, monkeypatc
     )
 
 
-# ---------------------------------------------------------------------------
-# The whole-recall decrypt-call count strictly drops on a second recall,
-# with the resident-index feature read observed at runtime.
-# ---------------------------------------------------------------------------
-
 def test_live_path_decrypt_count_drops(_store: MemoryStore, monkeypatch: pytest.MonkeyPatch):
     cue_vec, ids = _prepare(_store, monkeypatch)
 
@@ -286,10 +230,6 @@ def test_live_path_decrypt_count_drops(_store: MemoryStore, monkeypatch: pytest.
         f"prior call's candidates: baseline={baseline_count} second={second_count}"
     )
 
-    # Resident-index feature read observed at runtime, not inferred: the
-    # live path's winner-feature cross-check against the resident Rust
-    # index (core/__init__.py) increments this counter once per recall
-    # that returned hits.
     assert getattr(_store, "_rank_resident_feature_reads", 0) >= 2, (
         "the live path must read winner features off the resident Rust "
         "index on both recalls, observable via this runtime counter"

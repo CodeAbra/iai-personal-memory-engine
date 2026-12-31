@@ -1,15 +1,4 @@
-"""Entity-shared edge mining over lexical postings.
-
-A rare token appearing in a handful of records is an entity-grade anchor
-(a name, a place, a project, a distinctive noun). Records sharing such an
-anchor get an `entity_shared` edge so the 2-hop spread can cross a
-semantic gap similarity cannot bridge: a cue that seeds on one caffeine
-mention reaches the sleep-tracker note that shares the anchor even though
-the cue itself never says caffeine.
-
-The edge is INFERRED structure: it widens spread reach but is excluded
-from the ranking degree — shared vocabulary must not manufacture hubs.
-"""
+"""The edge is INFERRED structure: it widens spread reach but is excluded from the ranking degree — shared vocabulary must not manufacture hubs."""
 from __future__ import annotations
 
 import logging
@@ -39,16 +28,9 @@ def mine_entity_edges(
     max_pairs_per_token: int = ENTITY_MAX_PAIRS_PER_TOKEN,
     max_edges_per_run: int = ENTITY_MAX_EDGES_PER_RUN,
 ) -> "dict[str, int]":
-    """Mint entity_shared edges from the warm lexical postings.
-
-    Runs on the consolidation side only: ensuring the lexical index may
-    pay the O(corpus)-decrypt build, which is never allowed on the awake
-    recall path. Edge writes go through boost_edges (canonicalized pair
-    keys, merge-insert), so re-running over the same corpus is idempotent.
-    """
     try:
         store.lexical_search("entity-link warm-up", k=1)
-    except Exception as exc:  # noqa: BLE001 -- no index means nothing to mine
+    except Exception as exc:  # noqa: BLE001
         logger.debug("entity_link lexical warm-up failed: %s", exc)
         return {"tokens_scanned": 0, "tokens_used": 0, "edges_minted": 0}
 
@@ -93,7 +75,7 @@ def mine_entity_edges(
         try:
             from iai_mcp.store import flush_edge_buffer
             flush_edge_buffer(store)
-        except Exception as exc:  # noqa: BLE001 -- graph builds drain the buffer anyway
+        except Exception as exc:  # noqa: BLE001
             logger.debug("entity_link edge flush deferred: %s", exc)
 
     result = {

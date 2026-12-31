@@ -1,10 +1,3 @@
-"""Freshness-verdict synthesis over a claim_check response.
-
-Pure tier coverage over hand-built recall-response dicts, plus a
-store-backed acceptance proving the co-presence heuristic fires on the
-real dispatch/recall path.
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -77,9 +70,6 @@ def test_anchored_staleness_yields_unconfirmed():
 
 
 def test_recent_anchor_yields_current():
-    """A negative-precision case: an older record is present but the
-    top-scored (anchor) hit is recent and nothing postdates it -- stays
-    CURRENT even with old records around."""
     from datetime import datetime, timezone
 
     from iai_mcp.claim_check import CURRENT, UNCONFIRMED, synthesize_verdict
@@ -149,8 +139,6 @@ def test_no_evidence_empty_hits():
 
 
 def test_malformed_timestamps_never_raise():
-    """Malformed/missing captured_at, valid_to, and score are no-signal,
-    never a raise."""
     from datetime import datetime, timezone
 
     from iai_mcp.claim_check import CURRENT, synthesize_verdict
@@ -212,9 +200,6 @@ def test_claim_check_does_not_inflate_recall_telemetry(tmp_path, monkeypatch):
 
     monkeypatch.setattr(events_mod, "write_event", _spy_write_event)
 
-    # core._arousal_state is a process-global mutated in place -- an
-    # absolute counter would depend on whatever earlier test in the same
-    # session already moved it. Compare deltas around each call instead.
     def _snapshot():
         state = core._arousal_state
         if state is None:
@@ -251,14 +236,6 @@ def test_claim_check_does_not_inflate_recall_telemetry(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_claim_check_recall_is_free_of_side_effects(driver, tmp_path, monkeypatch):
-    """claim_check's internal probe recall must stay genuinely read-only,
-    matching its readOnlyHint: true MCP contract -- it must not reinforce
-    its probe hits, wire coactivation, set the trajectory-coupling
-    injection globals, consume a session's first-turn warm-cascade slot,
-    emit the pask_teachback_pass telemetry event, or consume a pending
-    overnight digest. A direct memory_recall over the same cue must still
-    do all six -- proves the spies are wired correctly, not silently
-    no-op."""
     _select_driver(driver, monkeypatch)
     from iai_mcp import core
     from iai_mcp.capture import capture_turn

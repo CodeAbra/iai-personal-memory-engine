@@ -1,8 +1,3 @@
-"""An AWAKE-path write must remain visible after a full store close and a
-fresh reopen from the same on-disk path, with no daemon and no sleep cycle
-in between -- both by id and through recall, with verbatim content intact.
-"""
-
 from __future__ import annotations
 
 import sys

@@ -1,7 +1,3 @@
-"""Directive cache writer is atomic, mode 0600, empty-safe, fail-soft, and
-refreshes synchronously from every call site that can set the flag,
-including a non-RPC path."""
-
 from __future__ import annotations
 
 import stat
@@ -95,7 +91,7 @@ def test_write_directives_cache_is_fail_soft_on_render_error(store, tmp_path, mo
     monkeypatch.setattr(session_mod, "render_directive_segment", _boom)
 
     cache_path = tmp_path / "cache" / ".directives.cached.md"
-    write_directives_cache(store, cache_path=cache_path)  # must not raise
+    write_directives_cache(store, cache_path=cache_path)
 
     assert not cache_path.exists()
 
@@ -107,15 +103,12 @@ def test_write_directives_cache_is_fail_soft_on_write_error(store, tmp_path):
     blocking_file.write_text("not a directory")
     cache_path = blocking_file / ".directives.cached.md"
 
-    write_directives_cache(store, cache_path=cache_path)  # must not raise
+    write_directives_cache(store, cache_path=cache_path)
 
 
 def test_write_directives_cache_flushes_the_record_buffer_before_reading(
     store, monkeypatch, tmp_path,
 ):
-    """Every other test in the suite runs under the harness's per-insert
-    autoflush; this test disables it so the writer's OWN flush is the thing
-    proven to make a just-inserted, still-buffered directive visible."""
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
 
     store.insert(_directive_record("stay terse under load"))
@@ -143,9 +136,6 @@ def test_daemon_boot_precache_calls_directive_cache_writer(store, monkeypatch):
 
 
 def test_capture_turn_synchronously_refreshes_directive_cache(store, monkeypatch, tmp_path):
-    """capture_turn called DIRECTLY, not through an RPC handler -- the same
-    shape deferred_drain_worker.py uses -- must refresh the cache with no
-    sleep, and contradict must clear it just as immediately."""
     cache_path = tmp_path / "cache" / ".directives.cached.md"
 
     import iai_mcp.directive_cache as directive_cache_mod
@@ -175,14 +165,8 @@ def test_capture_turn_synchronously_refreshes_directive_cache(store, monkeypatch
 def test_full_budget_directive_cache_stays_under_hook_truncation_cap(
     store, tmp_path,
 ):
-    """iai-mcp-per-turn-recall.sh's emit_directives cannot import
-    directive_budget.py (bash, not Python) and hardcodes its own head -c
-    cap. This proves the worst-case rendered cache still fits under that
-    cap, so a future bump to the shared budget constants that silently
-    outgrows the hook's cap fails loudly here instead."""
     from iai_mcp.directive_budget import DIRECTIVE_LINE_CHAR_CAP, DIRECTIVE_MAX_COUNT
 
-    # Mirrors iai-mcp-per-turn-recall.sh's emit_directives `head -c` cap.
     HOOK_TRUNCATION_CAP_BYTES = 4096
 
     for i in range(DIRECTIVE_MAX_COUNT):
@@ -220,14 +204,6 @@ def test_ordinary_capture_does_not_rewrite_directive_cache(store, monkeypatch, t
 
 
 def test_default_call_shape_never_touches_the_real_home_cache(store):
-    """The dangerous call shape is exactly the one production uses:
-    write_directives_cache(store) with NO explicit cache_path. The default
-    resolution branch derives the path from store.root first (the store
-    fixture roots under tmp_path); this proves a cache_path-less call lands
-    under the store's own root, and that the operator's real
-    ~/.iai-mcp/.directives.cached.md is neither created nor modified. The
-    real path is only stat()'d for an existence/mtime fingerprint -- never
-    opened or read."""
     import iai_mcp.hippo as hippo_mod
 
     real_cache_path = hippo_mod._REAL_IAI_ROOT / ".directives.cached.md"
@@ -241,7 +217,7 @@ def test_default_call_shape_never_touches_the_real_home_cache(store):
     )
 
     store.insert(_directive_record("isolation proof directive"))
-    write_directives_cache(store)  # no cache_path override
+    write_directives_cache(store)
 
     assert resolved.exists()
     assert "isolation proof directive" in resolved.read_text(encoding="utf-8")
@@ -262,16 +238,12 @@ def test_default_call_shape_never_touches_the_real_home_cache(store):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_default_call_shape_writes_under_a_non_default_store_root(driver, tmp_path: Path, monkeypatch):
-    """A store rooted somewhere other than the module-level
-    DIRECTIVES_CACHE_PATH's parent must still get its own directive cache
-    from a bare, cache_path-less write_directives_cache(store) call --
-    store.root wins over the module default whenever a root is resolvable."""
     _select_driver(driver, monkeypatch)
     alt_root = tmp_path / "alt-store-root"
     store = MemoryStore(path=alt_root)
     try:
         store.insert(_directive_record("alt root directive"))
-        write_directives_cache(store)  # no cache_path override
+        write_directives_cache(store)
 
         expected = alt_root / ".directives.cached.md"
         assert expected.exists()

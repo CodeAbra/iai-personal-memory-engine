@@ -1,11 +1,3 @@
-//! Spawns the real `iai_tools_execd` binary as an independent OS process and
-//! proves `background: true` semantics end-to-end: a background run returns
-//! before its child exits, a client that disconnects mid-run leaves the run
-//! owned by the daemon (state `detached`) until it completes, and
-//! `result_fetch` against a still-growing artifact serves the current tail
-//! correctly. Every fixture uses a short injected delay (hundreds of
-//! milliseconds), never a real long sleep.
-
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -34,11 +26,6 @@ fn wait_for_socket(path: &std::path::Path, budget: Duration) -> bool {
     false
 }
 
-/// Connects with a short retry loop: the socket FILE can exist a moment
-/// before the daemon's `listen()` backlog is actually accepting, so a
-/// bare `connect()` right after `wait_for_socket` can occasionally see
-/// `ConnectionRefused` -- a client-side timing artifact, not a daemon
-/// defect, and harmless to retry past.
 fn connect_retrying(path: &std::path::Path) -> UnixStream {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -73,8 +60,6 @@ fn send_line(stream: &mut UnixStream, value: &serde_json::Value) -> serde_json::
     stream
         .write_all((value.to_string() + "\n").as_bytes())
         .unwrap();
-    // Scoped so the cloned read fd is dropped with this call, not held for
-    // the life of the connection.
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -129,14 +114,6 @@ fn background_run_returns_before_the_child_exits_and_a_watching_client_sees_runn
         "tool_run with background:true must return well before the child's own delay elapses, took {elapsed:?}"
     );
 
-    // Poll on the SAME connection (still "watching") until the run
-    // completes -- a mid-run fetch on this connection must report
-    // `running`, never `detached`, since nobody disconnected. Each fetch
-    // only returns bytes NEW since the last one, so the output is
-    // accumulated across polls rather than assumed to all arrive on
-    // whichever single fetch first observes the terminal state (the
-    // child's own write can land on an earlier "running" fetch, racing
-    // ahead of the worker thread's terminal-state write).
     let mut saw_running = false;
     let mut collected_stdout = resp["result"]["bounded_tail"]["stdout"]
         .as_str()
@@ -184,15 +161,10 @@ fn detached_run_outlives_a_disconnected_client_and_a_new_connection_fetches_the_
             &["-c", "sleep 0.5; printf detached-output"],
         );
         let run_id = resp["result"]["run_id"].as_str().unwrap().to_string();
-        // Simulate the requesting session disconnecting mid-run: drop
-        // closes the socket without waiting for the child to finish.
         drop(client_a);
         run_id
     };
 
-    // A LATER, independent connection observes the run's ownership having
-    // moved to the daemon while it is still running, then its eventual
-    // full output once it completes.
     let mut client_b = connect_retrying(&sock_path);
     let mut saw_detached = false;
     let mut collected_stdout = String::new();
@@ -230,9 +202,6 @@ fn result_fetch_against_a_still_growing_artifact_returns_incremental_tail_window
     let (_daemon, sock_path) = spawn_daemon(tmp.path());
     let mut client = connect_retrying(&sock_path);
 
-    // Three SEPARATE `/bin/echo` processes (not the shell's own buffered
-    // builtin) so each write is flushed to the artifact file the instant
-    // that process exits, making the mid-run growth deterministic.
     let resp = tool_run_background(
         &mut client,
         1,

@@ -1,13 +1,3 @@
-"""Direct teaching end-to-end: a studied file measurably CHANGES the brain.
-
-Proves the weave, not just the append: Hebbian links form from studied
-chunks to related PRE-EXISTING records, contradicted prior beliefs gain a
-contradicts edge to the correcting chunk, document schemas are induced, the
-dedup gate keeps a re-study from flooding memory, and pre-existing content
-stays byte-identical (verbatim invariant).
-
-Real embedder, temp stores only, both storage drivers.
-"""
 from __future__ import annotations
 
 import logging
@@ -41,8 +31,6 @@ def _select_driver(driver: str, monkeypatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _teach_thresholds(monkeypatch):
-    # Real-embedding cosines between crafted related sentences land ~0.5-0.9;
-    # pin the link floor so the weave assertions are deterministic.
     monkeypatch.setenv("IAI_MCP_PATSEP_LINK_THRESHOLD", "0.45")
     monkeypatch.setenv("IAI_MCP_PATSEP_NEAR_DUP_THRESHOLD", "0.92")
 
@@ -99,7 +87,6 @@ def test_teach_weaves_links_to_existing_records(driver, tmp_path, monkeypatch):
         f"[{driver}] no hebbian edge touches the pre-existing related record; "
         f"edges={hebbian[:10]}"
     )
-    # Verbatim invariant: the pre-existing record is untouched byte-for-byte.
     got = store.get(prior_id)
     assert got is not None and got.literal_surface == prior_text
 
@@ -126,10 +113,6 @@ def test_reteach_is_idempotent_no_flooding(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_reteach_different_session_does_not_flood(driver, tmp_path, monkeypatch):
-    """The cosine near-dup gate must catch what the idem key cannot: the same
-    content taught under a different session/source has a different idem key
-    (session_id is part of it), so only the cos>=threshold gate stands between
-    a re-teach and a full duplicate set."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
 
@@ -178,7 +161,6 @@ def test_teach_reconciles_contradicted_belief(driver, tmp_path, monkeypatch):
         f"[{driver}] stale belief must carry a contradicts edge to the "
         f"correcting chunk; edges={_edges(store)[:10]}"
     )
-    # The corrector is a real stored chunk, and the stale original is intact.
     corrector = store.get(UUID(contradicts[0][1]))
     assert corrector is not None
     got = store.get(stale_id)
@@ -214,10 +196,6 @@ _TOPICS = (
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_teach_induces_schema_over_combined_material(driver, tmp_path, monkeypatch):
-    """Schemas form from OLD + NEW evidence together: 8 pre-existing records
-    plus the studied chunks cross the tier-0 auto-induction bar (>=9
-    co-occurrences, confidence >=0.85), and the persisted schema's evidence
-    includes the freshly studied material."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     for topic in _TOPICS[:8]:
@@ -238,7 +216,6 @@ def test_teach_induces_schema_over_combined_material(driver, tmp_path, monkeypat
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_teach_e2e_brain_delta(driver, tmp_path, monkeypatch):
-    """The whole point in one assertion set: pre-teach snapshot vs post."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     prior_id = _seed(store, "The hippocampus consolidates memories during sleep.")
@@ -262,13 +239,10 @@ def test_teach_e2e_brain_delta(driver, tmp_path, monkeypatch):
     assert report["chunks_total"] == (
         report["inserted"] + report["reinforced"] + report["skipped"]
     )
-    # Closed loop: studied chunks are demonstrably RECALLABLE, not just stored.
     assert report["recall_tested"] >= 1, report
     assert report["recall_verified"] == report["recall_tested"], (
         f"studied material failed the recall self-test: {report}"
     )
-    # Targeted reactivation: the studied chunks AND the woven prior record are
-    # stamped for the next sleep replay cycle.
     assert report["replay_queued"] >= 1, report
     prior_after = store.get(prior_id)
     assert prior_after is not None and prior_after.last_reviewed is not None, (
@@ -277,7 +251,6 @@ def test_teach_e2e_brain_delta(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_teach_cli_end_to_end(driver, tmp_path, monkeypatch, capsys):
-    """`iai teach <file>` runs the whole flow against IAI_MCP_STORE."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path / "store-root"))
 
@@ -300,7 +273,6 @@ def test_teach_cli_end_to_end(driver, tmp_path, monkeypatch, capsys):
     assert report["inserted"] >= 1
     assert report["chunks_total"] >= 1
 
-    # Second run through the CLI is idempotent (dedup gate).
     rc = cmd_teach(args)
     assert rc == 0
     report2 = _json.loads(capsys.readouterr().out.strip())
@@ -308,9 +280,6 @@ def test_teach_cli_end_to_end(driver, tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_restudy_supersedes_vanished_chunks(driver, tmp_path, monkeypatch):
-    """Restudying a CHANGED file keeps memory current: chunks that no longer
-    exist in the new version are hinted into the forgetting funnel (never
-    deleted), surviving chunks are reinforced and left untouched."""
     from uuid import UUID
 
     _select_driver(driver, monkeypatch)
@@ -326,12 +295,8 @@ def test_restudy_supersedes_vanished_chunks(driver, tmp_path, monkeypatch):
     v2 = "The hippocampus consolidates memories during sleep."
     second = study_document(store, text=v2, source_name="arch.md")
 
-    # v2's content differs from the single v1 chunk: the new version inserts,
-    # the vanished old chunk supersedes.
     assert second["inserted"] >= 1, second
     assert second["superseded_chunks"] >= 1, second
-    # v1 and v2 fit in one chunk each; the v1 chunk (with the legacy section)
-    # vanished from v2, so it must now be fading — but still present verbatim.
     with store.db._conn_lock:
         rows = store.db._conn.execute(
             "SELECT id, centrality, literal_surface FROM records"
@@ -346,9 +311,68 @@ def test_restudy_supersedes_vanished_chunks(driver, tmp_path, monkeypatch):
     ]
     assert stale, "the vanished chunk must still exist (never deleted)"
     assert all(cen == 0.0 for _rid, cen in stale), (
-        f"[{driver}] vanished chunk must be hinted into the decay funnel: {stale}"
+        f"[{driver}] vanished chunk must be marked as superseded: {stale}"
     )
     assert second["superseded_chunks"] >= 1, second
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_restudy_marks_a_superseded_chunk_once(driver, tmp_path, monkeypatch):
+    monkeypatch.setenv("LILLI_STORAGE_DRIVER", driver)
+    store = MemoryStore(path=tmp_path)
+    assert store.db.storage_driver == driver
+    versions = (
+        "The observatory dome is turned by hand with the brass wheel by the stairs.",
+        "Alice feeds the sourdough starter with rye flour every Tuesday morning.",
+        "The rowing club keeps spare oarlocks in the second locker by the slipway.",
+    )
+
+    first = study_document(store, text=versions[0], source_name="notes.md")
+    with store.db._conn_lock:
+        [row] = store.db._conn.execute("SELECT id FROM records").fetchall()
+    dropped_first = UUID(str(row[0]))
+    second = study_document(store, text=versions[1], source_name="notes.md")
+    third = study_document(store, text=versions[2], source_name="notes.md")
+
+    assert [r["inserted"] for r in (first, second, third)] == [1, 1, 1]
+    cues = [p.get("cue") for p in store.get(dropped_first).provenance]
+    assert cues.count("restudy-supersede") == 1, cues
+    assert second["superseded_chunks"] == 1, second
+    assert third["superseded_chunks"] == 1, third
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_restudy_marks_past_a_provenance_entry_that_is_not_a_mapping(
+    driver, tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("LILLI_STORAGE_DRIVER", driver)
+    store = MemoryStore(path=tmp_path)
+    assert store.db.storage_driver == driver
+    versions = (
+        "The observatory dome is turned by hand with the brass wheel by the stairs.",
+        "Alice feeds the sourdough starter with rye flour every Tuesday morning.",
+        "The rowing club keeps spare oarlocks in the second locker by the slipway.",
+    )
+
+    study_document(store, text=versions[0], source_name="notes.md")
+    with store.db._conn_lock:
+        [row] = store.db._conn.execute("SELECT id FROM records").fetchall()
+    odd = UUID(str(row[0]))
+    store.append_provenance(odd, "alice wrote this in the margin")
+    second = study_document(store, text=versions[1], source_name="notes.md")
+    third = study_document(store, text=versions[2], source_name="notes.md")
+
+    assert [r["superseded_chunks"] for r in (second, third)] == [1, 1]
+    with store.db._conn_lock:
+        rows = store.db._conn.execute("SELECT id FROM records").fetchall()
+    marks = [
+        sum(
+            isinstance(p, dict) and p.get("cue") == "restudy-supersede"
+            for p in store.get(UUID(str(r[0]))).provenance
+        )
+        for r in rows
+    ]
+    assert sorted(marks) == [0, 1, 1], marks
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
@@ -388,9 +412,6 @@ def test_study_directory_walks_code_and_docs(driver, tmp_path, monkeypatch):
 
 
 def test_iter_study_files_warns_on_cap_truncation(tmp_path, caplog):
-    """Over-cap files are never silently dropped: the walk stays bounded at
-    the cap but a loud warning names the true skipped count and the raise-cap
-    env var. Walk-level only — no store, no embedder."""
     for i in range(6):
         (tmp_path / f"note{i}.md").write_text(f"note body {i}", encoding="utf-8")
 
@@ -406,9 +427,6 @@ def test_iter_study_files_warns_on_cap_truncation(tmp_path, caplog):
 
 
 def test_iter_study_files_excludes_dot_directories(tmp_path):
-    """`.obsidian/` (and every other hidden dot-directory) is never walked,
-    so vault config never enters memory as content. Walk-level only — no
-    store, no embedder."""
     notes = tmp_path / "notes"
     notes.mkdir()
     (notes / "a.md").write_text("a real vault note", encoding="utf-8")
@@ -427,15 +445,6 @@ def test_iter_study_files_excludes_dot_directories(tmp_path):
 
 
 def test_iter_study_files_dot_dir_allowlist_is_root_scoped_and_bounded(tmp_path):
-    """A named dot-directory is admitted only at the walk root, and only its
-    non-archive contents: nested non-archive content stays visible, the
-    archive subdirectory is dropped beneath the admitted dot-directory (a
-    top-level directory of the same name elsewhere is untouched), a
-    dot-directory nested deeper than the walk root stays pruned, and every
-    junk/cache/build directory plus a non-allowlisted dot-directory stay
-    excluded. The empty default still excludes the admitted dot-directory
-    entirely -- proving the allowlist is opt-in, not a global exception.
-    Walk-level only -- no store, no embedder."""
     notes = tmp_path / "notes"
     notes.mkdir()
     (notes / "a.md").write_text("a real note", encoding="utf-8")
@@ -495,9 +504,6 @@ def test_iter_study_files_dot_dir_allowlist_is_root_scoped_and_bounded(tmp_path)
 
 
 def test_study_directory_never_teaches_planning_docs(tmp_path, monkeypatch):
-    """study_directory's walk keeps the empty default allowlist -- a
-    .planning/ file must never reach study_document, so .planning/ content
-    never enters Hippo memory. Walk-level only -- no store, no embedder."""
     recorded: "list[str | None]" = []
 
     def _spy(store, **kwargs):
@@ -524,9 +530,6 @@ def test_study_directory_never_teaches_planning_docs(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_studied_note_created_at_reflects_file_mtime(driver, tmp_path, monkeypatch):
-    """An imported note's stored created_at tracks the file's mtime, not
-    import time — an old note ranks as old in recency-weighted recall. A
-    text-only call with no backing file still defaults to now()."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / "store")
 
@@ -570,7 +573,6 @@ def test_studied_note_created_at_reflects_file_mtime(driver, tmp_path, monkeypat
         f"[{driver}] freshly written note must stay near now(): {age_fresh}"
     )
 
-    # Text-only call has no backing file -> safe fallback preserved (now()).
     inline_report = study_document(
         store, text="An inline note with no file backing at all.",
         source_name="inline-note.md",

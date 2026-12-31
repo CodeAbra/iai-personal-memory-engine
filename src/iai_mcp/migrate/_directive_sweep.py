@@ -1,14 +1,3 @@
-"""Retire phantom standing-order directives planted before explicit-only
-capture (the retired fuzzy classify_is_directive write branch).
-
-Mirrors the idem-dedup / blob-quarantine sweep shape: dry-run by default,
-snapshot-first --apply. The retire target is every live directive record
-whose provenance carries NO explicit-declaration stamp (directive_source
-neither "explicit-marker" nor "explicit-command") -- at first run that is
-every pre-fix record, since none were stamped. literal_surface is never
-read for selection and never written by the apply step; only the
-directive flag column is flipped.
-"""
 from __future__ import annotations
 
 import logging
@@ -43,13 +32,6 @@ def sweep_phantom_directives(
 
     flush_record_buffer(store)
 
-    # Per-record scan (mirrors _blob_quarantine.quarantine_notification_blobs):
-    # a raw id list first, then one store.get() per id inside try/except, so a
-    # single undecryptable/malformed directive record is skipped and reported
-    # rather than aborting the whole batch -- list(store.iter_records(...))
-    # eagerly drives the decrypting generator to completion in one call, so
-    # one bad record's decrypt failure used to propagate out of that call and
-    # crash the sweep before any record was even classified.
     with store.db._conn_lock:
         rows = store.db._conn.execute(
             "SELECT id FROM records WHERE directive = 1 AND tombstoned_at IS NULL"
@@ -67,7 +49,7 @@ def sweep_phantom_directives(
             directives_found += 1
             if not _is_explicitly_stamped(rec.provenance):
                 targets.append(rec)
-        except Exception as exc:  # noqa: BLE001 -- one bad record must not abort the sweep
+        except Exception as exc:  # noqa: BLE001
             scan_errors.append(f"{rid_s}: scan: {type(exc).__name__}: {exc}")
     unstamped = len(targets)
     failed = len(scan_errors)
@@ -87,8 +69,6 @@ def sweep_phantom_directives(
     root = Path(store_path) if store_path is not None else Path(store.root)
     src_hippo = root / "hippo"
     if not src_hippo.exists():
-        # Falling back to the store root would copytree the root into a
-        # directory inside itself.
         raise FileNotFoundError(
             f"refusing to apply without a hippo dir to snapshot: {src_hippo}"
         )
@@ -106,14 +86,11 @@ def sweep_phantom_directives(
                 values={"directive": False},
             )
             retired += 1
-        except Exception as exc:  # noqa: BLE001 -- one bad record must not abort the sweep
+        except Exception as exc:  # noqa: BLE001
             log.warning("directive_sweep_clear_failed id=%s: %s", rec.id, exc)
             scan_errors.append(f"{rec.id}: apply: {type(exc).__name__}: {exc}")
     failed = len(scan_errors)
 
-    # Load-bearing: DIRECTIVES_CACHE_PATH is computed from the home directory
-    # at import time -- a bare write_directives_cache(store) call would
-    # rewrite the live home cache even during a --store-path run.
     cache_path = root / ".directives.cached.md"
     cache_refreshed = False
     try:
@@ -121,7 +98,7 @@ def sweep_phantom_directives(
 
         write_directives_cache(store, cache_path=cache_path)
         cache_refreshed = True
-    except Exception as exc:  # noqa: BLE001 -- cache refresh must never break the sweep
+    except Exception as exc:  # noqa: BLE001
         log.warning("directive_sweep_cache_write_failed: %s", exc, exc_info=True)
 
     return {

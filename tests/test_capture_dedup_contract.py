@@ -83,7 +83,7 @@ def test_query_similar_accepts_tier_kwarg(store):
 
 
 def test_capture_turn_dedups_on_high_cos_match(store):
-    text = "the user prefers Russian on the surface; English in storage"
+    text = "the user prefers metric on the surface; imperial in storage"
     cue = "lang preference"
 
     r1 = capture_turn(

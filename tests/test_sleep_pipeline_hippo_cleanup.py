@@ -63,19 +63,8 @@ class TestCompactHippoCallsOptimizeHippoStorage:
                 "iai_mcp.maintenance.optimize_hippo_storage",
                 return_value=fake_report,
             ) as mock_opt,
-            patch(
-                "iai_mcp.daemon_config._load_erasure_config",
-            ) as mock_cfg,
             patch("iai_mcp.events.write_event"),
         ):
-            from iai_mcp.daemon_config import ErasureConfig
-            mock_cfg.return_value = ErasureConfig(
-                centrality_threshold=0.5,
-                age_days=30,
-                retrieval_window_days=7,
-                tombstone_ttl_sec=86400,
-                dry_run=False,
-            )
             done, payload = pipeline._step_compact_hippo(interrupt_check=None)
 
         assert done is True, f"Expected done=True, got {done!r}"

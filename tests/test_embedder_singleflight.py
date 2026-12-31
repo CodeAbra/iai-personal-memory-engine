@@ -1,12 +1,3 @@
-"""Process-wide embedder construction single-flight.
-
-``embedder_for_store`` has no in-process construction guard: every call built
-a brand-new ``Embedder()``. A second concurrent caller during a cold build
-started an independent, uncoordinated construction racing the first for the
-same on-disk model resource. These tests discriminate the guard directly
-against stub factories (model-free, fast) and against the real entry points
-with a monkeypatched ``Embedder`` class (no Rust construction).
-"""
 from __future__ import annotations
 
 import threading
@@ -47,10 +38,10 @@ def test_share_single_build_across_threads():
 
     t1 = threading.Thread(target=builder)
     t1.start()
-    time.sleep(0.05)  # let t1 acquire the lock and enter factory()
+    time.sleep(0.05)
     t2 = threading.Thread(target=waiter)
     t2.start()
-    time.sleep(0.05)  # let t2 block on the same lock
+    time.sleep(0.05)
     proceed.set()
     t1.join(timeout=3)
     t2.join(timeout=3)
@@ -126,7 +117,6 @@ def test_failed_build_does_not_poison_cache_and_retries_fresh():
     with pytest.raises(RuntimeError, match="boom"):
         embed_mod._build_or_get_shared_embedder(key, bad_then_good)
 
-    # the slot must be EMPTY after a failure -- the next caller retries fresh
     result = embed_mod._build_or_get_shared_embedder(key, bad_then_good)
     assert result == "instance"
     assert calls["n"] == 2
@@ -146,7 +136,7 @@ def test_reset_singleton_clears_cache_for_retry():
     assert calls["n"] == 1
     second = embed_mod._build_or_get_shared_embedder(key, factory)
     assert second is first
-    assert calls["n"] == 1  # cache hit, no rebuild
+    assert calls["n"] == 1
 
     embed_mod._reset_embedder_singleton()
     third = embed_mod._build_or_get_shared_embedder(key, factory)
@@ -204,7 +194,7 @@ def test_bounded_acquire_signals_not_ready_when_wait_exceeds_timeout():
         target=lambda: embed_mod._build_or_get_shared_embedder(key, factory)
     )
     t.start()
-    time.sleep(0.05)  # let the builder acquire the lock and enter factory()
+    time.sleep(0.05)
 
     with pytest.raises(embed_mod._EmbedderBuildNotReady):
         embed_mod._build_or_get_shared_embedder(key, factory, timeout=0.01)
@@ -231,7 +221,7 @@ def test_try_embedder_for_store_returns_none_when_build_not_ready(
 
     t = threading.Thread(target=lambda: embed_mod.embedder_for_store(store))
     t.start()
-    time.sleep(0.05)  # let the builder thread take the lock
+    time.sleep(0.05)
 
     result = embed_mod.try_embedder_for_store(store, build_timeout=0.01)
     assert result is None

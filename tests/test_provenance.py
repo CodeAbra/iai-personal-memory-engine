@@ -79,7 +79,7 @@ def test_contradict_rejects_cyrillic_new_fact_without_raw_tag(tmp_path):
             "memory_contradict",
             {
                 "id": str(r.id),
-                "new_fact": "Не правда, было не так",  # non-English fixture data: ru round-trip under test
+                "new_fact": "Не правда, было не так",
                 "cue_embedding": r.embedding,
             },
         )
@@ -233,8 +233,4 @@ def test_append_provenance_batch_scan_count(tmp_path, monkeypatch):
     batch_scans = counter[0]
 
     assert single_scans == 5, f"append_provenance (single) did {single_scans} records-table scans; expected 5"
-    # The batch path resolves the rows it needs with a single targeted
-    # ``WHERE id IN (...)`` query rather than materializing the whole records
-    # table, so it issues no full to_pandas scan at all (stronger than the
-    # earlier single-scan N+1 collapse).
     assert batch_scans == 0, f"append_provenance_batch did {batch_scans} full scans; expected 0 (targeted IN-query)"

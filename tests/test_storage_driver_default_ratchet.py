@@ -1,13 +1,3 @@
-"""Guards the storage-driver default's single source of truth.
-
-Every native-engine-only test gate and every path resolving "what driver
-applies to a fresh store" must derive from one imported constant. A gate
-that reads the raw environment variable with a hardcoded string fallback
-desynchronises from the real resolved default the moment that default
-changes, silently reintroducing a stale skip predicate with no failing
-test to catch it. This module is that failing test.
-"""
-
 from __future__ import annotations
 
 import os
@@ -23,10 +13,6 @@ _REPO_ROOT = _TESTS_DIR.parent
 _SRC_DIR = _REPO_ROOT / "src"
 _SELF_PATH = Path(__file__).resolve()
 
-# Matches `os.environ.get("LILLI_STORAGE_DRIVER", <quoted literal>)` in either
-# quote style. Keys on the quoted literal in the fallback position, not on the
-# two-argument call shape itself -- the compliant form passes the imported
-# constant (an identifier, never a quote) as that argument.
 _HARDCODED_FALLBACK_PATTERN = re.compile(
     r"""os\.environ\.get\(\s*["']LILLI_STORAGE_DRIVER["']\s*,\s*["']"""
 )
@@ -52,9 +38,6 @@ def _scan_dir(root: Path) -> list[str]:
 
 
 def _offending_lines() -> list[str]:
-    # Every production call site resolving "what driver applies to a fresh
-    # store" AND every test-tree gate predicate must derive from the same
-    # imported constant -- so both trees are in scope, not just tests/.
     return _scan_dir(_TESTS_DIR) + _scan_dir(_SRC_DIR)
 
 

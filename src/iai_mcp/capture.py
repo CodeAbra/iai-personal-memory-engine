@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import hashlib
@@ -21,19 +20,7 @@ from iai_mcp.model_attribution import normalize_model
 
 MAX_DRAIN_EVENTS_PER_RUN = 5000
 
-# Soft resident-memory ceiling for an in-daemon drain run. Sampled before each
-# file is claimed; if the resident set already exceeds this, the run stops
-# cleanly (leaving the remaining files on disk for the next cycle, exactly like
-# the per-run event cap) and emits a telemetry event. Default 2.5 GiB sits well
-# under the watchdog hard cap (4 GiB) so the drain yields BEFORE the watchdog
-# would kill the process — self-limit instead of getting killed. Operator-
-# overridable; ``0`` or a non-positive / malformed value disables the soft cap.
 DRAIN_RSS_SOFT_CAP_DEFAULT_BYTES = 2_684_354_560
-#: The drain may GROW the resident set by this much past its own starting
-#: point before yielding. The cap exists to yield before the watchdog's
-#: hard kill — it must measure what the DRAIN adds, not the daemon's
-#: legitimate standing footprint (indexes + embedder grow with the corpus,
-#: and an absolute cap below that baseline silences the drain forever).
 DRAIN_RSS_GROWTH_BUDGET_DEFAULT_BYTES = 805_306_368
 
 
@@ -49,9 +36,6 @@ def _drain_rss_soft_cap_bytes() -> int:
 
 
 def _drain_rss_stop_threshold(baseline_rss: int) -> int:
-    """Absolute-or-relative, whichever is HIGHER: the configured floor keeps
-    small daemons yielding early, the growth budget keeps a daemon whose
-    standing footprint already exceeds the floor able to drain at all."""
     growth_raw = os.environ.get("IAI_MCP_DRAIN_RSS_GROWTH_BUDGET_BYTES")
     try:
         growth = int(growth_raw) if growth_raw else DRAIN_RSS_GROWTH_BUDGET_DEFAULT_BYTES
@@ -69,36 +53,17 @@ def _indaemon_drain_disabled() -> bool:
 
 
 def _drain_rss_bytes() -> int:
-    """Sample the current process resident set, fail-soft to 0.
-
-    A 0 reading is treated as "unknown" by the soft-cap check (never trips the
-    cap on a flaky psutil), so the drain still runs when RSS cannot be read.
-    """
     try:
         import psutil
 
         return int(psutil.Process().memory_info().rss)
-    except Exception:  # noqa: BLE001 -- psutil flakiness must not stop the drain
+    except Exception:  # noqa: BLE001
         return 0
 
 
-# Serializes the in-daemon backlog drain so the startup drain and the drowsy-edge
-# drain (both call ``drain_deferred_captures`` on their own thread via
-# ``asyncio.to_thread``) can never run concurrently on the same store. Two
-# overlapping drains would each hold up to ``MAX_DRAIN_EVENTS_PER_RUN`` events in
-# memory at once (double resident cost). A second caller that cannot take the
-# lock returns immediately with a ``skipped_single_flight`` marker rather than
-# stacking. The per-file ``.processing-{pid}`` claim still guards double-
-# processing; this guards double resident cost.
 _DRAIN_SINGLE_FLIGHT_LOCK = threading.Lock()
-# Same rail for the live-spool pass: two overlapping passes read the same
-# drain-offset and re-capture the same lines (idempotent, but the reinforce path
-# would count each duplicate as a re-seen turn).
 _LIVE_DRAIN_SINGLE_FLIGHT_LOCK = threading.Lock()
 
-# Drain-count keys that mean "captured events may still be waiting on disk":
-# a caller that needs a complete promotion (the per-turn refresh reply) must
-# treat any of them as not caught up.
 _DRAIN_INCOMPLETE_KEYS = (
     "skipped_single_flight",
     "disabled",
@@ -141,12 +106,6 @@ def _embed_date_alpha() -> float:
 
 
 def _blend_date_component(embedder, text: str, now, *, alpha: float) -> list:
-    """normalize(v_text + alpha * perp(v_date, v_text)): the capture date
-    contributes a bounded direction ORTHOGONAL to the text, so temporal
-    cues bind while the text's own alignment is untouched. The projection
-    matters: the encoder's space is anisotropic (arbitrary sentence pairs
-    already share a high baseline cosine), so a raw date vector acts as a
-    hub that inflates same-day unrelated pairs past similarity floors."""
     v_text = list(embedder.embed(text))
     if alpha <= 0.0:
         return v_text
@@ -165,7 +124,6 @@ def _blend_date_component(embedder, text: str, now, *, alpha: float) -> list:
 
 
 def _dedup_cos_threshold() -> float:
-    """Operator-tunable near-duplicate floor for the capture-time cosine gate."""
     raw = os.environ.get("IAI_MCP_DEDUP_COS_THRESHOLD")
     if raw is None:
         return DEDUP_COS_THRESHOLD
@@ -175,11 +133,6 @@ def _dedup_cos_threshold() -> float:
         return DEDUP_COS_THRESHOLD
     return val if 0.0 < val <= 1.0 else DEDUP_COS_THRESHOLD
 
-# Daemon RPC dispatch runs each request on its own thread (asyncio.to_thread),
-# so concurrent capture_turn() calls (e.g. several sessions/forks draining
-# deferred captures at once) can race the dedup check-then-insert sequence.
-# This serializes that sequence so a tag can never be checked-as-absent by
-# two threads before either has inserted it.
 _CAPTURE_DEDUP_LOCK = threading.Lock()
 
 FAILED_MAX_ATTEMPTS: int = 3
@@ -254,7 +207,7 @@ def _quarantine_file(
             severity="warning",
             domain="ops",
         )
-    except Exception as exc:  # noqa: BLE001 -- fail-safe boundary
+    except Exception as exc:  # noqa: BLE001
         log.debug("quarantine_event_write_failed: %s", exc)
         try:
             with log_path.open("a", encoding="utf-8") as logf:
@@ -320,7 +273,7 @@ def _advance_failed_path(
                 severity="critical",
                 domain="ops",
             )
-        except Exception as exc:  # noqa: BLE001 -- fail-safe boundary
+        except Exception as exc:  # noqa: BLE001
             log.debug("permanent_capture_failure_event_failed: %s", exc)
             try:
                 with log_path.open("a", encoding="utf-8") as logf:
@@ -355,9 +308,9 @@ def _run_shield(store: MemoryStore, text: str, *, session_id: str = "-") -> tupl
             verdict = "OK"
         tags = list(result.matched_patterns) if verdict == "FLAG_FOR_REVIEW" else []
         return verdict, tags
-    except Exception as exc:  # noqa: BLE001 -- capture fail-safe: the write must survive
-        # UNAVAILABLE stays distinct from OK and FLAG_FOR_REVIEW: a dead
-        # shield must never be mistaken for a clean or a flagged verdict.
+    except Exception as exc:  # noqa: BLE001
+        # UNAVAILABLE stays distinct from OK and FLAG_FOR_REVIEW: a dead shield must
+        # never be mistaken for a clean or a flagged verdict.
         global _SHIELD_UNAVAILABLE_REPORTED
         if not _SHIELD_UNAVAILABLE_REPORTED:
             _SHIELD_UNAVAILABLE_REPORTED = True
@@ -373,7 +326,7 @@ def _run_shield(store: MemoryStore, text: str, *, session_id: str = "-") -> tupl
                     domain="security",
                     session_id=session_id,
                 )
-            except Exception as exc2:  # noqa: BLE001 -- telemetry must not lose the write either
+            except Exception as exc2:  # noqa: BLE001
                 log.debug("shield_unavailable_event_failed: %s", exc2)
         return "UNAVAILABLE", []
 
@@ -410,31 +363,12 @@ def _is_episodic_conversational(tier: str, role: str) -> bool:
     return tier == "episodic" and role in {"user", "assistant"}
 
 
-# --- Correction-candidate detector ------------------------------------------
-#
-# This path must NEVER write a contradiction: no contradicts edge, no
-# valid_to close. Only an explicit human/model memory_contradict call --
-# entirely outside this module -- may do that. The fence is structural:
-# tests/test_correction_candidate_detector.py asserts this module imports
-# nothing named contradict/memory_contradict and never references the
-# add_contradicts_edge store method.
-
 CORRECTION_CANDIDATE_TEXT_SCAN_CAP = 2000
 
-# "Recently surfaced" is bounded to this window: foresight's served-state
-# dict accumulates for the whole session (its TTL only gates RE-serving,
-# never prunes the dict), so an unbounded read here would treat "served at
-# any point this session" as "just surfaced" -- degrading the false-positive
-# guard toward "did this session ever get a pack".
 CORRECTION_CANDIDATE_RECENCY_WINDOW_SEC = 600
 
-# Mirrors curiosity.MINE_MAX_PER_SESSION: caps queueing so a chatty
-# correction-shaped phrase cannot crowd out genuine curiosity questions on
-# the fixed-size curiosity_pending/get_pending_questions(limit=2) surface.
 CORRECTION_CANDIDATE_MAX_PENDING_PER_SESSION = 2
 
-# Same anchored, length-capped shape as cue_router.py's correction-trigger
-# tables (RU + EN); no nested quantifiers.
 _CORRECTION_PATTERNS: "list[tuple[str, re.Pattern]]" = [
     ("ru-net-pravilno", re.compile(r"\bнет,\s*правильно\b", re.IGNORECASE)),
     ("ru-vspomni-pravilnyi", re.compile(r"\bвспомни(?:ть)?\s+правильн\w*\b", re.IGNORECASE)),
@@ -446,7 +380,6 @@ _CORRECTION_PATTERNS: "list[tuple[str, re.Pattern]]" = [
 
 
 def _matched_correction_label(text: str) -> "str | None":
-    """The matched pattern's stable label, or None."""
     scanned = (text or "")[:CORRECTION_CANDIDATE_TEXT_SCAN_CAP]
     for label, pat in _CORRECTION_PATTERNS:
         if pat.search(scanned):
@@ -455,21 +388,12 @@ def _matched_correction_label(text: str) -> "str | None":
 
 
 def _recently_surfaced_record_id(store: "MemoryStore", session_id: str) -> "str | None":
-    """Most recent record id THIS session's own next-turn pack has served
-    within CORRECTION_CANDIDATE_RECENCY_WINDOW_SEC.
-
-    Reads only this session's own served-state file (already sanitized and
-    session-scoped by foresight.pack_path/_load_state) -- never scans another
-    session's state. Returns None when nothing was served recently (the
-    false-positive guard: a pattern match with nothing to correct queues
-    nothing).
-    """
     if not session_id or session_id == "-":
         return None
     try:
         from iai_mcp.foresight import _load_state
         served = _load_state(store, session_id).get("served") or {}
-    except Exception as exc:  # noqa: BLE001 -- detector is additive, never a dependency
+    except Exception as exc:  # noqa: BLE001
         log.debug("correction_candidate_served_state_read_failed: %s", exc)
         return None
     now_ts = time.time()
@@ -487,11 +411,6 @@ def _recently_surfaced_record_id(store: "MemoryStore", session_id: str) -> "str 
 def _queue_correction_candidate(
     store: "MemoryStore", *, text: str, session_id: str,
 ) -> None:
-    """QUEUE a confirmation candidate for a possible correction -- never
-    write a contradiction. Rides the existing curiosity_question event
-    shape so it surfaces via curiosity_pending / get_pending_questions with
-    no reader or MCP-tool change.
-    """
     label = _matched_correction_label(text)
     if label is None:
         return
@@ -504,33 +423,17 @@ def _queue_correction_candidate(
             CORRECTION_CANDIDATE_MAX_PENDING_PER_SESSION
         ):
             return
-        # Carry the SAME turn value _last_curiosity_turn(session_id) would
-        # already return (None included) -- this write must not shift what
-        # a later curiosity.fire_curiosity() cooldown check computes for
-        # this session. Writing a fabricated turn (e.g. 0) would make this
-        # event -- now the newest curiosity_question for the session --
-        # silently corrupt (turn - last) < COOLDOWN_TURNS for every
-        # subsequent real curiosity call in the session.
         prior_turn = _last_curiosity_turn(store, session_id)
-    except Exception as exc:  # noqa: BLE001 -- detector is additive, never a dependency
+    except Exception as exc:  # noqa: BLE001
         log.debug("correction_candidate_precheck_failed: %s", exc)
         return
     try:
         trigger_record = store.get(UUID(trigger_id))
-    except Exception as exc:  # noqa: BLE001 -- detector is additive, never a dependency
+    except Exception as exc:  # noqa: BLE001
         log.debug("correction_candidate_trigger_lookup_failed: %s", exc)
         return
     if trigger_record is None:
-        # The trigger vanished between the served-state read and now --
-        # nothing safe left to reference or to build a topical cue from.
         return
-    # `cue` is the triggering record's own surface, stable PER RECORD (not
-    # per turn): foresight._tunnel_question_line embeds every pending
-    # question's `cue` and caches it by string. A synthetic label (e.g. the
-    # matched pattern's name) measured cos>=0.71 against unrelated turns --
-    # well past the 0.60 tunnel-injection floor -- which would inject this
-    # candidate into an unrelated session's next-turn pack. The record's own
-    # topical text keeps the tunnel gate meaningful.
     cue = " ".join((trigger_record.literal_surface or "").split())[:80]
     if not cue:
         return
@@ -557,21 +460,11 @@ def _queue_correction_candidate(
             session_id=session_id,
             source_ids=[UUID(trigger_id)],
         )
-    except Exception as exc:  # noqa: BLE001 -- detector is additive, never a dependency
+    except Exception as exc:  # noqa: BLE001
         log.debug("correction_candidate_queue_failed: %s", exc)
 
 
 def _directive_budget_reject_reason(store: MemoryStore, candidate_text: str) -> "str | None":
-    """None when a new directive fits the count-OR-token budget, else a
-    distinct reason string. Caller downgrades the flag to False on a
-    non-None return and still captures the text as ordinary memory --
-    reject-not-drop, mirroring working_tier._bounded_append(allow_evict=False).
-
-    Runs the read under a fresh buffer flush: capture_turn's own insert path
-    only buffers rows up to a size/time threshold before they land in SQL,
-    so an unflushed prior directive would otherwise be invisible to this
-    count/token read outside the test harness's per-insert autoflush.
-    """
     from iai_mcp.directive_budget import (
         DIRECTIVE_BUDGET_TOKENS,
         DIRECTIVE_MAX_COUNT,
@@ -581,7 +474,7 @@ def _directive_budget_reject_reason(store: MemoryStore, candidate_text: str) -> 
     try:
         from iai_mcp.store import flush_record_buffer
         flush_record_buffer(store)
-    except Exception as exc:  # noqa: BLE001 -- best-effort visibility flush
+    except Exception as exc:  # noqa: BLE001
         log.debug("directive_budget_flush_failed: %s", exc)
 
     try:
@@ -591,7 +484,7 @@ def _directive_budget_reject_reason(store: MemoryStore, candidate_text: str) -> 
                 where="directive = 1 AND tombstoned_at IS NULL"
             )
         ]
-    except Exception as exc:  # noqa: BLE001 -- fail closed on the DoS cap
+    except Exception as exc:  # noqa: BLE001
         log.warning("directive_budget_query_failed: %s", exc)
         return "directive budget check failed, captured as ordinary memory"
 
@@ -603,8 +496,6 @@ def _directive_budget_reject_reason(store: MemoryStore, candidate_text: str) -> 
 
 @dataclass(frozen=True)
 class _TranscriptTurn:
-    """Immutable parsed transcript fields carried across transformations."""
-
     role: str
     text: str
     source_uuid: str | None
@@ -641,21 +532,10 @@ def capture_turn(
     directive: bool | None = None,
     directive_marker_allowed: bool = False,
 ) -> dict[str, Any]:
-    # live_turn=True marks a genuinely-live conversational turn and is the
-    # only thing that refreshes the next-turn foresight pack. Replay and
-    # bulk-ingest callers must leave it False: a replayed historical turn
-    # overwriting the live pack is anticipation of a past that already
-    # happened, and it costs an extra embed per event.
-    # near_dup_gate=True runs the cosine near-duplicate gate even for
-    # conversational-shaped records (episodic + user/assistant), AFTER the
-    # exact-key idem check misses. Bulk ingest (study/teach) needs it: idem
-    # keys only dedup byte-identical re-teaches, so paraphrases and reflows
-    # would otherwise insert near-duplicates at cos 0.95+.
     if tier not in TIER_ENUM:
         return {"status": "skipped", "record_id": None, "reason": f"invalid tier {tier!r}"}
-    # An out-of-enum caller value is coerced here, before MemoryRecord
-    # construction -- a batch capture must never abort a turn over a
-    # non-enum-enforcing host's bad status.
+    # An out-of-enum caller value is coerced here, before MemoryRecord construction -- a
+    # batch capture must never abort a turn over a non-enum-enforcing host's bad status.
     if epistemic_status not in EPISTEMIC_STATUS_ENUM:
         epistemic_status = "unknown"
     if salience_level not in SALIENCE_LEVEL_ENUM:
@@ -664,10 +544,6 @@ def capture_turn(
     model = normalize_model(model)
 
     text = (text or "").strip()
-    # A durable working-tier result is stored byte-identical even below the
-    # generic noise floor — the marker is carried out-of-band in
-    # provenance_extra, never folded into text, so literal_surface stays
-    # verbatim. Only the length floor is relaxed for the marked path.
     durable = bool((provenance_extra or {}).get("working_tier_durable"))
     if len(text) < MIN_CAPTURE_LEN and not durable:
         return {"status": "skipped", "record_id": None, "reason": "too short"}
@@ -686,24 +562,6 @@ def capture_turn(
     from iai_mcp.events import TELEMETRY_EMBED_NATIVE_FAILURE, write_event
 
     try:
-        # Embed the message content, never the cue. The cue is a provenance
-        # label only (transcript drains and deferred-drain pass a positional
-        # cue such as "session <id> turn <n>"); embedding it collapsed the
-        # stored vector space and broke semantic recall. text is already
-        # validated non-empty above (the MIN_CAPTURE_LEN guard), so embedding
-        # text is safe for every caller.
-        #
-        # The capture date goes into the VECTOR only — the stored surface
-        # stays verbatim. Both modes MUST stay opt-in: same-day binding at
-        # the embedding layer NECESSARILY raises same-day unrelated-pair
-        # cosine, and the similarity floors leave ~0.03 headroom on natural
-        # short turns — any strength that binds also breaches a floor.
-        # Temporal binding belongs in the rank layer (date-mention cues
-        # matched against created_at), not in the vector.
-        #   "true"  — literal shared prefix (+~0.18 same-day inflation).
-        #   "blend" — normalize(v_text + alpha*perp(v_date, v_text));
-        #             +~0.07 inflation at alpha=0.15, still a floor breach;
-        #             a floor-safe alpha no longer binds.
         _embedder = embedder_for_store(store)
         _date_mode = os.environ.get("IAI_MCP_EMBED_DATE", "")
         if _date_mode == "true":
@@ -728,33 +586,23 @@ def capture_turn(
         raise NativeError(f"capture encode failed: {exc}") from exc
     embedding = list(emb)
 
-    # Anchor extraction stays OUTSIDE the dedup lock: a slow input must
-    # never wedge every other session's capture behind it.
+    # Anchor extraction stays OUTSIDE the dedup lock: a slow input must never wedge every
+    # other session's capture behind it.
     try:
         from iai_mcp.entity_anchors import entity_tags
         _entity_tag_list = entity_tags(text)
-    except Exception as exc:  # noqa: BLE001 -- capture fail-safe
+    except Exception as exc:  # noqa: BLE001
         log.debug("entity_anchor_extraction_failed: %s", exc)
         _entity_tag_list = []
 
-    # Only overrides a still-"unknown" value -- an explicit caller-supplied
-    # status is never second-guessed.
     if epistemic_status == "unknown" and _is_episodic_conversational(tier, role):
         try:
             from iai_mcp.epistemic_classify import classify_epistemic_status
             epistemic_status = classify_epistemic_status(text)
-        except Exception as exc:  # noqa: BLE001 -- capture fail-safe
+        except Exception as exc:  # noqa: BLE001
             log.debug("epistemic_classify_failed: %s", exc)
             epistemic_status = "unknown"
 
-    # Directive resolution is explicit-only: either the caller supplied a
-    # value, or a still-unset value is decided by the typed-marker
-    # recognizer -- and ONLY when the caller has opted in via
-    # directive_marker_allowed (fail-closed default False, so no unaudited
-    # call site can mint a directive) on a genuinely-live role=user
-    # conversational turn. A marker-eligible text that begins with a known
-    # injected-blob signature never satisfies the marker -- that family of
-    # content historically lands under a conversational role.
     directive_source: str | None = None
     if directive is None:
         directive = False
@@ -765,14 +613,14 @@ def capture_turn(
                     from iai_mcp.migrate._blob_quarantine import _MARKER_GUARD_PREFIXES
                     head = text.lstrip()
                     is_blob = any(head.startswith(p) for p in _MARKER_GUARD_PREFIXES)
-                except Exception as exc:  # noqa: BLE001 -- fail-safe: fall back to the anchored check alone
+                except Exception as exc:  # noqa: BLE001
                     log.debug("directive_marker_blob_guard_import_failed: %s", exc)
                 if not is_blob:
                     from iai_mcp.directive_marker import is_directive_marker
                     if is_directive_marker(text):
                         directive = True
                         directive_source = "explicit-marker"
-            except Exception as exc:  # noqa: BLE001 -- capture fail-safe
+            except Exception as exc:  # noqa: BLE001
                 log.debug("directive_marker_failed: %s", exc)
                 directive = False
     elif directive:
@@ -808,20 +656,15 @@ def capture_turn(
                         },
                     )
                 if extra_tags:
-                    # Shared-ownership union: a chunk two documents share must
-                    # carry BOTH doc tags, or superseding the first document
-                    # fades a record the second still owns.
                     try:
                         store.add_tags(existing_id, list(extra_tags)[:8])
-                    except Exception as exc:  # noqa: BLE001 -- tag union is additive
+                    except Exception as exc:  # noqa: BLE001
                         log.debug("reinforce tag union failed: %s", exc)
                 return {
                     "status": "reinforced",
                     "record_id": str(existing_id),
                     "reason": "exact-key re-drain",
                 }
-        # Convergence-point structural noise guard: every capture_turn caller
-        # (RPC, CLI, drain workers) passes through here.
         if _is_noise(text):
             return {"status": "skipped", "record_id": None, "reason": "structural noise pattern"}
         if directive:
@@ -842,13 +685,6 @@ def capture_turn(
             dedup_floor = _dedup_cos_threshold()
             for record, score in neighbours:
                 if score >= dedup_floor:
-                    # A pinned neighbour is a hard lock; never reinforce it.
-                    # A budget-accepted directive must land its own row --
-                    # folding it into an existing neighbour would silently
-                    # drop the standing-order intent.
-                    # Fold-protection gate is never_merge only -- tombstoning
-                    # (destructive/irreversible) uses a broader never_merge-
-                    # or-never_decay gate; see migrate/_template_pollution.py.
                     if getattr(record, "never_merge", False) or directive:
                         continue
                     try:
@@ -874,7 +710,7 @@ def capture_turn(
                     if extra_tags:
                         try:
                             store.add_tags(record.id, list(extra_tags)[:8])
-                        except Exception as exc:  # noqa: BLE001 -- tag union is additive
+                        except Exception as exc:  # noqa: BLE001
                             log.debug("reinforce tag union failed: %s", exc)
                     return {
                         "status": "reinforced",
@@ -885,8 +721,6 @@ def capture_turn(
         tags = ["capture", f"role:{role}"]
         tags.extend(_entity_tag_list)
         if extra_tags:
-            # Caller-scoped grouping tags (e.g. a per-document tag on a study
-            # ingest). Bounded and deduped; never fold into the idem tag.
             for _t in list(extra_tags)[:8]:
                 _t = str(_t).strip()
                 if _t and _t not in tags:
@@ -915,8 +749,6 @@ def capture_turn(
         if provenance_extra:
             provenance_list.append(dict(provenance_extra))
 
-        # Fires only on a still-"unflagged" value -- an explicit caller mark
-        # (including "critical") is never second-guessed by the composite.
         if salience_level == "unflagged":
             try:
                 from iai_mcp.salience_classify import classify_salience
@@ -925,7 +757,7 @@ def capture_turn(
                     entity_tags=_entity_tag_list,
                     epistemic_status=epistemic_status,
                 )
-            except Exception as exc:  # noqa: BLE001 -- capture fail-safe
+            except Exception as exc:  # noqa: BLE001
                 log.debug("salience_classify_failed: %s", exc)
                 salience_level = "unflagged"
 
@@ -959,7 +791,7 @@ def capture_turn(
         try:
             from iai_mcp.aaak import generate_aaak_index
             rec.aaak_index = generate_aaak_index(rec)
-        except Exception:  # noqa: BLE001 -- index mint must never block capture
+        except Exception:  # noqa: BLE001
             rec.aaak_index = ""
 
         try:
@@ -969,13 +801,10 @@ def capture_turn(
             return {"status": "skipped", "record_id": None, "reason": f"insert-failed: {type(e).__name__}"}
 
     if directive:
-        # In-function so every caller -- RPC handlers, deferred_drain_worker,
-        # and any other capture_turn call site -- refreshes the cache by
-        # construction, decoupled from the precache throttle.
         try:
             from iai_mcp.directive_cache import write_directives_cache
             write_directives_cache(store)
-        except Exception:  # noqa: BLE001 -- cache refresh must never break capture
+        except Exception:  # noqa: BLE001
             log.debug("directive_cache_write_failed", exc_info=True)
 
     try:
@@ -983,7 +812,7 @@ def capture_turn(
         buf = get_buffer()
         if buf is not None:
             buf.add(rec.id, rec.created_at, rec.tier)
-    except Exception as exc:  # noqa: BLE001 -- capture fail-safe
+    except Exception as exc:  # noqa: BLE001
         log.warning(
             "capture_peri_event_buffer_add_failed",
             extra={
@@ -992,27 +821,18 @@ def capture_turn(
             },
         )
 
-    # Mirror every capture into the recent bank, not just transcript drains —
-    # the daemon-down degraded-recall path (bank-recall) must surface direct
-    # CLI/MCP captures too, or the transit layer goes blind to them.
     try:
         from iai_mcp.memory_bank import append_recent_record
         append_recent_record(store, rec)
-    except Exception:  # noqa: BLE001 -- best-effort fail-safe boundary
+    except Exception:  # noqa: BLE001
         log.warning(
             "bank-recent append failed for record %s", rec.id, exc_info=True,
         )
 
-    # Anticipate the next turn while the cue embedding is already in hand:
-    # only a genuinely-live conversational user turn refreshes the next-turn
-    # memory pack. Failures never fail the capture.
     if live_turn and role == "user" and tier == "episodic":
-        # Read the pre-turn served state BEFORE refresh_pack below extends
-        # it -- the candidate must reference what was surfaced TO this turn,
-        # not what this turn's own refresh anticipates for the next one.
         try:
             _queue_correction_candidate(store, text=text, session_id=session_id)
-        except Exception as exc:  # noqa: BLE001 -- detector is additive, never a dependency
+        except Exception as exc:  # noqa: BLE001
             log.debug("correction_candidate_detector skipped: %s", exc)
         try:
             from iai_mcp.foresight import refresh_pack
@@ -1022,7 +842,7 @@ def capture_turn(
                 cue_embedding=embedding,
                 session_id=session_id,
             )
-        except Exception as exc:  # noqa: BLE001 -- anticipation is additive
+        except Exception as exc:  # noqa: BLE001
             log.debug("foresight refresh skipped: %s", exc)
 
     return {
@@ -1045,23 +865,6 @@ def _drain_write_pending(
     model: str | None = None,
     provenance_extra: dict | None = None,
 ) -> dict[str, Any]:
-    """Write a captured turn as a pending (un-embedded) row.
-
-    The backlog drain routes every genuinely-new event through this path instead
-    of the synchronous embed. The row lands with ``embedding_pending=1`` and a
-    zero-vector placeholder; a later deferred-embed pass fills the real vector.
-    This keeps the drain a sequence of cheap SQLite writes whose resident-memory
-    cost does not grow with the backlog size — a long backlog does not hold the
-    embedder, JIT, and columnar pages resident through one synchronous run.
-
-    The same validation, idempotency tag, tags, and provenance shape as the
-    synchronous capture path are applied, so the row is dedup-findable by tag and
-    verbatim-recallable the instant it is written (recall surfaces pending rows
-    through its recency union, independent of the embedding). Pinned-record and
-    cosine-dedup semantics that need an embedding are deferred with the vector —
-    the drain handles only conversational episodic turns, whose dedup is the
-    exact-key idem tag, never a cosine neighbour.
-    """
     if tier not in TIER_ENUM:
         return {"status": "skipped", "record_id": None, "reason": f"invalid tier {tier!r}"}
 
@@ -1135,7 +938,7 @@ def _drain_write_pending(
                 created_at=now.isoformat(),
                 updated_at=now.isoformat(),
             )
-        except Exception as e:  # noqa: BLE001 -- per-event isolation, report to caller
+        except Exception as e:  # noqa: BLE001
             log.exception("drain pending-row insert failed")
             return {
                 "status": "skipped",
@@ -1148,15 +951,12 @@ def _drain_write_pending(
         buf = get_buffer()
         if buf is not None:
             buf.add(UUID(record_id), now, tier)
-    except Exception as exc:  # noqa: BLE001 -- capture fail-safe
+    except Exception as exc:  # noqa: BLE001
         log.warning(
             "drain_pending_peri_event_buffer_add_failed",
             extra={"record_id": record_id, "err_type": type(exc).__name__},
         )
 
-    # A pending row is arrived memory: stamp the store-advance sidecar the
-    # per-turn hooks watch, and feed the working tier — ambient turns must
-    # update the active task exactly like fully-embedded inserts do.
     try:
         from iai_mcp.store_watermark import emit as _emit_watermark
 
@@ -1164,7 +964,7 @@ def _drain_write_pending(
             getattr(store.db, "_hippo_dir", store.root / "hippo"),
             now.isoformat(),
         )
-    except Exception as exc:  # noqa: BLE001 -- sidecar is advisory
+    except Exception as exc:  # noqa: BLE001
         log.debug("drain_pending_watermark_emit_failed: %s", exc)
     try:
         from types import SimpleNamespace
@@ -1180,7 +980,7 @@ def _drain_write_pending(
             ),
             store=store,
         )
-    except Exception as exc:  # noqa: BLE001 -- hook isolation
+    except Exception as exc:  # noqa: BLE001
         log.debug("drain_pending_working_feed_failed: %s", exc)
 
     return {"status": "inserted", "record_id": record_id, "reason": f"tier={tier}"}
@@ -1238,8 +1038,6 @@ def capture_transcript(
     return counts
 
 
-# Mirror of the inline hook's _NOISE_STARTSWITH / _NOISE_EQUALS — keep the
-# two in lockstep.
 _NOISE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("startswith", "<command-message>"),
     ("startswith", "<command-name>"),
@@ -1250,8 +1048,6 @@ _NOISE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("startswith", "Base directory for this skill:"),
     ("startswith", "<task-notification>"),
     ("startswith", "<system-reminder>"),
-    # A query-generation eval harness's own prompt template header — its
-    # structural scaffolding, not a denylist of any specific leaked phrase.
     ("startswith", "Below is one record from a developer"),
     ("equals",     "[Request interrupted by user]"),
 )
@@ -1269,11 +1065,6 @@ def _is_noise(text: str) -> bool:
 
 
 def _tools_trailer(names: "list[str]") -> str:
-    """Labeled trace of the tools a response invoked, appended to its text.
-
-    Memory otherwise holds only what the assistant SAID — the results — and
-    a later session cannot answer which instrument produced them.
-    """
     seen: list[str] = []
     for n in names:
         if n and n not in seen:
@@ -1296,8 +1087,8 @@ def _tool_names(content: "list | str") -> "list[str]":
 
 
 def _has_conversational_text(content: "list | str") -> bool:
-    # A user entry with only tool_result blocks is plumbing, not dialogue —
-    # it must not act as a response boundary for pending tool names.
+    # A user entry with only tool_result blocks is plumbing, not dialogue — it must not act
+    # as a response boundary for pending tool names.
     if isinstance(content, list):
         return any(
             isinstance(b, dict) and b.get("type") == "text"
@@ -1308,10 +1099,6 @@ def _has_conversational_text(content: "list | str") -> bool:
 
 
 def _clean_tool_name(value: object) -> "str | None":
-    # Tool names are third-party-controlled text (MCP servers name their own
-    # tools). Non-strings are dropped, never coerced to a repr; the trailer's
-    # own delimiters and non-printables are stripped and length is bounded so
-    # a hostile name cannot forge trailer structure in stored text.
     if not isinstance(value, str):
         return None
     name = "".join(
@@ -1321,7 +1108,6 @@ def _clean_tool_name(value: object) -> "str | None":
 
 
 def _tool_names_for_obj(obj: dict, msg: dict, obj_role: str) -> "list[str]":
-    """Per-host tool-name extraction; Hermes rows carry no tool data."""
     if obj.get("type") == "response_item":
         payload = obj.get("payload")
         if isinstance(payload, dict) and payload.get("type") == "function_call":
@@ -1345,9 +1131,6 @@ def _tool_names_for_obj(obj: dict, msg: dict, obj_role: str) -> "list[str]":
 
 
 def _is_user_boundary(obj: dict, msg: dict, obj_role: str) -> bool:
-    # Host-aware twin of the extractor above. A user turn must clear pending
-    # tool names even when its text is filtered out of capture — otherwise a
-    # later answer inherits a trailer for tools it never ran.
     if obj.get("type") == "response_item":
         payload = obj.get("payload")
         return (
@@ -1356,9 +1139,6 @@ def _is_user_boundary(obj: dict, msg: dict, obj_role: str) -> bool:
             and payload.get("role") == "user"
         )
     if "step_index" in obj and "source" in obj:
-        # Any explicit-user-sourced step (live input OR a replayed user turn)
-        # is user activity: clearing too eagerly loses a trailer, clearing
-        # too lazily fabricates one.
         return obj.get("source") == "USER_EXPLICIT"
     return obj_role == "user" and _has_conversational_text(
         msg.get("content", "")
@@ -1366,11 +1146,6 @@ def _is_user_boundary(obj: dict, msg: dict, obj_role: str) -> bool:
 
 
 class _ToolTrailerState:
-    """Rides action-only tool names onto the response's next substantive
-    assistant text as a [tools: ...] trailer. One instance per transcript
-    walk; every consumer of _parse_transcript_obj must route each line
-    through feed() or tool names silently vanish from that carrier."""
-
     def __init__(self, pending: "list[str] | None" = None) -> None:
         self._pending: "list[str]" = [
             n for n in (pending or []) if isinstance(n, str) and n
@@ -1389,10 +1164,6 @@ class _ToolTrailerState:
         obj_role = obj.get("type") or msg.get("role") or obj.get("role", "")
         tools = _tool_names_for_obj(obj, msg, obj_role)
         if parsed is None:
-            # Action-only assistant entries carry the mechanics of the
-            # episode; their tool names ride the response's next text
-            # turn. A user entry clears them ONLY when it is dialogue —
-            # tool-result-only user entries are plumbing, not a boundary.
             if tools:
                 self._pending.extend(tools)
             elif _is_user_boundary(obj, msg, obj_role):
@@ -1431,9 +1202,6 @@ def _parse_transcript_obj(
     obj: dict,
 ) -> _TranscriptTurn | None:
     if obj.get("type") == "response_item":
-        # Codex rollout transcript: user messages also appear as event_msg
-        # records, so ONLY response_item is consumed — anything else would
-        # double-capture every user turn.
         payload = obj.get("payload")
         if not isinstance(payload, dict) or payload.get("type") != "message":
             return None
@@ -1462,8 +1230,6 @@ def _parse_transcript_obj(
             model=normalize_model(_event_model(payload, obj)),
         )
     if "step_index" in obj and "source" in obj:
-        # Antigravity transcript_full lines: conversational turns only —
-        # tool views, history replays, and system steps are not dialogue.
         src, typ = obj.get("source"), obj.get("type")
         if src == "USER_EXPLICIT" and typ == "USER_INPUT":
             role = "user"
@@ -1482,8 +1248,6 @@ def _parse_transcript_obj(
             model=normalize_model(_event_model(obj)),
         )
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-    # Claude puts the role in top-level "type", Cursor in top-level "role"
-    # with the content nested under "message".
     role = obj.get("type") or msg.get("role") or obj.get("role", "")
     if role not in {"user", "assistant"}:
         return None
@@ -1499,14 +1263,8 @@ def _parse_transcript_obj(
         text = str(content).strip()
     if not text:
         return None
-    # isMeta marks host-injected pseudo-turns (skill bodies, local-command
-    # caveats); they are never dialogue whatever their text says.
     if obj.get("isMeta") is True or _is_noise(text):
         return None
-    # A role:user line's promptId is the same key the immediate stdin
-    # capture stamps (source_uuid=prompt_id); role:assistant stays on the
-    # per-line uuid — assistant lines of one prompt share promptId, so
-    # keying them by it would collapse a whole response into one idem.
     src_uuid = (obj.get("promptId") if role == "user" else None) or obj.get("uuid")
     return _TranscriptTurn(
         role=role,
@@ -1517,12 +1275,6 @@ def _parse_transcript_obj(
     )
 
 
-# Spool lines are AES-GCM-encrypted with the store's key FILE only — never
-# the keychain or a passphrase prompt: writers run inside editor hooks where
-# any credential prompt would hang the host. Keyless stores spool plaintext
-# (0600) with a one-time warning. AAD is a constant, NOT the filename —
-# spool files are renamed in place (.processing/.partial/.permanent-failed)
-# and a filename AAD would break every rename.
 _SPOOL_AAD: bytes = b"iai-mcp:deferred-spool:v1"
 
 _spool_key_cache: dict[tuple, bytes] = {}
@@ -1530,15 +1282,9 @@ _spool_plaintext_warned: bool = False
 
 
 class SpoolKeyUnavailable(RuntimeError):
-    """Encrypted spool line but no readable key in THIS process. Not line
-    corruption: readers must leave the file for a later pass — never advance
-    it toward permanent failure, never advance a drain offset past it."""
-
+    pass
 
 def _spool_root() -> Path:
-    # Spool dir AND spool key resolve from this one root — the default home
-    # store — regardless of IAI_MCP_STORE. Hook writers often run without
-    # the env; two resolutions would write one file under two keys.
     return Path.home() / ".iai-mcp"
 
 
@@ -1564,28 +1310,8 @@ _CAPTURE_STATE_SUFFIXES = (
     ".drain-offset",
 )
 
-# The transcript-sweep per-file state suffix (".transcript-sweep") is
-# deliberately NOT a member of this tuple. It is a few dozen bytes; losing
-# it to this time-based GC would force a full re-read of a transcript that
-# may be huge. It is reclaimed only when its source transcript is gone.
-
 
 def sweep_capture_state(*, apply: bool, now: "float | None" = None) -> dict:
-    """Count — and with apply=True remove — capture-state files no writer
-    will return to.
-
-    Session state mutates on every hook fire, so a file untouched for a
-    month belongs to a session that is gone; losing its offset costs only
-    a re-walk of a transcript that no longer grows (deduped by source-uuid
-    idempotency keys where the host provides them, absorbed by the cosine
-    gate for text-keyed hosts; the Antigravity scanner gates on the offset
-    mtime and will schedule that one re-walk itself). tmp names carry a
-    writer pid, and a day is far past any writer lifetime. Lock files are
-    NEVER swept: flock acquisition does not touch mtime, so a held lock
-    can look arbitrarily old, and unlinking it would split the mutual
-    exclusion across two inodes. Names outside the known suffix set are
-    never touched.
-    """
     state_dir = capture_state_dir()
     out = {"stale": 0, "tmp": 0, "removed": 0, "kept": 0}
     if not state_dir.exists():
@@ -1632,9 +1358,6 @@ def _spool_key() -> bytes | None:
         key_path = CryptoKey(store_root=root)._key_file_path()
         try:
             st = os.stat(key_path)
-            # Cache keyed on (path, mtime, size): `crypto rotate` rewrites
-            # the file, so a long-lived daemon self-invalidates. Absence is
-            # never cached — a later-created key is picked up next line.
             sig = (str(key_path), st.st_mtime_ns, st.st_size)
         except OSError:
             sig = None
@@ -1643,7 +1366,7 @@ def _spool_key() -> bytes | None:
             if cached is not None:
                 return cached
         key = try_file_key(store_root=root)
-    except Exception as exc:  # noqa: BLE001 -- a hook must never die on key trouble
+    except Exception as exc:  # noqa: BLE001
         if not _spool_plaintext_warned:
             _spool_plaintext_warned = True
             log.warning(
@@ -1689,8 +1412,6 @@ def _decode_spool_line(line: str) -> str:
     except ValueError:
         raise
     except Exception as exc:
-        # InvalidTag and friends become ValueError so every existing
-        # skip-this-line/skip-this-file except-shape keeps holding.
         raise ValueError(
             f"spool line decrypt failed: {type(exc).__name__}"
         ) from exc
@@ -1713,20 +1434,16 @@ def write_deferred_event(
     _compact_live_file_if_oversized(path, session_id)
 
     need_header = (not path.exists()) or path.stat().st_size == 0
-    # Pre-encode plaintext boundary; mode 0600 mirrors capture_queue.py's
-    # os.open precedent so no other local user/process can read it.
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    # O_CREAT mode applies only on create; enforce 0600 on every open so a
-    # pre-existing 0644 file is tightened too (idempotent, best-effort).
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
     except OSError:
         pass
     try:
-        fh = os.fdopen(fd, "a", encoding="utf-8")  # fdopen now owns fd; the with-block closes it
+        fh = os.fdopen(fd, "a", encoding="utf-8")
     except BaseException:
-        os.close(fd)  # only reached if fdopen itself failed (fd not yet owned)
+        os.close(fd)
         raise
     with fh:
         if need_header:
@@ -1753,7 +1470,7 @@ def write_deferred_event(
         fh.flush()
         try:
             os.fsync(fh.fileno())
-        except OSError as exc:  # noqa: BLE001 -- fsync is best-effort
+        except OSError as exc:  # noqa: BLE001
             log.debug("write_deferred_event fsync failed: %s", exc)
     return path
 
@@ -1762,35 +1479,14 @@ _TAIL_MAX_EVENT_LINES: int = 500
 
 _LIVE_SELECT_MAX_FILES: int = 20
 
-# Write-side cap for a single session's .live.jsonl: past this many event
-# lines, the next write triggers a drain (promote via drain_active_live_captures)
-# then compacts away only the already-promoted lines. Generous relative to the
-# 3 existing promotion triggers so this rarely fires in normal operation.
 _WRITE_SIDE_MAX_EVENT_LINES: int = 5000
 
-# Conservative min bytes/line used only to gate the expensive exact
-# line-count behind a cheap os.stat() in the common case -- never used as
-# the actual cap (the cap is always the exact _WRITE_SIDE_MAX_EVENT_LINES
-# line count, counted only once the byte-size heuristic trips).
 _WRITE_SIDE_MIN_BYTES_PER_LINE: int = 40
 
-# Sentinel exclude_session_id for a self-compaction drain: never equal to a
-# real session id, so drain_active_live_captures processes this session's own
-# file too (mirrors the nightly SLEEP-tick's exclude_session_id="-").
 _SELF_COMPACT_DRAIN_SENTINEL: str = "-"
 
 
 def _compact_live_file_if_oversized(path: Path, session_id: str) -> None:
-    """Bound a session's .live.jsonl before the next append.
-
-    Cheap in the common case: a single os.stat() byte-size check. Only once
-    the file is plausibly oversized (byte-size heuristic) does an exact
-    line-count read run. Past the cap, drains THIS session's file via the
-    existing promotion machinery, then keeps only the header plus lines
-    still un-promoted (index >= the persisted drain-offset). Un-promoted
-    content is never dropped -- if nothing was promoted, the file is left
-    intact (lossless wins over bounded).
-    """
     try:
         size = path.stat().st_size
     except OSError:
@@ -1806,24 +1502,18 @@ def _compact_live_file_if_oversized(path: Path, session_id: str) -> None:
     if line_count <= _WRITE_SIDE_MAX_EVENT_LINES:
         return
 
-    # Best-effort self-drain: succeeds only when NO daemon holds the writer
-    # (daemon down). When the daemon IS alive it owns the single writer and
-    # advances the drain-offset itself at its drowsy edges — so a failed open
-    # here is normal, NOT a reason to skip the trim below. The trim keys off
-    # the persisted offset regardless of who advanced it, which is what keeps
-    # a marathon session's file bounded while the daemon is the one promoting.
     try:
         from iai_mcp.store import MemoryStore
 
         store = MemoryStore()
-    except Exception as exc:  # noqa: BLE001 -- daemon-alive is the common case
+    except Exception as exc:  # noqa: BLE001
         log.debug("live_compact_self_drain_skipped (daemon owns writer): %s", exc)
     else:
         try:
             drain_active_live_captures(
                 store, exclude_session_id=_SELF_COMPACT_DRAIN_SENTINEL
             )
-        except Exception as exc:  # noqa: BLE001 -- compaction is best-effort
+        except Exception as exc:  # noqa: BLE001
             log.debug("live_compact_drain_failed: %s", exc)
         finally:
             try:
@@ -1862,18 +1552,13 @@ def _compact_live_file_if_oversized(path: Path, session_id: str) -> None:
     try:
         fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            tmp_fh = os.fdopen(fd, "w", encoding="utf-8")  # fdopen now owns fd
+            tmp_fh = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:
-            os.close(fd)  # only reached if fdopen itself failed
+            os.close(fd)
             raise
         with tmp_fh:
             tmp_fh.write(header_line)
             tmp_fh.writelines(remaining)
-        # Lossless fence: if a concurrent same-session appender grew the file
-        # between the read above and this swap, os.replace would discard that
-        # un-promoted append. Re-stat and abort (leave the file intact) on any
-        # change -- lossless wins over bounded, matching the drain_offset<=0
-        # bail-out above.
         try:
             post_stat = path.stat()
         except OSError:
@@ -2021,20 +1706,8 @@ def _write_deferred_captures_impl(
     since_line: int = 0,
     pending_tools: "list[str] | None" = None,
 ) -> "tuple[Path, list[str], int]":
-    """Shared body behind ``write_deferred_captures``. Returns the spool
-    path, the tool-trailer pending state as of the last line read, and the
-    count of transcript lines read -- the two extra values let an
-    incremental caller resume a later pass without re-feeding lines
-    already accounted for. ``write_deferred_captures`` itself only ever
-    returns the path, keeping every existing caller's contract unchanged.
-    """
     deferred_dir = deferred_captures_dir()
     deferred_dir.mkdir(parents=True, exist_ok=True)
-    # Include pid for collision safety: two parallel bulk-import workers in
-    # the same wall-clock second would otherwise race for the same final
-    # path. Stream to a sibling .jsonl.tmp file and atomic-rename only after
-    # flush+fsync — drain filters by ``suffix != ".jsonl"`` so the in-progress
-    # .tmp is never claimed mid-write.
     final_name = f"{session_id}-{int(time.time())}-{os.getpid()}.jsonl"
     out_path = deferred_dir / final_name
     tmp_path = deferred_dir / f"{final_name}.tmp"
@@ -2056,18 +1729,18 @@ def _write_deferred_captures_impl(
                         break
                     seen += 1
                     if seen <= since_line:
-                        # Already staged in a prior pass. The trailer state
-                        # was seeded from that pass's end, so this line must
-                        # not be re-fed -- doing so would double-count its
-                        # tool names into the seeded pending list.
+                        # The trailer state was seeded from that pass's
+                        # end, so this line must not be re-fed -- doing
+                        # so would double-count its tool names into the
+                        # seeded pending list.
                         continue
                     try:
                         obj = json.loads(line)
                     except (json.JSONDecodeError, ValueError):
                         if not line.endswith("\n"):
-                            # Torn tail: the writer has not finished this
-                            # line yet. Do not count it toward the resume
-                            # high-water mark -- retry it whole next pass.
+                            # Do not count it toward the resume
+                            # high-water mark -- retry it whole next
+                            # pass.
                             seen -= 1
                             break
                         log.warning(
@@ -2097,7 +1770,7 @@ def _write_deferred_captures_impl(
         fh.flush()
         try:
             os.fsync(fh.fileno())
-        except OSError as exc:  # noqa: BLE001 -- fsync is best-effort
+        except OSError as exc:  # noqa: BLE001
             log.debug("write_deferred_captures fsync failed: %s", exc)
     os.replace(tmp_path, out_path)
     return out_path, trailers.pending, seen
@@ -2117,7 +1790,6 @@ def _reencrypt_one_spool_file(path: Path, key: bytes) -> int:
         changed = 0
         for ln in raw_lines:
             if not ln.endswith("\n"):
-                # Torn tail from a concurrent append — preserved verbatim.
                 out.append(ln)
                 continue
             s = ln.strip()
@@ -2135,8 +1807,6 @@ def _reencrypt_one_spool_file(path: Path, key: bytes) -> int:
             os.fsync(fd)
         finally:
             os.close(fd)
-        # Fence: a hook may append between the read and this swap; replacing
-        # then would drop that turn. Re-stat and retry on any change.
         try:
             post = path.stat()
         except OSError:
@@ -2156,12 +1826,6 @@ def _reencrypt_one_spool_file(path: Path, key: bytes) -> int:
 
 
 def reencrypt_plaintext_spool_lines() -> dict[str, int]:
-    """Encrypt plaintext lines staged by the inline hook writers.
-
-    The per-turn hooks run stdlib-only python for latency and cannot carry
-    AES-GCM; they stage plaintext at 0600 and the daemon closes the at-rest
-    gap here on its next pass. Rewrites preserve the line count 1:1, so
-    drain offsets stay valid."""
     counts = {"files": 0, "lines": 0}
     key = _spool_key()
     if key is None:
@@ -2174,7 +1838,7 @@ def reencrypt_plaintext_spool_lines() -> dict[str, int]:
             continue
         try:
             changed = _reencrypt_one_spool_file(path, key)
-        except Exception as exc:  # noqa: BLE001 -- per-file isolation
+        except Exception as exc:  # noqa: BLE001
             log.debug("spool re-encrypt skipped %s: %s", path.name, exc)
             continue
         if changed:
@@ -2184,8 +1848,6 @@ def reencrypt_plaintext_spool_lines() -> dict[str, int]:
 
 
 def drain_capture_backlog(store: MemoryStore) -> dict[str, int]:
-    """Drain both the rotated/crashed deferred files and the still-open live
-    spools (incremental, offset-tracked) into the store."""
     try:
         enc = reencrypt_plaintext_spool_lines()
         if enc["lines"]:
@@ -2193,14 +1855,14 @@ def drain_capture_backlog(store: MemoryStore) -> dict[str, int]:
                 "spool re-encrypt: %d line(s) in %d file(s)",
                 enc["lines"], enc["files"],
             )
-    except Exception as exc:  # noqa: BLE001 -- encryption catch-up must not sink the drain
+    except Exception as exc:  # noqa: BLE001
         log.debug("spool re-encrypt pass failed: %s", exc)
     counts = drain_deferred_captures(store)
     try:
         live = drain_active_live_captures(store, exclude_session_id="-")
         for k, v in live.items():
             counts[f"live_{k}"] = v
-    except Exception as exc:  # noqa: BLE001 -- live sweep must not sink the drain
+    except Exception as exc:  # noqa: BLE001
         log.debug("live spool sweep failed: %s", exc)
     try:
         from iai_mcp.cofire import drain_cofire_spool
@@ -2208,14 +1870,12 @@ def drain_capture_backlog(store: MemoryStore) -> dict[str, int]:
         cofire_counts = drain_cofire_spool(store)
         for k, v in cofire_counts.items():
             counts[f"cofire_{k}"] = v
-    except Exception as exc:  # noqa: BLE001 -- co-fire drain must not sink the drain
+    except Exception as exc:  # noqa: BLE001
         log.debug("cofire spool drain failed: %s", exc)
     return counts
 
 
 def drain_left_pending(counts: dict[str, int]) -> bool:
-    """True when a drain pass may have left captured events on disk (skipped,
-    disabled, capped, failed, key-deferred or corrupt files)."""
     return any(counts.get(k) for k in _DRAIN_INCOMPLETE_KEYS)
 
 
@@ -2230,17 +1890,10 @@ def drain_deferred_captures(store: MemoryStore) -> dict[str, int]:
         "events_skipped_existing": 0,
     }
 
-    # Rail: operator kill-switch. When set, the in-daemon drain is a no-op — no
-    # files are claimed, no embed runs — deferring the whole backlog to the
-    # offline ``iai-mcp deferred-drain`` tool. An escape hatch if the in-daemon
-    # drain ever misbehaves; capture liveness is preserved because the deferred
-    # files stay untouched on disk.
     if _indaemon_drain_disabled():
         counts["disabled"] = 1
         return counts
 
-    # Rail: single-flight. A second concurrent drain on the same store would
-    # double the in-memory event footprint; skip rather than stack.
     if not _DRAIN_SINGLE_FLIGHT_LOCK.acquire(blocking=False):
         counts["skipped_single_flight"] = 1
         return counts
@@ -2263,26 +1916,9 @@ def _drain_deferred_captures_locked(
         return counts
     total_events_processed = 0
     cap_hit = False
-    # Rail: soft resident-memory ceiling. Sampled before each claimed file; if the
-    # resident set already exceeds the soft cap, the drain stops cleanly (the
-    # remaining files stay on disk for the next cycle, like the event cap) so the
-    # process yields BEFORE the watchdog hard cap would kill it.
     rss_soft_cap = _drain_rss_stop_threshold(_drain_rss_bytes())
     rss_soft_cap_hit = False
-    # Cheap pre-embed idem skip, scoped to this whole drain call. A crash-rotated
-    # backlog is dominated by duplicates of already-stored records; embedding each
-    # one through capture_turn only to discard it burns the Rust BERT step. The
-    # pre-check skips that embed for a known duplicate but still reinforces the
-    # pre-existing record once (a re-seen turn strengthens the memory) — and the
-    # seen_this_run set collapses all repeats of the same tag in one backlog to a
-    # single reinforcement, so a giant repeat-backlog cannot inflate the signal.
-    # The tag is reproduced exactly as capture_turn computes it, so the pre-check
-    # matches capture_turn's own idem-check, which remains the correctness backstop
-    # — the pre-check can only save the embed, never drop a genuinely-new record.
     seen_this_run: set[str] = set()
-    # Newest user turn seen this pass (ts_iso, text, session_id) — the drain's
-    # anchor for one next-turn pack refresh at the end of the pass. Tracked
-    # regardless of dedup outcome: a re-seen turn is still the current context.
     newest_live_turn: "tuple[str, str, str] | None" = None
 
     for fpath in sorted(deferred_dir.iterdir()):
@@ -2308,7 +1944,7 @@ def _drain_deferred_captures_locked(
                 _quarantine_file(
                     fpath, store, log_path=log_path, attempts=next_n
                 )
-            except Exception as exc:  # noqa: BLE001 -- fail-safe boundary
+            except Exception as exc:  # noqa: BLE001
                 log.debug("quarantine_file_failed: %s", exc)
         else:
             new_name = base_no_crash.replace(
@@ -2342,8 +1978,6 @@ def _drain_deferred_captures_locked(
                 continue
         candidates.append(fpath)
 
-    # Oldest backlog first: a capped pass must make net progress on the tail,
-    # not re-chew whichever session id happens to sort alphabetically first.
     def _mtime_or_inf(p: Path) -> float:
         try:
             return p.stat().st_mtime
@@ -2355,10 +1989,6 @@ def _drain_deferred_captures_locked(
     for fpath in candidates:
         if cap_hit:
             break
-        # Rail: soft resident-memory ceiling — check before claiming the next file
-        # so the run yields with the remaining backlog still on disk (deferred, not
-        # lost). A 0 reading (psutil unavailable) is treated as unknown and never
-        # trips the cap.
         if rss_soft_cap > 0:
             rss_now = _drain_rss_bytes()
             if rss_now > rss_soft_cap:
@@ -2395,14 +2025,6 @@ def _drain_deferred_captures_locked(
         file_had_insert_failure = False
         file_first_error: str | None = None
         try:
-            # Stream the claimed file line-by-line instead of materializing it.
-            # A single deferred file can hold up to the capture turn ceiling of
-            # events; reading it all into a list would size the read step's
-            # resident cost to the file, not to MAX_DRAIN_EVENTS_PER_RUN. The
-            # handle stays open across the whole per-file loop so the per-run cap
-            # bounds the resident batch to ~MAX_DRAIN_EVENTS_PER_RUN parsed
-            # events, and the un-processed tail is streamed straight to
-            # .partial.jsonl from the same handle (never buffered).
             with work_path.open(encoding="utf-8") as fh:
                 header_line: str | None = None
                 for raw in fh:
@@ -2437,11 +2059,6 @@ def _drain_deferred_captures_locked(
                             break
                         partial_path = work_path.with_suffix(".partial.jsonl")
                         tmp_path = work_path.with_suffix(".partial.tmp")
-                        # Write header + the cap-triggering line + the rest of the
-                        # still-open handle directly. The marker rename above does
-                        # not invalidate the open fd (same inode), so the tail is
-                        # streamed through one line at a time — the remainder is
-                        # preserved byte-for-byte without ever being buffered.
                         with tmp_path.open("w", encoding="utf-8") as ph:
                             ph.write(header_line + "\n")
                             ph.write(ln + "\n")
@@ -2460,36 +2077,22 @@ def _drain_deferred_captures_locked(
                     tier = ev.get("tier", "episodic")
                     role = ev.get("role", "user")
 
-                    # Politeness: a live foreground recall preempts background
-                    # ingestion. Each drained event costs an embed plus several
-                    # shared-connection round trips; grinding through them while
-                    # a recall is in flight serializes the recall behind this
-                    # loop. The backoff is bounded per event and fail-open, so
-                    # the drain always completes even under a continuous stream
-                    # of foreground reads.
                     try:
                         from iai_mcp.concurrency import foreground_backoff
 
                         foreground_backoff(max_wait_s=2.0)
-                    except Exception:  # noqa: BLE001 -- politeness is advisory
+                    except Exception:  # noqa: BLE001
                         pass
 
-                    # Pre-embed idem skip for conversational episodic events. The tag
-                    # is reproduced exactly as capture_turn computes it (stripped,
-                    # length-bounded text + resolved timestamp). A too-short event
-                    # would never become a record (capture_turn skips it before
-                    # embedding), so it can never match a stored tag — leave those to
-                    # fall through to capture_turn's own "too short" skip.
                     if _is_episodic_conversational(tier, role):
                         norm_text = (ev.get("text", "") or "").strip()
                         if MIN_CAPTURE_LEN <= len(norm_text):
                             if len(norm_text) > MAX_CAPTURE_LEN:
                                 norm_text = norm_text[:MAX_CAPTURE_LEN]
                             ts_iso = _resolve_ts(ev.get("ts")).isoformat()
-                            # Anchor only turns near wall-clock now: a backlog
-                            # replay must not aim the next-turn pack at a past
-                            # conversation. Same horizon as the working tier's
-                            # live-attention guard.
+                            # Anchor only turns near wall-clock now:
+                            # a backlog replay must not aim the
+                            # next-turn pack at a past conversation.
                             from iai_mcp.working_tier import (
                                 WORKING_TIER_IDLE_CLOSE_SEC as _live_horizon,
                             )
@@ -2511,22 +2114,12 @@ def _drain_deferred_captures_locked(
                                 source_uuid=ev.get("source_uuid"),
                             )
                             if tag in seen_this_run:
-                                # Already inserted-or-reinforced this exact tag earlier
-                                # in this drain. A crash-rotated backlog can repeat the
-                                # same turn tens of thousands of times; collapse those
-                                # to a single reinforcement so the Hebbian signal is not
-                                # inflated by the size of the backlog.
                                 counts["events_skipped_existing"] += 1
                                 total_events_processed += 1
                                 processed_in_file += 1
                                 continue
                             existing_id = store.find_record_by_tag(tag)
                             if existing_id is not None:
-                                # The record already exists in the store. Skip the
-                                # expensive embed, but still reinforce it once — re-seeing
-                                # a turn is a memory-strengthening signal, exactly what
-                                # capture_turn's own duplicate branch does. reinforce_record
-                                # is a cheap edge boost (no embed), so the drain stays fast.
                                 try:
                                     store.reinforce_record(existing_id)
                                     counts["events_reinforced"] += 1
@@ -2544,13 +2137,6 @@ def _drain_deferred_captures_locked(
                                 continue
                             seen_this_run.add(tag)
 
-                    # First phase of the two-phase drain: write the genuinely-new event as
-                    # a pending (un-embedded) row. No embedder, JIT, or columnar pages
-                    # are held resident during the drain, so a large backlog does not
-                    # climb the resident set through one long synchronous embed run.
-                    # The deferred-embed pass (driven by the wake sequence after the
-                    # drain) fills the real vector in bounded batches. The pending row
-                    # is dedup-findable by tag and verbatim-recallable immediately.
                     result = _drain_write_pending(
                         store,
                         cue=ev.get("cue", ""),
@@ -2569,11 +2155,6 @@ def _drain_deferred_captures_locked(
                     reason = result.get("reason", "")
                     if status == "inserted":
                         counts["events_inserted"] += 1
-                        # Mirror the new turn into the recent bank so the daemon-down
-                        # degraded-recall path (bank-recall) still surfaces it. The
-                        # recent-bank recall is verbatim substring matching — it never
-                        # reads the stored vector — so the pending row's placeholder
-                        # vector is irrelevant here; the verbatim text is what matters.
                         try:
                             from iai_mcp.memory_bank import append_recent_record
 
@@ -2582,7 +2163,7 @@ def _drain_deferred_captures_locked(
                                 rec = store.get(UUID(rid_str))
                                 if rec is not None:
                                     append_recent_record(store, rec)
-                        except Exception:  # noqa: BLE001 -- best-effort fail-safe boundary
+                        except Exception:  # noqa: BLE001
                             log.warning(
                                 "bank-recent append failed for record %s",
                                 result.get("record_id"),
@@ -2633,11 +2214,6 @@ def _drain_deferred_captures_locked(
                 work_path.unlink()
                 counts["files_drained"] += 1
         except SpoolKeyUnavailable as e:
-            # No readable key in this process. The file is intact and its
-            # lines are valid ciphertext — advancing it toward
-            # .permanent-failed would turn a chmod accident into a storm of
-            # critical events. Restore the claim and leave it for a pass
-            # that has the key.
             work_path, _strip_ok = _strip_processing_marker(
                 work_path, log_path=log_path
             )
@@ -2647,7 +2223,7 @@ def _drain_deferred_captures_locked(
             )
             counts["files_key_deferred"] = counts.get("files_key_deferred", 0) + 1
             continue
-        except Exception as e:  # noqa: BLE001 -- per-file isolation, never raise
+        except Exception as e:  # noqa: BLE001
             try:
                 work_path, _strip_ok = _strip_processing_marker(
                     work_path, log_path=log_path
@@ -2675,14 +2251,14 @@ def _drain_deferred_captures_locked(
                         f"{datetime.now(timezone.utc).isoformat()} failed "
                         f"{work_path.name}: {type(e).__name__}: {e}\n"
                     )
-            except Exception as exc:  # noqa: BLE001 -- capture fail-safe
+            except Exception as exc:  # noqa: BLE001
                 log.debug("drain_exception_handler_failed: %s", exc)
             counts["files_failed"] += 1
     try:
         from iai_mcp.memory_bank import prune_recent_windows
 
         prune_recent_windows()
-    except Exception:  # noqa: BLE001 -- best-effort fail-safe boundary
+    except Exception:  # noqa: BLE001
         log.warning("bank-recent prune failed", exc_info=True)
 
     if cap_hit:
@@ -2703,28 +2279,17 @@ def _drain_deferred_captures_locked(
                 severity="warning",
                 domain="ops",
             )
-        except Exception as exc:  # noqa: BLE001 -- telemetry must not break the drain
+        except Exception as exc:  # noqa: BLE001
             log.debug("drain_rss_soft_cap_event_failed: %s", exc)
 
-    # Flush the drained records out of the in-memory insert buffer HERE, in
-    # the drain's own background context. Left unflushed, the buffer's
-    # read-your-writes discipline makes the FIRST post-drain read that needs
-    # a buffered row (a recall's by-id batch fetch) pay the whole flush —
-    # encrypt + batch insert + index feeds — synchronously on the awake
-    # recall path, and every concurrent recall serializes behind it.
     if counts["events_inserted"]:
         try:
             from iai_mcp.store import flush_record_buffer
 
             flush_record_buffer(store)
-        except Exception as exc:  # noqa: BLE001 -- flush failure defers to the
-            # read-side flush; never breaks the drain.
+        except Exception as exc:  # noqa: BLE001
             log.debug("drain_post_flush_failed: %s", exc)
 
-    # Rail: post-drain memory relief. After a run that did real work, hand idle
-    # allocator pages back to the OS (arrow pool release + gc + macOS pressure
-    # relief) so the per-run transient does not accumulate into the warm plateau.
-    # Reuses the existing relief helper; adds no consolidation-pipeline step.
     if counts["files_drained"] or counts["events_inserted"] or counts["events_reinforced"]:
         try:
             from iai_mcp.lilli.cycle.sleep_pipeline._memory_relief import (
@@ -2732,14 +2297,9 @@ def _drain_deferred_captures_locked(
             )
 
             _step_memory_relief(label="deferred_drain")
-        except Exception as exc:  # noqa: BLE001 -- relief is advisory, never fatal
+        except Exception as exc:  # noqa: BLE001
             log.debug("drain_post_relief_failed: %s", exc)
 
-    # Stash the newest user turn as the next-turn pack anchor. The drain
-    # itself never embeds (its resident-set discipline depends on that); the
-    # wake-sequence pass — where the embedder is warm anyway — consumes the
-    # anchor and refreshes the pack once, so anticipation tracks the
-    # conversation's current point instead of thrashing per replayed event.
     if newest_live_turn is not None:
         store._foresight_anchor = newest_live_turn
 
@@ -2804,7 +2364,7 @@ def drain_permanent_failed_files(
     for fpath in terminal_files:
         try:
             shutil.copy2(fpath, quarantine_dir / fpath.name)
-        except Exception as exc:  # noqa: BLE001 -- fail-safe; log and continue
+        except Exception as exc:  # noqa: BLE001
             log.warning("drain_permanent_failed_quarantine_failed %s: %s", fpath.name, exc)
             continue
 
@@ -2911,8 +2471,6 @@ def drain_permanent_failed_files(
             file_list.append({"name": fpath.name, "line_count": line_count})
 
         except SpoolKeyUnavailable as exc:
-            # Healthy ciphertext, no readable key in this process — the file
-            # is left in place for a keyed pass and is NOT a drop.
             log.warning(
                 "drain_permanent_failed_key_deferred %s: %s", fpath.name, exc
             )
@@ -2921,7 +2479,7 @@ def drain_permanent_failed_files(
                 "line_count": line_count,
                 "key_deferred": True,
             })
-        except Exception as exc:  # noqa: BLE001 -- per-file isolation
+        except Exception as exc:  # noqa: BLE001
             log.warning("drain_permanent_failed_file_error %s: %s", fpath.name, exc)
             dropped_total += 1
             file_list.append({"name": fpath.name, "line_count": line_count})
@@ -2937,16 +2495,6 @@ def drain_permanent_failed_files(
 
 
 def _count_transcript_turns_independent(transcript_path: Path) -> tuple[int, int]:
-    """Fresh, from-scratch transcript walk. Returns (expected_turns, parse_failed).
-
-    Never reuses cmd_capture_turn_deferred's parse: that path coerces a
-    decode failure to {} and silently advances past it, which would make a
-    dropped line invisible to both sides of a reconciliation. A complete
-    line (ends in a newline) that fails json.loads still counts toward
-    expected_turns AND parse_failed -- it is never silently discarded. A
-    torn tail (no trailing newline) is an in-progress write and is never
-    counted either way.
-    """
     expected = 0
     parse_failed = 0
     path = Path(transcript_path)
@@ -2973,10 +2521,6 @@ def _count_transcript_turns_independent(transcript_path: Path) -> tuple[int, int
 
 
 def _iter_spool_session_events(paths: list[Path]) -> list[dict]:
-    """Decode every event line (line 0 of each file is its header) across the
-    given spool files. A line that fails to decrypt or parse is skipped --
-    it never contributes to a durable-leg count, mirroring the drain's own
-    skip-and-continue handling of an unreadable line."""
     events: list[dict] = []
     for path in paths:
         try:
@@ -2999,18 +2543,6 @@ def reconcile_session_capture(
     store: MemoryStore | None = None,
     include_durable: bool = False,
 ) -> dict[str, int | str | None]:
-    """Per-session expected/captured/durable reconciliation.
-
-    expected_turns stays None unless transcript_path is given -- the
-    durable leg runs off the active path, after a PRIOR session's spool
-    drains, and has no access to that session's host transcript, so it
-    reconciles captured against durable only. durable_turns stays None
-    unless include_durable=True -- a session's own turns are legitimately
-    not yet drained while it is active, and reading that gap as a
-    shortfall would false-positive. status/missing_turns are derived only
-    from the legs actually evaluated; a leg the caller did not ask for is
-    never read as a zero.
-    """
     if include_durable and store is None:
         raise ValueError("include_durable=True requires a store")
 
@@ -3030,17 +2562,9 @@ def reconcile_session_capture(
     if include_durable:
         durable_turns = 0
         for ev in _iter_spool_session_events(session_files):
-            # This tally assumes every spool event is conversational
-            # (tier=episodic, role in {user, assistant}) -- capture_turn
-            # only idem-tags a record when _is_episodic_conversational() is
-            # true, so a non-conversational event would insert without a
-            # matching tag here and undercount durable_turns even though it
-            # landed. True for every producer today; a future non-
-            # conversational spool event would need this leg updated too.
-            #
-            # Mirrors capture_turn's own text normalization before it hashes
-            # the idem tag -- must match exactly or a long/whitespace-padded
-            # turn recomputes a different key and durable_turns undercounts.
+            # Mirrors capture_turn's own text normalization before it hashes the
+            # idem tag -- must match exactly or a long/whitespace-padded turn
+            # recomputes a different key and durable_turns undercounts.
             ev_text = (ev.get("text") or "").strip()[:MAX_CAPTURE_LEN]
             ts_iso = _resolve_ts(ev.get("ts")).isoformat()
             idem_t = _idem_tag(
@@ -3129,7 +2653,6 @@ def _drain_active_live_captures_locked(
         try:
             header = json.loads(_decode_spool_line(complete_lines[0]))
         except SpoolKeyUnavailable:
-            # Leave the file AND its offset untouched for a keyed pass.
             counts["files_key_deferred"] = counts.get("files_key_deferred", 0) + 1
             continue
         except (json.JSONDecodeError, ValueError):
@@ -3164,8 +2687,8 @@ def _drain_active_live_captures_locked(
             try:
                 ev = json.loads(_decode_spool_line(ln))
             except SpoolKeyUnavailable:
-                # The offset must NOT advance past a line this process
-                # cannot decrypt — a keyed pass picks up exactly here.
+                # The offset must NOT advance past a line this process cannot
+                # decrypt — a keyed pass picks up exactly here.
                 counts["files_key_deferred"] = counts.get("files_key_deferred", 0) + 1
                 break
             except (json.JSONDecodeError, ValueError):
@@ -3192,8 +2715,8 @@ def _drain_active_live_captures_locked(
                 counts["events_reinforced"] += 1
             elif status == "skipped" and reason.startswith("insert-failed:"):
                 # Offset must NOT advance past a line the store failed to
-                # persist — a later pass retries; mirrors the deferred
-                # drain's insert-failed handling so caught_up fails closed.
+                # persist — a later pass retries; mirrors the deferred drain's
+                # insert-failed handling so caught_up fails closed.
                 counts["events_skipped_insert_failed"] = (
                     counts.get("events_skipped_insert_failed", 0) + 1
                 )
@@ -3206,7 +2729,7 @@ def _drain_active_live_captures_locked(
             try:
                 from iai_mcp.store import flush_record_buffer
                 flush_record_buffer(store)
-            except Exception as _flush_exc:  # noqa: BLE001 -- flush is best-effort
+            except Exception as _flush_exc:  # noqa: BLE001
                 log.warning("drain_active_flush_failed: %s", _flush_exc)
 
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -3220,27 +2743,15 @@ def _drain_active_live_captures_locked(
         if file_had_insert:
             counts["files_drained"] += 1
         if new_offset != prev_offset:
-            # The offset advanced past at least one new line this pass --
-            # genuine progress, whether it landed (inserted/reinforced) or
-            # was filtered (e.g. too-short text, still worth durable-leg
-            # checking below). A pass that broke on the very first new
-            # line (SpoolKeyUnavailable, or an immediate insert-failed)
-            # makes zero progress and must NOT enter the durable-leg
-            # reconciliation below -- that would re-report the same
-            # pre-existing shortfall every pass with no new information.
             drained_session_ids.add(file_session_id)
 
-    # Durable leg: catches a stalled/broken drain (turns captured to spool
-    # but never durable) for each session just drained this pass. No
-    # transcript access here -- the drained session's host transcript path
-    # is not known to this process -- so only captured-vs-durable is
-    # evaluated. Must never break the drain itself.
+    # Must never break the drain itself.
     for drained_session_id in drained_session_ids:
         try:
             recon = reconcile_session_capture(
                 drained_session_id, store=store, include_durable=True,
             )
-        except Exception as exc:  # noqa: BLE001 -- reconciliation must never break drain
+        except Exception as exc:  # noqa: BLE001
             log.debug(
                 "drain_active_reconcile_failed session=%s: %s",
                 drained_session_id, exc,
@@ -3252,9 +2763,6 @@ def _drain_active_live_captures_locked(
                 drained_session_id, recon["captured_turns"], recon["durable_turns"],
             )
 
-    # Rail: post-drain memory relief on the wake-edge live-drain path too — hand
-    # idle allocator pages back to the OS after real work. Reuses the existing
-    # relief helper; adds no consolidation-pipeline step.
     if counts["events_inserted"] or counts["events_reinforced"]:
         try:
             from iai_mcp.lilli.cycle.sleep_pipeline._memory_relief import (
@@ -3262,7 +2770,7 @@ def _drain_active_live_captures_locked(
             )
 
             _step_memory_relief(label="active_live_drain")
-        except Exception as exc:  # noqa: BLE001 -- relief is advisory, never fatal
+        except Exception as exc:  # noqa: BLE001
             log.debug("active_live_drain_post_relief_failed: %s", exc)
 
     return counts

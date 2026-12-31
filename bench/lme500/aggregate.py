@@ -225,7 +225,7 @@ def format_markdown_report(agg: dict[str, Any], source_path: Path) -> str:
     lines.append(
         "- Architecture lift = mean(Y) − mean(X). The CI of the lift "
         "itself is not computed here (would require paired bootstrap on "
-        "the (Y_i, X_i) tuples — TODO if needed)."
+        "the (Y_i, X_i) tuples)."
     )
     return "\n".join(lines) + "\n"
 

@@ -1,9 +1,3 @@
-"""Hermetic regression tests for the file ingestion pipeline.
-
-Verifies extract_text dispatches by suffix, chunk_text emits ~256-token
-windows with ~48 overlap, short-tail merges sub-12-char tails into the
-previous chunk, and the tiktoken cl100k encoder is module-cached.
-"""
 from __future__ import annotations
 
 import importlib
@@ -23,10 +17,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PYPROJECT = _REPO_ROOT / "pyproject.toml"
 
 
-# ---------------------------------------------------------------------------
-# Package import + barrel surface
-# ---------------------------------------------------------------------------
-
 def test_ingest_package_imports():
     from iai_mcp.ingest import chunk_text, extract_text
 
@@ -41,12 +31,7 @@ def test_ingest_module_attributes_present():
     assert set(m.__all__) == {"extract_text", "chunk_text"}
 
 
-# ---------------------------------------------------------------------------
-# pyproject.toml declarations
-# ---------------------------------------------------------------------------
-
 def test_pypdf_declared_in_runtime_dependencies():
-    """pypdf>=4.0 lives in [project].dependencies (runtime), not an extra."""
     text = _PYPROJECT.read_text(encoding="utf-8")
     assert '"pypdf>=4.0"' in text
     runtime_block = text.split("[project.optional-dependencies]")[0]
@@ -64,10 +49,6 @@ def test_reportlab_declared_in_dev_dependencies():
         "reportlab must live in [project.optional-dependencies].dev"
     )
 
-
-# ---------------------------------------------------------------------------
-# extract_text — suffix dispatch
-# ---------------------------------------------------------------------------
 
 def test_extract_text_unsupported_suffix_raises_value_error(tmp_path):
     from iai_mcp.ingest import extract_text
@@ -103,9 +84,6 @@ def test_extract_text_csv_parses_cells(tmp_path):
 
 
 def test_extract_text_pdf_lazy_import_error(tmp_path, monkeypatch):
-    """When pypdf is unimportable inside the .pdf branch, raise RuntimeError
-    with an actionable pip-install hint.
-    """
     from iai_mcp.ingest import extract_text
 
     monkeypatch.setitem(sys.modules, "pypdf", None)
@@ -129,15 +107,9 @@ def test_extract_text_pdf_happy_path(_pdf_fixture):
 
 
 def test_extract_text_pdf_malformed_raises_value_error(tmp_path):
-    """A malformed or truncated PDF must raise a clean ValueError with a
-    descriptive message, not leak a raw pypdf traceback to the caller.
-    The CLI handler already catches ValueError; this test verifies the
-    parser-level wrapping so that contract holds for all pypdf error types.
-    """
     pytest.importorskip("pypdf")
     from iai_mcp.ingest import extract_text
 
-    # Header-only PDF: syntactically invalid, triggers pypdf.errors.PyPdfError.
     malformed = tmp_path / "malformed.pdf"
     malformed.write_bytes(b"%PDF-1.7\n")
 
@@ -168,10 +140,6 @@ def test_extract_text_xlsx_truncated_container(tmp_path):
     assert "sheet.xlsx" in str(exc_info.value)
 
 
-# ---------------------------------------------------------------------------
-# chunk_text — invariants
-# ---------------------------------------------------------------------------
-
 def test_chunk_text_empty_input_returns_empty_list():
     from iai_mcp.ingest import chunk_text
 
@@ -180,7 +148,6 @@ def test_chunk_text_empty_input_returns_empty_list():
 
 
 def test_chunk_text_whole_doc_under_min_returns_empty():
-    """Sub-12-char whole doc would silently drop at capture_turn → return []."""
     from iai_mcp.ingest import chunk_text
 
     assert chunk_text("hi") == []
@@ -196,7 +163,6 @@ def test_chunk_text_short_doc_single_chunk():
 
 
 def test_chunk_text_window_size_respected():
-    """Each chunk's decoded form fits in ~target_tokens (small slack for boundary decode)."""
     import tiktoken
 
     from iai_mcp.ingest import chunk_text
@@ -206,11 +172,10 @@ def test_chunk_text_window_size_respected():
     chunks = chunk_text(text)
     assert len(chunks) >= 2
     for ch in chunks:
-        assert len(enc.encode(ch)) <= 256 + 5  # cl100k boundary decode allowance
+        assert len(enc.encode(ch)) <= 256 + 5
 
 
 def test_chunk_text_overlap_shares_tokens():
-    """Consecutive chunks share tokens (sliding window overlap)."""
     import tiktoken
 
     from iai_mcp.ingest import chunk_text
@@ -229,7 +194,6 @@ def test_chunk_text_overlap_shares_tokens():
 
 
 def test_chunk_text_short_tail_merge_or_clip():
-    """Verbatim/lossless: the last chunk is never both present AND <12 chars."""
     from iai_mcp.ingest import chunk_text
 
     text = "word " * 260
@@ -241,9 +205,6 @@ def test_chunk_text_short_tail_merge_or_clip():
 
 
 def test_chunk_text_encoder_module_cached(monkeypatch):
-    """tiktoken.get_encoding('cl100k_base') is invoked at most once across N
-    chunk_text calls; the encoder is held in module-private state.
-    """
     import tiktoken
 
     import iai_mcp.ingest._chunker as _ck
@@ -270,23 +231,9 @@ def test_chunk_text_encoder_module_cached(monkeypatch):
 
 
 def test_chunk_text_zero_token_loss_after_sentence_snap():
-    """Every token in the source text must appear in at least one chunk window.
-
-    Adversarial fixture: a sentence boundary lands just past the character-
-    midpoint of window 0, placing a boundary-free unique-word gap between the
-    snap point and the next window start.  The old code (``i += stride``
-    unconditionally) dropped tokens in that gap; the fixed code
-    (``step = min(base_stride, max(1, consumed - overlap))``) resumes from
-    the snap point so the gap is covered by the next window.
-    """
     from iai_mcp.ingest._chunker import chunk_text, _encoder
 
     enc = _encoder()
-    # 158 × "aa " pads the first window to ~158 tokens before the boundary.
-    # The ". " then satisfies _SENTENCE_BOUNDARY past the char-midpoint of the
-    # 256-token window, triggering the snap.  The UNIQ words are unique and
-    # boundary-free, so they fall in the gap region when stride is applied
-    # unconditionally.
     uniq_words = [f"UNIQ{j}" for j in range(60)]
     text = ("aa " * 158) + ". " + " ".join(uniq_words) + " " + ("bb " * 300)
     chunks = chunk_text(text)

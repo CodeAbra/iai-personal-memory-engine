@@ -1,9 +1,3 @@
-//! Command executor core: spawns a command, captures stdout/stderr under an
-//! artifact root (owner-only `0600` on unix, unrestricted elsewhere -- see
-//! `artifact.rs`), and re-serves a run's result from disk without
-//! re-running it. `spawn_run` calls `sandbox::ensure_sandbox_ready` first --
-//! the fail-closed seam sits on the one code path every run takes.
-
 pub mod artifact;
 #[cfg(test)]
 mod guard;
@@ -34,8 +28,6 @@ pub enum ExecError {
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,
-    /// Per-run override of `WatchConfig::timeout`; `None` keeps the
-    /// watcher's own default.
     pub timeout: Option<Duration>,
 }
 
@@ -55,9 +47,6 @@ pub struct BoundedResult {
     pub truncated: bool,
 }
 
-/// Spawns `spec`, waits for exit, and returns the run's id plus its first
-/// bounded output window. The sandbox check runs FIRST -- a misconfigured
-/// seam refuses the spawn rather than falling through unsandboxed.
 pub fn spawn_run(spec: SpawnSpec) -> Result<RunHandle, ExecError> {
     sandbox::ensure_sandbox_ready()?;
 
@@ -105,19 +94,10 @@ pub fn spawn_run(spec: SpawnSpec) -> Result<RunHandle, ExecError> {
     })
 }
 
-/// Re-reads a prior run's artifact from the offset its own last fetch left
-/// off, WITHOUT re-running the command -- a read against files on disk,
-/// never a second spawn.
 pub fn fetch_result(run_id: &str) -> Result<BoundedResult, ExecError> {
     fetch_result_bounded(run_id, tail::TailBound::default_bound())
 }
 
-/// Same as `fetch_result` with a caller-supplied bound instead of the
-/// default. The read-modify-write of the persisted offset is serialized per
-/// `run_id` via `fetch_lock_for` -- without this, two concurrent fetches on
-/// the same run_id (the daemon's own thread-per-connection design invites
-/// exactly this) can both read the same stale offset and duplicate-serve or
-/// regress bytes.
 pub fn fetch_result_bounded(run_id: &str, bound: tail::TailBound) -> Result<BoundedResult, ExecError> {
     let lock = fetch_lock_for(run_id);
     let _guard = lock.lock();
@@ -126,11 +106,6 @@ pub fn fetch_result_bounded(run_id: &str, bound: tail::TailBound) -> Result<Boun
     fetch_from_dir(&dir, &meta, &bound)
 }
 
-/// Per-`run_id` mutex table, process-global and never shrunk -- one entry
-/// per run_id ever fetched for the life of the process, cheap at this
-/// crate's scale (a `Mutex<()>` per run, not per byte). Never acquired by
-/// `spawn_run`'s own first fetch: the run_id is not yet observable to any
-/// other caller at that point, so there is nothing to race against.
 fn fetch_lock_for(run_id: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -141,8 +116,6 @@ fn fetch_lock_for(run_id: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
-/// Applies a per-run `SpawnSpec::timeout` override on top of the watcher's
-/// own default grace window.
 fn watch_config_for(timeout: Option<Duration>) -> watcher::WatchConfig {
     let mut config = watcher::WatchConfig::default();
     if let Some(t) = timeout {
@@ -159,8 +132,6 @@ fn fetch_from_dir(
     let stdout_window = tail::read_bounded(&dir.join("stdout.log"), meta.stdout_offset, bound)?;
     let stderr_window = tail::read_bounded(&dir.join("stderr.log"), meta.stderr_offset, bound)?;
 
-    // Persist the advanced offset so the NEXT fetch continues from here --
-    // this is what makes result_fetch a re-filter, never a re-run.
     let mut updated = meta.clone();
     updated.stdout_offset = stdout_window.new_offset;
     updated.stderr_offset = stderr_window.new_offset;
@@ -218,9 +189,6 @@ mod tests {
     #[test]
     fn fetch_result_does_not_rerun_the_command() {
         with_tools_root(|| {
-            // date +%s%N prints a nanosecond timestamp -- a re-run would
-            // print a DIFFERENT value, so the on-disk artifact staying at
-            // exactly one such value proves the child ran exactly once.
             let handle = spawn_run(SpawnSpec {
                 program: "date".into(),
                 args: vec!["+%s%N".into()],
@@ -232,10 +200,6 @@ mod tests {
                 .to_string();
             assert!(!nonce.is_empty());
 
-            // spawn_run's own initial fetch already advanced the offset past
-            // the single line the child printed -- both explicit fetches
-            // below must see nothing NEW, proving no second execution
-            // appended (or overwrote with) a second value.
             let first_fetch = fetch_result(&handle.run_id).unwrap();
             assert!(first_fetch.stdout.is_empty());
             let second_fetch = fetch_result(&handle.run_id).unwrap();
@@ -287,8 +251,6 @@ mod tests {
     #[test]
     fn concurrent_fetches_on_the_same_run_id_never_duplicate_or_drop_bytes() {
         with_tools_root(|| {
-            // Manually built artifact (no real child) so the exact byte
-            // content and length are known up front.
             let run_id = "aa-bb-01";
             let dir = artifact::run_dir(run_id).unwrap();
             let content: Vec<u8> = (0..200u32).map(|i| (i % 10) as u8 + b'0').collect();
@@ -311,11 +273,6 @@ mod tests {
             )
             .unwrap();
 
-            // Each of N threads fetches exactly once with a small, fixed
-            // bound, all racing against the SAME run_id -- the per-run_id
-            // lock in `fetch_lock_for` must serialize the read-modify-write
-            // of the persisted offset so every byte is served to exactly
-            // one caller.
             let bound = tail::TailBound { byte_cap: 20, line_cap: 0 };
             let n = (content.len() / bound.byte_cap as usize) + 2;
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));

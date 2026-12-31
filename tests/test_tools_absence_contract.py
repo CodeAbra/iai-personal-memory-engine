@@ -1,16 +1,3 @@
-"""End-to-end coverage for the search response's bounded scope/status
-envelope: every JSON search response carries a server-computed, live
-`scope` (n_files, generation) and a `status` ("hits"/"unknown") so an
-empty result is never mistaken for a proven absence of the searched text.
-
-`code_search`/`iai-tools` resolve their default store under
-`Path.home()`, bound at IMPORT time -- an in-process `store_root=`
-override cannot reach that path. Every test here runs the real CLI (or
-the built MCP server) as a subprocess with `HOME` pointed at a fresh
-temp directory, so the default-store resolution lands under an isolated,
-disposable root rather than the operator's real store.
-"""
-
 from __future__ import annotations
 
 import json
@@ -28,14 +15,6 @@ WRAPPER = REPO / "mcp-wrapper"
 
 
 def _hf_cache_env() -> dict:
-    """Points the vector lane's embed-worker subprocess at the REAL,
-    already-populated Hugging Face model cache (via the OS user's actual
-    home directory, bypassing any sandboxed `HOME` override) instead of
-    the tmp `HOME` this module otherwise uses for store isolation -- a
-    sandboxed `HOME` with no override here would trigger a network
-    download of the model weights on first use, which hermetic tests
-    must never do.
-    """
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     real_cache = real_home / ".cache" / "huggingface"
     return {
@@ -46,13 +25,6 @@ def _hf_cache_env() -> dict:
 
 
 def _hf_cache_available() -> bool:
-    """True when the operator's real Hugging Face cache already holds the
-    embedder's model weights -- mirrors `HAS_BGE_SMALL_CACHE` in
-    tests/test_embedder_numeric_parity.py. Vector-lane tests here spawn a
-    real embed-worker subprocess pointed at `_hf_cache_env()`'s real
-    cache; with no cache present that subprocess falls back to a live
-    network download instead of a clean skip.
-    """
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     real_cache = real_home / ".cache" / "huggingface"
     return real_cache.exists() and any(real_cache.rglob("*bge-small-en*"))
@@ -64,11 +36,6 @@ requires_hf_cache = pytest.mark.skipif(
     not HAS_BGE_SMALL_CACHE,
     reason="real Hugging Face model cache not present; vector-lane tests require a pre-warmed cache",
 )
-
-
-# --------------------------------------------------------------------------
-# CLI subprocess helpers
-# --------------------------------------------------------------------------
 
 
 def _cli_env(home_dir: Path) -> dict:
@@ -104,10 +71,6 @@ def _index_whole_file(home_dir: Path, corpus: Path) -> None:
 
 
 def _index_into_store(home_dir: Path, files: "list[Path]", store_kind: str) -> None:
-    """Indexes `files` into a specific lane's OWN store under the tmp HOME
-    via a small inline script -- lets a test build lane-specific N without
-    touching the whole-file lane's own store (which `index` always
-    populates in lockstep with symbol+xref)."""
     if store_kind == "output":
         code = (
             "from iai_mcp.tools import index_paths, default_command_output_store_root;"
@@ -132,11 +95,6 @@ def _index_into_store(home_dir: Path, files: "list[Path]", store_kind: str) -> N
         timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-
-
-# --------------------------------------------------------------------------
-# MCP server subprocess helpers (mirrors tests/test_tools_mcp_server_list_no_daemon.py)
-# --------------------------------------------------------------------------
 
 
 def _wrapper_dist() -> Path:
@@ -250,11 +208,6 @@ def _terminate(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-# --------------------------------------------------------------------------
-# Whole-file lane, CLI --json
-# --------------------------------------------------------------------------
-
-
 def test_whole_file_scope_matches_indexed_file_count_and_is_query_independent(
     tmp_path: Path,
 ) -> None:
@@ -317,11 +270,6 @@ def test_store_output_reports_the_output_stores_own_distinct_nonzero_scope(
 
     _index_whole_file(home_dir, code_corpus)
 
-    # A DIFFERENT, non-empty file count in the output store. Fixture content
-    # deliberately avoids the command-output secret-gate's trigger alphabet
-    # (token/secret/password/api_key/private key/bearer/...) -- a refused
-    # file would silently index zero and report (0, 0), a vacuous pass that
-    # would not prove the readback follows the resolved store_root.
     output_dir = tmp_path / "output-artifacts"
     output_dir.mkdir()
     out_files = []
@@ -345,11 +293,6 @@ def test_store_output_reports_the_output_stores_own_distinct_nonzero_scope(
     )
     assert output_payload["scope"]["n_files"] == 3
     assert code_payload["scope"]["n_files"] == 1
-
-
-# --------------------------------------------------------------------------
-# Whole-file lane, MCP structuredContent
-# --------------------------------------------------------------------------
 
 
 def test_mcp_code_search_structured_content_carries_scope_and_status(
@@ -384,11 +327,6 @@ def test_mcp_code_search_structured_content_carries_scope_and_status(
         _terminate(proc)
 
 
-# --------------------------------------------------------------------------
-# Symbol/xref/fused/vector lanes, CLI --json
-# --------------------------------------------------------------------------
-
-
 def test_symbol_scope_is_read_from_its_own_manifest_independent_of_whole_file(
     tmp_path: Path,
 ) -> None:
@@ -399,9 +337,6 @@ def test_symbol_scope_is_read_from_its_own_manifest_independent_of_whole_file(
     (corpus / "alpha.py").write_text("def alphasymbolscopemarker():\n    return 1\n")
     _index_whole_file(home_dir, corpus)
 
-    # One MORE file indexed into the symbol store ONLY, so symbol N
-    # diverges from the whole-file N -- proving the symbol readback comes
-    # from its own manifest, not a shared/whole-file one.
     extra_dir = tmp_path / "extra"
     extra_dir.mkdir()
     extra_file = extra_dir / "extra.py"
@@ -479,20 +414,11 @@ def test_vector_lane_carries_status_and_omits_the_scope_key(tmp_path: Path) -> N
     home_dir = tmp_path / "home"
     home_dir.mkdir()
 
-    # No vector store is ever built here -- search_vector on a missing
-    # store returns an empty result by contract, which must still carry
-    # status ("unknown"), proving an empty embedding-recall result cannot
-    # read as proof-of-absence any more than a BM25 zero can.
     payload = _run_cli_json(
         home_dir, "search-vector", "anything at all whatsoever", extra_env=_hf_cache_env()
     )
     assert payload["status"] == "unknown"
     assert "scope" not in payload, "the vector lane has no manifest/generation -- no scope key"
-
-
-# --------------------------------------------------------------------------
-# Vector/fused lanes, MCP structuredContent
-# --------------------------------------------------------------------------
 
 
 @requires_hf_cache
@@ -542,13 +468,6 @@ def test_mcp_code_search_fused_lane_carries_scope_status_vector_lane_and_reason_
     finally:
         _terminate(proc)
 
-
-# --------------------------------------------------------------------------
-# Contract-invariant regression guard -- locks the response shape future
-# callers report absence through. Positive enum + key allowlist, never a
-# negative word search, so an unexpected value or a stray new key is
-# caught automatically.
-# --------------------------------------------------------------------------
 
 _LANE_KEY_ALLOWLISTS = {
     "whole": {"query", "lane", "hits", "scope", "status"},
@@ -612,8 +531,6 @@ def test_every_lane_response_shape_stays_within_the_locked_absence_contract(
 
     for lane in _TEXT_LANES:
         if lane == "fused" and not HAS_BGE_SMALL_CACHE:
-            # a fused-lane miss spawns the vector-embed subprocess; skip
-            # this iteration cleanly without a warm cache, keep the rest
             continue
         subcommand = _LANE_SUBCOMMANDS[lane]
         extra_env = _hf_cache_env() if lane == "fused" else None
@@ -634,9 +551,6 @@ def test_every_lane_response_shape_stays_within_the_locked_absence_contract(
                 f"across two distinct queries against the same store"
             )
 
-    # Vector lane: no vector store is built here, so every query is a
-    # miss -- the invariant this guard needs from it (empty -> unknown,
-    # no scope key, status within the locked enum) does not require a hit.
     if not HAS_BGE_SMALL_CACHE:
         pytest.skip("real Hugging Face model cache not present; vector-lane tests require a pre-warmed cache")
     vector_payload = _run_cli_json(

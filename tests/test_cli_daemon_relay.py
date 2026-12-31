@@ -1,7 +1,3 @@
-"""iai teach/search/watch coexist with a live daemon: while the socket is
-alive the CLI relays through it (the daemon is the single writer on the
-production engine); a dead socket falls back to the direct store; a rejected
-direct open prints one clean line, never a traceback."""
 from __future__ import annotations
 
 import argparse
@@ -14,8 +10,6 @@ import pytest
 
 
 class _FakeDaemonSocket:
-    """Line-oriented JSON-RPC unix-socket server answering like the daemon."""
-
     def __init__(self, sock_path, handler):
         self.sock_path = str(sock_path)
         self.requests: list[dict] = []
@@ -59,9 +53,6 @@ def store_root(tmp_path, monkeypatch):
 
 @pytest.fixture
 def short_sock(monkeypatch):
-    # AF_UNIX paths are capped ~104 bytes on macOS; pytest tmp paths exceed
-    # it. Bind at a short mkdtemp path and point the CLI's socket resolver
-    # there.
     import shutil
     import tempfile
     from pathlib import Path
@@ -129,15 +120,12 @@ def test_teach_relays_file_over_live_socket(store_root, short_sock, tmp_path, ca
 
 
 def test_dead_socket_falls_back_to_direct(store_root, short_sock, tmp_path, capsys):
-    # A socket FILE that is not a live listener must not be treated as alive.
     from iai_mcp.iai_cli import _daemon_alive
 
     assert _daemon_alive() is False
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(str(short_sock))
     s.close()
-    # Path exists as a socket inode but nothing listens: alive-check passes,
-    # so the relay call itself must fail cleanly into the fallback.
     from iai_mcp.iai_cli import _is_relay_failure, _relay_rpc
 
     res = _relay_rpc("memory_search", {"query": "x", "k": 1}, timeout=2.0)

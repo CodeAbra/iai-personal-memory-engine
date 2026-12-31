@@ -1,12 +1,3 @@
-"""Unknown/unparseable created_at and updated_at must decode as maximally old.
-
-Covers the two decode tiers that share the same fallback idiom: MemoryStore's
-plain-record decode (``_from_row``) and its rank-only decode
-(``_from_row_rank_view``). Both must substitute the epoch-min sentinel for a
-missing or unparseable timestamp, never a value near "now" -- a corrupt row
-must never be able to rank as freshly captured.
-"""
-
 from __future__ import annotations
 
 import math

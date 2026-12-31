@@ -1,14 +1,3 @@
-"""Contracts for the atomic daemon-state write path.
-
-The daemon, its socket handlers, the watchdog, and the operator CLI all
-write the same runtime-state file from different processes and threads.
-Every writer must go through ``update_state`` (flock -> fresh load ->
-targeted mutation -> save): a whole-dict ``save_state`` of a long-held
-dict silently erases every key another writer persisted since that dict
-was loaded — observed live as a consumed force-rem flag resurrecting
-within seconds and re-triggering consolidation on every tick for hours.
-"""
-
 from __future__ import annotations
 
 import json
@@ -50,8 +39,6 @@ def test_update_state_reads_fresh_state_not_caller_view(state_root: Path) -> Non
         lambda d: d.__setitem__("force_rem_request", {"pending": False}),
     )
 
-    # A later writer holding the stale view persists only ITS key — the
-    # cleared flag must survive.
     def _persist_own_key(d: dict) -> None:
         d["last_session_open"] = {"session_id": "s1"}
 
@@ -60,7 +47,7 @@ def test_update_state_reads_fresh_state_not_caller_view(state_root: Path) -> Non
     final = load_state()
     assert final["force_rem_request"] == {"pending": False}
     assert final["last_session_open"] == {"session_id": "s1"}
-    assert stale_view["force_rem_request"] == {"pending": True}  # stale stays stale
+    assert stale_view["force_rem_request"] == {"pending": True}
 
 
 def test_update_state_releases_lock_on_mutator_exception(state_root: Path) -> None:
@@ -69,7 +56,6 @@ def test_update_state_releases_lock_on_mutator_exception(state_root: Path) -> No
     with pytest.raises(RuntimeError):
         update_state(lambda d: (_ for _ in ()).throw(RuntimeError("boom")))
 
-    # Lock must be free: a follow-up update succeeds without blocking.
     result = update_state(lambda d: d.__setitem__("after", True))
     assert result["after"] is True
     assert (state_root / DAEMON_STATE_LOCK_FILENAME).exists()
@@ -125,16 +111,13 @@ def test_concurrent_cross_process_updates_lose_nothing(state_root: Path) -> None
 
 
 def test_consumed_force_rem_survives_unrelated_handler_writes(state_root: Path) -> None:
-    # The live failure mode end-to-end: an honored force-rem clear followed
-    # by unrelated socket-handler writes driven from a dict loaded BEFORE
-    # the clear. The pending flag must stay consumed.
     save_state(
         {
             "force_rem_request": {"ts": "t0", "pending": True},
             "fsm_state": "SLEEP",
         }
     )
-    shared_boot_dict = load_state()  # what the daemon holds in memory
+    shared_boot_dict = load_state()
 
     def _honor(d: dict) -> None:
         req = dict(d.get("force_rem_request") or {})
@@ -144,7 +127,6 @@ def test_consumed_force_rem_survives_unrelated_handler_writes(state_root: Path) 
 
     update_state(_honor)
 
-    # Handler-style targeted writes sourced from the stale shared dict.
     shared_boot_dict["last_session_open"] = {"session_id": "s2", "ts": "t2"}
     update_state(
         lambda d: d.__setitem__(
@@ -170,7 +152,6 @@ def test_consume_first_turn_drops_only_own_session(state_root: Path) -> None:
     save_state({"first_turn_pending": {"s1": "2026-07-16T00:00:00+00:00"}})
     shared = load_state()
 
-    # Another writer registers a second session after `shared` was loaded.
     update_state(
         lambda d: d["first_turn_pending"].__setitem__(
             "s2", "2026-07-16T00:00:01+00:00",
@@ -181,4 +162,4 @@ def test_consume_first_turn_drops_only_own_session(state_root: Path) -> None:
 
     final = load_state()
     assert "s1" not in final["first_turn_pending"]
-    assert "s2" in final["first_turn_pending"]  # the concurrent entry survives
+    assert "s2" in final["first_turn_pending"]

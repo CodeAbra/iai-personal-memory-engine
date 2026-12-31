@@ -1,10 +1,3 @@
-"""Sweep of capture-state files no writer will return to.
-
-Session state mutates on every hook fire, so month-old files belong to
-sessions that are gone; day-old tmp names are debris of crashed writer
-pids. Unknown names must never be touched.
-"""
-
 from __future__ import annotations
 
 import os
@@ -73,8 +66,6 @@ def test_sweep_missing_dir_is_empty(tmp_path, monkeypatch) -> None:
 def test_capture_hooks_status_flags_stale_installed_hook(
     tmp_path, monkeypatch, capsys
 ) -> None:
-    """PRESENT alone hides a stale install; the status must compare the
-    installed hook body against the packaged template."""
     import argparse
 
     from iai_mcp.cli import cmd_capture_hooks_status

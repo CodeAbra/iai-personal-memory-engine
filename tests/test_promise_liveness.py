@@ -61,10 +61,6 @@ class TestIdentityAuditLivenessRow:
 
 
 class TestIdentityAuditLivenessAgainstRealDetector:
-    """Drives the real detect_drift_anomaly + the doctor's own classifier,
-    so a passing unit test here cannot diverge from the live doctor verdict.
-    """
-
     def test_starved_stream_classifies_as_warn(self, tmp_path: Path) -> None:
         from iai_mcp.doctor._lifecycle_checks import _classify_liveness_window
         from iai_mcp.s5 import detect_drift_anomaly
@@ -127,10 +123,6 @@ class TestIdentityAuditLivenessAgainstRealDetector:
         assert verdict not in ("fail", "warn")
 
     def test_no_reachable_return_yields_the_false_fail_shape(self, tmp_path: Path) -> None:
-        # candidates > 0 with processed == 0 would misclassify a healthy
-        # steady state as "fail" in _classify_liveness_window; the pairing
-        # in s5.detect_drift_anomaly at the audit's real cycles=5 call site
-        # must never produce that shape.
         from iai_mcp.events import write_event
         from iai_mcp.s5 import detect_drift_anomaly
         from iai_mcp.store import MemoryStore
@@ -311,9 +303,6 @@ class TestCaptureBatchLiveness:
     def test_missing_transcript_is_skipped_not_fabricated_as_a_candidate(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # The real capture_transcript return shape for a not-found path
-        # (iai_mcp/capture.py) -- errors=1 with a "reason" key, not a
-        # zero-processed batch over one genuine candidate.
         from iai_mcp.cli._capture import _stamp_capture_batch_liveness
 
         monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -328,8 +317,6 @@ class TestCaptureBatchLiveness:
     def test_real_capture_transcript_not_found_return_is_skipped(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # Drives the actual capture_transcript function (no fakes) against a
-        # nonexistent path, proving the skip matches its real return shape.
         from iai_mcp.capture import capture_transcript
         from iai_mcp.cli._capture import _stamp_capture_batch_liveness
 

@@ -1,8 +1,3 @@
-//! Standalone one-shot runner: `iai_tools_run <program> [args...]` spawns and
-//! captures a command; `iai_tools_run --fetch <run_id>` re-serves a prior
-//! run's result without re-running it. Builds pyo3-free (no libpython link):
-//! the default feature set never pulls the `pyo3` dependency in.
-
 use std::process::ExitCode;
 
 use iai_mcp_tools_core::exec;

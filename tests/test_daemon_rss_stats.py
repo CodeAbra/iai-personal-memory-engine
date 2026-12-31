@@ -1,11 +1,3 @@
-"""Unit coverage for the rss_stats read method and its operator CLI.
-
-`core.dispatch(store, "rss_stats", {})` returns the process-local resident-set
-snapshot; an unknown method still raises. The `iai-mcp daemon rss-stats` CLI
-prints the live snapshot via JSON-RPC and a log-derived per-step delta table,
-degrading gracefully to the table alone when the daemon socket is unreachable.
-"""
-
 from __future__ import annotations
 
 import json
@@ -80,7 +72,6 @@ def test_cli_rss_stats_daemon_down_fallback(tmp_path, monkeypatch, capsys) -> No
     from iai_mcp import cli as _cli
     from iai_mcp.cli._daemon import cmd_daemon_rss_stats
 
-    # Daemon down: the JSON-RPC helper returns None.
     monkeypatch.setattr(_cli, "_send_jsonrpc_request", lambda *a, **k: None)
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
 
@@ -113,7 +104,6 @@ def test_cli_rss_stats_daemon_down_fallback(tmp_path, monkeypatch, capsys) -> No
     assert rc == 0
     out = capsys.readouterr().out
     assert "unreachable" in out.lower()
-    # The log-derived table still renders both completed steps.
     assert "RECONSOLIDATION" in out
     assert "OPTIMIZE_HIPPO" in out
 
@@ -138,6 +128,5 @@ def test_cli_rss_stats_live_snapshot(tmp_path, monkeypatch, capsys) -> None:
     rc = cmd_daemon_rss_stats(SimpleNamespace())
     assert rc == 0
     out = capsys.readouterr().out
-    # The live block surfaces the RSS / regions / pool figures.
-    assert "204800" in out or "200" in out  # rss_kib or MiB rendering
-    assert "289" in out  # region count
+    assert "204800" in out or "200" in out
+    assert "289" in out

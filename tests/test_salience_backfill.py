@@ -1,10 +1,3 @@
-"""Store-wide salience + entity/AAAK backfill (operator command).
-
-Covers both mutation classes the sweep applies on ``--apply``: the
-capture-time weighted-OR composite for ordinary rows, and the cluster-size
-rule (existing ``cls_summary`` rows -> notable) for summaries minted before
-that rule existed. Dry-run is the default and must never write.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -74,10 +67,6 @@ def _rec(
 
 
 def _seed_world(store: MemoryStore):
-    """One directive row (composite must promote), one entity-only row
-    (composite must NOT promote), one pre-existing cls_summary row minted
-    before the cluster-size rule (must be promoted by the tag rule alone),
-    and one already-critical cls_summary row (monotonic floor)."""
     directive_row = _rec(
         0, text="deploy the release before the end of the day",
         directive=True,
@@ -240,10 +229,6 @@ def test_idempotent_second_apply_run_is_noop(driver, tmp_path, monkeypatch):
 def test_apply_promotion_invalidates_graph_cache(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
-    # A row with no extractable entities and no existing tags keeps the
-    # nested entity-anchor sweep a no-op, so any cache invalidation
-    # observed here is attributable to the salience-promotion branch
-    # under test, not the entity/AAAK sweep's own cache guard.
     directive_row = _rec(
         0, text="deploy the release before the end of the day", directive=True,
     )

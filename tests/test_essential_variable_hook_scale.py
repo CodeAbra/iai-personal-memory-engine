@@ -105,7 +105,6 @@ def _seed_records(store: MemoryStore, n: int, *, prefix: str) -> list[str]:
 
 
 def _seed_ring_plus_chords(store: MemoryStore, n: int, *, prefix: str) -> list[str]:
-    """Connected sparse topology: ring + a few chords, avg_degree ~4, one component."""
     ids = _seed_records(store, n, prefix=prefix)
     rows: list[dict] = []
     for i in range(n):
@@ -122,13 +121,6 @@ def _seed_ring_plus_chords(store: MemoryStore, n: int, *, prefix: str) -> list[s
 def _seed_ring_with_light_chords(
     store: MemoryStore, n: int, *, prefix: str, n_chords: int = 40,
 ) -> list[str]:
-    """Ring + a modest number of extra chords: enough redundancy that the
-    CORRECT (tombstone/orphan-excluding) avg_degree survives a ~30% node
-    removal above the 2.0 floor, while the INCORRECT phantom-inflated
-    computation (dividing the same surviving edges by the full pre-removal
-    node count) drops well below it -- a genuine RED/GREEN discriminator
-    for the tombstone-filter + no-phantom-nodes fix, unlike a denser
-    topology whose redundancy tolerates the bug too."""
     ids = _seed_records(store, n, prefix=prefix)
     edge_pairs: set[tuple[int, int]] = set()
     for i in range(n):
@@ -151,7 +143,6 @@ def _seed_ring_with_light_chords(
 
 
 def _seed_shattered_islands(store: MemoryStore, n: int, *, prefix: str) -> list[str]:
-    """Many small disconnected islands (pairs) -- giant fraction << 0.5."""
     ids = _seed_records(store, n, prefix=prefix)
     rows: list[dict] = []
     for i in range(0, n - 1, 2):
@@ -194,26 +185,11 @@ class TestTombstonedAndOrphanEdgesExcluded:
     def test_orphan_edges_to_nonexistent_ids_do_not_fabricate_phantom_nodes(
         self, tmp_path: Path,
     ) -> None:
-        """An edge referencing an id that has NO corresponding record row at
-        all (hard-deleted, or a stale reference from before a record was
-        purged) must not fabricate a phantom graph node -- add_edge() would
-        otherwise silently create an adjacency entry for an id that was
-        never add_node()'d, inflating total_nodes against a numerator (live
-        edges) that can never reference it, deflating avg_degree and
-        skewing giant_component_fraction. Measured on the real 38k-record
-        prod corpus copy: total_nodes read 41836 (vs 38641 actual records)
-        purely from this phantom-node effect, before any HIPPO_CLEANUP
-        orphan-edge sweep runs.
-        """
         store = _make_store(tmp_path)
         ids = _seed_ring_with_light_chords(store, N_NODES, prefix="orphan")
         lifecycle_path = tmp_path / "lifecycle.json"
         save_state(default_state(), lifecycle_path)
 
-        # Edges pointing at ids with no record row at all (never inserted) --
-        # the dominant real-corpus mechanism (measured there: ~39k of ~91k
-        # edges referenced fully-missing ids, vs ~16k referencing merely
-        # tombstoned-but-present rows).
         orphan_edge_count = int(N_NODES * 0.3)
         orphan_rows = [
             _edge_row(src=ids[i], dst=str(uuid.uuid4()))
@@ -244,9 +220,6 @@ class TestTombstonedAndOrphanEdgesExcluded:
     def test_tombstoned_records_excluded_from_graph_nodes(
         self, tmp_path: Path,
     ) -> None:
-        """A tombstoned record must not count as a graph node -- it is a
-        dead memory, not part of the live topology HIPPO_CLEANUP maintains.
-        """
         store = _make_store(tmp_path)
         ids = _seed_ring_with_light_chords(store, N_NODES, prefix="tomb")
         lifecycle_path = tmp_path / "lifecycle.json"
@@ -435,9 +408,6 @@ class TestGiantComponentComputationFailureObservable:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        # A broken component sensor must fail-healthy (never arm crisis) AND
-        # be observable at warning level so a persistent failure is not
-        # silent in prod logs.
         import logging as _logging
         from iai_mcp.graph import MemoryGraph
 
@@ -458,8 +428,6 @@ class TestGiantComponentComputationFailureObservable:
             pipeline = _make_pipeline(store, lifecycle_path)
             pipeline._run_essential_variable_tracker_hook()
 
-        # Fail-open value preserved: even a shattered fixture must not arm
-        # crisis on the giant-component axis when the sensor is broken.
         assert load_state(lifecycle_path)["crisis_mode"] is False
 
         warnings = [

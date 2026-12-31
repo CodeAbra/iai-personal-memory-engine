@@ -1,22 +1,3 @@
-"""Non-vacuity + safety proofs for the awake priming seam with the flag ON:
-a recognized chunk's visible member surfaces (A), a primed candidate
-genuinely bottom-ranked on the full fused score survives the Rust scorer's
-`winners.truncate(k+k_margin)` at production pool scale -- not merely at a
-pool too small for the truncation to ever fire (B) -- a genuine top hit is
-never eclipsed by a primed one (C), and the mechanism never surfaces
-procedural chunk text or blows the token budget (D).
-
-All target/filler records are genuinely inserted with distinct UUIDs; none
-of the "A"/"B"/"alice"/"bob" placeholder ids are used, since those cannot
-round-trip through `UUID(...)` and would make the ON path a silently
-swallowed no-op.
-
-Filler/target embeddings are constructed numerically against the cue's own
-real embedding (`alpha * cue_unit + beta * orthogonal`) so each candidate's
-cosine to the cue is a controlled, known quantity -- the only way to
-guarantee a candidate is genuinely below (or above) the Rust truncation
-boundary rather than merely low-cosine by chance.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -52,10 +33,6 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(_keyring, "delete_password", lambda s, u: fake.pop((s, u), None))
     yield fake
 
-
-# ---------------------------------------------------------------------------
-# Numeric embedding construction -- alpha controls cosine-to-cue exactly.
-# ---------------------------------------------------------------------------
 
 def _unit(v: "np.ndarray") -> np.ndarray:
     arr = np.asarray(v, dtype=np.float32)
@@ -123,8 +100,6 @@ def _save_prime_blob(store: MemoryStore, seed_id: UUID, chunk_id: str, dst_id: U
         "chunk_members": {chunk_id: [str(seed_id), str(dst_id)]},
     }
     assert prime_cache.save(store, blob) is True
-    # load() memoizes per-process -- a save without invalidate would leave a
-    # prior (possibly empty) load() result stale for the rest of this test.
     prime_cache.invalidate(store)
 
 
@@ -146,10 +121,6 @@ def _ids(hits) -> "set[str]":
     return {str(h.record_id) for h in hits}
 
 
-# ---------------------------------------------------------------------------
-# A. Widen-on-recognition (positive control) + trace_mark observability.
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("use_rust_scorer", [True, False], ids=["rust", "python_reference"])
 def test_widen_on_recognition_surfaces_visible_member(
     tmp_path, monkeypatch, use_rust_scorer,
@@ -161,10 +132,6 @@ def test_widen_on_recognition_surfaces_visible_member(
     recent = datetime.now(timezone.utc) - timedelta(hours=1)
 
     src_rec = _mk_record(_CUE_TEXT, cue_unit.tolist(), recent)
-    # Descending, close-packed alphas so a 5% nudge can cross exactly one
-    # rank boundary -- a large, uniform boost is required here: an isolated
-    # near-zero-cosine target needs far more than the default nudge to cross
-    # any rank boundary, which would prove nothing about the mechanism.
     filler_alphas = [0.35, 0.33, 0.31, 0.29, 0.27, 0.25]
     fillers = []
     for i, alpha in enumerate(filler_alphas):
@@ -179,7 +146,7 @@ def test_widen_on_recognition_surfaces_visible_member(
     store, graph, assignment, rich_club = _finalize(store_root, [src_rec, *fillers, dst])
     _save_prime_blob(store, src_rec.id, "chunk-widen-a", dst.id)
 
-    _K = 7  # src_rec + the 6 fillers; dst (rank 8 unprimed) must fall outside it
+    _K = 7
 
     marks_off: list[str] = []
     monkeypatch.delenv("IAI_MCP_PROC_PRIME", raising=False)
@@ -188,9 +155,6 @@ def test_widen_on_recognition_surfaces_visible_member(
         use_rust_scorer=use_rust_scorer, session_id="proc-prime-seam-a-off",
     )
     _pm_trace_off = []
-    # trace_mark isn't threaded through _recall_core's return value directly
-    # in this call shape -- re-run once more with the collector wired, cheap
-    # at this pool size, to get both the rank proof and the trace proof.
     graph._records_view_cache = None
     core_off_traced = _recall_core(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
@@ -227,17 +191,13 @@ def test_widen_on_recognition_surfaces_visible_member(
     del core_off_traced, core_on_traced
 
 
-# ---------------------------------------------------------------------------
-# B. Large-pool Rust-axis truncation-survival (the non-vacuity crux).
-# ---------------------------------------------------------------------------
-
 def test_large_pool_rust_truncation_survival(tmp_path, monkeypatch):
     _freeze_age_penalty(monkeypatch)
     embedder, cue_unit, store_root = _setup(tmp_path, monkeypatch, "proc-prime-seam-b")
     rng = np.random.default_rng(_SEED)
     dim = cue_unit.shape[0]
     recent = datetime.now(timezone.utc) - timedelta(hours=1)
-    old = datetime.now(timezone.utc) - timedelta(days=400)  # >> AGE_HALF_LIFE_DAYS=30 -- max age penalty
+    old = datetime.now(timezone.utc) - timedelta(days=400)
 
     src_rec = _mk_record(_CUE_TEXT, cue_unit.tolist(), recent)
     fillers = _make_fillers(rng, cue_unit, dim, _N_FILLERS_LARGE, 0.55, 0.85, recent)
@@ -251,10 +211,6 @@ def test_large_pool_rust_truncation_survival(tmp_path, monkeypatch):
     store, graph, assignment, rich_club = _finalize(store_root, all_records)
     _save_prime_blob(store, src_rec.id, "chunk-truncation-b", dst.id)
 
-    # Fixture self-check: the cosine gap alone must dwarf every other
-    # pre-truncation term (max possible aaak+degree+age combined << W_COSINE
-    # * gap here) -- this converts "deterministically higher" from a hope
-    # into a checked precondition.
     dst_cos = float(np.dot(np.asarray(dst_emb, dtype=np.float32), cue_unit))
     filler_coss = [float(np.dot(np.asarray(f.embedding, dtype=np.float32), cue_unit)) for f in fillers]
     min_filler_cos = min(filler_coss)
@@ -265,13 +221,10 @@ def test_large_pool_rust_truncation_survival(tmp_path, monkeypatch):
 
     assert len(all_records) >= 150
 
-    # P1: dst is genuinely in the pool.
     assert dst.id in set(graph.iter_nodes()), "P1 failed: dst not in graph pool"
 
     monkeypatch.delenv("IAI_MCP_PROC_PRIME", raising=False)
 
-    # P2: priming OFF, RUST axis -> dst ABSENT (un-widened fused rank is
-    # beyond the top-82 cut -- the exact quantity Rust truncates by).
     core_off_rust = _core(
         store, graph, assignment, rich_club, embedder, cue_unit,
         use_rust_scorer=True, session_id="proc-prime-seam-b-off-rust",
@@ -284,7 +237,6 @@ def test_large_pool_rust_truncation_survival(tmp_path, monkeypatch):
         "raise dst's score to force this green"
     )
 
-    # P3: priming OFF, PYTHON-REFERENCE axis -> dst PRESENT (never truncates).
     core_off_py = _core(
         store, graph, assignment, rich_club, embedder, cue_unit,
         use_rust_scorer=False, session_id="proc-prime-seam-b-off-py",
@@ -295,8 +247,6 @@ def test_large_pool_rust_truncation_survival(tmp_path, monkeypatch):
         "P2's absence would not isolate truncation"
     )
 
-    # CLAIM: priming ON, RUST axis -> dst PRESENT (k_margin widened past the
-    # pool size, so winners.truncate is a no-op for this call).
     monkeypatch.setenv("IAI_MCP_PROC_PRIME", "1")
     core_on_rust = _core(
         store, graph, assignment, rich_club, embedder, cue_unit,
@@ -307,10 +257,6 @@ def test_large_pool_rust_truncation_survival(tmp_path, monkeypatch):
         "k_margin widening is not surviving to the scorer call"
     )
 
-    # Asymmetry: the Python-reference axis was never truncating in the first
-    # place, so its ON presence is unaffected by the k_margin lever -- this
-    # is what makes the truncation-survival mutant (bare RUST_SCORER_K_MARGIN
-    # restored) redden the Rust axis ONLY, never both.
     core_on_py = _core(
         store, graph, assignment, rich_club, embedder, cue_unit,
         use_rust_scorer=False, session_id="proc-prime-seam-b-on-py",
@@ -320,10 +266,6 @@ def test_large_pool_rust_truncation_survival(tmp_path, monkeypatch):
         "axis never truncates, so this failure is unrelated to k_margin"
     )
 
-
-# ---------------------------------------------------------------------------
-# C. Clamp-safety (bounded control): a genuine top hit is never eclipsed.
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("use_rust_scorer", [True, False], ids=["rust", "python_reference"])
 @pytest.mark.parametrize("pool_size", ["small", "large"])
@@ -357,9 +299,6 @@ def test_clamp_safety_bounded_control(tmp_path, monkeypatch, use_rust_scorer, po
     store, graph, assignment, rich_club = _finalize(store_root, all_records)
     _save_prime_blob(store, strong_genuine.id, "chunk-clamp-c", primed_rec.id)
 
-    # Inflated so the primed candidate's PRE-CLAMP score would exceed
-    # strong_genuine's -- a bare 1.05 default would never cross it, making
-    # the clamp mutant vacuous (it would already pass with the clamp removed).
     monkeypatch.setenv("IAI_MCP_PROC_PRIME_BOOST", "50")
     monkeypatch.setenv("IAI_MCP_PROC_PRIME", "1")
 
@@ -376,16 +315,12 @@ def test_clamp_safety_bounded_control(tmp_path, monkeypatch, use_rust_scorer, po
     strong_score = by_id[str(strong_genuine.id)].score
     primed_score = by_id[str(primed_rec.id)].score
     assert strong_score > primed_score, (
-        f"clamp failed: primed ({primed_score:.6f}) eclipsed the top genuine "
-        f"hit strong_genuine ({strong_score:.6f}) -- primed-vs-weak-genuine "
-        "order is deliberately unconstrained, but the TOP genuine hit must "
+        f"clamp failed: primed ({primed_score:.6f}) eclipsed the top real "
+        f"hit strong_genuine ({strong_score:.6f}) -- primed-vs-weak-real "
+        "order is deliberately unconstrained, but the TOP real hit must "
         "never be eclipsed"
     )
 
-
-# ---------------------------------------------------------------------------
-# D. Non-visibility + budget.
-# ---------------------------------------------------------------------------
 
 def test_non_visibility_and_budget(tmp_path, monkeypatch):
     _freeze_age_penalty(monkeypatch)

@@ -1,51 +1,11 @@
-//! Connectivity primitives — connected components, is_connected, self-loop edge filter.
-//!
-//! Three PyO3-exposed callables backed by the canonical
-//! `rustworkx_core::connectivity` BFS-undirected implementation. The CSR
-//! triple (`indptr`, `indices`, `n_nodes`) is the workspace-wide input shape
-//! for every Rust algorithm in this crate — see crate-level docs for the
-//! convention.
-//!
-//! ## Empty-graph contract
-//!
-//! `is_connected(n_nodes == 0)` raises `ValueError` so the native API mirrors
-//! `networkx.is_connected(nx.Graph())`, which raises `NetworkXPointlessConcept`
-//! ("Connectivity is undefined for the null graph"). This matches the dev pin
-//! verified against networkx 3.6.1.
-//!
-//! ## Determinism
-//!
-//! `rustworkx_core::connectivity::connected_components` returns components as
-//! `Vec<HashSet<NodeId>>` — iteration order over a `HashSet` is unstable
-//! across runs. The wrappers sort each component's node IDs ascending before
-//! returning so the Python-side output is deterministic.
-//!
-//! ## GIL release
-//!
-//! Pure-Rust kernels run inside `Python::detach` — Python threads can
-//! make progress while the BFS runs.
-
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-// The graph algorithm crate depends on `petgraph = "0.6"` for its own type
-// surface, but `rustworkx-core` ships its own pinned `petgraph = "0.8"` and
-// implements the trait bounds for that version. Re-export the matching
-// types from rustworkx-core so the algorithms see a single petgraph copy.
 use rustworkx_core::connectivity::connected_components as rwx_cc;
 use rustworkx_core::petgraph::graph::{NodeIndex, UnGraph};
 
 use crate::error::GraphError;
 
-/// Build an undirected petgraph from the CSR triple.
-///
-/// Returns `Err(GraphError::InvalidNodeId)` on:
-///   * indptr length mismatch (must equal `n_nodes + 1`),
-///   * any `indices[i] >= n_nodes` (out-of-range neighbour).
-///
-/// Edges are de-duplicated implicitly — the CSR stores each undirected edge
-/// in both endpoints' neighbour lists, so iterating with the `u < v` guard
-/// adds each edge exactly once. Self-loops (`u == v`) are added once.
 fn build_graph_from_csr(
     indptr: &[i64],
     indices: &[i64],
@@ -90,9 +50,6 @@ fn build_graph_from_csr(
                     "indices[{k}] = {v} >= n_nodes ({n_nodes})"
                 )));
             }
-            // Each undirected edge appears twice in the CSR (once per endpoint).
-            // Add it once with the u <= v guard. Self-loops (u == v) are added
-            // because the guard is inclusive.
             if u <= v {
                 g.add_edge(node_ids[u], node_ids[v], ());
             }
@@ -102,11 +59,6 @@ fn build_graph_from_csr(
     Ok(g)
 }
 
-/// Return the connected components of an undirected graph as a list of
-/// sorted node-id lists.
-///
-/// Empty graph (`n_nodes == 0`) returns an empty list — matches
-/// `nx.connected_components(nx.Graph())` which yields nothing.
 #[pyfunction]
 pub fn connected_components(
     py: Python<'_>,
@@ -131,7 +83,6 @@ pub fn connected_components(
                 ids
             })
             .collect();
-        // Stable outer ordering: sort components by their smallest node id.
         out.sort_unstable_by_key(|comp| comp.first().copied().unwrap_or(i64::MAX));
         Ok(out)
     })?;
@@ -139,11 +90,6 @@ pub fn connected_components(
     Ok(result)
 }
 
-/// Return ``True`` iff the graph has exactly one connected component.
-///
-/// Raises ``ValueError`` for ``n_nodes == 0`` (matches
-/// ``networkx.is_connected(nx.Graph())`` which raises
-/// ``NetworkXPointlessConcept``).
 #[pyfunction]
 pub fn is_connected(
     py: Python<'_>,
@@ -168,11 +114,6 @@ pub fn is_connected(
     Ok(result)
 }
 
-/// Return all ``(u, u)`` self-loop edges present in the CSR adjacency.
-///
-/// Each self-loop is yielded once (per ``u``-row, not per neighbour-list
-/// occurrence). 5-LOC filter — does not need a graph object since the
-/// information is direct in the CSR.
 #[pyfunction]
 pub fn selfloop_edges(
     py: Python<'_>,
@@ -196,9 +137,6 @@ pub fn selfloop_edges(
             let start = indptr_slice[u] as usize;
             let end = indptr_slice[u + 1] as usize;
             let u_i64 = u as i64;
-            // Yield once per (u, u) pair even if the CSR row lists it more than
-            // once. networkx's selfloop_edges has the same contract: one entry
-            // per actual self-loop in the underlying multigraph data.
             if (start..end).any(|k| indices_slice.get(k).copied() == Some(u_i64)) {
                 loops.push((u_i64, u_i64));
             }
@@ -215,7 +153,7 @@ mod tests {
 
     #[test]
     fn build_graph_rejects_indptr_length_mismatch() {
-        let indptr = vec![0_i64, 1, 2]; // length 3, claims n_nodes = 5
+        let indptr = vec![0_i64, 1, 2];
         let indices = vec![1_i64, 0];
         let err = build_graph_from_csr(&indptr, &indices, 5).unwrap_err();
         match err {
@@ -227,7 +165,7 @@ mod tests {
     #[test]
     fn build_graph_rejects_out_of_range_neighbour() {
         let indptr = vec![0_i64, 1, 1];
-        let indices = vec![99_i64]; // 99 >= n_nodes (2)
+        let indices = vec![99_i64];
         let err = build_graph_from_csr(&indptr, &indices, 2).unwrap_err();
         match err {
             GraphError::InvalidNodeId(msg) => assert!(msg.contains("99")),
@@ -237,7 +175,6 @@ mod tests {
 
     #[test]
     fn three_node_path_is_single_component() {
-        // 0 -- 1 -- 2
         let indptr = vec![0_i64, 1, 3, 4];
         let indices = vec![1_i64, 0, 2, 1];
         let g = build_graph_from_csr(&indptr, &indices, 3).unwrap();
@@ -248,7 +185,6 @@ mod tests {
 
     #[test]
     fn disjoint_pair_is_two_components() {
-        // Edges: (0,1) and (2,3)
         let indptr = vec![0_i64, 1, 2, 3, 4];
         let indices = vec![1_i64, 0, 3, 2];
         let g = build_graph_from_csr(&indptr, &indices, 4).unwrap();

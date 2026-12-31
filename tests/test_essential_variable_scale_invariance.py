@@ -48,11 +48,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-# ---------------------------------------------------------------------------
-# TopologySnapshot shape
-# ---------------------------------------------------------------------------
-
-
 def test_topology_snapshot_requires_avg_degree_and_giant_component_fraction() -> None:
     with pytest.raises(TypeError):
         TopologySnapshot(  # type: ignore[call-arg]
@@ -80,11 +75,6 @@ def test_crisis_gating_variables_frozenset_contents() -> None:
     )
     assert "rich_club_ratio" not in CRISIS_GATING_VARIABLES
     assert "edge_density" not in CRISIS_GATING_VARIABLES
-
-
-# ---------------------------------------------------------------------------
-# EssentialVariableTracker.check() — 5-key dict, scale invariance
-# ---------------------------------------------------------------------------
 
 
 def test_tracker_check_returns_five_keys() -> None:
@@ -119,11 +109,9 @@ def test_prod_shaped_healthy_snapshot_no_gating_breach() -> None:
     )
     result = tracker.check(snap)
 
-    # Non-gating variables are still reported as breached (telemetry-only).
     assert isinstance(result["rich_club_ratio"], BreachInfo)
     assert isinstance(result["edge_density"], BreachInfo)
 
-    # No CRISIS_GATING_VARIABLES member may report a breach at this scale.
     for var_name in CRISIS_GATING_VARIABLES:
         assert result[var_name] is None, (
             f"{var_name} unexpectedly breached on the prod-shaped healthy snapshot: "
@@ -191,11 +179,6 @@ def test_empty_snapshot_still_all_none() -> None:
     assert all(v is None for v in result.values())
 
 
-# ---------------------------------------------------------------------------
-# decide_crisis_transition — pure hysteresis function
-# ---------------------------------------------------------------------------
-
-
 def test_decide_crisis_transition_arms_after_n_consecutive_breaches() -> None:
     action, breaches, clears = decide_crisis_transition(
         True, 0, 0, arm_after_n=3, disarm_after_n=3
@@ -226,7 +209,6 @@ def test_decide_crisis_transition_breach_streak_broken_resets() -> None:
     )
     assert (action, breaches, clears) == (None, 2, 0)
 
-    # A single clear cycle breaks the breach streak.
     action, breaches, clears = decide_crisis_transition(
         False, breaches, clears, arm_after_n=3, disarm_after_n=3
     )
@@ -260,11 +242,6 @@ def test_decide_crisis_transition_alternating_never_arms_or_disarms() -> None:
         assert action is None
         assert breaches <= 1
         assert clears <= 1
-
-
-# ---------------------------------------------------------------------------
-# daemon_config: 5 new SleepOverhaulConfig fields + env knobs
-# ---------------------------------------------------------------------------
 
 
 def test_load_sleep_overhaul_config_defaults_for_new_knobs() -> None:
@@ -325,14 +302,7 @@ def test_load_sleep_overhaul_config_new_knobs_fail_loud_naming(
 
 def test_tracker_init_reads_new_cfg_attributes() -> None:
     cfg = _load_sleep_overhaul_config()
-    # Must not raise -- tracker reads avg_degree_floor / giant_component_fraction_floor
-    # / ev_min_nodes in addition to the three pre-existing floor/ceiling reads.
     EssentialVariableTracker(cfg)
-
-
-# ---------------------------------------------------------------------------
-# lifecycle_state.py — hysteresis counter fields (Task 2)
-# ---------------------------------------------------------------------------
 
 
 def test_default_state_carries_both_counters_at_zero() -> None:

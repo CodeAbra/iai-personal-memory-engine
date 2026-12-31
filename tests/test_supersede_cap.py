@@ -65,7 +65,6 @@ def test_corrector_absent_from_hits_leaves_src() -> None:
 
 
 def test_chain_caps_transitively() -> None:
-    # A corrected by B, B corrected by C; both A and B are stale.
     a = _hit(3.0, valid_to=NOW - timedelta(hours=2))
     b = _hit(2.5, valid_to=NOW - timedelta(hours=1))
     c = _hit(1.0)
@@ -105,8 +104,6 @@ def test_best_of_multiple_correctors_wins() -> None:
 
 
 def test_corrector_outside_serving_window_leaves_src() -> None:
-    # A legitimately matching stale hit must not sink under the noise floor
-    # when its corrector is irrelevant to the cue (ranked below the window).
     stale = _hit(2.0, valid_to=NOW - timedelta(hours=1))
     noise = [_hit(1.0 - 0.01 * i) for i in range(12)]
     corrector = _hit(0.05)
@@ -116,7 +113,6 @@ def test_corrector_outside_serving_window_leaves_src() -> None:
 
     assert stale.score == 2.0
 
-    # Same shape but the corrector ranks inside the window -> cap fires.
     stale2 = _hit(2.0, valid_to=NOW - timedelta(hours=1))
     corrector2 = _hit(1.5)
     outgoing2 = {str(stale2.record_id): [str(corrector2.record_id)]}

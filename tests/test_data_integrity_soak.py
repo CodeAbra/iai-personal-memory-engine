@@ -25,7 +25,7 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
     yield fake
 
 
-def test_w5_provenance_overflow_sustained_load(tmp_path, monkeypatch):
+def test_provenance_overflow_sustained_load(tmp_path, monkeypatch):
     from iai_mcp.provenance_queue import ProvenanceWriteQueue
     from iai_mcp.store import MemoryStore
     from tests.test_store import _make as _make_record
@@ -78,13 +78,13 @@ def test_w5_provenance_overflow_sustained_load(tmp_path, monkeypatch):
 
     cues = [p[1]["cue"] for p in flushed]
     assert sorted(cues) == [f"sustained-{i}" for i in range(10)], (
-        f"MEM-05 violated: expected all 10 cues exactly once; got {sorted(cues)}"
+        f"provenance lost: expected all 10 cues exactly once; got {sorted(cues)}"
     )
     overflow_dir = store.root / ".provenance-overflow"
     assert list(overflow_dir.glob("*.jsonl")) == []
 
 
-def test_w5_capture_drain_partial_failure_preserves_evidence(tmp_path, monkeypatch):
+def test_capture_drain_partial_failure_preserves_evidence(tmp_path, monkeypatch):
     from iai_mcp.capture import drain_deferred_captures
     from iai_mcp.store import MemoryStore
 
@@ -106,7 +106,7 @@ def test_w5_capture_drain_partial_failure_preserves_evidence(tmp_path, monkeypat
             "tier": "episodic", "role": "user",
         }) + "\n"
         + json.dumps({
-            "cue": "poison", "text": "INSERT_FAIL_SENTINEL_W5_SOAK middle event",
+            "cue": "poison", "text": "INSERT_FAIL_SENTINEL_SOAK middle event",
             "tier": "episodic", "role": "user",
         }) + "\n"
         + json.dumps({
@@ -115,18 +115,12 @@ def test_w5_capture_drain_partial_failure_preserves_evidence(tmp_path, monkeypat
         }) + "\n"
     )
 
-    # The backlog drain routes new events through `_drain_write_pending` (the
-    # two-phase pending-row write), not `MemoryStore.insert`. Inject the failure
-    # there, content-specifically: only the poison sentinel turn fails, while the
-    # two good turns still flow through the real drain path and insert. This keeps
-    # the partial-failure intent — evidence is preserved by promoting the file to
-    # `.failed-*` even though some events in it landed.
     import iai_mcp.capture as capture_mod
 
     real_drain_write_pending = capture_mod._drain_write_pending
 
     def drain_or_fail(store, *, text, **kwargs):
-        if "INSERT_FAIL_SENTINEL_W5_SOAK" in text:
+        if "INSERT_FAIL_SENTINEL_SOAK" in text:
             return {
                 "status": "skipped",
                 "record_id": None,
@@ -151,7 +145,7 @@ def test_w5_capture_drain_partial_failure_preserves_evidence(tmp_path, monkeypat
     assert counts["files_failed"] == 1, counts
 
 
-def test_w5_graph_cache_encryption_no_plaintext_canary(tmp_path):
+def test_graph_cache_encryption_no_plaintext_canary(tmp_path):
     from iai_mcp import runtime_graph_cache
     from iai_mcp.community import CommunityAssignment
     from iai_mcp.store import MemoryStore
@@ -160,7 +154,7 @@ def test_w5_graph_cache_encryption_no_plaintext_canary(tmp_path):
     store.root = tmp_path
 
     rid = uuid4()
-    canary = "PLAINTEXT_CANARY_W5_SOAK_aaak_07_9"
+    canary = "PLAINTEXT_CANARY_SOAK_aaak_07_9"
     node_payload = {
         str(rid): {
             "embedding": [0.1] * 384,
@@ -201,7 +195,7 @@ def test_w5_graph_cache_encryption_no_plaintext_canary(tmp_path):
     assert payload[str(rid)]["surface"] == canary
 
 
-def test_w5_recall_survives_malformed_anti_edge(tmp_path):
+def test_recall_survives_malformed_anti_edge(tmp_path):
     from iai_mcp.graph import MemoryGraph
     from iai_mcp.pipeline import _find_anti_hits
     from iai_mcp.store import MemoryStore

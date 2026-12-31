@@ -47,11 +47,6 @@ def test_plist_keepalive_resurrects_after_kill(monkeypatch):
 
     rendered = _render_launchd_plist()
     assert "<key>Crashed</key>" in rendered
-    # SuccessfulExit=false is REQUIRED: launchd does not count SIGKILL
-    # (jetsam/OOM, force-kill) as Crashed, so without it a killed daemon
-    # stays down until a manual start. Graceful paths (hibernation, the
-    # SIGTERM stop handler) exit 0 = successful, so this key does NOT
-    # respawn a deliberately stopped daemon.
     assert "<key>SuccessfulExit</key>" in rendered
     successful_exit_idx = rendered.index("<key>SuccessfulExit</key>")
     tail = rendered[successful_exit_idx:successful_exit_idx + 80]

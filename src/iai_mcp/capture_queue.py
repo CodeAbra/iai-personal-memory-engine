@@ -13,15 +13,12 @@ from pathlib import Path
 
 
 DEFAULT_QUEUE_DIR: Path = Path.home() / ".iai-mcp" / "pending"
-"""Production location for the persistent queue."""
 
 DEFAULT_MAX_SIZE: int = 10_000
-"""Default ceiling before ``prune_oldest`` kicks in."""
 
 _PRUNE_BATCH_HEADROOM: int = 100
 
 SCHEMA_VERSION: int = 1
-"""Bumped only when the on-disk pending-<ulid>.json layout changes."""
 
 _AUDIT_LOG_NAME: str = ".overflow-audit.log"
 
@@ -171,13 +168,6 @@ class CaptureQueue:
         max_records: int | None = None,
         budget_sec: float | None = None,
     ) -> int:
-        """Consume pending envelopes through ``handler``, oldest first.
-
-        With ``max_records`` and/or ``budget_sec`` the pass stops at the bound
-        and leaves the remainder pending — the queue itself is the resume
-        cursor (ingested files are unlinked), so repeated bounded calls drain
-        an arbitrary backlog without any caller-side state.
-        """
         if not callable(handler):
             raise TypeError("handler must be callable")
         if max_records is not None and max_records <= 0:

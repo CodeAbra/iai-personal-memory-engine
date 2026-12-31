@@ -1,15 +1,8 @@
-//! Binary spatter code kernel (episodic tier).
-//!
-//! Bytes carry packed bits, MSB-first within each byte (the convention numpy's
-//! `packbits` / `unpackbits` use). Every operation here is integer-exact and
-//! matches the Python reference bit for bit.
-
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
 use crate::errors::HvError;
 
-/// Unpack packed bytes into a bit vector, MSB-first within each byte.
 pub fn unpack_bits_msb(hv: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(hv.len() * 8);
     for &byte in hv {
@@ -20,8 +13,6 @@ pub fn unpack_bits_msb(hv: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Pack a bit vector (length a multiple of 8 not required; trailing bits pad
-/// with zero, matching numpy `packbits`) into bytes, MSB-first within a byte.
 pub fn pack_bits_msb(bits: &[u8]) -> Vec<u8> {
     let n_bytes = bits.len().div_ceil(8);
     let mut out = vec![0u8; n_bytes];
@@ -33,8 +24,6 @@ pub fn pack_bits_msb(bits: &[u8]) -> Vec<u8> {
     out
 }
 
-/// XOR two equal-length packed hypervectors. Bind and unbind are the same op
-/// (XOR is its own inverse).
 pub fn bind_impl(a: &[u8], b: &[u8]) -> Result<Vec<u8>, HvError> {
     if a.len() != b.len() {
         return Err(HvError::LengthMismatch {
@@ -45,20 +34,6 @@ pub fn bind_impl(a: &[u8], b: &[u8]) -> Result<Vec<u8>, HvError> {
     Ok(a.iter().zip(b).map(|(x, y)| x ^ y).collect())
 }
 
-/// Majority-vote bundle over already-bound packed hypervectors.
-///
-/// `d` is the bit dimension. Empty input returns `d / 8` zero bytes. The tie
-/// rule is `sums * 2 >= n` — load-bearing for even `n`. This does ONLY the
-/// numeric vote; the capacity cap, telemetry, and raise live in the host.
-///
-/// The per-bit set-count is accumulated bit-sliced over 64-bit words: each
-/// input hypervector contributes its bits to per-bit-position counters held in
-/// a SWAR ladder of `u64` planes (a binary-counter network). One popcount-free
-/// word-wide add folds 64 bit-positions at once, so the inner loop touches the
-/// packed bytes as `u64` words with no per-bit shifting. The bytes are read
-/// big-endian per word so bit position `j` within a word keeps its MSB-first
-/// meaning, matching the packed layout. Output is packed MSB-first in place,
-/// bit-identical to the scalar per-bit vote.
 pub fn bundle_impl(bound_hvs: &[Vec<u8>], d: usize) -> Result<Vec<u8>, HvError> {
     if d % 8 != 0 {
         return Err(HvError::Length {
@@ -67,9 +42,6 @@ pub fn bundle_impl(bound_hvs: &[Vec<u8>], d: usize) -> Result<Vec<u8>, HvError> 
         });
     }
     let n_bytes = d / 8;
-    // Every input hypervector must be exactly n_bytes long: the word and tail
-    // loops index each hv by byte offset, so a short or mismatched hv would read
-    // out of bounds. Validate before any indexing.
     for hv in bound_hvs {
         if hv.len() != n_bytes {
             return Err(HvError::Length {
@@ -86,18 +58,13 @@ pub fn bundle_impl(bound_hvs: &[Vec<u8>], d: usize) -> Result<Vec<u8>, HvError> 
     let tail_bytes = n_bytes % 8;
     let mut out = vec![0u8; n_bytes];
 
-    // Bits needed to hold a count up to n (n itself, so width = floor(log2 n)+1).
     let bit_width = (u32::BITS - n.leading_zeros()).max(1) as usize;
 
     for w in 0..n_words {
         let off = w * 8;
-        // planes[k] = bit k of the per-position count, across all 64 positions
-        // in this word — a bit-sliced binary-counter network.
         let mut planes = vec![0u64; bit_width];
         for hv in bound_hvs {
-            // Big-endian load keeps bit-position j MSB-first within the word.
             let word = u64::from_be_bytes(hv[off..off + 8].try_into().unwrap());
-            // Ripple-add the 0/1 mask `word` into the counter network.
             let mut carry = word;
             for plane in planes.iter_mut() {
                 let new = *plane ^ carry;
@@ -112,8 +79,6 @@ pub fn bundle_impl(bound_hvs: &[Vec<u8>], d: usize) -> Result<Vec<u8>, HvError> 
         out[off..off + 8].copy_from_slice(&result.to_be_bytes());
     }
 
-    // Tail bytes (when n_bytes is not a multiple of 8) use the scalar per-bit
-    // vote — exact, and rarely hit (4096/8 = 512 is word-aligned).
     if tail_bytes != 0 {
         let base_byte = n_words * 8;
         for tb in 0..tail_bytes {
@@ -133,37 +98,24 @@ pub fn bundle_impl(bound_hvs: &[Vec<u8>], d: usize) -> Result<Vec<u8>, HvError> 
     Ok(out)
 }
 
-/// Given the bit-sliced per-position counter planes (`planes[k]` = bit `k` of
-/// the count for each of the 64 positions) and the total `n`, return a 64-bit
-/// word whose position `j` is set iff `2 * count[j] >= n`, i.e.
-/// `count[j] >= ceil(n/2)`. The unsigned `count >= T` test is evaluated
-/// bit-serially from the MSB down, SWAR across all 64 lanes at once.
 #[inline]
 fn majority_from_planes(planes: &[u64], n: u32) -> u64 {
-    // 2 * count >= n  <=>  count >= ceil(n / 2).
     let t = n.div_ceil(2);
-    // gt: positions already decided count > T on the high bits inspected.
-    // eq: positions still exactly equal to T on the bits inspected so far.
     let mut gt = 0u64;
     let mut eq = !0u64;
     for k in (0..planes.len()).rev() {
         let cbit = planes[k];
         let tbit_set = (t >> k) & 1 != 0;
         if tbit_set {
-            // t-bit = 1: positions whose count-bit is 0 here become strictly less.
             eq &= cbit;
         } else {
-            // t-bit = 0: positions whose count-bit is 1 here become strictly greater.
             gt |= eq & cbit;
             eq &= !cbit;
         }
     }
-    // count >= T  <=>  decided-greater OR still-equal.
     gt | eq
 }
 
-/// Circular bit-roll. Positive `shift` moves bits toward higher index, exactly
-/// like `np.roll` over the unpacked bit array. The bit length is `8 * hv.len()`.
 pub fn permute_impl(hv: &[u8], shift: i64) -> Vec<u8> {
     let bits = unpack_bits_msb(hv);
     let n = bits.len();
@@ -171,7 +123,6 @@ pub fn permute_impl(hv: &[u8], shift: i64) -> Vec<u8> {
         return Vec::new();
     }
     let n_i = n as i64;
-    // np.roll: out[i] = bits[(i - shift) mod n]
     let s = ((shift % n_i) + n_i) % n_i;
     let mut rolled = vec![0u8; n];
     for i in 0..n {
@@ -181,8 +132,6 @@ pub fn permute_impl(hv: &[u8], shift: i64) -> Vec<u8> {
     pack_bits_msb(&rolled)
 }
 
-/// Hamming distance in bits via popcount of the XOR. `u64::count_ones` lowers
-/// to a hardware popcount.
 pub fn hamming_bits(a: &[u8], b: &[u8]) -> u32 {
     let mut acc = 0u32;
     let mut ca = a.chunks_exact(8);
@@ -198,8 +147,6 @@ pub fn hamming_bits(a: &[u8], b: &[u8]) -> u32 {
     acc
 }
 
-/// Normalised Hamming distance: `ham_bits / (len * 8)`. Returns 1.0 on a length
-/// mismatch and 0.0 on empty input (matching the Python reference).
 pub fn hamming_impl(a: &[u8], b: &[u8]) -> f64 {
     if a.len() != b.len() {
         return 1.0;
@@ -211,8 +158,6 @@ pub fn hamming_impl(a: &[u8], b: &[u8]) -> f64 {
     ham / (a.len() as f64 * 8.0)
 }
 
-/// Packed cosine: `(D - 2 * ham_bits) / D`, integer-exact (no float unpack).
-/// Returns 0.0 on a length mismatch or empty input.
 pub fn cosine_packed_impl(a: &[u8], b: &[u8]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -221,8 +166,6 @@ pub fn cosine_packed_impl(a: &[u8], b: &[u8]) -> f64 {
     let ham = hamming_bits(a, b) as f64;
     (d - 2.0 * ham) / d
 }
-
-// --- PyO3 surface -----------------------------------------------------------
 
 #[pyfunction]
 #[pyo3(name = "bsc_bind")]

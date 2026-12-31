@@ -1,15 +1,3 @@
-"""Hermetic reproduction + hardening tests for `tools_exec_client._connect`.
-
-Two stub binaries stand in for `iai_tools_execd`: one exits without ever
-binding a socket (the never-comes-up case), one binds after an injected
-delay (the slow-but-healthy case). Most tests pre-create a stale socket
-file the way a crashed daemon leaves one -- bound, listened, closed,
-never unlinked; a few instead leave no socket file at all, the shape a
-daemon that unlinked cleanly on its own idle exit leaves behind. Neither
-scenario spawns a real daemon process or touches the live
-`~/.iai-tools/` store.
-"""
-
 from __future__ import annotations
 
 import os
@@ -28,13 +16,6 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def _execd_bin() -> str:
-    """Resolves the built `iai_tools_execd` binary for tests.
-
-    Prefers the `IAI_TOOLS_EXECD_BIN` override CI always sets; falls back to
-    a cargo target-dir guess for local dev use, `.exe`-suffixed on win32 --
-    without that suffix this guess never matches on Windows and the caller
-    self-skips, which would make a windows-latest job falsely green.
-    """
     env = os.environ.get("IAI_TOOLS_EXECD_BIN")
     if env:
         return env
@@ -84,8 +65,6 @@ def _write_stub(path: Path, body: str) -> Path:
 
 
 def _make_stale_socket(sock_path: Path) -> None:
-    """Leaves a bound-and-listened-then-closed socket at `sock_path`,
-    unlinked -- mirrors `std::process::exit(0)` skipping cleanup."""
     try:
         sock_path.unlink()
     except FileNotFoundError:
@@ -100,9 +79,6 @@ def _make_stale_socket(sock_path: Path) -> None:
 @pytest.fixture
 def exec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "iai-tools-root"
-    # AF_UNIX's sun_path is capped at ~104 bytes on macOS -- pytest's own
-    # tmp_path nests several directories deep and overflows that, so the
-    # socket lives in its own short-path directory directly under /tmp.
     sock_dir = Path(tempfile.mkdtemp(prefix="iai-tools-", dir="/tmp"))
     sock_path = sock_dir / ".execd.sock"
     monkeypatch.setenv("IAI_TOOLS_ROOT", str(root))
@@ -140,7 +116,6 @@ def test_stale_socket_with_never_binding_respawn_still_fails_loud(
     stub = _write_stub(tmp_path / "stub_never_binds.py", _STUB_NEVER_BINDS)
     monkeypatch.setenv("IAI_TOOLS_EXECD_BIN", str(stub))
 
-    # Harness sanity -- distinguishes a real refutation from a broken fixture.
     assert sock_path == tools_exec_client._socket_path()
     assert sock_path.exists()
     assert os.access(stub, os.X_OK)
@@ -160,7 +135,6 @@ def test_stale_socket_recovers_once_respawn_binds_within_deadline(
     monkeypatch.setenv("STUB_BIND_DELAY_SECS", "0.2")
     monkeypatch.setenv("STUB_HOLD_SECS", "1.0")
 
-    # Repeated across runs -- proves the recovery is stable, not a fluke.
     for _ in range(10):
         _make_stale_socket(sock_path)
         sock = tools_exec_client._connect(timeout=1.0)
@@ -196,10 +170,6 @@ def test_connect_retry_spawns_daemon_exactly_once(
 def test_spawn_daemon_captures_child_stderr_to_log_file(
     exec_env: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Proves the redirect actually receives child output -- a log file
-    that merely exists (e.g. because the redirect silently failed and the
-    file was only ever opened) would also satisfy a weaker existence-only
-    check."""
     from iai_mcp import tools_exec_client
 
     stub = _write_stub(tmp_path / "stub_writes_stderr.py", _STUB_WRITES_STDERR_THEN_EXITS)
@@ -246,10 +216,6 @@ def test_connect_fails_loud_after_deadline_when_daemon_never_binds(
 def test_missing_socket_fails_loud_with_file_not_found_after_deadline(
     exec_env: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No socket file exists at all (the now-dominant shape once a clean
-    idle-exit unlinks its own socket) -- the retry loop must still bound
-    the wait and raise the specific exception a fresh `connect()` against
-    an absent path actually produces, not merely some `OSError`."""
     from iai_mcp import tools_exec_client
 
     sock_path = exec_env["sock_path"]
@@ -271,10 +237,6 @@ def test_missing_socket_fails_loud_with_file_not_found_after_deadline(
 def test_missing_socket_recovers_once_respawn_binds_within_deadline(
     exec_env: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Mirrors the stale-socket recovery test, but for a socket path that
-    never existed at all -- the retry loop must treat the initial
-    `FileNotFoundError` as recoverable and keep polling until the
-    freshly-spawned daemon binds, not raise immediately."""
     from iai_mcp import tools_exec_client
 
     sock_path = exec_env["sock_path"]
@@ -304,8 +266,6 @@ def test_daemon_unlinks_socket_on_idle_exit(
     assert result["run_id"]
     assert sock_path.exists(), "daemon must have bound its socket before idle-exit"
 
-    # Sleep past the idle window WITHOUT touching the socket -- any probe
-    # connect would itself count as activity and reset the idle clock.
     time.sleep(idle_secs + 3.0)
     assert not sock_path.exists(), "daemon must unlink its socket on idle self-exit"
 
@@ -364,10 +324,6 @@ def test_execd_spawn_latency_stays_under_the_connect_deadline() -> None:
     print(f"spawn latency samples (s): {samples}")
     print(f"max={worst:.4f}s n={len(samples)}")
 
-    # A near-zero max means every iteration hit a fast path (e.g. a shared
-    # socket path with a still-live daemon) instead of a real cold spawn.
-    # At this sample count a percentile assertion would just re-check the
-    # max under a different name, so only max is asserted.
     assert worst >= 0.001, "suspiciously fast measurement -- fixture likely reused a live daemon"
     assert worst < tools_exec_client._CONNECT_TIMEOUT_SECS, (
         f"max spawn latency {worst:.3f}s exceeded the "

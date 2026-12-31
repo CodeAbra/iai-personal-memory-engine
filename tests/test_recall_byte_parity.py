@@ -1,57 +1,3 @@
-"""Byte-differential gate for the recall pipeline.
-
-Captures, verbatim, the recall pipeline's intermediate community scores,
-ordered seed ids, traversal provenance, deep scoring intermediates (the
-normalized candidate pool, the recomputed cosine vector, the lexical T11/T12
-flags), the exact-cosine authority merge, the ordered hits/anti_hits, and the
-final serialized response bytes -- for a fixed cue set + frozen clock + a
-deterministic corpus. It then asserts the capture is DETERMINISTIC (an
-old-vs-old self-comparison on current code), SENSITIVE (a perturbed cue or
-embedding changes what was captured), and byte-IDENTICAL between the live
-reader and a snapshot/alternate-fed reader reloaded from a serialized graph
-feed. This is the anti-drift gate every later representation change these
-tests gate must pass unchanged; a silent recall drift (correct text, wrong
-set/order/score of memories) is the risk this harness exists to catch.
-
-Capture points mirror the real recall path exactly, via test-only
-monkeypatch wrappers -- never a production edit:
-  - `pipeline._community_gate_max_node_scored` -- (ordered community ids,
-    full community_scores dict).
-  - `pipeline._collect_graph_pool` + `pipeline._pick_seeds` -- together
-    resolve the ordered seed UUID list (`_pick_seeds` returns indices into
-    the pool `_collect_graph_pool` just built).
-  - `pipeline._normalize_pool` -- the sanitized + L2-normalized candidate
-    pool matrix, captured as raw float bits.
-  - `pipeline._t11_t12_flags` -- the trigram/FTS lexical boolean flags,
-    populated by the live hybrid-Rust scorer path (`use_rust_scorer=True`,
-    the same flag `core.dispatch` always requests).
-  - `MemoryGraph.two_hop_neighborhood_with_provenance` -- the full
-    `{reached_id: (origin_seed, hop, carries_transfer)}` map.
-  - `recall_for_response`'s own return -- `hits`/`anti_hits` (order
-    significant).
-  - `pipeline.merge_authority_hits` -- called directly (a pure function) over
-    exact-cosine authority candidates built the same way the production
-    dispatch branch builds them, so the captured bundle goes through
-    authority inclusion + the token budget-pack before it is serialized.
-
-The cosine score vector is not spied directly: the production matmul is an
-inline expression, not a patchable callable. It is instead RECOMPUTED in the
-test as a matmul of the captured normalized pool against a cue vector
-computed by the same pure functions (`_sanitize_vec` + L2-normalize) the
-production path uses on the identical, deterministic cue embedding -- same
-inputs, same deterministic arithmetic, same-process float bits.
-
-Both clocks the recall path reads are frozen for the capture: `pipeline._age_penalty`
-directly (function-local imports in richclub/session pick it up at call time)
-and `pipeline._rank_now` (the Rust-scorer age term), scoped to one capture via
-`pytest.MonkeyPatch.context()` so the freeze can never leak across captures.
-
-The adversarial traps below each isolate one rank-index feed source (the
-whole-store active scan, the pending second source, recall's seed-centrality
-source, and the write-time hook feed) and prove it is both load-bearing (a
-committed golden) and non-vacuous (a per-trap perturbation changes the
-captured bundle).
-"""
 from __future__ import annotations
 
 import dataclasses
@@ -77,10 +23,6 @@ from iai_mcp.types import MemoryHit
 from tests.rss_rca.corpus import build_corpus, make_record
 from tests.rss_rca.phys_footprint_harness import _build_synthetic_edges, _read_record_ids
 
-# Record indices (insertion order) wired with one "contradicts" edge so the
-# anti-hit path (`pipeline._find_anti_hits` reads only "contradicts"-typed
-# incident edges -- confirmed by direct read) is actually reachable; plain
-# hebbian edges alone never produce an anti-hit.
 _ANTI_HIT_RECORD_INDEX = 105
 _ANTI_HIT_CONTRADICTING_INDEX = 106
 
@@ -111,11 +53,6 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 
 
 class _DeterministicEmbedder:
-    """One fixed unit vector per distinct cue TEXT (sha256-seeded, never
-    `hash()` -- reproducible across processes, not just within one).
-    Different text always yields a different vector; identical text always
-    yields the identical vector."""
-
     def __init__(self, dim: int) -> None:
         self.DIM = dim
 
@@ -136,25 +73,10 @@ class _DeterministicEmbedder:
         return [self._vec_for(t) for t in texts]
 
 
-# Fixed cue set covering distinct recall behaviors on the synthetic corpus
-# (records read `f"alice daily routine note {i}: she logged a habit and a
-# plan"`, `tests/rss_rca/corpus.py::make_record`):
 _CUES: dict[str, str] = {
-    # Substring of record 5's literal_surface -- exercises the FTS/substring
-    # widening path independent of embedding similarity.
     "exact_substring": "alice daily routine note 5",
-    # Shares no tokens with any corpus record's surface -- exercises the
-    # embedding-only path with zero lexical overlap.
     "paraphrase_only": "distant unrelated topic about shipping manifests and forecasts",
-    # Embeddings are synthetic/random per make_record; with ~40 ten-node
-    # clusters the top-3 community gate spans multiple communities for any
-    # cue whose scores are not degenerate -- this is the required non-empty
-    # multi-community cue.
     "multi_community": "alice daily routine note 250",
-    # Exact full-surface match on the record wired with a "contradicts" edge
-    # (see `_ANTI_HIT_RECORD_INDEX` below) -- the strong FTS/substring boost
-    # puts this record in `hits`, making its contradicts-neighbor reachable
-    # as an anti-hit.
     "anti_hit_expected": (
         f"alice daily routine note {_ANTI_HIT_RECORD_INDEX}: "
         f"she logged a habit and a plan"
@@ -180,19 +102,11 @@ def _seed_store(tmp_path) -> MemoryStore:
 
 
 _FIXED_CREATED_AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
-# Frozen Rust age-decay clock: kept >= created_at so the frozen age is 0 by
-# equality (the Rust age term also clamps negative age to 0.0). Changing
-# this value invalidates every committed byte-parity golden.
 _FROZEN_RANK_NOW = int(_FIXED_CREATED_AT.timestamp())
 _EXTRA_RECORD_INDEX: dict[str, int] = {"tie_a": 9001, "tie_b": 9002, "lexical_winner": 9003}
 
 
 def _deterministic_uuid(namespace: int, index: int) -> UUID:
-    """A golden bundle must be byte-stable ACROSS separate process runs;
-    `make_record`'s own `uuid4()` id and `datetime.now()` timestamp are not.
-    Every record built for a golden-hashed fixture gets its id and
-    created_at/updated_at overridden to a value derived only from a fixed
-    namespace/index, never wall-clock or process entropy."""
     return UUID(int=(namespace << 32) | index)
 
 
@@ -203,15 +117,6 @@ def _stabilize_record(rec: Any, index: int, *, namespace: int) -> None:
 
 
 def _make_adversarial_extras(dim: int) -> dict[str, Any]:
-    """Three hand-built records layered onto the shared corpus:
-
-    - `tie_a`/`tie_b`: identical embedding AND surface -- a genuine scoring
-      tie in every candidate feature.
-    - `lexical_winner`: literal surface equal to `_ADVERSARIAL_CUE` (a
-      guaranteed FTS/substring hit) but embedding is the NEGATION of the
-      cue's own embedding (the lowest possible cosine) -- the lexical lane,
-      not cosine, must be what pulls it into the candidate set.
-    """
     tie_rng = np.random.default_rng(_SEED + 71)
     tie_vec = tie_rng.standard_normal(dim).astype(np.float32)
     tie_vec = (tie_vec / np.linalg.norm(tie_vec)).tolist()
@@ -243,16 +148,6 @@ def _make_adversarial_extras(dim: int) -> dict[str, Any]:
 
 
 def _seed_adversarial_store(tmp_path) -> tuple[MemoryStore, dict[str, UUID]]:
-    """The base fixture reused across this file's spine, trap, and replay
-    tests: the shared 400-record corpus plus the three adversarial extras
-    above, a tag-boosted record already present via the corpus's own tag
-    lattice, and the wired contradicts edge.
-
-    Built record-by-record (not via `build_corpus`) so every id and
-    created_at/updated_at can be stabilized -- a committed golden bundle
-    must be byte-identical across separate process runs, which `uuid4()`
-    and `datetime.now()` can never be.
-    """
     store = MemoryStore(path=tmp_path / "adversarial-store")
     dim = store.embed_dim
     corpus_rng = np.random.default_rng(_SEED)
@@ -279,8 +174,6 @@ def _seed_adversarial_store(tmp_path) -> tuple[MemoryStore, dict[str, UUID]]:
 
 
 def _raw_bits(arr: "np.ndarray") -> dict[str, Any]:
-    """Raw-float-bit encoding of an array: dtype + shape + the exact buffer
-    bytes (hex), never a truncated/lossy str() repr."""
     contiguous = np.ascontiguousarray(arr)
     return {
         "__raw_bits__": True,
@@ -291,18 +184,11 @@ def _raw_bits(arr: "np.ndarray") -> dict[str, Any]:
 
 
 def _decode_raw_bits(bits: dict[str, Any]) -> "np.ndarray":
-    """Inverse of `_raw_bits`: reconstruct the array for a direct assertion
-    (e.g. non-vacuousness) without threading it through the golden path."""
     flat = np.frombuffer(bytes.fromhex(bits["data_hex"]), dtype=bits["dtype"])
     return flat.reshape(bits["shape"])
 
 
 def _canonicalize(obj: Any) -> Any:
-    """Recursively normalize a captured bundle for stable JSON hashing: array
-    values become raw-bit dicts, UUID/bytes become strings/hex, dict keys of
-    any hashable type become sorted strings. Anything left over falls
-    through to `json.dumps`'s own `default=str` on the caller side -- never
-    a silent per-type special case here that could mask a future drift."""
     if isinstance(obj, np.ndarray):
         return _raw_bits(obj)
     if isinstance(obj, UUID):
@@ -328,10 +214,6 @@ def _canonical_json_bytes(obj: Any) -> bytes:
 
 
 def _community_canonical_labels(assignment: "CommunityAssignment") -> dict[UUID, str]:
-    """Community ids are freshly minted (`uuid4()`) by every independent
-    `detect_communities`/`build_runtime_graph` run -- cross-process noise
-    unrelated to content. A golden bundle needs a content-derived, stable
-    label instead: the sha256 of the community's own sorted member-id set."""
     members_by_community: dict[UUID, list[str]] = {}
     for member_id, community_id in assignment.node_to_community.items():
         members_by_community.setdefault(community_id, []).append(str(member_id))
@@ -343,9 +225,6 @@ def _community_canonical_labels(assignment: "CommunityAssignment") -> dict[UUID,
 
 
 def _relabel_communities(obj: Any, labels: dict[UUID, str]) -> Any:
-    """Substitute every community-id UUID in a captured bundle with its
-    content-derived label from `_community_canonical_labels`, leaving every
-    other UUID (record ids) untouched."""
     if isinstance(obj, UUID):
         return labels.get(obj, obj)
     if isinstance(obj, dict):
@@ -361,24 +240,10 @@ def _relabel_communities(obj: Any, labels: dict[UUID, str]) -> Any:
 
 
 def _canonical_response_bytes(response: Any) -> bytes:
-    """Deterministic byte serialization: sorted keys so nested dict-key
-    ordering never matters, list order preserved (order-significant fields
-    like hits/anti_hits stay list-shaped through asdict). Routed through the
-    shared raw-bit canonicalizer so an array-valued field, present or future,
-    is never silently flattened to a truncated str() repr."""
     return _canonical_json_bytes(dataclasses.asdict(response))
 
 
 def _bundle_sha256(bundle: dict[str, Any], assignment: "CommunityAssignment") -> str:
-    """`response_bytes` is pre-serialized opaque bytes computed before any
-    community-id relabeling could reach it -- hashing it here would leak the
-    raw (cross-process-random) community id straight back in, undoing the
-    relabeling below. `hits`/`anti_hits`/`community_order`/`community_scores`
-    already carry the same information in walkable (dict/list/UUID) form, so
-    dropping the redundant opaque bytes from the golden hash loses no
-    coverage. `rust_scorer_calls` is an engagement-proof counter, not recall
-    content -- excluded so it can never perturb the golden.
-    """
     labels = _community_canonical_labels(assignment)
     hashable = {
         k: v for k, v in bundle.items()
@@ -399,12 +264,6 @@ def _assert_golden(
     bundle: dict[str, Any],
     assignment: "CommunityAssignment",
 ) -> None:
-    """Assert the live bundle's sha256 equals the committed per-driver
-    golden. Regeneration is opt-in only (`IAI_MCP_RECALL_BYTE_PARITY_REGEN=1`)
-    so a silent drift can never auto-rewrite the reference."""
-    # The goldens hash raw float bits, which differ across CPU and OS math
-    # libraries; hosted CI runners are a different machine class, so only the
-    # same-machine determinism and sensitivity checks run there.
     if os.environ.get("CI") == "true":
         return
     digest = _bundle_sha256(bundle, assignment)
@@ -425,13 +284,6 @@ def _assert_golden(
 
 
 def _serialize_graph_feed(graph: "graph_mod.MemoryGraph") -> bytes:
-    """Serialize the graph's full node/edge feed to bytes -- everything a
-    fresh `MemoryGraph` needs to reconstruct the identical structure.
-
-    Pickle is safe here: the blob is produced and consumed in-process, in
-    the same test, from this test's own synthetic fixture data -- never read
-    from an external or untrusted source.
-    """
     nodes = []
     for node_id in graph.iter_nodes():
         payload = graph.get_payload(node_id)
@@ -450,11 +302,6 @@ def _reload_graph_from_feed(blob: bytes) -> "graph_mod.MemoryGraph":
 
 
 def _build_authority_hits(store: MemoryStore, cue_vec: list[float]) -> list[MemoryHit]:
-    """Exact-cosine authority candidates, built the same way the production
-    `core.dispatch` memory_recall branch builds them (`core/__init__.py`
-    around the `_authority_pairs`/`_auth_hits` construction) -- minus the
-    live-id-set liveness re-check and mode filter, neither of which a
-    hermetic fixture with no concurrent tombstoning can ever exercise."""
     pairs = store.exact_top_k(cue_vec, k=10)
     if not pairs:
         return []
@@ -490,13 +337,6 @@ def _capture_recall(
     cue: str,
     budget_tokens: int = 1500,
 ) -> dict[str, Any]:
-    """Run one recall with every capture point wrapped; return the captures.
-
-    Every monkeypatch is scoped to this single call via
-    `pytest.MonkeyPatch.context()` -- the frozen clock (and every spy) is
-    gone the moment this function returns, so it can never leak into a
-    caller's own patching or a later capture in the same test.
-    """
     captured: dict[str, Any] = {}
 
     orig_pool = pipeline_mod._collect_graph_pool
@@ -551,10 +391,6 @@ def _capture_recall(
         mp.setattr(
             graph_mod.MemoryGraph, "two_hop_neighborhood_with_provenance", _spy_two_hop,
         )
-        # Freeze both clocks the Rust-scorer path reads: `_age_penalty`
-        # (richclub.py/session.py, function-local imports) and `_rank_now`
-        # (the Rust `.score()` age term). Both frozen to the same instant as
-        # every seeded record's created_at, so age == 0 on both lanes.
         mp.setattr(pipeline_mod, "_age_penalty", lambda created_at: 0.0)
         mp.setattr(pipeline_mod, "_rank_now", _spy_rank_now)
 
@@ -562,9 +398,6 @@ def _capture_recall(
             store=store, graph=graph, assignment=assignment, rich_club=rich_club,
             embedder=embedder, cue=cue, session_id="recall-byte-parity-gate",
             budget_tokens=budget_tokens,
-            # Exercise the live-served hybrid-Rust path -- `core.dispatch`
-            # always requests it. No `structural_weight` override: its
-            # default (0.0) is what lets the Rust path engage.
             use_rust_scorer=True,
         )
 
@@ -608,9 +441,6 @@ def _capture_recall(
         "merged_scores_reasons": [
             (str(h.record_id), h.score, h.reason) for h in merged_hits
         ],
-        # Proof the Rust scorer path engaged, not the sha256-hashed bundle
-        # (excluded in `_bundle_sha256`) -- a call count is an
-        # implementation detail, not recall content.
         "rust_scorer_calls": captured.get("rank_now_calls", 0),
     }
 
@@ -647,10 +477,6 @@ def storage_driver(request, monkeypatch: pytest.MonkeyPatch) -> str:
 def test_capture_points_deterministic_and_non_vacuous(
     tmp_path, monkeypatch, storage_driver,
 ):
-    """Old-vs-old on current code: every capture point is deterministic, and
-    the multi-community cue produces a non-empty capture at every point.
-    Parametrized over both storage drivers -- the corpus/graph/recall seam
-    is driver-visible (MemoryStore reads LILLI_STORAGE_DRIVER)."""
     store = _seed_store(tmp_path)
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
     embedder = _DeterministicEmbedder(dim=store.embed_dim)
@@ -706,7 +532,6 @@ def _any_artifact_differs(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _perturb_one_char(text: str) -> str:
-    """Flip the first alphabetic character to a distinct letter."""
     for i, ch in enumerate(text):
         if ch.isalpha():
             flipped = "z" if ch.lower() != "z" else "a"
@@ -717,10 +542,6 @@ def _perturb_one_char(text: str) -> str:
 
 
 def test_negative_control_sensitivity_not_vacuous(tmp_path, monkeypatch, storage_driver):
-    """The byte-parity comparison must be SENSITIVE, not vacuous: perturbing
-    one cue character, or one record's embedding, must change at least one
-    captured artifact, and the unperturbed control must still match itself
-    before and after."""
     store = _seed_store(tmp_path)
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
     embedder = _DeterministicEmbedder(dim=store.embed_dim)
@@ -738,7 +559,6 @@ def test_negative_control_sensitivity_not_vacuous(tmp_path, monkeypatch, storage
         "control run must match itself before any perturbation"
     )
 
-    # (a) perturb one cue character.
     perturbed_cue = _perturb_one_char(base_cue)
     assert perturbed_cue != base_cue
     cue_perturbed = _capture_recall(
@@ -750,13 +570,6 @@ def test_negative_control_sensitivity_not_vacuous(tmp_path, monkeypatch, storage
         "the byte-parity gate would be vacuous"
     )
 
-    # (b) perturb one record's embedding directly on the already-built graph
-    # (no store round-trip needed -- `_collect_graph_pool` reads
-    # `graph.get_embedding`), then revert it in a `finally` so the control
-    # re-check below runs against the original, unperturbed graph. The
-    # target is one of the control run's OWN seed ids (guaranteed to sit
-    # inside the reachable candidate set for this cue) -- an arbitrary node
-    # outside the gated communities/candidate pool can perturb invisibly.
     assert control_a["seed_ids"], "control run must have at least one seed to perturb"
     target_id = control_a["seed_ids"][0]
     original_embedding = graph.get_embedding(target_id).copy()
@@ -775,7 +588,6 @@ def test_negative_control_sensitivity_not_vacuous(tmp_path, monkeypatch, storage
         "the byte-parity gate would be vacuous"
     )
 
-    # Control still holds after the embedding perturbation was reverted.
     control_c = _capture_recall(
         store=store, graph=graph, assignment=assignment,
         rich_club=rich_club, embedder=embedder, cue=base_cue,
@@ -788,19 +600,6 @@ def test_negative_control_sensitivity_not_vacuous(tmp_path, monkeypatch, storage
 def test_spine_deep_intermediates_and_authority_inclusion_are_captured(
     tmp_path, storage_driver,
 ):
-    """The adversarial base fixture wired end-to-end: deep intermediates are
-    non-vacuous raw-float-bit captures, the hand-built tie pair ties in the
-    normalized pool, and a small token budget forces truncation the token
-    budget-pack must produce byte-stable results for.
-
-    The capture runs the live hybrid-Rust scorer path (`use_rust_scorer=True`,
-    both clocks frozen), so T11/T12 are populated here, proven non-vacuous by
-    dtype/shape below. This cue is not identifier-grade, so the warm-BM25
-    lexical lane stays disabled; the low-cosine lexical winner is already
-    reachable via the full cosine argsort like every other pool candidate --
-    FTS/T11/T12 only multiply an already-admitted candidate's score, never
-    widen the pool.
-    """
     store, adversarial_ids = _seed_adversarial_store(tmp_path)
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
     embedder = _DeterministicEmbedder(dim=store.embed_dim)
@@ -839,11 +638,6 @@ def test_spine_deep_intermediates_and_authority_inclusion_are_captured(
 
 
 def test_existing_vs_snapshot_differential_is_byte_identical(tmp_path, storage_driver):
-    """Serialize the live graph's feed to bytes, reload it into a fresh
-    `MemoryGraph`, and assert the reloaded reader reproduces the live
-    reader's full bundle byte-for-byte. Today this is an IDENTITY round-trip
-    (no alternate feed representation exists yet) -- a later lever that
-    introduces one must keep this green unchanged."""
     store, _adversarial_ids = _seed_adversarial_store(tmp_path)
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
     embedder = _DeterministicEmbedder(dim=store.embed_dim)
@@ -869,9 +663,6 @@ def test_existing_vs_snapshot_differential_is_byte_identical(tmp_path, storage_d
 
 
 def test_golden_bundle_matches_committed_per_driver(tmp_path, storage_driver):
-    """The base fixture's bundle hash equals the committed per-driver golden
-    -- the pre-condition gate every later allocation-reducing lever must keep
-    green before it ships."""
     store, _adversarial_ids = _seed_adversarial_store(tmp_path)
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
     embedder = _DeterministicEmbedder(dim=store.embed_dim)
@@ -887,12 +678,6 @@ def test_golden_bundle_matches_committed_per_driver(tmp_path, storage_driver):
     _assert_golden(storage_driver, "adversarial_base", "adversarial_cue", bundle, assignment)
 
 
-# ---------------------------------------------------------------------------
-# Adversarial trap fixtures: each isolates one resident rank-index feed
-# source or scoring input and proves it both load-bearing (golden) and
-# non-vacuous (a targeted perturbation changes the captured bundle).
-# ---------------------------------------------------------------------------
-
 _DRIFT_TOKEN = "drift_scan_anchor_token"
 _PENDING_TOKEN = "pending_second_source_token"
 _HOOK_CUE = "resident_hook_candidate"
@@ -901,14 +686,6 @@ _AUTHORITY_PUBLISH_CUE = "authority merge publish race boundary probe cue"
 
 
 def _toggle_hook_insert(store: MemoryStore, record: Any) -> None:
-    """Insert `record` into the store's DB with the graph-sync hook
-    temporarily disabled, so it lands in the SQL table without ever
-    touching the graph or the resident rank-index handle -- the
-    store/graph divergence the drift and pending traps depend on.
-    `register_graph_sync_hook` is a single-slot overwrite (`_store.py`), so
-    saving and restoring it is safe even when a hook was already wired by
-    `retrieve.build_runtime_graph`.
-    """
     saved_hook = store._graph_sync_hook
     store.register_graph_sync_hook(None)
     try:
@@ -919,12 +696,6 @@ def _toggle_hook_insert(store: MemoryStore, record: Any) -> None:
 
 
 def _reset_rank_index(store: MemoryStore) -> None:
-    """Force the next `.score()`/`.snapshot()` call to cold-build the
-    resident rank index from current store state. `.score()` only builds
-    when `_index is None` -- it never rebuilds on its own for a store
-    content change or even a graph-identity mismatch (`_RankIndexHandle`
-    docstrings). Deleting the store-attached handle attribute makes
-    `rank_index_for` mint a fresh one on next access."""
     from iai_mcp.store._rank_index import _HANDLE_ATTR
 
     if hasattr(store, _HANDLE_ATTR):
@@ -940,22 +711,6 @@ def _score_for(bundle: dict[str, Any], record_id: UUID) -> "float | None":
 
 
 def test_trap_drift_under_cache_hit_lag(tmp_path, monkeypatch, storage_driver):
-    """Trap A: a reachable probe record's captured Rust partial_score
-    reflects the corpus-wide BM25 stats the resident rank index scans
-    directly off the store (`_rank_index.py:372`) -- including a drift
-    record present in the store but absent from the graph pool. The graph
-    is built BEFORE the drift record is written (with the graph-sync hook
-    disabled for that one write), reproducing the store>graph divergence a
-    cache-hit path serves at runtime; the rank index's own first build
-    happens later still (triggered by this test's first `_capture_recall`),
-    so it sees the store WITH the drift record already present. This trap
-    guards the rank-index feed SOURCE (whole-store scan), not any
-    particular cache path.
-
-    Pins `IAI_MCP_LEX_MIN_IDF=0.0` to isolate the BM25 membership
-    mechanism under test; this does not gate the production IDF default
-    (4.0).
-    """
     monkeypatch.delenv("IAI_MCP_LEX_FUSION_OFF", raising=False)
     monkeypatch.setenv("IAI_MCP_LEX_MIN_IDF", "0.0")
 
@@ -1007,8 +762,6 @@ def test_trap_drift_under_cache_hit_lag(tmp_path, monkeypatch, storage_driver):
         bundle_with_drift, assignment,
     )
 
-    # Sensitivity: delete the drift record and force a cold rank-index
-    # rebuild (`.score()` never rebuilds on its own -- see `_reset_rank_index`).
     store.delete(drift.id)
     _reset_rank_index(store)
     bundle_without_drift = _capture_recall(
@@ -1029,24 +782,6 @@ def test_trap_drift_under_cache_hit_lag(tmp_path, monkeypatch, storage_driver):
 
 
 def test_trap_pending_second_source_membership(tmp_path, monkeypatch, storage_driver):
-    """Trap C: a pending record (`embedding_pending=1`), excluded from the
-    graph pool the same way the drift record is, moves a reachable probe's
-    captured partial_score exactly as Trap A does -- but via the SEPARATE
-    `_bulk_pending_records` second source (`_rank_index.py:426`), not the
-    active-scan path Trap A exercises. `store.insert_pending` writes
-    directly at the DB layer and never fires the graph-sync hook, so no
-    hook toggling is needed here (unlike Trap A's active-record insert).
-
-    The pending record never surfaces as a hit (fact: `_collect_graph_pool`
-    excludes pending rows at the SQL level, so it can never gain an
-    `id_to_idx` entry) -- its `tier`/`created_at` fields are therefore never
-    observable through this harness. Only its BM25 membership effect on a
-    reachable record is checkable, and that is what this trap asserts.
-
-    Pins `IAI_MCP_LEX_MIN_IDF=0.0` to isolate the BM25 membership
-    mechanism under test; this does not gate the production IDF default
-    (4.0).
-    """
     monkeypatch.delenv("IAI_MCP_LEX_FUSION_OFF", raising=False)
     monkeypatch.setenv("IAI_MCP_LEX_MIN_IDF", "0.0")
 
@@ -1102,9 +837,6 @@ def test_trap_pending_second_source_membership(tmp_path, monkeypatch, storage_dr
         bundle_with_pending, assignment,
     )
 
-    # Sensitivity: delete the pending record and force a cold rank-index
-    # rebuild -- identical mechanism to Trap A's sensitivity, distinct
-    # feed source (the pending second source, not the active scan).
     store.delete(pending_id)
     _reset_rank_index(store)
     bundle_without_pending = _capture_recall(
@@ -1127,40 +859,6 @@ def test_trap_pending_second_source_membership(tmp_path, monkeypatch, storage_dr
 def test_trap_hook_mutation_no_rebuild_and_deterministic(
     tmp_path, monkeypatch, storage_driver,
 ):
-    """Trap D: a write-time hook op is drained through the resident rank
-    index's own incremental `feed()`, never a Python-side `_build()`
-    rebuild (`_RankIndexHandle._needs_build`/`feed` docstrings). Asserts
-    the REAL invariants -- there is no
-    stamp-before/recheck-after/retry discipline to guard instead:
-
-      (i)   the hook-fed insert never triggers a fresh `_build()` -- proven
-            by object identity on `handle._index` across the op, not by any
-            generation/staleness flag.
-      (ii)  two `_capture_recall`s at an unchanged state are byte-identical,
-            both before the hook op and again after it is drained.
-      (iii) ordering is load-bearing, and stronger than `feed()`-before-
-            first-build alone: `feed()` QUEUES a write into the resident
-            index; a plain `.score()` call (what `recall_for_response` /
-            `_capture_recall` runs) does NOT drain that queue on its own --
-            `overlay_len()` stays at its pre-hook value and the hook-fed
-            record does not yet surface among the Rust-scored hits in a
-            recall taken right after the hook. Only an explicit
-            `.snapshot()` call drains it (confirmed
-            empirically: `overlay_len()` goes from the pre-hook value to
-            pre-hook+1 only after `.snapshot()`, never right after `feed()`
-            alone). In production this drain is `core/__init__.py`'s
-            `_rank_handle.snapshot()`, called BEFORE the
-            pipeline's own `.score()` -- a step outside `recall_for_response`
-            that this harness must therefore call explicitly to reproduce
-            the real, visible-after-write behavior.
-
-    Sensitivity is proven separately: a hook op that mutates an EXISTING
-    reachable pool member's embedding, drained the same way, must change
-    the captured bundle.
-
-    Pins `IAI_MCP_LEX_MIN_IDF=0.0` to isolate the mechanism under test;
-    this does not gate the production IDF default (4.0).
-    """
     monkeypatch.delenv("IAI_MCP_LEX_FUSION_OFF", raising=False)
     monkeypatch.setenv("IAI_MCP_LEX_MIN_IDF", "0.0")
 
@@ -1174,8 +872,6 @@ def test_trap_hook_mutation_no_rebuild_and_deterministic(
     handle = rank_index_for(store)
     assert handle._index is None, "the resident rank index must not be built yet"
 
-    # (iii) ordering: the first `.score()` call (inside `_capture_recall`)
-    # is what builds the index for the first time.
     bundle_pre_1 = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=_HOOK_CUE, budget_tokens=1500,
@@ -1184,7 +880,6 @@ def test_trap_hook_mutation_no_rebuild_and_deterministic(
     index_after_first_build = handle._index
     assert index_after_first_build is not None
 
-    # (ii) repeat-determinism BEFORE the hook op.
     bundle_pre_2 = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=_HOOK_CUE, budget_tokens=1500,
@@ -1198,10 +893,6 @@ def test_trap_hook_mutation_no_rebuild_and_deterministic(
         "a repeat capture at unchanged state must never trigger a rebuild"
     )
 
-    # (i) drive one hook op IN-PROCESS: an insert that becomes a real graph
-    # pool member. `_make_graph_sync_hook` also feeds the resident rank
-    # index (store passed explicitly), queuing the write via `feed()`,
-    # never a Python-side rebuild.
     hook = retrieve._make_graph_sync_hook(graph, store)
     new_rng = np.random.default_rng(_SEED + 94)
     new_record = make_record(9104, new_rng, dim, varied_tags=True, with_hv_payload=False)
@@ -1223,14 +914,6 @@ def test_trap_hook_mutation_no_rebuild_and_deterministic(
         "becomes visible only once .snapshot() drains it (iii)"
     )
 
-    # (iii) a recall RIGHT AFTER the hook, with no explicit drain: the
-    # RUST-SCORED fields (`merged_scores_reasons`/`hits`/`response_bytes`,
-    # sourced from `.score()`'s `winners`) must NOT yet reflect the fed
-    # record -- `.score()` never drains the queue on its own. Pool/seed
-    # selection is a SEPARATE, pure-Python read straight off the graph and
-    # updates immediately regardless of the Rust drain state -- so this
-    # trap asserts the narrower, empirically-true claim on the Rust-scored
-    # slice only, not the whole bundle.
     bundle_undrained = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=_HOOK_CUE, budget_tokens=1500,
@@ -1246,9 +929,6 @@ def test_trap_hook_mutation_no_rebuild_and_deterministic(
         "an undrained recall must still never trigger a rebuild"
     )
 
-    # Drain explicitly, mirroring core/__init__.py's snapshot-before-
-    # score sequence -- the step this harness's `_capture_recall` never
-    # performs on its own.
     handle.snapshot()
     assert handle._index is index_after_first_build, (
         "draining via .snapshot() must never trigger a Python-side rebuild "
@@ -1275,7 +955,6 @@ def test_trap_hook_mutation_no_rebuild_and_deterministic(
         "otherwise the feed()-then-snapshot() path is vacuous"
     )
 
-    # (ii) repeat-determinism AFTER the drain, at the new state.
     bundle_post_2 = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=_HOOK_CUE, budget_tokens=1500,
@@ -1290,8 +969,6 @@ def test_trap_hook_mutation_no_rebuild_and_deterministic(
         storage_driver, "trap_hook_mutation", "hook_cue", bundle_post_1, assignment,
     )
 
-    # Sensitivity: a hook op that mutates an EXISTING reachable pool
-    # member's embedding, drained the same way, must change the bundle.
     mutate_target = new_record
     mutate_target.embedding = list(-np.asarray(mutate_target.embedding, dtype=np.float32))
     hook("update", mutate_target)
@@ -1311,17 +988,6 @@ def test_trap_hook_mutation_no_rebuild_and_deterministic(
 
 
 def _find_seed_boundary_node(graph, store, embedder, cue: str) -> UUID:
-    """Locate a genuine seed-selection boundary node for `cue`: the pool
-    candidate ranked 4th by raw cosine (the position immediately outside
-    `_pick_seeds`'s top-3 blend under the corpus's natural, near-zero
-    centrality distribution). Approximates the seed blend over the ungated
-    pool (`_collect_graph_pool` + `_normalize_pool` + `_sanitize_vec` +
-    `_pick_seeds`) read-only, over the SAME graph the trap's captures run
-    against -- it reads `graph.get_centrality` directly and does not
-    replicate the pipeline's `centrality_for_runtime` recompute-once path
-    (which overwrites `centrality_arr` when `not graph._centrality_resolved`).
-    The boundary this helper returns is confirmed correct by the trap's own
-    baseline/positive assertions below, not by this helper alone."""
     cue_vec_list = embedder.embed(cue)
     cue_vec = pipeline_mod._sanitize_vec(np.asarray(cue_vec_list, dtype=np.float32))
     norm = float(np.linalg.norm(cue_vec))
@@ -1348,26 +1014,6 @@ def _find_seed_boundary_node(graph, store, embedder, cue: str) -> UUID:
 
 
 def test_trap_centrality_source_is_graph_payload(tmp_path, monkeypatch, storage_driver):
-    """Trap B (corrected attribution): recall's seed centrality is the GRAPH
-    PAYLOAD value read via `graph.get_centrality` -> `centrality_arr` ->
-    `_pick_seeds` -> `seed_ids` -- never the rank-index resident/store
-    `centrality` column, which `fused_score` never reads (verified against
-    `lib.rs`'s scoring loop: `Inner.centrality` is stored on the struct but
-    not consulted anywhere in `fused_score`'s body).
-
-    Two-sided sensitivity over the SAME boundary node T:
-      (positive) mutating T's GRAPH PAYLOAD centrality across the seed
-      boundary changes `seed_ids` (and the golden).
-      (negative) mutating T's STORE COLUMN centrality only, with the graph
-      payload left untouched, THEN forcing a cold rank-index rebuild so the
-      write is actually pulled into the Rust engine's `Inner.centrality`
-      field (`_rank_index.py` selects the store's `centrality` column on a
-      cold build), changes NOTHING -- proving `fused_score` itself ignores
-      that field. The forced rebuild is what makes this a real discriminant:
-      without it, an unchanged bundle would be equally explained by a warm
-      resident index simply never re-reading the column, not by
-      `fused_score` ignoring it.
-    """
     store, _adversarial_ids = _seed_adversarial_store(tmp_path)
     dim = store.embed_dim
     embedder = _DeterministicEmbedder(dim=dim)
@@ -1384,8 +1030,6 @@ def test_trap_centrality_source_is_graph_payload(tmp_path, monkeypatch, storage_
         "the boundary node must not be a seed in the unmutated baseline"
     )
 
-    # Positive arm: mutate the GRAPH PAYLOAD centrality only, well above the
-    # corpus's natural near-zero scale.
     graph.set_node_centrality(target_id, 1.0)
     positive = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
@@ -1404,18 +1048,9 @@ def test_trap_centrality_source_is_graph_payload(tmp_path, monkeypatch, storage_
         storage_driver, "trap_centrality_source", "centrality_cue", positive, assignment,
     )
 
-    # Revert the graph payload to its original value before the negative arm.
     graph.set_node_centrality(target_id, original_centrality)
     assert float(graph.get_centrality(target_id)) == pytest.approx(original_centrality)
 
-    # Negative arm: write ONLY the store's `centrality` COLUMN, bypassing
-    # the graph entirely (bare SQL, no hook fire either way -- this column
-    # is never touched by `_fire_graph_sync_hook`), THEN force a cold
-    # rank-index rebuild so the write is actually pulled into the Rust
-    # engine's `Inner.centrality` field. Without the forced rebuild this
-    # arm cannot discriminate "fused_score ignores centrality" from "the
-    # warm resident index never re-reads the column" -- both would leave
-    # the bundle unchanged for entirely different reasons.
     with store.db._conn_lock:
         store.db._conn.execute(
             "UPDATE records SET centrality = ? WHERE id = ?",
@@ -1439,12 +1074,6 @@ def test_trap_centrality_source_is_graph_payload(tmp_path, monkeypatch, storage_
 
 
 def _insert_without_graph_or_exact_feed(store: MemoryStore, record: Any) -> None:
-    """Insert `record` into the store's DB with the graph-sync hook AND the
-    resident exact-index feed both suppressed for this one flush, so it
-    lands in the SQL table without ever touching the graph payload or the
-    resident exact-cosine matrix -- the store/exact-index divergence the
-    publish-race trap depends on. Mirrors `_toggle_hook_insert`'s
-    save/restore-in-finally idiom, extended to cover both feeds."""
     saved_hook = store._graph_sync_hook
     saved_feed = store._feed_exact_index
     store.register_graph_sync_hook(None)
@@ -1458,24 +1087,11 @@ def _insert_without_graph_or_exact_feed(store: MemoryStore, record: Any) -> None
 
 
 def test_trap_authority_merge_publish_boundary(tmp_path, monkeypatch, storage_driver):
-    """Trap E: the authority-merge boundary inside one `_capture_recall`
-    call -- between `recall_for_response` and the harness's own
-    `_build_authority_hits` -> `store.exact_top_k` call -- reads a
-    consistent snapshot of the resident exact-cosine matrix even when a
-    publish lands exactly at that boundary. This guards against a future
-    snapshot/generation lever that would let the authority merge read a
-    mid-publish exact index and tear the bundle. `_build_authority_hits`
-    omits production's live-id-set liveness re-check, so this proves the
-    harness's own merge boundary is read-consistent, not that production's
-    liveness re-check would fail the same case.
-    """
     store, _adversarial_ids = _seed_adversarial_store(tmp_path)
     dim = store.embed_dim
     embedder = _DeterministicEmbedder(dim=dim)
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
 
-    # Warm the resident exact matrix from the base corpus, which does not
-    # yet contain the injected record.
     _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=_AUTHORITY_PUBLISH_CUE, budget_tokens=1500,
@@ -1503,8 +1119,6 @@ def test_trap_authority_merge_publish_boundary(tmp_path, monkeypatch, storage_dr
         "the injected record must be hydratable from the store"
     )
 
-    # Negative arm: a fresh no-wrapper capture must not surface the
-    # injected id -- it is genuinely absent from the warm matrix.
     baseline_no_wrapper = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=_AUTHORITY_PUBLISH_CUE, budget_tokens=1500,
@@ -1534,7 +1148,6 @@ def test_trap_authority_merge_publish_boundary(tmp_path, monkeypatch, storage_dr
 
     monkeypatch.setattr(MemoryStore, "exact_top_k", wrapper)
 
-    # Positive arm: the mid-merge publish reaches the merge.
     wrapper_bundle_1 = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=_AUTHORITY_PUBLISH_CUE, budget_tokens=1500,
@@ -1546,8 +1159,6 @@ def test_trap_authority_merge_publish_boundary(tmp_path, monkeypatch, storage_dr
         "the boundary wrapper is not firing where expected"
     )
 
-    # Read-consistency: two captures with the wrapper installed are
-    # byte-identical.
     wrapper_bundle_2 = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=_AUTHORITY_PUBLISH_CUE, budget_tokens=1500,
@@ -1568,9 +1179,6 @@ def test_trap_authority_merge_publish_boundary(tmp_path, monkeypatch, storage_dr
         wrapper_bundle_1, assignment,
     )
 
-    # Sensitivity: feed a NEGATED vector at the boundary -- the injected
-    # record drops out of exact top-k -- and assert a captured artifact
-    # changes, proving the injection channel is load-bearing.
     fed_vec_holder["vec"] = (-np.asarray(injected_vec, dtype=np.float32)).tolist()
     negated_bundle = _capture_recall(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
@@ -1578,25 +1186,15 @@ def test_trap_authority_merge_publish_boundary(tmp_path, monkeypatch, storage_dr
     )
     assert _any_artifact_differs(wrapper_bundle_1, negated_bundle), (
         "feeding a negated vector at the boundary produced IDENTICAL "
-        "captures -- the injection channel would not be load-bearing"
+        "captures -- the injection channel is not used"
     )
 
-
-# ---------------------------------------------------------------------------
-# Corpus replay: the differential + golden holds as corpus size grows.
-# 3000 runs in the default single-file invocation; 8000/15000 are gated
-# behind --runslow and skip the golden (differential byte-identity only).
-# ---------------------------------------------------------------------------
 
 _REPLAY_EDGE_FACTOR = 1.3
 _REPLAY_CUE = "alice daily routine note 250"
 
 
 def _seed_replay_corpus(store: MemoryStore, n: int, seed: int) -> None:
-    """Build a stabilized (deterministic id/created_at) synthetic corpus of
-    `n` records plus a bounded-cluster synthetic edge topology, the same
-    shape `_seed_store`/`_seed_adversarial_store` use at 400 records, scaled
-    up for the replay sweep."""
     dim = store.embed_dim
     rng = np.random.default_rng(seed)
     for i in range(n):
@@ -1617,11 +1215,6 @@ def _seed_replay_corpus(store: MemoryStore, n: int, seed: int) -> None:
     ],
 )
 def test_corpus_replay_byte_parity(n_records, tmp_path, storage_driver):
-    """The byte-differential + golden holds as corpus size grows. Only the
-    3000-record size is golden-hashed here (unmarked, runs by default);
-    8000/15000 are `--runslow`-gated and check differential byte-identity
-    only.
-    """
     store = MemoryStore(path=tmp_path / "replay-store")
     _seed_replay_corpus(store, n_records, seed=_SEED + n_records)
 

@@ -1,22 +1,3 @@
-"""The memory_capture RPC handler forwards next_action/focus to
-working_tier.update_task AFTER capture_turn, session-routed and self-
-persisting -- closing the gap where update_task had zero live callers.
-
-Case 1 drives the REAL core.dispatch memory_capture handler end-to-end from
-a cold start (no pre-seeded focal task): the
-`session_id=params.get("session_id") or "-"` forwarding line is the thing
-under test -- a typo'd param key or a wrong hardcoded session_id would leave
-_select_entry_locked with no matching entry, next_action would never fold,
-and the assertions below on the composed payload and per-session snapshot
-would fail.
-
-Case 2 proves the session-routing itself: after a task switch parks session
-A and makes session B focal, a fold explicitly targeting A's own
-session_id must land on A's entry (never B's) regardless of which session
-is currently focal -- the concurrent-RPC-thread race the session param
-closes.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -95,8 +76,6 @@ def test_cold_start_capture_populates_live_state_without_manual_persist(
 def test_cold_start_capture_without_next_action_or_focus_never_calls_update_task(
     driver, store, monkeypatch,
 ):
-    """No forwarding call at all when neither field is present -- avoids a
-    needless persist on every ordinary capture."""
     _select_driver(driver, monkeypatch)
 
     calls: list[dict] = []
@@ -128,8 +107,6 @@ def test_cross_session_interleaving_fold_lands_only_on_own_session(
     _select_driver(driver, monkeypatch)
 
     wt.open_task("session A original goal", session_id="sess-a")
-    # A second RPC thread's capture for session B arrives before session A's
-    # fold runs -- the task switch parks A and makes B focal.
     wt.open_task("session B original goal", session_id="sess-b")
     assert wt.read_task() is not None
     assert wt.read_task().session_id == "sess-b"
@@ -163,20 +140,6 @@ def test_cross_session_interleaving_fold_lands_only_on_own_session(
 def test_omitted_session_id_forward_targets_the_dash_entry_capture_turn_opened(
     driver, store, monkeypatch,
 ):
-    """When session_id is omitted entirely from the memory_capture params,
-    capture_turn opens/refocuses the "-"-keyed entry (its own default); the
-    update_task forward must route to that SAME entry even when a second
-    RPC thread's capture for a DIFFERENT session interleaves between
-    capture_turn's return and the forward call.
-
-    A single sequential dispatch() call cannot reproduce this race on its
-    own -- capture_turn's own store.insert() always refocuses "-" as the
-    last thing it does, so the forward line would see "-" focal either way.
-    The racing capture is injected via monkeypatch on capture.capture_turn
-    (a bare module attribute core's local `from ... import` resolves at
-    call time), mirroring test_cross_session_interleaving_fold_lands_only_
-    on_own_session's ordering technique while still exercising the real
-    forward line in core.dispatch, not a hand-written substitute."""
     _select_driver(driver, monkeypatch)
 
     from iai_mcp import capture as capture_mod
@@ -185,8 +148,6 @@ def test_omitted_session_id_forward_targets_the_dash_entry_capture_turn_opened(
 
     def _racing_capture_turn(*args, **kwargs):
         outcome = real_capture_turn(*args, **kwargs)
-        # A second RPC thread's capture for a different session lands here,
-        # between this call's capture_turn and its own forward line.
         wt.open_task("a concurrent session's task", session_id="sess-other")
         return outcome
 
@@ -286,10 +247,6 @@ def test_focus_only_capture_leaves_the_goal_unchanged(driver, store, monkeypatch
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_memory_contradict_never_forwards_to_update_task(driver, store, monkeypatch):
-    """memory_contradict never forwards next_action/focus to update_task --
-    the existing fence on contradict() stays untouched. A client sending
-    next_action in a memory_contradict call gets it silently ignored, never
-    routed to the working tier."""
     _select_driver(driver, monkeypatch)
 
     seed = dispatch(

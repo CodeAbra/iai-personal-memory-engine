@@ -1,23 +1,3 @@
-"""Both-driver byte-identity differential for the ``query_similar`` ANN seed decode.
-
-``query_similar`` (the recall ANN candidate fetch) offers two decode arms for
-the same knn_query + ``vec_label IN`` row fetch: a direct-decode arm
-(``HippoQuery.to_row_dicts``) that feeds rows straight into ``_from_row``, and
-a DataFrame arm (``HippoQuery.to_pandas`` -> ``_ann_to_pandas``) that
-materializes a pandas frame first via an ``iterrows()``/``to_dict()`` walk.
-The direct-decode arm is the hot path; the DataFrame arm is reachable via a
-kill-switch and as the per-call fail-safe fallback.
-
-This file pins the equivalence: both arms must return byte-identical
-``(record, score)`` lists (same records, same field values including a
-fully-decoded ``literal_surface``, same scores, same order — including tied
-distances), on both storage drivers, with a live in-session differential
-(never a frozen snapshot). It also pins the mechanism (zero DataFrame
-construction on the hot path when the direct-decode arm is active), the
-kill-switch that restores the DataFrame arm, the fail-safe fallback when the
-direct-decode arm raises, the AES full-decode guarantee (no surface
-deferral), and the existing over-fetch/tombstone-post-filter edge semantics.
-"""
 from __future__ import annotations
 
 import sys
@@ -71,7 +51,6 @@ def _unit_vec(seed: int, dim: int = EMBED_DIM) -> list[float]:
 
 
 def _nudge(base: list[float], seed: int, strength: float = 0.05) -> list[float]:
-    """Return a unit vector near *base* (cosine close to 1, but distinct)."""
     rng = np.random.default_rng(seed)
     b = np.array(base, dtype=np.float32)
     noise = rng.standard_normal(len(base)).astype(np.float32)
@@ -85,7 +64,6 @@ def _nudge(base: list[float], seed: int, strength: float = 0.05) -> list[float]:
 
 
 def _record_fields_equal(a, b) -> bool:
-    """Full field equality between two MemoryRecord instances."""
     for f in fields(a):
         va = getattr(a, f.name)
         vb = getattr(b, f.name)
@@ -101,12 +79,6 @@ def _record_fields_equal(a, b) -> bool:
 
 
 def _build_corpus(store: MemoryStore, n: int = 24, seed_base: int = 100) -> dict:
-    """Build a corpus covering: distinct cosine distances, a tombstoned record
-    inside the raw ANN top-k, embedding_pending rows, tier variety, and enough
-    records that k < corpus (over-fetch trim exercised).
-
-    Returns a dict with the cue vector and named record ids.
-    """
     base_vec = _unit_vec(seed_base)
     live_ids: list[UUID] = []
     for i in range(n):
@@ -115,14 +87,10 @@ def _build_corpus(store: MemoryStore, n: int = 24, seed_base: int = 100) -> dict
         store.insert(rec)
         live_ids.append(rec.id)
 
-    # A record placed VERY close to the cue (near-guaranteed top-k membership)
-    # that will be soft-tombstoned after insert — proves the where post-filter
-    # drops it from query_similar's decoded output on both paths.
     tomb_vec = _nudge(base_vec, seed_base + 999, strength=0.01)
     tomb_rec = _make(text="soon to be tombstoned", vec=tomb_vec)
     store.insert(tomb_rec)
 
-    # A tier-filtered probe record.
     tier_vec = _nudge(base_vec, seed_base + 500, strength=0.03)
     tier_rec = _make(tier="semantic", text="tier probe", vec=tier_vec)
     store.insert(tier_rec)
@@ -139,12 +107,6 @@ def _build_corpus(store: MemoryStore, n: int = 24, seed_base: int = 100) -> dict
 
 
 def now_iso_tombstone(store: MemoryStore, record_id: UUID) -> None:
-    """Soft-tombstone a record via direct SQL UPDATE — mirrors the erasure-
-    agent code path (tests/test_exact_authority_lifecycle.py precedent): the
-    row stays in SQL + the hnsw index (until the next sleep-cycle rebuild),
-    only ``tombstoned_at`` flips, so it still surfaces in the raw ANN top-k
-    and must be caught by query_similar's where post-filter.
-    """
     from datetime import datetime, timezone
 
     now = datetime.now(timezone.utc)
@@ -155,11 +117,6 @@ def now_iso_tombstone(store: MemoryStore, record_id: UUID) -> None:
         )
         store.db._conn.commit()
     store.invalidate_exact_index()
-
-
-# ---------------------------------------------------------------------------
-# Test 1 — byte-identity differential (fast path vs pandas path, live)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -187,7 +144,6 @@ def test_fast_decode_byte_identical_to_pandas_path(tmp_path, monkeypatch, driver
                 f"record field mismatch for id={rec_f.id}"
             )
 
-        # tier-filtered call must also match
         monkeypatch.delenv("IAI_MCP_ANN_FAST_DECODE_OFF", raising=False)
         fast_tier = store.query_similar(cue, k=3, tier="semantic")
         monkeypatch.setenv("IAI_MCP_ANN_FAST_DECODE_OFF", "1")
@@ -201,11 +157,6 @@ def test_fast_decode_byte_identical_to_pandas_path(tmp_path, monkeypatch, driver
             assert _record_fields_equal(rec_f, rec_p)
     finally:
         store.close()
-
-
-# ---------------------------------------------------------------------------
-# Test 2 — zero DataFrame materialization on the hot path
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -236,11 +187,6 @@ def test_fast_decode_builds_zero_dataframes(tmp_path, monkeypatch, driver):
         )
     finally:
         store.close()
-
-
-# ---------------------------------------------------------------------------
-# Test 3 — kill-switch: the pandas path is taken and correct
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -274,11 +220,6 @@ def test_fast_decode_kill_switch_restores_pandas_path(tmp_path, monkeypatch, dri
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 4 — AES-fence: full decode, real float embedding, no deferral
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_fast_decode_full_aes_decode_and_embedding_shape(tmp_path, monkeypatch, driver):
     _set_driver(monkeypatch, driver)
@@ -304,11 +245,6 @@ def test_fast_decode_full_aes_decode_and_embedding_shape(tmp_path, monkeypatch, 
             assert all(isinstance(x, float) for x in rec.embedding)
     finally:
         store.close()
-
-
-# ---------------------------------------------------------------------------
-# Test 5 — edge semantics parity: empty store, over-fetch/clamp, all-tombstoned
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -359,10 +295,6 @@ def test_fast_decode_k_larger_than_corpus_returns_all_live_no_error(
 def test_fast_decode_all_tombstoned_top_k_underfills_identically(
     tmp_path, monkeypatch, driver
 ):
-    """When the raw ANN top-k is entirely tombstoned, both arms must return
-    the same (possibly empty, possibly under-filled) result — the over-fetch
-    discipline is a best-effort mitigation, not a correctness guarantee, and
-    both code paths must degrade identically."""
     _set_driver(monkeypatch, driver)
     store = MemoryStore(path=tmp_path / "store")
     try:
@@ -374,7 +306,6 @@ def test_fast_decode_all_tombstoned_top_k_underfills_identically(
             store.insert(rec)
             tomb_ids.append(rec.id)
 
-        # a distant filler so the corpus isn't literally empty post-tombstone
         far_vec = _unit_vec(999)
         store.insert(_make(text="distant filler", vec=far_vec))
 
@@ -397,27 +328,13 @@ def test_fast_decode_all_tombstoned_top_k_underfills_identically(
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 6 — tie-distance ordering: both arms must be stable and order-identical
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_fast_decode_tie_distance_order_matches_pandas_path(tmp_path, monkeypatch, driver):
-    """A tie block of bit-identical embeddings straddling the k boundary must
-    sort identically (same order, not merely the same set) across the
-    direct-decode arm, the DataFrame arm (kill-switch on), and the per-call
-    fail-safe fallback. Both arms sort with a stable algorithm, so ties break
-    on fetch order — never an arbitrary quicksort permutation."""
     _set_driver(monkeypatch, driver)
     store = MemoryStore(path=tmp_path / "store")
     try:
         base_vec = _unit_vec(77)
 
-        # 12 bit-identical embeddings tied at distance 0.0 to the cue,
-        # straddling the k=5 cutoff inside the 3x over-fetch. never_merge=True
-        # bypasses the pattern-separation dedupe gate that would otherwise
-        # collapse these duplicate-embedding inserts.
         tie_ids: list[UUID] = []
         for i in range(12):
             rec = _make(
@@ -426,8 +343,6 @@ def test_fast_decode_tie_distance_order_matches_pandas_path(tmp_path, monkeypatc
             store.insert(rec)
             tie_ids.append(rec.id)
 
-        # a handful of distinct-distance fillers so the tie block isn't the
-        # entire corpus.
         for i in range(6):
             vec = _nudge(base_vec, 8800 + i, strength=0.2 + 0.05 * i)
             store.insert(_make(text=f"distinct filler {i}", vec=vec))
@@ -449,12 +364,8 @@ def test_fast_decode_tie_distance_order_matches_pandas_path(tmp_path, monkeypatc
             f"records in the SAME order; got fast={fast_ids} "
             f"pandas={pandas_ids}"
         )
-        # All 5 returned records must come from the 12-wide tie block —
-        # the tie block is closer to the cue than every distinct filler.
         assert set(fast_ids) <= set(tie_ids)
 
-        # Now force the per-call fail-safe (fast arm raises) and confirm it
-        # falls back to the identical pandas-arm order, not a re-permuted one.
         from iai_mcp.hippo import _table as _table_mod
 
         def _raise(self):
@@ -471,16 +382,8 @@ def test_fast_decode_tie_distance_order_matches_pandas_path(tmp_path, monkeypatc
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 7 — fail-safe fallback: fast arm raises, recall never breaks
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_fast_decode_failure_falls_back_to_pandas_path(tmp_path, monkeypatch, driver):
-    """A fast-decode arm exception must never escape into recall — the
-    per-call fail-safe must transparently return the pandas-arm result for
-    the same cue."""
     _set_driver(monkeypatch, driver)
     store = MemoryStore(path=tmp_path / "store")
     try:
@@ -509,17 +412,7 @@ def test_fast_decode_failure_falls_back_to_pandas_path(tmp_path, monkeypatch, dr
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 8 — NaN-distance ordering: NaN rows sort last, stable among themselves
-# ---------------------------------------------------------------------------
-
-
 def test_to_row_dicts_nan_distance_sorts_last_and_stable(monkeypatch):
-    """A row whose ``vec_label`` is missing from the distance map (defensive
-    branch — unreachable via the SQL ``IN`` fetch today, but must still sort
-    correctly if it ever occurs) must land after every real-distance row,
-    preserving fetch order among the NaN rows themselves — matching pandas'
-    ``na_position='last'`` default."""
     from iai_mcp.hippo._table import HippoQuery
 
     class _FakeCursor:
@@ -528,9 +421,9 @@ def test_to_row_dicts_nan_distance_sorts_last_and_stable(monkeypatch):
     query = HippoQuery.__new__(HippoQuery)
     fetched = [
         (1, "has-distance-a"),
-        (99, "nan-row-1"),  # 99 absent from dist_map -> NaN
+        (99, "nan-row-1"),
         (2, "has-distance-b"),
-        (98, "nan-row-2"),  # 98 absent from dist_map -> NaN
+        (98, "nan-row-2"),
     ]
     dist_map = {1: 0.5, 2: 0.1}
 
@@ -545,8 +438,6 @@ def test_to_row_dicts_nan_distance_sorts_last_and_stable(monkeypatch):
     rows = query.to_row_dicts()
 
     surfaces = [r["literal_surface"] for r in rows]
-    # Real-distance rows sort ascending by distance (0.1 then 0.5), NaN rows
-    # land last in their original relative (fetch) order.
     assert surfaces == [
         "has-distance-b",
         "has-distance-a",
@@ -555,21 +446,12 @@ def test_to_row_dicts_nan_distance_sorts_last_and_stable(monkeypatch):
     ]
 
 
-# ---------------------------------------------------------------------------
-# Test 9 — to_row_dicts on a non-ANN query degrades to [] instead of raising
-# ---------------------------------------------------------------------------
-
-
 def test_to_row_dicts_non_ann_query_returns_empty_list(tmp_path):
-    """``to_row_dicts`` must mirror ``to_pandas``'s ANN-branch guard: a query
-    built without an ANN vector has no hnsw index to knn_query against, so it
-    must degrade to an empty list rather than raising ``AttributeError`` on
-    ``None._hnsw_lock``."""
     store = MemoryStore(path=tmp_path / "store")
     try:
         store.insert(_make(text="unrelated record"))
         tbl = store.db.open_table("records")
-        q = tbl.search()  # no vector -> ann_vector/ann_db unset
+        q = tbl.search()
         assert q.to_row_dicts() == []
     finally:
         store.close()

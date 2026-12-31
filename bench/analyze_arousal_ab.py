@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-
 from __future__ import annotations
 
 
@@ -71,7 +70,7 @@ def aggregate_across_seeds(
     elif mean_d <= -threshold:
         verdict = "remove"
     else:
-        verdict = "consilium-resolve"
+        verdict = "undecided"
     return {
         "per_seed": per_seed_delta,
         "cross_seed_mean_delta": mean_d,
@@ -106,7 +105,7 @@ def _build_markdown(
     verdict_label = {
         "keep": "KEEP (delta >= +threshold)",
         "remove": "REMOVE (delta <= -threshold)",
-        "consilium-resolve": "CONSILIUM-RESOLVE (delta in band)",
+        "undecided": "UNDECIDED (delta in band)",
     }[verdict]
     lines = [
         "# arousal_budget A/B Summary",
@@ -131,7 +130,7 @@ def _build_markdown(
     lines += [
         "",
         f"**Cross-seed mean delta:** {summary['cross_seed_mean_delta']:+.3f}",
-        f"**Ship gate ({'HIT' if summary['ship_gate_hit'] else 'MISS'}):** "
+        f"**Threshold reached ({'yes' if summary['ship_gate_hit'] else 'no'}):** "
         f"{summary['cross_seed_mean_delta']:+.3f} vs +{threshold:.2f}",
         f"**Verdict:** {verdict_label}",
         "",
@@ -142,10 +141,9 @@ def _build_markdown(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Ship-gate analyzer. Reads a "
-            "contradiction_longitudinal_*.csv and emits AROUSAL-AB-SUMMARY.{json,md} "
-            "next to it. Exit 0 = ship gate hit (keep), 1 = miss (remove or "
-            "consilium-resolve), 2 = setup error."
+            "Reads a contradiction_longitudinal_*.csv and writes "
+            "AROUSAL-AB-SUMMARY.{json,md} next to it. Exit 0 = the gain reaches "
+            "the threshold, 1 = it does not, 2 = setup error."
         ),
     )
     parser.add_argument(
@@ -158,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--threshold", type=float, default=SHIP_GATE_THRESHOLD,
-        help=f"Ship-gate threshold (default {SHIP_GATE_THRESHOLD}).",
+        help=f"Smallest gain in Rescue@10 that counts (default {SHIP_GATE_THRESHOLD}).",
     )
     args = parser.parse_args(argv)
 
@@ -216,8 +214,6 @@ def main(argv: list[str] | None = None) -> int:
     n_seeds = len(per_seed)
 
     summary: dict = {
-        "phase": "25",
-        "plan": "14-01",
         "csv_path": str(csv_path),
         "n_rows": n_attributable,
         "n_seeds": n_seeds,

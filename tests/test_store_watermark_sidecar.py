@@ -1,8 +1,3 @@
-"""Ambient freshness plumbing: every record write stamps the store-advance
-sidecar the per-turn hooks watch, the drain feeds the working tier, and a
-drain pass refreshes the next-turn pack from the newest user turn. Hooks read
-sidecars only — they must never parse the store file, whose engine format is
-not a hook contract."""
 from __future__ import annotations
 
 import json
@@ -32,7 +27,6 @@ def test_emit_read_round_trip_and_monotone(tmp_path):
     emit(root, "2026-07-01T00:00:00+00:00")
     assert read(root) == "2026-07-01T00:00:00+00:00"
 
-    # A later stamp advances; an earlier one never downgrades.
     emit(root, "2026-07-02T00:00:00+00:00")
     emit(root, "2026-06-01T00:00:00+00:00")
     assert read(root) == "2026-07-02T00:00:00+00:00"
@@ -119,7 +113,6 @@ def test_drain_stashes_anchor_and_wake_refreshes_the_pack(tmp_path):
 
     store = MemoryStore(path=tmp_path / "store")
     try:
-        # Prior-session memory so the pack has something related to serve.
         capture_turn(
             store, cue="", text="The hippocampus consolidates memories during sleep.",
             tier="episodic", session_id="past", role="user",
@@ -133,8 +126,6 @@ def test_drain_stashes_anchor_and_wake_refreshes_the_pack(tmp_path):
         counts = drain_deferred_captures(store)
         assert counts["events_inserted"] == 1, counts
 
-        # The drain itself never embeds: it stashes the newest user turn and
-        # the wake-sequence caller pays the one embed.
         anchor = getattr(store, "_foresight_anchor", None)
         assert anchor is not None, "drain must stash the newest user turn"
         assert "sleep consolidation" in anchor[1]
@@ -150,9 +141,6 @@ def test_drain_stashes_anchor_and_wake_refreshes_the_pack(tmp_path):
 
 
 def test_replayed_history_never_touches_live_attention(tmp_path):
-    """A drained turn with an old timestamp is history, not the active task:
-    it must neither open/overwrite the working tier nor anchor the pack —
-    otherwise a backlog replay injects a past conversation as the current one."""
     from iai_mcp import working_tier
     from iai_mcp.capture import drain_deferred_captures
     from iai_mcp.store import MemoryStore

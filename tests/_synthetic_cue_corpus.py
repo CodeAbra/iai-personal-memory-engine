@@ -1,14 +1,3 @@
-"""Synthetic, non-owner, production-shaped corpus and cue generator.
-
-Underscore-prefixed so pytest never collects this as a test module.
-
-Builds a wholly synthetic natural-language corpus (alice-style, never derived
-from any real store or session transcript) and a 3-band cue set (specific /
-vague / novel) through the real ``Embedder()`` -- never the hash-based bench
-fake, so the semantic distances between "specific"/"vague"/"novel" cues and
-the corpus are the real ones an embedding model produces, not an approximation
-of them.
-"""
 from __future__ import annotations
 
 import sys
@@ -28,22 +17,9 @@ from iai_mcp.embed import Embedder  # noqa: E402
 from iai_mcp.store import MemoryStore, flush_record_buffer  # noqa: E402
 from iai_mcp.types import MemoryRecord  # noqa: E402
 
-# Anchored to build-time "now" minus a fixed offset, NOT a historical
-# constant: the age penalty (T4, `_pm.AGE_HALF_LIFE_DAYS = 30`) clamps to 1.0
-# once `created_at` is far enough in the past, which would make a frozen-now
-# straddle differential vacuous (saturated age never moves). Keeping records
-# 7-10 days old holds the age term inside its live (non-saturated) range
-# regardless of when this module runs.
 _CORPUS_AGE_FLOOR_DAYS = 7
 _CORPUS_AGE_JITTER_HOURS = 3 * 24
 
-# ---------------------------------------------------------------------------
-# Synthetic corpus content -- alice-style, wholly fictional, template text.
-# Each topic ships 4 near-duplicate paraphrases of ONE fact (not 4 different
-# facts) so a "specific" cue paraphrase of that fact has >=3 corpus neighbors
-# above 0.75 raw cosine -- topically-related but differently-worded sentences
-# plateau around 0.4-0.6 cosine, well below that band.
-# ---------------------------------------------------------------------------
 
 _TOPICS: "list[dict[str, object]]" = [
     {
@@ -224,10 +200,6 @@ _TOPICS: "list[dict[str, object]]" = [
     },
 ]
 
-# Cues about topics wholly absent from the corpus above -- "novel" band,
-# expected low raw cosine against every corpus record. A subset carries
-# historical-intent trigger words ("originally", "before", "previously") to
-# exercise the T14/T15/T16 Bucket-B gates under low-confidence recall too.
 _NOVEL_CUES: "list[str]" = [
     "What's the best way to insulate an attic before winter?",
     "How do I renew my passport before the international trip?",
@@ -251,9 +223,6 @@ _NOVEL_CUES: "list[str]" = [
     "Alice's plans for the rooftop stargazing party.",
 ]
 
-# Topics whose specific-band cue is additionally wrapped as a verbatim-style
-# quote, so it drives `mode="verbatim"` at the harness call site (mode is a
-# caller-supplied recall_for_response parameter, not derived from cue text).
 _VERBATIM_TOPICS = frozenset({
     "sourdough_baking", "garden_tomatoes", "book_club",
     "marathon_training", "cat_adoption", "wine_tasting",
@@ -263,8 +232,8 @@ _VERBATIM_TOPICS = frozenset({
 @dataclass(frozen=True)
 class CueSpec:
     text: str
-    band: str  # "specific" | "vague" | "novel"
-    mode: str  # "concept" | "verbatim" -- passed to recall_for_response
+    band: str
+    mode: str
 
 
 @dataclass
@@ -283,10 +252,6 @@ def _unit(v: "np.ndarray | list[float]") -> list[float]:
 
 
 def build_corpus_records(seed: int = 0, embedder: "Embedder | None" = None) -> "list[MemoryRecord]":
-    """Deterministic (given `seed`) synthetic corpus, embedded through the
-    REAL Embedder(). `created_at` is explicit and deterministic -- never
-    `datetime.now()` -- so the NULL-created_at clock-read fallbacks on the
-    recall path structurally never fire for this corpus."""
     embedder = embedder or Embedder()
     rng = np.random.default_rng(seed)
     corpus_base_ts = datetime.now(timezone.utc) - timedelta(days=_CORPUS_AGE_FLOOR_DAYS + 1)
@@ -323,9 +288,6 @@ def build_corpus_records(seed: int = 0, embedder: "Embedder | None" = None) -> "
 
 
 def build_cue_set(seed: int = 0) -> "dict[str, list[CueSpec]]":
-    """Deterministic 3-band cue set. `seed` is accepted for interface parity
-    with `build_corpus_records`; cue content is fixed template text, so the
-    set is already deterministic without consuming the seed."""
     del seed
     specific: list[CueSpec] = []
     vague: list[CueSpec] = []
@@ -342,8 +304,6 @@ def build_cue_set(seed: int = 0) -> "dict[str, list[CueSpec]]":
 
 
 def flatten_cues(cues_by_band: "dict[str, list[CueSpec]]") -> "list[CueSpec]":
-    """Stable flat ordering (specific, vague, novel; within-band template
-    order) -- used as the deterministic index source for cue_seed values."""
     out: list[CueSpec] = []
     for band in ("specific", "vague", "novel"):
         out.extend(cues_by_band.get(band, []))
@@ -358,9 +318,6 @@ def insert_corpus(store: MemoryStore, records: "list[MemoryRecord]") -> None:
 
 
 def build_synthetic_corpus_and_cues(seed: int = 0) -> SyntheticCorpusAndCues:
-    """All-in-one entrypoint: builds an ephemeral store isolated from any
-    real user data (fake HOME/IAI_MCP_STORE/keyring) and inserts the corpus
-    through the normal write path."""
     import keyring as _keyring
 
     mp = pytest.MonkeyPatch()
@@ -375,9 +332,6 @@ def build_synthetic_corpus_and_cues(seed: int = 0) -> SyntheticCorpusAndCues:
             _monkeypatch_env(mp, tmp_path)
             store_root = tmp_path / "store"
             mp.setenv("IAI_MCP_STORE", str(store_root))
-            # Standalone (non-pytest) invocations skip conftest's autouse
-            # _crypto_passphrase_env fixture; set the same test passphrase
-            # explicitly so a fresh store never needs Keychain access.
             mp.setenv("IAI_MCP_CRYPTO_PASSPHRASE", "iai-mcp-test-passphrase")
 
             embedder = Embedder()
@@ -397,32 +351,11 @@ def build_synthetic_corpus_and_cues(seed: int = 0) -> SyntheticCorpusAndCues:
     )
 
 
-# ---------------------------------------------------------------------------
-# Bucket-A per-term discrimination fixture.
-#
-# A separate, small, purpose-built corpus -- NOT the 3-band corpus above --
-# so extending it never risks the already-verified path-vs-itself
-# determinism of the main harness. Every Bucket-A term (T1-T4, T6, T9, T11,
-# T12 fire under default settings; T5 and T7 are OFF by default in
-# production -- W_SPREAD_ACT=0.0 and structural_weight defaults to 0.0 via
-# profile_state -- so their controls explicitly enable the real, existing
-# kill-switch for the duration of one probe call, which is legitimate: the
-# Rust port must still implement the formula correctly for when the knob is
-# on) gets a "twin" pair wherever possible -- two records sharing IDENTICAL
-# literal_surface (hence identical embedding, hence identical cosine/
-# trigram/fts contribution) that differ ONLY in the field the term reads,
-# isolating that term's contribution from every other term.
-# ---------------------------------------------------------------------------
-
-
 @dataclass
 class TermDiscriminationFixture:
     records: "list[MemoryRecord]"
-    # (src_id, dst_id, edge_type, delta) applied via store.boost_edges after insert_corpus.
     edges: "list[tuple[object, object, str, float]]"
-    # term -> probe cue text.
     probe_cue: "dict[str, str]"
-    # Named record-id handles term controls need to target for corruption.
     ids: "dict[str, object]"
 
 
@@ -450,10 +383,6 @@ def build_term_discrimination_fixture(
     ids: dict[str, object] = {}
     probe_cue: dict[str, str] = {}
 
-    # T1 cosine / T6 community_contrib (shares this pair -- community_contrib
-    # is mode_bias * cos * graded_weight; with the varying cos already
-    # present here, zeroing the community-bias constant is independently
-    # detectable on the same probe).
     probe_cue["T1_cosine"] = "Alice recorded weather patterns for the mountain cabin project."
     probe_cue["T6_community_contrib"] = probe_cue["T1_cosine"]
     r_near = _rec("Alice recorded detailed weather patterns for the mountain cabin project this spring.")
@@ -462,10 +391,6 @@ def build_term_discrimination_fixture(
     ids["cosine_near"] = r_near.id
     ids["cosine_far"] = r_far.id
 
-    # T2 aaak -- twin pair, identical text AND created_at, only aaak_index
-    # differs (a shared created_at is required for a true twin: the shared
-    # `_rec` helper otherwise jitters each call's created_at independently
-    # via the running rng, which would leak T4 variance into this pair).
     probe_cue["T2_aaak"] = "Notes about the zephyrcabin9k renovation timeline."
     t2_text = "Renovation timeline notes are filed under the shared project folder."
     t2_ts = base_ts + timedelta(hours=1)
@@ -475,11 +400,6 @@ def build_term_discrimination_fixture(
     ids["aaak_hit"] = r_aaak_hit.id
     ids["aaak_miss"] = r_aaak_miss.id
 
-    # T3 degree -- twin pair, identical text AND created_at, only graph
-    # degree differs. `graph.degrees()` only counts edges between nodes that
-    # both exist in the runtime graph -- a boosted edge to a synthetic,
-    # never-inserted UUID is silently absent from degree, so the hub needs
-    # 15 real (if throwaway) filler records to connect to, not bare UUIDs.
     probe_cue["T3_degree"] = "Alice organized the woodshop tool inventory over the weekend."
     t3_text = "The woodshop tool inventory got reorganized into labeled bins."
     t3_ts = base_ts + timedelta(hours=2)
@@ -497,14 +417,6 @@ def build_term_discrimination_fixture(
         (r_degree_hub.id, filler.id, "hebbian", 1.0) for filler in degree_fillers
     ]
 
-    # T3 second arm -- an excluded-edge-type hub: every edge is
-    # "entity_shared" (a `RANKING_DEGREE_EXCLUDED` type), so the normal
-    # exclusion holds this hub's ranking degree at zero regardless of its
-    # real edge count; only an UNFILTERED degree computation (one that
-    # ignores the exclusion set entirely) makes this hub's degree nonzero.
-    # Distinct from `T3_degree` above, which corrupts via `W_DEGREE=0`
-    # (an all-zero degree term) -- this corrupts via the exclusion set
-    # itself, isolating the "ignores the exclusion" failure mode.
     probe_cue["T3_degree_unfiltered_exclusion"] = "Alice logged the compost bin temperature readings."
     t3x_text = "Compost bin temperature readings got logged twice daily."
     t3x_ts = base_ts + timedelta(hours=2, minutes=30)
@@ -522,8 +434,6 @@ def build_term_discrimination_fixture(
         (r_degree_excluded_hub.id, filler.id, "entity_shared", 1.0) for filler in excluded_fillers
     ]
 
-    # T4 age -- twin pair, identical text, only created_at differs
-    # (near-zero age vs near the AGE_HALF_LIFE_DAYS=30 half-life).
     probe_cue["T4_age"] = "Alice updated the herb garden watering schedule."
     t4_text = "The herb garden watering schedule got a fresh update this week."
     r_age_young = _rec(t4_text, created_at=datetime.now(timezone.utc) - timedelta(hours=6))
@@ -532,11 +442,6 @@ def build_term_discrimination_fixture(
     ids["age_young"] = r_age_young.id
     ids["age_old"] = r_age_old.id
 
-    # T5 spread_contrib -- OFF by default (W_SPREAD_ACT=0.0). seed -[entity_
-    # shared]-> intermediate -[entity_shared]-> target chain; target's own
-    # cosine to the probe cue is deliberately low, so its ONLY score
-    # contribution beyond the base floor comes from the activation-transfer
-    # widen when the kill-switch is explicitly enabled for the probe.
     probe_cue["T5_spread_contrib"] = "Alice discussed the lighthouse restoration grant proposal."
     r_spread_seed = _rec("Alice discussed the lighthouse restoration grant proposal with the historical society.")
     r_spread_intermediate = _rec("The historical society keeps a ledger of restoration grant recipients.")
@@ -550,10 +455,6 @@ def build_term_discrimination_fixture(
         (r_spread_intermediate.id, r_spread_target.id, "entity_shared", 3.0),
     ]
 
-    # T7 structural_similarity -- OFF by default (structural_weight defaults
-    # to 0.0 via profile_state). Twin pair, identical text; only one carries
-    # a TOPIC-tagged structure_hv matching the probe cue text exactly (same
-    # string through filler_hv on both sides -> maximal structural cosine).
     from iai_mcp import tem
 
     probe_cue["T7_structural_similarity"] = "structural probe marker"
@@ -566,8 +467,6 @@ def build_term_discrimination_fixture(
     ids["structural_hit"] = r_struct_hit.id
     ids["structural_miss"] = r_struct_miss.id
 
-    # T9 stability -- twin pair, identical text AND created_at, only
-    # stability differs.
     probe_cue["T9_stability"] = "Alice catalogued vintage postcards from the estate sale."
     t9_text = "Vintage postcards from the estate sale got catalogued by date."
     t9_ts = base_ts + timedelta(hours=4)
@@ -577,11 +476,6 @@ def build_term_discrimination_fixture(
     ids["stability_low"] = r_stability_low.id
     ids["stability_high"] = r_stability_high.id
 
-    # T10 valence -- both MemoryRecord and SimpleRecordView carry a
-    # `valence` field now, but this fixture's records are built through
-    # `_rec()` with no valence kwarg, so they hold the default 0.0. The
-    # control injects a non-default value via a getattr shadow (test-only),
-    # documented as such wherever it is used.
     probe_cue["T10_valence"] = "Alice reviewed the community garden plot assignments."
     t10_text = "Community garden plot assignments were reviewed for the new season."
     t10_ts = base_ts + timedelta(hours=5)
@@ -591,8 +485,6 @@ def build_term_discrimination_fixture(
     ids["valence_a"] = r_valence_a.id
     ids["valence_b"] = r_valence_b.id
 
-    # T11 trigram -- literal-text overlap with the cue itself (>0.3 jaccard)
-    # for one record, a differently-worded record for the other.
     probe_cue["T11_trigram"] = "Alice fixed the squeaky garden gate hinge yesterday afternoon."
     r_trigram_hit = _rec("Alice fixed the squeaky garden gate hinge yesterday afternoon.")
     r_trigram_miss = _rec("The neighborhood association scheduled a fence repair crew visit.")
@@ -600,13 +492,6 @@ def build_term_discrimination_fixture(
     ids["trigram_hit"] = r_trigram_hit.id
     ids["trigram_miss"] = r_trigram_miss.id
 
-    # T12 fts_hits -- exact-substring containment. The gate is
-    # `cue.lower() in rec.literal_surface.lower()` -- the WHOLE lowercased
-    # CUE must appear verbatim inside the record's surface, not the other
-    # way around -- so the record's text is built to literally contain the
-    # probe cue as a substring. The candidate control removes that
-    # substring from ONLY that hydrated record's surface (never the store)
-    # so trigram/cosine variance is neutralized separately in the control.
     probe_cue["T12_fts_hits"] = "quokka77bridge maintenance schedule"
     r_fts_hit = _rec(
         "Notes about the quokka77bridge maintenance schedule were filed by the crew last week."
@@ -614,14 +499,6 @@ def build_term_discrimination_fixture(
     records.append(r_fts_hit)
     ids["fts_hit"] = r_fts_hit.id
 
-    # T13 lex_rank -- identifier-grade cue (snake_case token), warm BM25
-    # index seeded directly (see warm_lexical_index_for_fixture). The cue
-    # deliberately avoids common words shared with the filler records above
-    # ("about", "notes"): the index's AND-of-tokens query keeps whichever
-    # token comes first in cue order even when its intersection with a
-    # later, rarer token is empty (a graceful-fallback, not a strict AND) --
-    # opening on a word common to the 15 filler records would let THEM win
-    # the match instead of the intended target.
     probe_cue["T13_lex_rank"] = "zephyr_cache_9f2 settings reference."
     r_lex_hit = _rec("The zephyr_cache_9f2 configuration file moved to the shared drive.")
     records.append(r_lex_hit)
@@ -636,14 +513,6 @@ def apply_term_discrimination_edges(store: MemoryStore, fixture: TermDiscriminat
 
 
 def warm_lexical_index_for_fixture(store: MemoryStore, fixture: TermDiscriminationFixture) -> None:
-    """Seed the store's warm lexical index directly from the fixture's own
-    known (id, surface) pairs, using the real `LexicalIndex.build` +
-    `lexical_query_warm` read path unchanged. `store.lexical_search`'s own
-    rebuild (iter_record_columns + get_batch) was observed, on this small
-    fixture, to occasionally return ids absent from the store entirely --
-    an environment-dependent rebuild issue out of scope for this harness to
-    root-cause; seeding directly is hermetic and exercises the identical
-    downstream query/BM25/min_idf code the recall path reads from."""
     from iai_mcp.store._lexical_index import LexicalIndex
 
     idx = LexicalIndex()
@@ -653,30 +522,17 @@ def warm_lexical_index_for_fixture(store: MemoryStore, fixture: TermDiscriminati
     store._lexical_idx = idx
 
 
-# ---------------------------------------------------------------------------
-# Bucket-B evidence fixture: T8/T14/T15/T16/T17 are Python-applied to only
-# the winner rows after the resident-scoring call returns, so they are NOT
-# part of the per-term miscompute controls above -- both sides of the
-# differential apply them identically regardless of which side did the
-# resident (Bucket-A) scoring. This fixture instead records, once, that
-# each term measurably moves a score and (where the term's own mechanics
-# allow it) flips rank order against a Bucket-A-only baseline -- the
-# obligation a future candidate producer inherits is asserting a Bucket-B
-# promotion is never lost past a margin-bounded top-(k+margin) window.
-# ---------------------------------------------------------------------------
-
-
 @dataclass
-class BucketBEvidenceFixture:
+class PerCallEvidenceFixture:
     records: "list[MemoryRecord]"
     edges: "list[tuple[object, object, str, float]]"
     probe_cue: "dict[str, str]"
     ids: "dict[str, object]"
 
 
-def build_bucket_b_evidence_fixture(
+def build_per_call_evidence_fixture(
     seed: int = 0, embedder: "Embedder | None" = None,
-) -> BucketBEvidenceFixture:
+) -> PerCallEvidenceFixture:
     embedder = embedder or Embedder()
     rng = np.random.default_rng(seed)
     base_ts = datetime.now(timezone.utc) - timedelta(days=_CORPUS_AGE_FLOOR_DAYS + 1)
@@ -697,20 +553,11 @@ def build_bucket_b_evidence_fixture(
     ids: dict[str, object] = {}
     probe_cue: dict[str, str] = {}
 
-    # T8 profile modulation -- interest_boost/dunn_quadrant apply the SAME
-    # gain to every candidate (uniform multiplier), so by construction
-    # neither can flip relative rank order between two candidates; only the
-    # community-keyed monotropism_depth component varies per candidate, and
-    # demonstrating THAT requires distinct multi-community targeting this
-    # small fixture does not build. This probe records the (real, measured)
-    # score change from interest_boost, documented as score-only evidence.
     probe_cue["T8_profile_modulation"] = "Alice reorganized her recipe card collection by cuisine."
     r_t8 = _rec("Alice reorganized her recipe card collection by cuisine this weekend.")
     records.append(r_t8)
     ids["t8_target"] = r_t8.id
 
-    # T14 tier/knowledge-boost (xtier, default 1.05x) -- a near-tied pair;
-    # the semantic-tier record needs the boost to overtake the episodic one.
     probe_cue["T14_tier_boost"] = "Alice's espresso machine needed a new water filter cartridge."
     r_t14_episodic = _rec(
         "Alice's espresso machine needed a new water filter cartridge this month.",
@@ -724,17 +571,11 @@ def build_bucket_b_evidence_fixture(
     ids["t14_episodic"] = r_t14_episodic.id
     ids["t14_semantic"] = r_t14_semantic.id
 
-    # T15 salience multiplier (default step 0.05/level; critical = rank 2 ->
-    # 1.10x) -- a near-tied pair, one flagged critical.
     probe_cue["T15_salience"] = "Alice replaced the smoke detector batteries in the hallway."
     r_t15_unflagged = _rec(
         "Alice replaced the smoke detector batteries in the hallway last night.",
         salience_level="unflagged",
     )
-    # Store-level salience_level stays "unflagged" for BOTH records here --
-    # the "critical" value is applied only via the test's getattr shadow, so
-    # the shadow injection is the sole source of the score/rank differential
-    # being measured, not a pre-existing store value.
     r_t15_critical = _rec(
         "The hallway smoke detector got new batteries from Alice recently.",
         salience_level="unflagged",
@@ -743,10 +584,6 @@ def build_bucket_b_evidence_fixture(
     ids["t15_unflagged"] = r_t15_unflagged.id
     ids["t15_critical"] = r_t15_critical.id
 
-    # T16 temporal-match boost (default 1.15x) -- a twin pair (IDENTICAL
-    # text -> identical cosine/trigram/fts, a perfect Bucket-A tie), only
-    # created_at differs: one exactly matches an explicit date mention in
-    # the cue. A tied baseline makes any nonzero boost a guaranteed flip.
     probe_cue["T16_temporal_match"] = "Alice's project notes from March 3, 2024."
     t16_text = "Alice's project notes covered budget details for the quarter."
     t16_shared_ts = base_ts + timedelta(hours=6)
@@ -757,24 +594,9 @@ def build_bucket_b_evidence_fixture(
     ids["t16_nomatch"] = r_t16_nomatch.id
     ids["t16_match"] = r_t16_match.id
 
-    # T17 historical_verbatim anchor rewrite -- wholesale score REPLACEMENT
-    # of a contradicts-outgoing anchor's score, to sit just under its
-    # correction's score. Cue carries historical trigger words ("originally",
-    # "before") so cue_intent becomes "historical_verbatim" automatically.
     probe_cue["T17_historical_verbatim_rewrite"] = (
         "What did Alice originally say about the vacation schedule before it changed?"
     )
-    # `store.boost_edges` canonicalizes (src, dst) by lexicographic sort of
-    # the id STRINGS (documented store invariant), independent of caller
-    # intent -- the historical-anchor/"src" role `build_temporal_validity_
-    # maps` resolves goes to whichever id sorts first, which `uuid4()` makes
-    # a 50/50 coin flip per run. The anchor text's literal overlap with the
-    # cue fires T11's x2.0 trigram multiplier (the correction text does
-    # not), so the anchor's own natural score is always ABOVE the
-    # correction's -- the rewrite can only ever promote the LOWER-scoring
-    # side toward the higher one, so fixed ids force the correction (lower
-    # natural score) into the "src"/rewritten role every run, instead of
-    # leaving which side gets rewritten to chance.
     r_t17_anchor = _rec(
         "Alice's vacation schedule was originally set for the first week of June.",
         id=UUID(int=2),
@@ -790,15 +612,8 @@ def build_bucket_b_evidence_fixture(
         (r_t17_anchor.id, r_t17_correction.id, "contradicts", 1.0),
     ]
 
-    return BucketBEvidenceFixture(records=records, edges=edges, probe_cue=probe_cue, ids=ids)
+    return PerCallEvidenceFixture(records=records, edges=edges, probe_cue=probe_cue, ids=ids)
 
-
-# ---------------------------------------------------------------------------
-# Live-path-shaped corpus (>200 records) -- sized past the bounded Layer-1
-# pool so ranking/scoring is exercised at scale and deep-rank planted
-# verbatim controls have somewhere to live, unlike the 60-record fixture
-# above.
-# ---------------------------------------------------------------------------
 
 _LIVE_PATH_ACTIVITIES: "list[str]" = [
     "baking", "gardening", "reading", "running", "painting", "coding",
@@ -825,15 +640,6 @@ _LIVE_PATH_DETAILS: "list[str]" = ["technique", "consistency", "precision", "pat
 def build_live_path_shaped_corpus(
     seed: int = 0, embedder: "Embedder | None" = None,
 ) -> "tuple[list[MemoryRecord], list[tuple[UUID, UUID]]]":
-    """>200-record corpus (40 activities x 5 phrasings x 4 periods = 800),
-    through the REAL Embedder() -- each activity forms a dense near-
-    duplicate cluster. Also returns explicit within-cluster edge pairs
-    (chain-linked, 3 forward neighbors each): the Layer-1 hop expansion
-    needs real graph edges to fan out over -- insert-time similarity-
-    linking alone is not guaranteed dense enough to push the bounded pool
-    (K_CANDIDATES=200 ANN seed + authority + hop1/hop2 + rich-club) past
-    200 on a fixture this size, so the edges are authored explicitly via
-    `store.boost_edges` at insert time (caller's responsibility)."""
     embedder = embedder or Embedder()
     rng = np.random.default_rng(seed)
     base_ts = datetime.now(timezone.utc) - timedelta(days=_CORPUS_AGE_FLOOR_DAYS + 1)
@@ -869,8 +675,6 @@ def build_live_path_shaped_corpus(
 def insert_live_path_corpus(
     store: MemoryStore, records: "list[MemoryRecord]", edges: "list[tuple[UUID, UUID]]",
 ) -> None:
-    """Insert the live-path-shaped corpus and wire its within-cluster
-    edges -- the hop1/hop2 fan-out the bounded Layer-1 gather relies on."""
     insert_corpus(store, records)
     if edges:
         store.boost_edges(edges, edge_type="hebbian")
@@ -879,11 +683,6 @@ def insert_live_path_corpus(
 
 
 def build_production_shaped_cue_set() -> "dict[str, list[CueSpec]]":
-    """3-band natural-language cue set for the live-path-shaped corpus
-    (real text, embedded through the production Embedder() at call time --
-    never vector injection): one cue per activity cluster ("specific"), one
-    loosely-worded cue that names no single activity ("vague"), and cues
-    naming no corpus activity at all ("novel")."""
     specific = [
         CueSpec(text=f"What does Alice focus on during her {activity} sessions?", band="specific", mode="concept")
         for activity in _LIVE_PATH_ACTIVITIES

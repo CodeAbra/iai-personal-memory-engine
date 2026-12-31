@@ -1,22 +1,4 @@
-"""`iai-tools` console script: the fast, brain-independent code-index CLI.
-
-Must never import iai_mcp.cli, iai_mcp.hippo, iai_mcp.store, iai_mcp.capture,
-iai_mcp.lilli, or iai_mcp_native -- the whole point of this script is a
-search path that answers without loading the memory system. Only stdlib,
-iai_mcp.study (file discovery, used by `index`/`embed-index`), iai_mcp.tools
-(which itself only reaches iai_mcp_tools_core), iai_mcp.tools_exec_client
-(a thin socket client to the executor daemon, used by `embed-index`), and
-iai_mcp.tools.exec_cli (the shared `run`/`fetch`/`batch-run` command body,
-also used by the `iai-mcp tools` operator CLI so the two surfaces cannot
-drift) are allowed here. `search-vector` and
-`search-fused` SPAWN `iai_mcp.tools.embed_worker` as a subprocess to embed
-query text -- neither imports that module in-process, so iai_mcp_native
-never loads into this script's own process; `search-fused` only spawns it
-when its gate reports the base lanes' top result is weak. `embed-index`
-submits the SAME worker module as a detached background run through the executor daemon --
-this script hands the daemon a command line, it never imports
-iai_mcp_native or embed_worker itself.
-"""
+"""Must never import iai_mcp.cli, iai_mcp.hippo, iai_mcp.store, iai_mcp.capture, iai_mcp.lilli, or iai_mcp_native -- this script is a search path that answers without loading the memory system."""
 
 from __future__ import annotations
 
@@ -88,9 +70,6 @@ def _cmd_search(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         from iai_mcp.tools import search_with_snippets_and_scope
 
-        # scope is read off the SAME manifest load the hits came from
-        # (search_with_snippets_and_scope), never a second, independently
-        # -timed read.
         hits, scope = search_with_snippets_and_scope(args.query, k=args.k, store_root=store_root)
         print(
             json.dumps(
@@ -120,8 +99,6 @@ def _cmd_search_symbol(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         from iai_mcp.tools import attach_snippets, search_symbol_with_scope
 
-        # scope is read off the SAME manifest load the hits came from,
-        # same single-load discipline as the whole-file lane above.
         hits, scope = search_symbol_with_scope(args.query, k=args.k)
         hits_out = attach_snippets(hits, args.query)
         print(
@@ -162,11 +139,6 @@ def _cmd_search_xref(args: argparse.Namespace) -> int:
                     "query": args.query,
                     "lane": "xref",
                     "hits": hits_out,
-                    # The xref lane has no generation of its own -- it always
-                    # rides on a whole-file search, so it inherits the
-                    # whole-file lane's N/G rather than inventing a new field.
-                    # This is a separate manifest read from search_xref's own,
-                    # not guaranteed atomic with it under a concurrent write.
                     "scope": manifest_scope(None),
                     "status": "unknown" if not hits_out else "hits",
                 }
@@ -190,17 +162,10 @@ def _cmd_search_importers(args: argparse.Namespace) -> int:
     from iai_mcp.tools import importers_for_symbol, manifest_scope
 
     if not args.query:
-        # An empty symbol name has no meaningful importer/caller answer --
-        # reject before the lookup rather than return a vacuous zero-row
-        # response (mirrors _cmd_search_literal's empty-needle rejection).
         print("search-importers: symbol must not be empty", file=sys.stderr)
         return 1
 
     if args.k < 1:
-        # A non-positive row-count bound has no sane "top k" reading --
-        # reject before the lookup rather than let a k=0 (or Python's
-        # negative-index slice semantics for k<0) silently empty `hits`
-        # for a symbol that genuinely has resolved importers.
         print("search-importers: --k must be >= 1", file=sys.stderr)
         return 1
 
@@ -211,12 +176,10 @@ def _cmd_search_importers(args: argparse.Namespace) -> int:
             "query": args.query,
             "lane": "importers",
             "hits": [{"path": path, "kind": kind} for path, kind in hits],
-            # The reverse lookup has no generation of its own -- it
-            # inherits the whole-file lane's N/G, same as the xref lane.
             "scope": manifest_scope(None),
-            # Derived from has_resolved (the PRE-k-bound partition), never
-            # from `hits` -- a small --k must never turn a real importer
-            # into a false "no_importers" claim.
+            # Derived from has_resolved (the PRE-k-bound partition), never from
+            # `hits` -- a small --k must never turn a real importer into a false
+            # "no_importers" claim.
             "status": "hits" if has_resolved else "no_importers",
         }
         if args.def_path is not None:
@@ -241,10 +204,6 @@ def _cmd_search_goto_def(args: argparse.Namespace) -> int:
     from iai_mcp.tools import goto_definition
 
     if not args.query:
-        # An empty symbol name has no meaningful definition to find --
-        # reject before the lookup rather than return a vacuous
-        # unresolved response (mirrors _cmd_search_importers's empty-
-        # symbol rejection).
         print("search-goto-def: symbol must not be empty", file=sys.stderr)
         return 1
 
@@ -266,10 +225,6 @@ def _cmd_search_references(args: argparse.Namespace) -> int:
     from iai_mcp.tools import find_references
 
     if not args.query:
-        # An empty symbol name has no meaningful reference set to find --
-        # reject before the lookup rather than return a vacuous
-        # no_references response (mirrors _cmd_search_importers's empty-
-        # symbol rejection).
         print("search-references: symbol must not be empty", file=sys.stderr)
         return 1
 
@@ -305,10 +260,6 @@ def _cmd_search_literal(args: argparse.Namespace) -> int:
     from iai_mcp.tools.exec_cli import search_store_root
 
     if not args.query:
-        # An empty needle proves nothing -- reject before the scan loop
-        # rather than return a zero-bucket response indistinguishable from
-        # "scanned every file, found nothing" (mirrors the MCP surface's
-        # existing empty-query rejection).
         print("search-literal: literal must not be empty", file=sys.stderr)
         return 1
 
@@ -362,9 +313,6 @@ def _cmd_search_vector(args: argparse.Namespace) -> int:
                     "query": args.query,
                     "lane": "vector",
                     "hits": hits_out,
-                    # No scope: the vector store has no manifest/generation.
-                    # status is still required -- an empty cosine result
-                    # cannot prove byte-absence any more than a BM25 zero can.
                     "status": "unknown" if not hits_out else "hits",
                 }
             )
@@ -394,12 +342,6 @@ def _cmd_search_fused(args: argparse.Namespace) -> int:
                     "query": args.query,
                     "lane": "fused",
                     "hits": hits_out,
-                    # The whole-file lane is the only byte-bearing corpus
-                    # among fused's inputs (symbol/xref/vector are derived),
-                    # so its N/G is the meaningful scanned scope here -- no
-                    # combined cross-lane generation is invented. Separate
-                    # manifest read from search_fused_detailed's own, not
-                    # guaranteed atomic with it under a concurrent write.
                     "scope": manifest_scope(None),
                     "status": "unknown" if not hits_out else "hits",
                     "vector_lane": detailed["vector_lane"],
@@ -425,7 +367,7 @@ def _cmd_embed_index(args: argparse.Namespace) -> int:
 
     files = [str(f) for f in iter_study_files(args.path, max_files=sys.maxsize)]
     store_root = str(default_vector_store_root())
-    worker_args = ["-m", "iai_mcp.tools.embed_worker", "index", store_root, *files]
+    worker_args = ["-P", "-m", "iai_mcp.tools.embed_worker", "index", store_root, *files]
 
     result = tools_exec_client.run(sys.executable, worker_args, background=not args.foreground)
     tail = result["bounded_tail"]
@@ -457,16 +399,6 @@ _CONTENT_TOOLS = ("TodoWrite", "Task", "Skill")
 
 
 def _translate_hook_payload(host: dict, source_hook: "str | None") -> dict:
-    """Translates a raw host hook payload (nested `tool_input`/`tool_response`,
-    or a flat prompt-submit shape) into the classifier's flat schema. Total
-    and defensive: a missing or oddly-typed field maps to an unset flat
-    field, never an exception.
-
-    `is_error` is fed ONLY from the host's structural `tool_response.interrupted`
-    flag -- never from a substring match on response text, which a clean
-    command's own output can trip incidentally.
-    """
-
     def _text(value: object) -> "str | None":
         return value if isinstance(value, str) and value else None
 
@@ -724,7 +656,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_search_goto_def = sub.add_parser(
         "search-goto-def",
-        help="go to a symbol's definition via the Python AST index lane; a result is tagged resolved, or an honestly-scoped nothing-found status when no definite target exists",
+        help="go to a symbol's definition via the Python AST index lane; a result is tagged resolved, or a nothing-found status when no definite target exists",
     )
     p_search_goto_def.add_argument("query", help="symbol name to find the definition of")
     p_search_goto_def.add_argument(
@@ -1007,7 +939,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_session_search = sub.add_parser(
         "session-search",
-        help="query one session's captured events, scoped by the session-id validation choke point",
+        help="query one session's captured events",
     )
     p_session_search.add_argument("session_id", help="session id to query")
     p_session_search.add_argument(

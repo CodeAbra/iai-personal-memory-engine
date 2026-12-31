@@ -118,7 +118,7 @@ class TestMissingFieldDegradesToNone:
         assert row["liveness_processed"] == 2
 
 
-class TestKnobTuneHonestUnknown:
+class TestKnobTuneUnknown:
     def test_knob_tune_maps_to_none_none(
         self, pipeline: SleepPipeline, event_log: LifecycleEventLog,
     ) -> None:
@@ -132,13 +132,9 @@ class TestKnobTuneHonestUnknown:
         assert row["liveness_processed"] is None
 
 
-# step -> the module whose source text must contain each non-None spec
-# field's literal key, so a field rename in the step source (not just a
-# drift between two test-local literals) fails this guard.
 _STEP_SOURCE_FILE: dict[SleepStep, str] = {
     SleepStep.SCHEMA_MINE: "_schema_mine.py",
     SleepStep.HIPPO_CLEANUP: "_compact.py",
-    SleepStep.ERASURE_AGENT: "_erasure.py",
     SleepStep.CLUSTER_REPLAY: "_cluster_replay.py",
     SleepStep.CRISIS_RECLUSTER: "_crisis.py",
     SleepStep.RECONSOLIDATION: "_reconsolidation.py",
@@ -187,18 +183,14 @@ class TestCrisisReclusterZeroOfPositive:
         assert row["liveness_processed"] == 0
 
 
-class TestErasureAgentEffectOnly:
-    def test_erasure_agent_row_carries_none_candidate_and_real_processed(
+class TestReservedSlot:
+    def test_reserved_slot_reports_no_counts(
         self, pipeline: SleepPipeline, event_log: LifecycleEventLog,
     ) -> None:
-        pipeline._emit_step_completed(
-            SleepStep.ERASURE_AGENT,
-            1.0,
-            count_quarantined=2,
-        )
+        pipeline._emit_step_completed(SleepStep.RESERVED, 1.0, count_quarantined=2)
         row = _last_row(event_log)
         assert row["liveness_candidates"] is None
-        assert row["liveness_processed"] == 2
+        assert row["liveness_processed"] is None
 
 
 class TestClusterReplayCleanMapping:

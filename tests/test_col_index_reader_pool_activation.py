@@ -1,31 +1,3 @@
-"""Reader-pool ColIndex activation diagnostic.
-
-Answers whether the single-column hash ColIndex OR-union fast path
-(``crates/lilliengine/src/exec.rs`` ``indexed_in_columns``/``collect_indexed_in``)
-actually reaches the pooled read-only connections ``HippoDB.ro_conn()`` hands to
-the recall read path, or whether those connections silently fall back to a
-column scan.
-
-Two independent adoption mechanisms are exercised, matching the two ways a live
-daemon's reader pool can end up with a built index:
-
-1. Boot warm-up (``daemon/_boot_warmup.py:run_boot_warmup``, scheduled at
-   startup by ``daemon/__init__.py``): the writer calls
-   ``Connection.publish_read_models()`` once, then every reader-pool slot
-   opened afterward adopts it — either via the writer-snapshot export/adopt
-   handoff (``lillibrain/connection.py:1738-1749``) or via the process-wide
-   built-index cache lookup a read-only ``Connection::new`` performs on open
-   (``crates/lilliengine/src/conn.rs:483-485,501-560``).
-2. Steady-state demand/publish/adopt (no explicit boot-warmup call): a reader
-   opens first (registering demand, ``conn.rs:558``), a write commits
-   afterward (``conn.rs:1822`` calls ``publish_indexes_on_demand``, gated by
-   active demand and commit spacing, ``conn.rs:644-679``), and the next borrow
-   refreshes the stale pool slot (``hippo/_ro_pool.py:411-440``) to adopt it.
-
-Every store here lives under ``tmp_path`` — never a real or prod store. No
-file under ``src/`` or ``rust/`` is touched by this diagnostic.
-"""
-
 from __future__ import annotations
 
 import os
@@ -48,11 +20,10 @@ _WARM_REPEATS = 15
 
 
 def _require_native_reader_pool_surface() -> None:
-    """Hard-fail (not skip) if the native module is present but stale."""
     try:
         from iai_mcp_native import engine
     except ImportError:
-        return  # native module entirely absent — handled by driver skip below
+        return
     for attr in ("col_index_ready", "cells_visited_count", "publish_read_models"):
         assert hasattr(engine.Connection, attr), (
             f"iai_mcp_native.engine.Connection is missing {attr} — the native "
@@ -97,13 +68,6 @@ def _insert_records(
     salience: str | None = None,
     with_labels: bool = False,
 ) -> list[int]:
-    """Insert *n* plain records directly via SQL.
-
-    Returns the assigned ``vec_label``s only when ``with_labels`` is True — a
-    large padding batch skips the round-trip lookup entirely so a single
-    fixture can seed a table sized well past the SQL placeholder count of the
-    id lookup itself.
-    """
     db = store.db
     now_iso = datetime.now(timezone.utc).isoformat()
     cols = ["id", "tier", "literal_surface", "embedding", "tombstoned_at",
@@ -145,7 +109,7 @@ def _insert_edges(store: MemoryStore, rows: list[tuple]) -> None:
 
 
 def _median_ms(fn, n: int = _WARM_REPEATS) -> float:
-    fn()  # cold call, discarded — never counted as evidence
+    fn()
     samples = []
     for _ in range(n):
         t0 = time.perf_counter()
@@ -163,11 +127,6 @@ def _assert_borrowed_from_pool(store: MemoryStore, fallback_before: int) -> None
         "measured the writer path, not the pooled reader the recall path "
         "actually borrows from"
     )
-
-
-# ---------------------------------------------------------------------------
-# Scenario 1: boot-warmup publish (daemon/__init__.py's real startup sequence)
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -207,21 +166,8 @@ def test_reader_pool_adopts_after_boot_warmup_publish(tmp_path: Path) -> None:
         store, 150, seed_offset=800, salience="diagnostic-control", with_labels=True,
     )
 
-    # Writer-side publish, mirroring daemon/_boot_warmup.py:177-189 exactly.
     store.db._conn.publish_read_models()
 
-    # A SELECT * shape (ann_inlist's exact shape) routes through the engine's
-    # whole-row "materializing" scan branch on an index miss, which increments
-    # full_scan_count(), NOT cells_visited_count() (crates/lillibrain/src/pager.rs
-    # note_cells_visited is only called by the column-selective streaming scan;
-    # a narrower projection like ge_incident's SELECT src,dst,edge_type,weight
-    # uses that path instead). full_scan_count()/reset_full_scan_count() are
-    # exposed on the writer's full Connection class (py.rs:858-869) but NOT on
-    # the reader-pool's RawConn wrapper (py.rs:412-517) — this measurement runs
-    # on the writer, at the SAME committed generation and the SAME
-    # col_index_ready state just asserted True on the reader below, so the
-    # result characterizes the identical code path the reader borrows into,
-    # even though it is not literally observable through the reader object.
     writer = store.db._conn
     ann_writer_sql = f"SELECT * FROM records WHERE vec_label IN ({', '.join('?' for _ in control_labels)})"
     records_writer_control_sql = "SELECT * FROM records WHERE salience_level IN (?)"
@@ -245,7 +191,7 @@ def test_reader_pool_adopts_after_boot_warmup_publish(tmp_path: Path) -> None:
         f"path is not being taken for this exact query shape"
     )
     assert records_control_writer_full_scans >= 1, (
-        "the forced-scan control over a genuinely non-indexed column "
+        "the forced-scan control over a non-indexed column "
         f"(salience_level) triggered {records_control_writer_full_scans} "
         "whole-tree scans — expected >= 1; if this is 0 the control query is "
         "not actually forcing a scan and the comparison above is meaningless"
@@ -265,8 +211,8 @@ def test_reader_pool_adopts_after_boot_warmup_publish(tmp_path: Path) -> None:
             "col_index_ready('edges') is False on the reader-pool connection "
             "after publish_read_models() + a fresh borrow — the writer-publish "
             "-> reader-adopt wiring is not reaching the pool (see "
-            "crates/lilliengine/src/conn.rs:483-485, 501-560 and "
-            "src/iai_mcp/lillibrain/connection.py:1738-1749)"
+            "crates/lilliengine/src/conn.rs and "
+            "src/iai_mcp/lillibrain/connection.py)"
         )
         assert ready_records is True, (
             "col_index_ready('records') is False on the reader-pool connection "
@@ -343,16 +289,6 @@ def test_reader_pool_adopts_after_boot_warmup_publish(tmp_path: Path) -> None:
             f"forced-scan control={ann_ms_control:.3f}"
         )
 
-        # cells_visited_count() is NOT a valid index-hit/full-scan discriminator
-        # for a SELECT * shape on the READER: both queries above show delta 0
-        # (empirically confirmed) because SELECT * routes through the
-        # full_scan_count()-tracked materializing scan, not the
-        # cells_visited_count()-tracked column-selective streaming scan — and
-        # full_scan_count() is not exposed on this reader-pool connection type
-        # at all (see the writer-side assertions above, which ARE a valid
-        # discriminator for this exact shape). Printed for completeness, not
-        # asserted on, so this test never encodes a false expectation about a
-        # counter that structurally cannot distinguish these two queries here.
         print(
             f"[records] reader-side cells_visited_count() is not a valid "
             f"discriminator for SELECT * shapes: index-hit delta="
@@ -363,18 +299,10 @@ def test_reader_pool_adopts_after_boot_warmup_publish(tmp_path: Path) -> None:
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Scenario 2: steady-state demand/publish/adopt, no explicit boot-warmup call
-# ---------------------------------------------------------------------------
-
-
 @_lilli_only
 def test_reader_pool_adopts_via_demand_publish_without_boot_warmup(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
 
-    # Prime demand BEFORE any write: a read-only open registers demand for
-    # every col-indexed table unconditionally (conn.rs:501-558), independent
-    # of what it queries.
     with store.db.ro_conn() as primer:
         primer.execute("SELECT 1 FROM edges LIMIT 1")
 
@@ -389,21 +317,6 @@ def test_reader_pool_adopts_via_demand_publish_without_boot_warmup(tmp_path: Pat
         (str(uuid.uuid4()), "episodic", None, _embedding_blob(2000 + i), None, 0, now_iso, now_iso)
         for i in range(100)
     ]
-    # Both tables written in ONE transaction (one commit): the writer's commit
-    # spacing gate (conn.rs:2551-2566) is keyed per (path, table) but the
-    # PREVIOUS-attempt timestamp it compares against is updated on every
-    # publish CHECK for every demanded table, not only tables whose rows
-    # actually changed in that commit (conn.rs:644-679's `demanded` loop walks
-    # every col-indexed table with active demand). Writing edges and records
-    # as two SEPARATE back-to-back commits made the second commit's publish
-    # check for the table untouched by the first commit land inside the first
-    # commit's own spacing window and get throttle-suppressed — a real,
-    # reproducible, SELF-HEALING race (heals on the writer's next statement
-    # once the interval passes; verified directly, not asserted here — see
-    # the DIAGNOSIS). One transaction sidesteps it entirely and is also the
-    # more representative shape (a single logical write touching both
-    # tables), consistent with the mutation-signalling proxy's own "signal on
-    # every mutating statement AND on commit" contract (hippo/_db.py:64-81).
     with store.db._conn_lock:
         with _txn(store.db._conn):
             store.db._conn.executemany(
@@ -416,11 +329,6 @@ def test_reader_pool_adopts_via_demand_publish_without_boot_warmup(tmp_path: Pat
                 records,
             )
 
-    # The writer's commit above (routed through _MutationSignallingConn) both
-    # published the demanded indexes (conn.rs:644-679, spacing allows on the
-    # first commit for a fresh table key) and bumped every registered pool's
-    # generation counter (hippo/_db.py:64-158). The next borrow refreshes the
-    # stale slot and adopts (hippo/_ro_pool.py:411-440).
     fallback_before = store.db._ro_pool.writer_fallback_count
     with store.db.ro_conn() as conn:
         _assert_borrowed_from_pool(store, fallback_before)
@@ -433,7 +341,7 @@ def test_reader_pool_adopts_via_demand_publish_without_boot_warmup(tmp_path: Pat
         assert ready_edges is True, (
             "col_index_ready('edges') is False via the demand/publish/adopt "
             "path (no publish_read_models() call) — the mutation-signalling "
-            "proxy or the commit-time publish (conn.rs:644-679) is not "
+            "proxy or the commit-time publish (conn.rs) is not "
             "reaching the reader pool"
         )
         assert ready_records is True, (
@@ -445,16 +353,6 @@ def test_reader_pool_adopts_via_demand_publish_without_boot_warmup(tmp_path: Pat
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Scenario 3: cross-table commit-spacing throttle can transiently suppress a
-# publish; the writer's next statement past the interval self-heals it. This
-# is NOT reachable in production, where run_boot_warmup's publish_read_models()
-# call (daemon/_boot_warmup.py:177-189, scheduled at daemon/__init__.py:2253-
-# 2261) publishes both tables unconditionally, ignoring spacing entirely
-# (conn.rs:711-716), before any reader or post-boot write exists.
-# ---------------------------------------------------------------------------
-
-
 @_lilli_only
 def test_cross_table_commit_spacing_can_transiently_suppress_and_self_heals(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
@@ -462,15 +360,6 @@ def test_cross_table_commit_spacing_can_transiently_suppress_and_self_heals(tmp_
     with store.db.ro_conn() as primer:
         primer.execute("SELECT 1 FROM edges LIMIT 1")
 
-    # Two SEPARATE back-to-back commits, one per table. The commit-spacing
-    # registry (conn.rs:2551-2566, RO_TABLE_LAST_COMMIT) is keyed per
-    # (path, table) but publish_indexes_on_demand's `demanded` loop
-    # (conn.rs:644-679) checks spacing for EVERY col-indexed table with
-    # active demand on EVERY commit, not only the table that changed — so the
-    # edges-only commit's demand-check for "records" (an empty table at that
-    # point) consumes the records spacing window, and the records commit
-    # milliseconds later lands inside it and gets throttle-suppressed
-    # (record_publish_pending, conn.rs:676).
     hub = str(uuid.uuid4())
     _insert_edges(store, [(hub, str(uuid.uuid4()), "hebbian", 0.6) for _ in range(10)])
     _insert_records(store, 20, seed_offset=3000)
@@ -479,10 +368,6 @@ def test_cross_table_commit_spacing_can_transiently_suppress_and_self_heals(tmp_
         ready_immediately = conn.col_index_ready("records")
     print(f"[cross-table spacing race] col_index_ready(records) immediately after={ready_immediately}")
 
-    # Past the spacing interval (LILLI_INDEX_PUBLISH_MIN_INTERVAL_MS, default
-    # 250ms), ANY further writer statement drains the suppressed publish
-    # (flush_suppressed_publishes, conn.rs:744-762, called from execute() at
-    # conn.rs:1148).
     time.sleep(0.3)
     _insert_edges(store, [(str(uuid.uuid4()), str(uuid.uuid4()), "hebbian", 0.5)])
 
@@ -493,25 +378,14 @@ def test_cross_table_commit_spacing_can_transiently_suppress_and_self_heals(tmp_
     assert ready_after_heal is True, (
         "col_index_ready('records') did not recover after the spacing "
         "interval passed and a further writer statement ran — this would be "
-        "a genuine (not self-healing) wiring gap, unlike the transient race "
+        "a real (not self-healing) wiring gap, unlike the transient race "
         "this test otherwise documents"
     )
 
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# stdlib driver: the mechanism under test does not exist on this driver
-# ---------------------------------------------------------------------------
-
-
 def test_col_index_ready_absent_on_stdlib(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """N/A-by-construction, not a failure: the stdlib driver has no ColIndex,
-    no reader pool, and no ``col_index_ready`` binding at all — this test
-    documents that absence rather than asserting a mechanism that cannot
-    exist under this driver (hippo/_db.py:665-669: ``_ro_pool`` is only
-    constructed when ``_storage_driver == "lilli"``; a plain
-    ``sqlite3.Connection`` has no such method)."""
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
     store = MemoryStore(path=tmp_path)
     assert getattr(store.db, "_storage_driver", "stdlib") == "stdlib"

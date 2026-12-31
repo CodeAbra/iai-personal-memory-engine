@@ -1,11 +1,3 @@
-"""The narrow /clear-continuation override must never leak a prior session's
-private focal goal to a session that lacks its own fresh marker -- absence,
-staleness, and a wrong-sid marker must all still block (established privacy
-invariant preserved). A companion test proves the producer (SessionStart
-hook) and the consumer (per-turn hook) resolve the marker's store root
-identically.
-"""
-
 from __future__ import annotations
 
 import os
@@ -72,7 +64,7 @@ def test_privacy_b_stale_marker_no_override(tmp_path):
 
     marker = root / ".session-clear-continuation.s3"
     marker.write_text("", encoding="utf-8")
-    stale = time.time() - 30000  # past the 21600s (6h) TTL
+    stale = time.time() - 30000
     os.utime(marker, (stale, stale))
 
     out = _run_consumer_hook(root, '{"prompt": "hi", "session_id": "s3"}')
@@ -87,7 +79,7 @@ def test_privacy_d_future_mtime_negative_age_no_override(tmp_path):
 
     marker = root / ".session-clear-continuation.s3"
     marker.write_text("", encoding="utf-8")
-    future = time.time() + 30000  # mtime ahead of now -> negative file_age
+    future = time.time() + 30000
     os.utime(marker, (future, future))
 
     out = _run_consumer_hook(root, '{"prompt": "hi", "session_id": "s3"}')

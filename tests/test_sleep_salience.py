@@ -1,9 +1,3 @@
-"""Focused tests for the consolidation-mint salience/entity signal.
-
-Covers the mint-only edits in ``_create_semantic_summary``: entity tags feed
-the AAAK entity field, a cluster at or above the floor is marked notable, and
-the signal survives a write-time dedup fold into a near-duplicate survivor.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -102,8 +96,6 @@ def _reset_patsep_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "IAI_MCP_PATSEP_DRY_RUN",
     ):
         monkeypatch.delenv(var, raising=False)
-    # dry-run defaults True under pytest; the SKIP id-rewrite effect these
-    # fold tests assert is invisible otherwise.
     monkeypatch.setenv("IAI_MCP_PATSEP_DRY_RUN", "false")
 
 

@@ -1,16 +1,3 @@
-"""In-place swap of a verified native copy into the live store root.
-
-Builds a legacy-format source store in the mode a default install actually
-runs in -- a real crypto key FILE at the store root, no passphrase in the
-environment, write-ahead-log sidecars present next to the backing file -- and
-exercises ``swap_migrated_store`` against it: the happy path, dry-run's
-no-write guarantee, every refusal, the symlinked-root case, and the marker
-that turns an interrupted swap into a refusal at every daemon-start path.
-
-Hermetic: tmp HOME + tmp store, single process, no xdist. Fixtures use
-``alice``.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -23,12 +10,6 @@ import pytest
 
 from iai_mcp import _sqlite_stdlib
 
-# Connections deliberately left open by the fixture builder so their
-# write-ahead-log sidecars are genuinely present when the builder returns --
-# closing checkpoints and unlinks them (the literal subject of the defect
-# this migration path exists to route around). Held here so the objects
-# outlive the builder call; never explicitly closed (process teardown or GC
-# at interpreter exit reclaims them, same as any other test-local handle).
 _KEEP_ALIVE: list = []
 
 
@@ -64,19 +45,10 @@ _DB_MAGIC = b"SQLite format 3\x00"
 def _build_legacy_source_with_file_key(
     root: Path, *, monkeypatch: pytest.MonkeyPatch, n: int = 8
 ) -> Path:
-    """A legacy-format store at ``root``: sidecars present, a real crypto key
-    FILE at the root, no passphrase in the environment -- the mode a default
-    install actually runs in. Returns ``root``.
-    """
-    # Delete the passphrase BEFORE any key is derived, so the autouse
-    # conftest fixture's value is gone before key derivation runs.
     monkeypatch.delenv("IAI_MCP_CRYPTO_PASSPHRASE", raising=False)
 
     from iai_mcp.crypto import CryptoKey
 
-    # rotate() persists a FRESH key file when none exists; get_or_create()
-    # only reads an existing key or derives one from a passphrase -- with
-    # neither present it raises, by design.
     CryptoKey(store_root=root).rotate()
 
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
@@ -109,9 +81,6 @@ def _build_legacy_source_with_file_key(
     wal_path = root / "hippo" / "brain.sqlite3-wal"
     shm_path = root / "hippo" / "brain.sqlite3-shm"
     if not (wal_path.exists() and shm_path.exists()):
-        # A prior code path already checkpointed them away -- re-open and
-        # write so they are genuinely present, then keep THIS connection
-        # alive too.
         raw = _sqlite_stdlib.connect(str(db_path))
         raw.execute("PRAGMA journal_mode=WAL")
         raw.execute(
@@ -132,11 +101,6 @@ def _build_legacy_source_with_file_key(
 
 
 def _read_store_mapping(root: Path, *, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    """Open ``root`` through the ordinary store entry point -- driver resolved
-    from the on-disk header, never told which one to use -- and return
-    ``{record id: literal-surface digest}``. Usable against a legacy root or
-    a native root identically.
-    """
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     monkeypatch.setenv("IAI_MCP_STORE", str(root))
 
@@ -183,8 +147,6 @@ def _backup_dir(root: Path) -> Path:
 
 
 def _dir_snapshot(root: Path) -> list[tuple[str, int]]:
-    """(relative posix path, byte size) for every file under root, sorted --
-    used to prove dry-run wrote nothing."""
     return sorted(
         (str(p.relative_to(root)), p.stat().st_size)
         for p in root.rglob("*")
@@ -193,11 +155,6 @@ def _dir_snapshot(root: Path) -> list[tuple[str, int]]:
 
 
 def _read_legacy_hippo_dir_mapping(hippo_dir: Path, *, key: bytes) -> dict[str, str]:
-    """Read a legacy hippo/ directory's records directly (no root wrapper) by
-    decrypting ``literal_surface`` with ``key`` -- used for the dated backup,
-    which holds the store's internals directly rather than nested under a
-    second hippo/ subdirectory.
-    """
     from iai_mcp.crypto import decrypt_field
 
     conn = _sqlite_stdlib.connect(
@@ -221,12 +178,6 @@ def _read_legacy_hippo_dir_mapping(hippo_dir: Path, *, key: bytes) -> dict[str, 
 def _read_native_root_mapping_with_planted_key(
     root: Path, *, key: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> dict[str, str]:
-    """Read a native store root's mapping through a fresh open, planting
-    ``key`` as its key file for the read when the root carries none of its
-    own -- a migrated staging tree has no key file of its own (only the live
-    root's key covers it, once the swap that never happened would have
-    completed).
-    """
     from iai_mcp.crypto import _KEY_FILE_NAME, write_key_material
 
     key_path = root / _KEY_FILE_NAME
@@ -245,9 +196,6 @@ def _read_native_root_mapping_with_planted_key(
 
 
 def _plant_marker(root: Path, *, pid, timestamp: str | None = None) -> Path:
-    """Write a swap-in-progress marker by hand, in the exact shape the swap's
-    own writer produces, with a caller-chosen pid (so a dead-pid case is
-    reachable without waiting for a real process to die)."""
     import json as _json
 
     from iai_mcp.migrate._to_lilli_swap import MARKER_FILE_NAME
@@ -292,10 +240,6 @@ def test_apply_preserves_crypto_key_and_writes_readable_backup(
     src_db = root / "hippo" / "brain.sqlite3"
     before = _read_store_mapping(root, monkeypatch=monkeypatch)
 
-    # Sidecar existence is RECORDED, not asserted either way -- folding them
-    # into the main file during the copy leg is lossless and permitted; a
-    # change to the source's record set is not (that is what `before ==
-    # backup_mapping` below actually proves).
     sidecars_before = (
         (root / "hippo" / "brain.sqlite3-wal").exists(),
         (root / "hippo" / "brain.sqlite3-shm").exists(),
@@ -304,7 +248,7 @@ def test_apply_preserves_crypto_key_and_writes_readable_backup(
     key_path = root / ".crypto.key"
     key_bytes_before = key_path.read_bytes()
     key_mode_before = __import__("os").stat(key_path).st_mode
-    key = key_bytes_before  # a 32-byte raw key file IS the key material
+    key = key_bytes_before
 
     from iai_mcp.migrate import swap_migrated_store
 
@@ -500,8 +444,6 @@ def test_refusal_helper_dead_pid_marker_says_not_alive(tmp_path: Path):
 
     root = tmp_path / "live"
     root.mkdir()
-    # A pid this large is not a real process on any platform this suite runs
-    # on -- a deterministic dead pid without waiting for a real one to exit.
     _plant_marker(root, pid=999999)
 
     reason = refuse_if_marker_present(root)
@@ -533,8 +475,6 @@ def test_symlinked_store_root_swaps_the_target(
     assert (real_root / "hippo").is_dir()
     assert _backup_dir(real_root).is_dir()
 
-    # No stray directory beside the link -- everything landed under the
-    # real target, resolved before any check ran.
     tmp_entries = sorted(p.name for p in tmp_path.iterdir())
     assert tmp_entries == sorted(["real-store", "store-link"])
 
@@ -653,9 +593,6 @@ def test_marker_survives_between_the_two_renames(
     def spy_rename(src, dst):
         orig_rename(src, dst)
         if dst != live_hippo_dir:
-            # The FIRST rename (live hippo/ -> backup) just completed: the
-            # store subdirectory does not exist at the live root at all
-            # right now -- the state the marker most has to survive.
             observed["hippo_absent"] = not live_hippo_dir.exists()
             observed["marker_present"] = (root / ".swap-in-progress").exists()
             observed["refusal"] = swap_mod.refuse_if_marker_present(root)
@@ -675,12 +612,6 @@ def test_marker_survives_between_the_two_renames(
 def test_swap_prewarm_persists_cache_at_live_root_in_file_key_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd
 ):
-    """A swap in file-key mode (no passphrase, a real key FILE) actually
-    persists the pre-warmed runtime graph cache -- at the LIVE root, where
-    the swapped-in store looks for it, not stranded at the discarded staging
-    root -- and never emits the runtime_graph_cache_encrypt_failed
-    diagnostic. capfd (not capsys): the graph build spawns centrality/
-    community child processes, whose stderr capsys does not see."""
     root = tmp_path / "live"
     root.mkdir()
     _build_legacy_source_with_file_key(root, monkeypatch=monkeypatch, n=8)
@@ -708,12 +639,6 @@ def test_swap_prewarm_persists_cache_at_live_root_in_file_key_mode(
 def test_preswap_cache_at_live_root_survives_when_prewarm_produces_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """A runtime graph cache already present at the live root before a swap
-    is left alone when this run's pre-warm produces no fresh file (here, a
-    forced build failure). The swap is content-preserving by construction
-    (verify_store_equality proves the staged tree byte-identical to the
-    source), so a cache that was valid before stays exactly as valid after,
-    and the swap must not force an unrelated cold rebuild by deleting it."""
     root = tmp_path / "live"
     root.mkdir()
     _build_legacy_source_with_file_key(root, monkeypatch=monkeypatch, n=5)
@@ -741,10 +666,6 @@ def test_preswap_cache_at_live_root_survives_when_prewarm_produces_none(
 def test_concurrent_apply_invocations_serialize_via_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """A second apply invocation against the same live root, while another
-    apply already holds the swap lock, refuses immediately -- without
-    touching the live hippo/ directory or writing a backup -- instead of
-    racing into the copy/verify/rename sequence."""
     import os as _os
 
     from iai_mcp import _flock
@@ -780,10 +701,6 @@ def test_concurrent_apply_invocations_serialize_via_lock(
 def test_lock_open_failure_surfaces_as_a_blocker_not_an_exception(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """A pre-mutation I/O failure opening the swap lock file (permissions,
-    ENOSPC, a read-only mount) is reported through the blockers list, not
-    raised -- nothing was attempted yet, so there is no three-way state to
-    point an operator at."""
     root = tmp_path / "live"
     root.mkdir()
     _build_legacy_source_with_file_key(root, monkeypatch=monkeypatch, n=5)
@@ -821,9 +738,6 @@ def test_lock_open_failure_surfaces_as_a_blocker_not_an_exception(
 def test_apply_returns_summary_even_if_the_final_lock_close_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """A close() failure on the swap's own lock fd, after a fully
-    successful swap, must not discard the completed summary -- os.close is
-    guarded exactly like the flock(LOCK_UN) unlock beside it."""
     root = tmp_path / "live"
     root.mkdir()
     _build_legacy_source_with_file_key(root, monkeypatch=monkeypatch, n=5)
@@ -877,10 +791,6 @@ def test_second_rename_failure_leaves_three_way_state_and_marker(
     orig_rename = swap_mod._rename
 
     def flaky_rename(src, dst):
-        # Key on the DESTINATION argument, not on call count: the copy leg
-        # and the verifier run first and may reach the same primitive via
-        # their own atomic-write helpers, so a counter would fire on the
-        # wrong call. Only the second swap rename targets the live path.
         if dst == live_hippo_dir:
             raise OSError("simulated failure on the second swap rename")
         return orig_rename(src, dst)
@@ -892,17 +802,14 @@ def test_second_rename_failure_leaves_three_way_state_and_marker(
     with pytest.raises(OSError):
         swap_migrated_store(str(src_db), apply=True, live_pid_probe=lambda: None)
 
-    # Nothing at the live subdirectory path.
     assert not live_hippo_dir.exists()
 
-    # The dated backup independently holds a complete, non-empty store.
     backup_dir = _backup_dir(root)
     assert backup_dir.is_dir()
     backup_mapping = _read_legacy_hippo_dir_mapping(backup_dir, key=key)
     assert backup_mapping, "backup mapping must not be empty"
     assert backup_mapping == before
 
-    # The staging tree independently holds a complete, non-empty store.
     staging_dirs = [p for p in root.iterdir() if p.name.startswith(".migrate-staging-")]
     assert len(staging_dirs) == 1
     staging_mapping = _read_native_root_mapping_with_planted_key(
@@ -911,7 +818,6 @@ def test_second_rename_failure_leaves_three_way_state_and_marker(
     assert staging_mapping, "staging mapping must not be empty"
     assert staging_mapping == before
 
-    # The marker is still present -- the removal never ran.
     marker = root / ".swap-in-progress"
     assert marker.exists()
     from iai_mcp.migrate._to_lilli_swap import refuse_if_marker_present

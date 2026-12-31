@@ -1,9 +1,3 @@
-"""Pins fusion.rs's FROZEN_GATE_THRESHOLD by parsing the shipped source --
-fails the moment the constant changes without this test being updated in
-the same commit as rust/iai_mcp_tools_core/src/fusion.rs's own
-`frozen_gate_threshold_is_pinned` cargo test.
-"""
-
 from __future__ import annotations
 
 import re

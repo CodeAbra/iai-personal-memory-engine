@@ -84,12 +84,6 @@ def run_essential_variable_tracker_hook(self) -> None:
         return
     if recs.empty:
         return
-    # Tombstoned records are dead memories, not graph nodes -- counting them
-    # inflates total_nodes against a numerator (live edges) that can never
-    # reference them once orphan_edge_sweep runs (HIPPO_CLEANUP), which
-    # silently deflates avg_degree and skews giant_component_fraction. Every
-    # topology variable in this hook (new and pre-existing) should read the
-    # same live graph the orphan sweep maintains.
     if "tombstoned_at" in recs.columns:
         recs = recs[recs["tombstoned_at"].isna()]
     if recs.empty:
@@ -133,13 +127,8 @@ def run_essential_variable_tracker_hook(self) -> None:
             try:
                 src_s = str(e["src"])
                 dst_s = str(e["dst"])
-                # An edge referencing a tombstoned/missing record must not
-                # fabricate a phantom node -- add_edge() would otherwise
-                # silently create adjacency entries for ids that were never
-                # add_node()'d, re-inflating total_nodes exactly like the
-                # tombstone filter above was meant to prevent. HIPPO_CLEANUP
-                # sweeps these edges away periodically; until that sweep
-                # runs, the hook itself must not count them.
+                # HIPPO_CLEANUP sweeps these edges away periodically; until that
+                # sweep runs, the hook itself must not count them.
                 if src_s not in live_node_labels or dst_s not in live_node_labels:
                     continue
                 src_u = _uuid.UUID(src_s)
@@ -162,9 +151,6 @@ def run_essential_variable_tracker_hook(self) -> None:
     except (ValueError, RuntimeError, ZeroDivisionError) as exc:
         logger.debug("rich_club_coefficient failed: %s", exc)
         rc_ratio = 0.0
-    # self-loops (if any survive upstream filtering) are counted twice here,
-    # same as the pre-existing edge_density numerator -- kept consistent so
-    # avg_degree and edge_density agree on what an "edge" is.
     nedges = sum(1 for _ in g.iter_edges_with_weight())
     edge_density = (
         (2.0 * nedges) / (total_nodes * (total_nodes - 1))
@@ -174,15 +160,6 @@ def run_essential_variable_tracker_hook(self) -> None:
 
     try:
         indptr, indices, _data = g.to_csr_arrays()
-        # non_isolated must be computed over the SAME edge set that feeds
-        # the component search below -- to_csr_arrays() drops self-loops (a
-        # node linked only to itself has no real connectivity), so counting
-        # degree via g.degrees() (which does count a self-loop as +1 degree)
-        # would call a self-loop-only node "non-isolated" while the
-        # component search correctly treats it as its own singleton island.
-        # Deriving non_isolated from the CSR row pointers keeps both the
-        # numerator and denominator of giant_component_fraction defined over
-        # the identical connectivity graph.
         non_isolated = sum(
             1 for i in range(total_nodes) if indptr[i + 1] > indptr[i]
         )
@@ -215,16 +192,11 @@ def run_essential_variable_tracker_hook(self) -> None:
             else:
                 counts = np.bincount(labels, minlength=n_comp)
                 giant = int(counts.max())
-        # Vacuously healthy when there are no edges at all -- a graph with
-        # zero non-isolated nodes has no fragmentation to measure; the
-        # avg_degree floor is what catches the edgeless-collapse case.
         giant_component_fraction = (
             (giant / non_isolated) if non_isolated else 1.0
         )
     except (ValueError, RuntimeError, ImportError) as exc:
-        # Fail-open: a broken component sensor must never arm crisis. But a
-        # PERSISTENT failure silently halves the gating surface, so surface it
-        # at warning level to keep it observable in prod logs.
+        # Fail-open: a broken component sensor must never arm crisis.
         logger.warning(
             "giant_component_fraction computation failed, "
             "defaulting fail-healthy (1.0): %s",
@@ -266,11 +238,6 @@ def run_essential_variable_tracker_hook(self) -> None:
     )
 
     if not dry_run:
-        # Persist the hysteresis counters BEFORE any crisis-mode write: the
-        # crisis writer (_set_crisis_mode_via_s2_or_fallback fallback path)
-        # does its own load-modify-save of the same lifecycle_state.json, so
-        # writing counters after it would clobber the counters this cycle
-        # just computed with whatever crisis_mode-only view the writer saved.
         state_record["essential_variable_consecutive_breaches"] = (
             new_consecutive_breaches
         )
@@ -352,7 +319,7 @@ def run_essential_variable_tracker_hook(self) -> None:
                         },
                         severity="info",
                     )
-        except Exception as _hub_exc:  # noqa: BLE001 -- diagnostic MUST NOT crash sleep
+        except Exception as _hub_exc:  # noqa: BLE001
             logger.debug(
                 "detect_hubness diagnostic skipped: %s",
                 str(_hub_exc)[:120],

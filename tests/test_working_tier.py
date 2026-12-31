@@ -1,19 +1,3 @@
-"""RED test scaffold for the active-task structured tier (working tier).
-
-Targets ``iai_mcp.working_tier`` (not yet built). These tests establish the
-falsifiable acceptance contract before the module exists: structured task
-state survives across turns, populates from the sensory buffer and from
-recall, consolidates durable results on close, stays off the awake recall
-critical path, and holds content byte-identical (verbatim) end to end.
-
-The task boundary is an idle gap on the per-turn feed, never a per-turn
-hook: a gap larger than the configured idle-close threshold closes and
-reopens the task; a smaller gap keeps the same task; session end also
-closes and consolidates.
-
-No production source file is modified by this test file.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -25,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from _helpers import make_tmp_store  # noqa: E402 — test helper; sys.path manipulated above
+from _helpers import make_tmp_store  # noqa: E402
 
 from iai_mcp import core
 from iai_mcp.sensory import sensory_append, sensory_pending
@@ -83,11 +67,6 @@ def _seed_one_record(store: MemoryStore, text: str = "reference content for prob
 
 @pytest.fixture(autouse=True)
 def _reset_working_tier_singleton():
-    """Reset the process-global singleton before and after every test.
-
-    The working tier is process-global by design; leaked state from one
-    test must never bleed into the next.
-    """
     try:
         import iai_mcp.working_tier as wt
         wt._reset()
@@ -101,15 +80,7 @@ def _reset_working_tier_singleton():
         pass
 
 
-# ---------------------------------------------------------------------------
-# SC-a: structured task state survives across turns, never reset
-# ---------------------------------------------------------------------------
-
 def test_task_state_survives_across_turns():
-    """A task holds goal/sub-goals/hypotheses/focus accumulated across turns.
-
-    Pure in-RAM logic — no storage engine involved, so no driver param.
-    """
     from iai_mcp import working_tier as wt
 
     wt.open_task("investigate the recall latency regression")
@@ -126,16 +97,7 @@ def test_task_state_survives_across_turns():
     assert entry.focus == "community gate scoring bonus"
 
 
-# ---------------------------------------------------------------------------
-# SC-b: populated from sensory AND from recall, observable mid-task
-# ---------------------------------------------------------------------------
-
 def test_populate_from_sensory_observable(tmp_path, monkeypatch):
-    """Sensory content and update_from_record are both reflected in read_task().
-
-    Pure in-RAM + a sensory write; no storage-engine assertion, so no
-    driver param.
-    """
     _monkeypatch_env(monkeypatch, tmp_path)
     from iai_mcp import working_tier as wt
 
@@ -190,14 +152,6 @@ def test_raw_sensory_model_sidecar_is_render_only_and_bounded():
 
 
 def test_read_task_reflects_sensory_tail_without_promotion():
-    """read_task() reflects raw sensory turns via the live sensory_pending()
-    tail fold, WITHOUT any store.insert / promotion ever firing.
-
-    Proves per-turn continuity does not depend on the promotion cadence:
-    freshness comes from read_task()'s live sensory_pending() fold, not
-    from the promoted-insert feed seam. Pure in-RAM — no driver param, and
-    store.insert is never called in this test.
-    """
     from iai_mcp import working_tier as wt
 
     wt.open_task("chase down a memory leak")
@@ -213,11 +167,6 @@ def test_read_task_reflects_sensory_tail_without_promotion():
     assert "RSS climbed steadily over the last hour" in joined
     assert "checking the hnswlib rebuild path for leaks" in joined
 
-
-# ---------------------------------------------------------------------------
-# SC-c: task-scoped — created per task, cleared on completion, distinct
-# from the episodic store, consolidates durable results
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_close_task_consolidates_and_clears(driver, tmp_path, monkeypatch):
@@ -250,17 +199,8 @@ def test_close_task_consolidates_and_clears(driver, tmp_path, monkeypatch):
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# SC-d: bounded + never on the awake recall critical path, both drivers
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_recall_path_no_working_tier_calls(driver, tmp_path, monkeypatch):
-    """memory_recall dispatch never touches the working tier, on either driver.
-
-    Also asserts the ~4±1-slot bound: WORKING_TIER_MAX_SLOTS is enforced on
-    the dataclass lists.
-    """
     _select_driver(driver, monkeypatch)
     _monkeypatch_env(monkeypatch, tmp_path)
     from iai_mcp import working_tier as wt
@@ -291,9 +231,6 @@ def test_recall_path_no_working_tier_calls(driver, tmp_path, monkeypatch):
     finally:
         store.close()
 
-    # WORKING_TIER_MAX_SLOTS bound: opening a fresh, un-monkeypatched task
-    # and overflowing the results list must raise or bounded-evict, never
-    # grow past the cap.
     monkeypatch.undo()
     from iai_mcp import working_tier as wt2
     wt2._reset()
@@ -312,10 +249,6 @@ def test_recall_path_no_working_tier_calls(driver, tmp_path, monkeypatch):
             "(silent-bounded-eviction or a raised ValueError)"
         )
 
-
-# ---------------------------------------------------------------------------
-# SC-e: verbatim/lossless holds across population/consult/consolidation
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_consolidation_preserves_literal_surface(driver, tmp_path, monkeypatch):
@@ -345,11 +278,6 @@ def test_consolidation_preserves_literal_surface(driver, tmp_path, monkeypatch):
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Idle-gap task boundary: gap > threshold closes+reopens; gap <
-# threshold keeps the same task; session-end close consolidates.
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_idle_gap_closes_and_reopens_task(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
@@ -358,7 +286,6 @@ def test_idle_gap_closes_and_reopens_task(driver, tmp_path, monkeypatch):
 
     store = make_tmp_store(tmp_path / f"store-idle-{driver}")
     try:
-        # (a) gap > threshold: close+reopen, consolidate-then-clear-then-open.
         wt.open_task("task one: the first investigation")
         wt.update_task(result="finding from task one")
         entry_before = wt.read_task()
@@ -389,7 +316,6 @@ def test_idle_gap_closes_and_reopens_task(driver, tmp_path, monkeypatch):
             "the prior task's result must not be appended to the fresh task"
         )
 
-        # (b) gap < threshold: same task, folded in, nothing consolidated.
         wt._reset()
         wt.open_task("task two: same-task continuity check")
         entry_b_before = wt.read_task()
@@ -409,8 +335,6 @@ def test_idle_gap_closes_and_reopens_task(driver, tmp_path, monkeypatch):
             "a gap below the idle threshold must keep the SAME task"
         )
 
-        # (c) session-end close consolidates a SHORT (< MIN_CAPTURE_LEN)
-        # durable result BYTE-IDENTICAL — no padding, no internal label.
         wt.update_task(result="final")
         close_result = wt.close_task(store)
         assert close_result is not None
@@ -421,7 +345,6 @@ def test_idle_gap_closes_and_reopens_task(driver, tmp_path, monkeypatch):
             f"byte-identical; surfaces: "
             f"{[r.literal_surface for r in episodic]!r}"
         )
-        # No internal consolidation label may ever reach a stored surface.
         assert not any(
             "working-tier consolidation" in (r.literal_surface or "")
             for r in episodic
@@ -434,10 +357,6 @@ def test_idle_gap_closes_and_reopens_task(driver, tmp_path, monkeypatch):
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Regression guard: a short durable result is stored verbatim, no label leak
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_short_durable_result_stored_byte_identical(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
@@ -447,7 +366,7 @@ def test_short_durable_result_stored_byte_identical(driver, tmp_path, monkeypatc
     store = make_tmp_store(tmp_path / f"store-short-{driver}")
     try:
         wt.open_task("verify a short durable result survives verbatim")
-        wt.update_task(result="ok")  # 2 chars — well below MIN_CAPTURE_LEN
+        wt.update_task(result="ok")
         wt.close_task(store)
 
         episodic = list(store.iter_records(where="tier = 'episodic'"))
@@ -462,13 +381,7 @@ def test_short_durable_result_stored_byte_identical(driver, tmp_path, monkeypatc
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Regression guard: an out-of-order (older) record does not rewind the clock
-# ---------------------------------------------------------------------------
-
 def test_out_of_order_record_does_not_rewind_idle_clock():
-    """A late-flushed older record must not rewind last_turn_ts nor spuriously
-    close the task. Pure in-RAM — no driver param, no store.insert."""
     from iai_mcp import working_tier as wt
 
     now = datetime.now(timezone.utc)
@@ -477,7 +390,6 @@ def test_out_of_order_record_does_not_rewind_idle_clock():
     assert entry is not None
     ts_after_first = entry.last_turn_ts
 
-    # An older record arrives out of order (e.g. async write-queue reorder).
     older = now - timedelta(seconds=wt.WORKING_TIER_IDLE_CLOSE_SEC + 10)
     wt.update_from_record(_make_record("a stale turn delivered late", created_at=older))
 
@@ -486,15 +398,10 @@ def test_out_of_order_record_does_not_rewind_idle_clock():
     assert entry_after.last_turn_ts == ts_after_first, (
         "an out-of-order older record must not rewind the idle clock"
     )
-    # The older record must NOT have spuriously closed and reopened the task.
     assert entry_after.goal == entry.goal, (
         "an out-of-order older record must not close/reopen the task"
     )
 
-
-# ---------------------------------------------------------------------------
-# Regression guard: a mid-loop store error surfaces undelivered results
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_partial_consolidation_failure_is_observable(driver, tmp_path, monkeypatch):
@@ -536,13 +443,7 @@ def test_partial_consolidation_failure_is_observable(driver, tmp_path, monkeypat
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Regression guard: the first folded turn seeds a verbatim goal
-# ---------------------------------------------------------------------------
-
 def test_first_turn_seeds_verbatim_goal():
-    """The wired write-seam open path derives goal from the first turn's
-    verbatim content, not the empty string. Pure in-RAM — no driver param."""
     from iai_mcp import working_tier as wt
 
     first = "investigate why warm recall p95 regressed after the boot rebuild"
@@ -555,14 +456,6 @@ def test_first_turn_seeds_verbatim_goal():
     )
     assert entry.goal != "", "a write-seam-opened task must not be goal-less"
 
-
-# ---------------------------------------------------------------------------
-# An immediate-capture record surfaces the same turn it lands
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# next_action field + session-scoped fold-and-persist seam
-# ---------------------------------------------------------------------------
 
 class _FakeStoreRoot:
     def __init__(self, root: Path):
@@ -599,7 +492,7 @@ def test_update_task_session_scoped_fold_lands_only_on_own_entry():
     from iai_mcp import working_tier as wt
 
     wt.open_task("session A goal", session_id="sess-a")
-    wt.open_task("session B goal", session_id="sess-b")  # parks A, focal is B
+    wt.open_task("session B goal", session_id="sess-b")
 
     folded = wt.update_task(next_action="finish the A-only step", session_id="sess-a")
     assert folded is not None
@@ -714,10 +607,6 @@ def test_cont_budget_tokens_shared_leaf_constant():
 
 
 def test_immediate_prompt_record_surfaces_in_working_tier_same_turn():
-    """The record the immediate stdin capture produces (recent created_at,
-    role:user) flows through update_from_record and appears in
-    _render_snapshot's 'recent turns' the same turn it lands — no wait for
-    the transcript walk. Pure in-RAM — no driver param."""
     from iai_mcp import working_tier as wt
     from iai_mcp.working_tier import _render_snapshot
 

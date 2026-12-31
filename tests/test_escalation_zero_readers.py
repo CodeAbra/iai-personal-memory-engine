@@ -1,16 +1,3 @@
-"""Static proof that the confidence-gated escalation mechanism is fully
-retired -- every deleted function, constant, and kill-switch env var name
-appears NOWHERE under `src/iai_mcp`, `tests/`, or `bench/`, as an identifier,
-an attribute access, or a string literal. Mirrors the AST-scan pattern in
-`tests/test_rank_cache_retirement.py`, extended to also cover `tests/` and
-`bench/` (source-only retirements there only proved absence from
-`src/iai_mcp`) and to string-literal env-var names (the cache retirement had
-no analogous kill-switch surface).
-
-The retired mechanism, its full mechanism and history, stays inspectable
-under the phase's own retirement directory, which lives outside every scan
-root -- historical record, not live code.
-"""
 from __future__ import annotations
 
 import ast
@@ -84,11 +71,6 @@ def _identifiers_and_literals_in_file(path: Path) -> set[str]:
 
 
 def test_escalation_symbols_have_zero_readers_src_and_tests():
-    """Every retired escalation symbol, constant, and env-var name is
-    absent from `src/iai_mcp`, `tests/`, and `bench/` -- not merely
-    unreachable on the default recall path, absent from the tree entirely. A future
-    reintroduction (even a dead re-import, or a stray monkeypatch.setenv
-    targeting a since-deleted kill-switch) fails this guard loud."""
     hits: dict[str, list[str]] = {name: [] for name in _ALL_RETIRED_NAMES}
 
     for path in _iter_py_files():

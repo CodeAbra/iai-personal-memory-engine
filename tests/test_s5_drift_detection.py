@@ -96,7 +96,6 @@ def test_detect_drift_dedups_persisted_alert_across_cycles(tmp_path):
     first = detect_drift_anomaly(store, cycles=5)
     second = detect_drift_anomaly(store, cycles=5)
 
-    # Detection unchanged across both passes: same live alert and counts.
     assert len(first[0]) == 1
     assert len(second[0]) == 1
     a1, a2 = first[0][0], second[0][0]
@@ -104,7 +103,6 @@ def test_detect_drift_dedups_persisted_alert_across_cycles(tmp_path):
         assert a2[field] == a1[field]
     assert (second[1], second[2]) == (5, 4)
 
-    # Persistence deduped: one drift episode writes exactly one row.
     rows = query_events(store, kind="s5_drift_alert", limit=10)
     assert len(rows) == 1
 
@@ -119,7 +117,6 @@ def test_detect_drift_persists_new_row_for_changed_episode(tmp_path):
     detect_drift_anomaly(store, cycles=5)
     assert len(query_events(store, kind="s5_drift_alert", limit=10)) == 1
 
-    # A distinct rising episode is a genuinely new alert -> a second row.
     _seed_profile_tuned(store, [10, 20, 30, 40, 50])
     changed = detect_drift_anomaly(store, cycles=5)
     assert len(changed[0]) == 1

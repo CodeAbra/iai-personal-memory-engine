@@ -1,10 +1,3 @@
-"""Home-path linter: production source must not carry a developer home path.
-
-Covers the generic rule (`/Users/<name>/`, `/home/<name>/`), the scan-root
-allowlist (tests/, bench/, docs live outside SCAN_ROOTS), and both modes'
-exit contract.
-"""
-
 from __future__ import annotations
 
 import subprocess

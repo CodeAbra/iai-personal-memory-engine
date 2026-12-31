@@ -25,9 +25,6 @@ from iai_mcp.types import SCHEMA_VERSION_CURRENT
 
 preload_ready: threading.Event = threading.Event()
 
-# Guards lazy installation of each store's structural-decode single-flight
-# lock (see load_recall_structural), so two racing threads never install two
-# different locks on the same store instance.
 _STRUCTURAL_DECODE_LOCK_GUARD = threading.Lock()
 
 rebuild_ready: threading.Event = threading.Event()
@@ -39,15 +36,6 @@ _STALENESS_WINDOW: int = 10
 
 
 def _quantize_count(count: int) -> int:
-    """Quantize a corpus count for the cache key: fixed 10-wide steps below
-    200, then geometric ~5%-wide buckets (monotone across the seam).
-
-    A FIXED step at production scale flips the key every few ambient captures,
-    and every flip re-keys the warm bundle and spawns a full-corpus background
-    refresh — the daemon burns a core rebuilding a graph nobody asked to
-    change. Geometric buckets keep the flip rate proportional to how much the
-    corpus actually changed at any scale.
-    """
     if count < 0:
         return count
     if count < 200:
@@ -66,18 +54,13 @@ _FUSE_DIRTY_THRESHOLD: int = 50
 
 
 def _fuse_dirty_threshold(store: Any) -> int:
-    """Corpus-scaled dirty fuse: 50 writes is a rewrite at test scale but a
-    normal hour of ambient churn at 37k records — a fixed fuse there declares
-    the warm bundle stale over and over for a corpus that barely moved. ~2% of
-    the corpus, floored at the base constant so small corpora keep
-    byte-identical fuse behavior."""
     try:
         _cc = getattr(store, "_corpus_count_cache", None)
         n = _cc.get("active") if _cc is not None else None
         if n is None:
             n = int(store.active_records_count())
         return max(_FUSE_DIRTY_THRESHOLD, int(n) // 50)
-    except Exception:  # noqa: BLE001 -- fuse sizing must never break a read
+    except Exception:  # noqa: BLE001
         return _FUSE_DIRTY_THRESHOLD
 
 
@@ -102,21 +85,11 @@ def get_dirty_counter() -> int:
         return _dirty_counter
 
 
-# One shared graph instance reused across refreshes so the allocator footprint
-# stays bounded (a fresh instance per cycle fragments the heap arenas). The lock
-# serializes concurrent refreshes so adjacency cannot be corrupted mid-rebuild.
 _persistent_graph = None
 _PERSISTENT_GRAPH_LOCK = threading.Lock()
 
 
 def _get_persistent_graph():
-    """Module-level reusable graph instance.
-
-    No longer fed by the periodic rebuild path — the rebuild runs in a child
-    process and reclaims its own address space. Kept callable for
-    backward-compatibility with existing fixture-reset tests and any future
-    in-parent graph consumers.
-    """
     global _persistent_graph  # noqa: PLW0603
     if _persistent_graph is None:
         from iai_mcp.graph import MemoryGraph
@@ -124,22 +97,8 @@ def _get_persistent_graph():
     return _persistent_graph
 
 
-# Worker timeouts. The rebuild itself is a background sleep-time operation
-# and recall is served from the last-good snapshot throughout; the watchdog
-# exists to catch a hung worker, not a slow-but-progressing one. The
-# centrality + rich_club + community-detection compute scales super-linearly
-# with graph size, so we use a base allowance plus a per-1k-nodes ramp:
-#   timeout = base + per_1k * (active_records_count / 1000)
-# capped at WORKER_TIMEOUT_MAX_S. First spawn after daemon boot uses a
-# slightly larger base to absorb numba JIT cold-start. All reads and writes
-# of `_first_spawn_seen` happen under `_PERSISTENT_GRAPH_LOCK`, which
-# already serializes rebuilds — no new lock.
 _WORKER_TIMEOUT_BASE_S: float = 60.0
 _WORKER_TIMEOUT_FIRST_BASE_S: float = 120.0
-# Coefficient calibrated to the measured per-1k-nodes cost of
-# `MemoryGraph.centrality()` (Brandes betweenness, O(V*E)) on this hardware
-# plus `detect_communities` overhead. Capped at WORKER_TIMEOUT_MAX_S so a
-# truly hung worker is still caught in finite time.
 _WORKER_TIMEOUT_PER_1K_NODES_S: float = 35.0
 _WORKER_TIMEOUT_MAX_S: float = 3600.0
 _first_spawn_seen: bool = False
@@ -149,53 +108,30 @@ _STREAM_CHUNK: int = 2000
 
 
 class WorkerCrashedError(RuntimeError):
-    """Child worker exited with a non-zero exit code."""
+    pass
 
 
 class WorkerTimeoutError(RuntimeError):
-    """Child worker did not produce a complete result within the timeout."""
+    pass
 
 
 def _worker_entry_indirection(conn) -> None:
-    """Picklable spawn target.
-
-    The worker module is imported only inside the child after spawn, so the
-    parent process itself never loads the worker module until spawn time.
-    """
     from iai_mcp.runtime_graph_cache_worker import _worker_entry
     _worker_entry(conn)
 
 
 def _community_only_worker_indirection(conn) -> None:
-    """Picklable spawn target for the community-only worker.
-
-    Imports the worker module only inside the child after spawn, so the parent
-    never loads it (and never loads numba via that path).
-    """
     from iai_mcp.runtime_graph_cache_worker import _community_only_worker_entry
     _community_only_worker_entry(conn)
 
 
 def _resolve_timeout(active_records_count: int = 0) -> float:
-    """Size-scaled watchdog timeout.
-
-    Base plus a per-1k-active-records ramp, capped at
-    `_WORKER_TIMEOUT_MAX_S`. First spawn after daemon boot uses a larger
-    base to absorb numba JIT cold-start.
-    """
     base = _WORKER_TIMEOUT_FIRST_BASE_S if not _first_spawn_seen else _WORKER_TIMEOUT_BASE_S
     ramp = _WORKER_TIMEOUT_PER_1K_NODES_S * (max(0, active_records_count) / 1000.0)
     return min(base + ramp, _WORKER_TIMEOUT_MAX_S)
 
 
 def _graph_node_count(graph) -> int:
-    """Node count for any graph object, independent of its concrete type.
-
-    The runtime graph exposes `node_count()`; other graph objects that may reach
-    the timeout sizing (degraded bundles built outside the runtime path) expose
-    `number_of_nodes()` or only a length-able node view. Probe in that order so
-    the timeout sizing never hard-depends on a single graph implementation.
-    """
     node_count = getattr(graph, "node_count", None)
     if callable(node_count):
         return int(node_count())
@@ -206,7 +142,6 @@ def _graph_node_count(graph) -> int:
 
 
 def _terminate_worker(process) -> None:
-    """Idempotent terminate-then-kill of the worker process."""
     try:
         if process.is_alive():
             process.terminate()
@@ -214,17 +149,11 @@ def _terminate_worker(process) -> None:
         if process.is_alive():
             process.kill()
             process.join(timeout=2.0)
-    except Exception:  # noqa: BLE001 -- worker cleanup must not raise
+    except Exception:  # noqa: BLE001
         pass
 
 
 def _drain_worker_result(parent_conn, timeout: float) -> dict:
-    """Drain the chunked compact result envelope into a parent-side dict.
-
-    Raises WorkerTimeoutError if the worker has not emitted the `done`
-    terminator within `timeout` seconds. Any `error` envelope is converted
-    into a RuntimeError so the caller can dispose.
-    """
     import time
     from uuid import UUID
 
@@ -285,7 +214,6 @@ def _drain_worker_result(parent_conn, timeout: float) -> dict:
         elif kind == "max_degree":
             max_degree = int(payload)
         elif kind == "node_degrees":
-            # Payload: [(node_uuid_bytes, int_degree), ...]
             for node_bytes, deg_val in payload:
                 try:
                     node_degrees[UUID(bytes=node_bytes)] = int(deg_val)
@@ -320,16 +248,6 @@ def _drain_worker_result(parent_conn, timeout: float) -> dict:
 
 
 def _drain_community_only_result(parent_conn, timeout: float) -> dict:
-    """Drain the community-only result envelope into a parent-side dict.
-
-    A trimmed `_drain_worker_result`: it handles the community/assign/backend/
-    top/mid envelopes and drops the `rich_club` / `max_degree` branches, which
-    the community-only worker never sends. It also accepts the optional
-    `("centrality", ...)` chunks the worker streams when centrality was
-    requested, reassembling them into a `node_uuid -> float` map. Raises
-    WorkerTimeoutError on a hung worker; any `error` envelope becomes a
-    RuntimeError.
-    """
     import time
     from uuid import UUID
 
@@ -408,13 +326,6 @@ def _drain_community_only_result(parent_conn, timeout: float) -> dict:
 
 
 def _stream_graph_to_child(parent_conn, graph) -> None:
-    """Ship the in-parent graph (nodes + edges) to the child over `parent_conn`.
-
-    Only plaintext `(uuid, embedding_blob)` node tuples and `(src, dst, weight)`
-    edge tuples cross the Pipe — no storage handle and no encryption key. The
-    sort is defensive normalization for a reproducible envelope; both the
-    community kernel and the CSR build re-canonicalize order internally.
-    """
     import numpy as np
 
     node_chunk: list = []
@@ -448,14 +359,6 @@ def _stream_graph_to_child(parent_conn, graph) -> None:
 
 
 def _stream_topology_to_child(parent_conn, graph) -> None:
-    """Ship only node ids and edges to the child — no embedding blobs.
-
-    Betweenness centrality depends on graph topology (node ids + edges) only;
-    embedding vectors are not needed and not sent. Transmitting less data over
-    the Pipe is safe: the AES fence is preserved because no key or store handle
-    crosses the boundary, and the child builds nodes with empty embeddings that
-    are sufficient for the centrality computation.
-    """
     node_chunk: list = []
     for uid in sorted(graph.iter_nodes(), key=lambda u: u.bytes):
         node_chunk.append(str(uid))
@@ -487,29 +390,7 @@ def compute_assignment_in_child(
     timeout_s: float | None = None,
     with_centrality: bool = False,
 ):
-    """Run community detection on `graph` in a spawn-context child process.
-
-    The parent serializes the exact in-parent graph it already holds (node and
-    edge tuples) and ships it to the child; the child rebuilds the graph and
-    runs `detect_communities`. The returned partition (which nodes share a
-    community) is identical to the in-process call; community UUIDs may differ
-    (the flat fallback mints fresh ones), which is why callers compare
-    partitions, not raw UUIDs.
-
-    When `with_centrality` is True the same child also computes the full
-    betweenness centrality on the graph it just built and returns it alongside
-    the assignment as `(assignment, centrality_map)` — folding both heavy
-    computations into ONE child graph-build so the parent retains neither the
-    detection arenas nor the betweenness intermediate. When False the function
-    returns just the assignment (the historical contract).
-
-    The child reclaims its numba JIT arenas on exit, so the long-lived parent
-    never accumulates them. Only plaintext `(uuid, embedding_blob)` node tuples
-    and `(src, dst, weight)` edge tuples cross the Pipe — no storage handle and
-    no encryption key.
-    """
-    import multiprocessing
-
+    from iai_mcp._spawn import spawn_context
     from iai_mcp.community import CommunityAssignment
 
     global _first_spawn_seen  # noqa: PLW0603
@@ -519,7 +400,7 @@ def compute_assignment_in_child(
     else:
         timeout = _resolve_timeout(_graph_node_count(graph))
 
-    ctx = multiprocessing.get_context("spawn")
+    ctx = spawn_context()
     parent_conn, child_conn = ctx.Pipe(duplex=True)
     process = ctx.Process(
         target=_community_only_worker_indirection,
@@ -540,11 +421,6 @@ def compute_assignment_in_child(
             result = _drain_community_only_result(parent_conn, timeout=timeout)
 
             process.join(timeout=5.0)
-            # A fully-drained result IS success. exitcode None just means the
-            # child is still tearing down (graph + JIT teardown outgrows the
-            # join window as the corpus scales) — the finally-terminate reaps
-            # it. Raising here threw away a GOOD result and retried the whole
-            # compute every cycle: a permanent full-CPU rebuild loop.
             if process.exitcode not in (0, None):
                 raise WorkerCrashedError(
                     f"worker exited with code {process.exitcode}"
@@ -579,18 +455,7 @@ def compute_centrality_in_child(
     *,
     timeout_s: float | None = None,
 ) -> dict:
-    """Compute full betweenness centrality on `graph` in a spawn-context child.
-
-    Used by the cache-hit path that already holds a community assignment but
-    still needs the centrality recomputed — running it in the child keeps the
-    betweenness intermediate out of the long-lived parent. The child skips
-    community detection entirely (`centrality_only`) and streams back only the
-    `node_uuid -> float` centrality map.
-
-    Same AES fence as `compute_assignment_in_child`: only `(uuid, embedding)`
-    node tuples and `(src, dst, weight)` edges cross the Pipe.
-    """
-    import multiprocessing
+    from iai_mcp._spawn import spawn_context
 
     global _first_spawn_seen  # noqa: PLW0603
 
@@ -599,7 +464,7 @@ def compute_centrality_in_child(
     else:
         timeout = _resolve_timeout(_graph_node_count(graph))
 
-    ctx = multiprocessing.get_context("spawn")
+    ctx = spawn_context()
     parent_conn, child_conn = ctx.Pipe(duplex=True)
     process = ctx.Process(
         target=_community_only_worker_indirection,
@@ -612,18 +477,11 @@ def compute_centrality_in_child(
     try:
         try:
             parent_conn.send(("config", {"centrality_only": True}))
-            # Centrality depends only on topology; send node ids and edges
-            # without embedding blobs to reduce pipe traffic.
             _stream_topology_to_child(parent_conn, graph)
 
             result = _drain_community_only_result(parent_conn, timeout=timeout)
 
             process.join(timeout=5.0)
-            # A fully-drained result IS success. exitcode None just means the
-            # child is still tearing down (graph + JIT teardown outgrows the
-            # join window as the corpus scales) — the finally-terminate reaps
-            # it. Raising here threw away a GOOD result and retried the whole
-            # compute every cycle: a permanent full-CPU rebuild loop.
             if process.exitcode not in (0, None):
                 raise WorkerCrashedError(
                     f"worker exited with code {process.exitcode}"
@@ -676,21 +534,12 @@ def _cache_encryption_key(store: Any) -> bytes:
 
 
 def _cache_key(store: Any) -> tuple:
-    # Attempt to read the three counts directly from the store-level corpus-count
-    # cache (CorpusCountCache) WITHOUT going through the store count methods.  When
-    # the cache is warm (all three keys present) this avoids three method calls and
-    # any per-call overhead, so a read-only recall burst that calls _cache_key
-    # multiple times pays one SQL COUNT on the first miss and O(1) dict reads on
-    # every subsequent call.  The store methods remain the authoritative fallback:
-    # a cache miss (cold start, or right after a write-invalidation) falls through
-    # to the normal store.active_records_count() / etc. path, which re-fills the
-    # cache as a side-effect so the next call is served from it.
     _cc = getattr(store, "_corpus_count_cache", None)
     if _cc is not None:
         try:
             _cached_active = _cc.get("active")
             _cached_edges = _cc.get("edges")
-        except Exception:  # noqa: BLE001 -- cache access must never break key derivation
+        except Exception:  # noqa: BLE001
             _cached_active = _cached_edges = None
     else:
         _cached_active = _cached_edges = None
@@ -717,12 +566,6 @@ def _cache_key(store: Any) -> tuple:
             except (OSError, ValueError, KeyError, AttributeError):
                 edges_count = -1
 
-    # Pending rows are deliberately NOT part of the key: they are never graph
-    # nodes (the active predicate excludes them), so a fresh capture landing
-    # as pending changes nothing the graph serves — keying on it re-keyed the
-    # warm bundle on EVERY ambient capture. The pending->active flip that DOES
-    # change the graph invalidates explicitly at the data-operation boundary
-    # (the wake sequence unlinks this cache), which no key term can miss.
     embed_dim = int(getattr(store, "embed_dim", 0))
     return (
         _quantize_count(records_count),
@@ -784,9 +627,6 @@ def consult_overlay(store: Any) -> "tuple | _OverlayBypass":
     if data.get("cache_version") != CACHE_VERSION:
         return _OverlayBypass("parity_mismatch")
 
-    # Parity rides the TAIL of the key (schema version, embed dim, cache
-    # version) whatever the key's arity — positional indexing here is how a
-    # key-shape change silently bypassed the overlay on every recall.
     saved_key = tuple(data.get("key", []))
     if len(saved_key) < 3:
         return _OverlayBypass("parity_mismatch")
@@ -824,10 +664,6 @@ def consult_overlay(store: Any) -> "tuple | _OverlayBypass":
     if not _check_snapshot_invariants(data):
         return _OverlayBypass("invariant_failure")
 
-    # Decode memo keyed on snapshot file identity: the freshness fuse and the
-    # invariant checks above run on EVERY call (cheap once the decrypt is
-    # memoized), but the UUID-heavy decode is a pure function of file content
-    # and must not be re-run per recall for a file that has not changed.
     identity = _cache_file_identity(store)
     if identity is not None:
         decode_memo = getattr(store, "_decoded_overlay_pair_memo", None)
@@ -866,16 +702,11 @@ def _emit_freshness_fuse_tripped(store: Any, *, age_ms: int) -> None:
             severity="info",
             buffered=True,
         )
-    except Exception:  # noqa: BLE001 -- telemetry must never break recall
+    except Exception:  # noqa: BLE001
         pass
 
 
 _current_generation: int = 0
-#: When non-zero, save() stamps THIS epoch into the snapshot instead of the
-#: module generation. save_with_generation sets it to the next epoch before
-#: writing and commits the module generation to the same value only after the
-#: snapshot is durable — the on-disk epoch and the module epoch must never
-#: diverge, or every overlay read bypasses on epoch_mismatch.
 _generation_override: int = 0
 _GEN_LOCK = threading.Lock()
 
@@ -968,14 +799,12 @@ def _decode_rich_club(raw: Any) -> list[UUID]:
 _JSON_DICT_ENTRY_OVERHEAD: int = 4
 # 384-dim float vector dominates: 384*24=9216 + structural ~1024
 _NODE_PAYLOAD_BYTES_PER_RECORD: int = 10240
-# 384-dim float same calculus as node_payload embedding -> 9216 + UUID
 _CENTROID_BYTES_PER_RECORD: int = 9472
 
 _MID_REGION_BYTES_PER_RECORD: int = 1280
 
 _RICH_CLUB_BYTES_PER_ENTRY: int = 38
 
-# 36-char UUID key + JSON float value + ", " separators and quotes — overshoot.
 _CENTRALITY_BYTES_PER_ENTRY: int = 70
 
 _BASE_SCAFFOLD_BYTES: int = 4096
@@ -990,10 +819,6 @@ def _estimate_serialised_bytes(data: dict) -> int:
             _NODE_PAYLOAD_BYTES_PER_RECORD + _JSON_DICT_ENTRY_OVERHEAD + 38
         )
 
-    # Compact centrality map: a 36-char UUID key + a JSON float value (~24 chars
-    # worst case) + structural punctuation. Overshoot at ~70 bytes/entry so the
-    # cap accounting stays honest now that this map survives the node_payload
-    # shedding.
     centrality_block = data.get("centrality") or {}
     if isinstance(centrality_block, dict):
         total += len(centrality_block) * (_CENTRALITY_BYTES_PER_ENTRY)
@@ -1112,8 +937,8 @@ def try_load(store: Any) -> tuple | None:
             max_degree = int(data.get("max_degree", 0) or 0)
         except (TypeError, ValueError):
             max_degree = 0
-        # Per-node degree map: {UUID: int}.  Absent in older cache formats —
-        # callers must handle an empty dict gracefully (cold-cache degrade).
+        # Absent in older cache formats — callers must handle an empty dict gracefully
+        # (cold-cache degrade).
         node_degrees_raw = data.get("node_degrees")
         node_degrees: dict[UUID, int] = {}
         if isinstance(node_degrees_raw, dict):
@@ -1139,12 +964,6 @@ def try_load(store: Any) -> tuple | None:
 
 
 def _load_and_decrypt_cache(store: Any) -> "dict | None":
-    # File-identity memo: the read + AES decrypt + JSON parse below is a pure
-    # function of the file's content, and EVERY structural branch (the overlay
-    # freshness probe, try_load, last_good, the max_degree re-read) calls this
-    # per recall — without the memo a warm recall pays the full decrypt of a
-    # multi-hundred-KB snapshot several times per dispatch. The save path
-    # replaces the file atomically, so `(mtime_ns, size)` is an exact key.
     identity = _cache_file_identity(store)
     if identity is not None:
         memo = getattr(store, "_decrypted_cache_memo", None)
@@ -1186,21 +1005,6 @@ def _load_and_decrypt_cache(store: Any) -> "dict | None":
 
 
 def try_load_cache_results(store: Any) -> "tuple[dict[UUID, float], int] | None":
-    """Load the compact, expensive-to-recompute cache results.
-
-    Returns `(centrality_map, payload_record_count)` where `centrality_map` is a
-    `{node_id: centrality}` dict keyed by UUID and `payload_record_count` is the
-    corpus size the cache was built at. These two compact fields survive the
-    size-cap shedding that drops the large `node_payload`, so the warm read path
-    can reuse the cached betweenness centrality (skipping the O(V*E) recompute)
-    even when the full payload was shed.
-
-    Returns None when the cache is absent, fails the same key/version gate as
-    `try_load`, or predates this format (an old cache without the compact fields
-    — one rebuild then writes the new format). The returned centrality map may
-    be empty when the cache was built from an empty node_payload; callers treat
-    an empty map as "no cached centrality" and rebuild.
-    """
     data = _load_and_decrypt_cache(store)
     if data is None:
         return None
@@ -1213,7 +1017,6 @@ def try_load_cache_results(store: Any) -> "tuple[dict[UUID, float], int] | None"
 
     centrality_raw = data.get("centrality")
     if not isinstance(centrality_raw, dict):
-        # Predates the compact-results format — force one rebuild that writes it.
         return None
     payload_record_count_raw = data.get("payload_record_count")
     if not isinstance(payload_record_count_raw, int):
@@ -1232,10 +1035,6 @@ def try_load_cache_results(store: Any) -> "tuple[dict[UUID, float], int] | None"
 
 
 def _cache_file_identity(store: Any) -> "tuple[int, int] | None":
-    """The on-disk cache file's `(mtime_ns, size)` identity, or None when
-    absent/unstattable. The save path replaces the file atomically (tmp +
-    rename), so a changed identity is the staleness signal for any decode
-    memo keyed on it."""
     try:
         st = _cache_path(store).stat()
         return (st.st_mtime_ns, st.st_size)
@@ -1244,13 +1043,6 @@ def _cache_file_identity(store: Any) -> "tuple[int, int] | None":
 
 
 def load_last_good_structural(store: Any) -> "tuple | None":
-    # File-identity memo + per-store single-flight: the decrypt + JSON +
-    # assignment decode below is a few hundred milliseconds of pure-Python
-    # work, and this loader is the fallback every recall takes while corpus
-    # counts drift between cache saves (a write burst) — without the memo a
-    # concurrent recall burst pays one full decode PER RECALL. The decode is
-    # a pure function of the cache file's content (the parity gate below is
-    # process-constant), so `(mtime_ns, size)` identity is an exact key.
     identity = _cache_file_identity(store)
     if identity is not None:
         memo = getattr(store, "_last_good_structural_memo", None)
@@ -1280,7 +1072,6 @@ def _load_last_good_structural_uncached(store: Any) -> "tuple | None":
         return None
     if data.get("cache_version") != CACHE_VERSION:
         return None
-    # Parity is the key's TAIL whatever its arity (see consult_overlay).
     saved_key = tuple(data.get("key", []))
     if len(saved_key) < 3:
         return None
@@ -1296,28 +1087,11 @@ def _load_last_good_structural_uncached(store: Any) -> "tuple | None":
 
 
 def load_last_good_centrality(store: Any) -> "dict[UUID, float] | None":
-    """Load the last-good centrality map gated on parity alone, not the full key.
-
-    `try_load_cache_results` gates on the full `_cache_key`, which folds in a
-    windowed record/edge count — so a corpus that has drifted past the staleness
-    window returns None even when a perfectly usable centrality map is on disk.
-    The bounded warm-path degrade needs the most recent centrality regardless of
-    that count drift: a stale-but-real centrality signal is safer than a fresh
-    one that never completes. This loader gates only on the schema/embed_dim/
-    cache_version parity (the same fence `load_last_good_structural` uses), so a
-    child centrality timeout can reuse the prior cycle's result instead of
-    recomputing exact betweenness in the long-lived parent.
-
-    Returns the `{node_id: centrality}` map, or None when the cache is absent,
-    fails the parity gate, predates the compact-centrality format, or carries an
-    empty map.
-    """
     data = _load_and_decrypt_cache(store)
     if data is None:
         return None
     if data.get("cache_version") != CACHE_VERSION:
         return None
-    # Parity is the key's TAIL whatever its arity (see consult_overlay).
     saved_key = tuple(data.get("key", []))
     if len(saved_key) < 3:
         return None
@@ -1345,15 +1119,9 @@ def load_recall_structural(store: Any) -> "tuple":
     if get_current_generation() == 0:
         load_current_generation_from_snapshot(store)
     try:
-        # The overlay freshness/parity gates run on every call (cheap: the
-        # snapshot decrypt and the UUID-heavy decode are both memoized by
-        # file identity at their own layers), so no gate is ever bypassed.
         overlay_result = consult_overlay(store)
         if not isinstance(overlay_result, _OverlayBypass):
             ov_assignment, ov_rich_club = overlay_result
-            # (max_degree, node_degrees) decode memo — pure function of file
-            # content like the assignment decode; the node_degrees loop alone
-            # constructs one UUID per corpus record on every call otherwise.
             nd_identity = _cache_file_identity(store)
             nd_memo = getattr(store, "_decoded_degrees_memo", None)
             if nd_identity is not None and nd_memo is not None and nd_memo[0] == nd_identity:
@@ -1379,50 +1147,22 @@ def load_recall_structural(store: Any) -> "tuple":
                         nd_identity, (ov_max_degree, ov_node_degrees),
                     )
             return ov_assignment, ov_rich_club, ov_max_degree, "overlay", ov_node_degrees
-    except Exception:  # noqa: BLE001 -- overlay errors must never break recall
+    except Exception:  # noqa: BLE001
         pass
 
-    # --- In-process decoded-assignment memo -----------------------------------
-    # The structural-graph assignment (_decode_assignment) is expensive: it
-    # constructs UUID objects for every node_to_community / community_centroids /
-    # top_communities / mid_regions entry — the majority of the per-recall UUID
-    # construction overhead (~0.275 s/recall on the profiled store).  The decoded
-    # tuple is keyed on the cache FILE identity: the decode is a pure function
-    # of file content, and count-based keys churn under ambient cycle writes,
-    # re-decoding identical content on every recall.  This introduces no
-    # effective staleness beyond the existing policy — when try_load rejects a
-    # count-drifted cache the flow serves last_good, which decodes the SAME
-    # file with no count gate at all, so the served content is identical
-    # either way and only the redundant decode is skipped.
-    #
-    # The memo is stored as a store-instance attribute so two distinct open
-    # stores never share a decoded assignment.
     current_key = _cache_file_identity(store)
     existing_memo: "tuple | None" = getattr(store, "_decoded_structural_memo", None)
     if current_key is not None and existing_memo is not None:
         memo_key, memo_decoded = existing_memo
         if memo_key == current_key:
-            # Cache hit: return the previously decoded tuple without re-reading
-            # or re-decoding the on-disk cache.  The rich_club, max_degree, and
-            # node_degrees fields are included so the full return tuple is correct.
             return memo_decoded
 
-    # Single-flight the miss-path decode: a burst of concurrent recalls right
-    # after a write (the write changed the counts, so every one of them misses
-    # the memo simultaneously) must run the expensive decode ONCE — the losers
-    # wait on the lock, then take the winner's freshly-stored memo on the
-    # double-check instead of each burning a whole decode on the GIL. The lock
-    # is per-store (stored lazily on the store instance; setdefault-style via
-    # a module lock so two threads never install different locks).
     with _STRUCTURAL_DECODE_LOCK_GUARD:
         decode_lock = getattr(store, "_structural_decode_lock", None)
         if decode_lock is None:
             decode_lock = threading.Lock()
             store._structural_decode_lock = decode_lock
     with decode_lock:
-        # Double-check: a peer may have decoded and memoized while this caller
-        # waited. Re-derive the key too — the peer's decode is only reusable
-        # for the SAME file content this caller would decode.
         existing_memo = getattr(store, "_decoded_structural_memo", None)
         current_key = _cache_file_identity(store)
         if current_key is not None and existing_memo is not None:
@@ -1434,7 +1174,6 @@ def load_recall_structural(store: Any) -> "tuple":
         if cached is not None:
             assignment, rich_club, _node_payload, max_degree, node_degrees = cached
             decoded_tuple = (assignment, rich_club, int(max_degree or 0), "normal", node_degrees)
-            # Keyed on file identity: only a rewritten cache file re-decodes.
             if current_key is not None:
                 store._decoded_structural_memo = (current_key, decoded_tuple)
             return decoded_tuple
@@ -1459,11 +1198,6 @@ _rebuild_timestamp_override: str = ""
 
 
 def _maybe_emit_snapshot_near_limit(store: Any, estimated_bytes: int) -> None:
-    """One-shot per-generation telemetry when the snapshot is about to degrade.
-
-    Rate-limited to one emission per `_GEN_LOCK` window so the event remains
-    informative even when many saves fire in quick succession.
-    """
     global _snapshot_near_limit_last_gen  # noqa: PLW0603
     threshold = int(MAX_CACHE_BYTES * _SNAPSHOT_NEAR_LIMIT_FRACTION)
     if estimated_bytes < threshold:
@@ -1480,8 +1214,6 @@ def _maybe_emit_snapshot_near_limit(store: Any, estimated_bytes: int) -> None:
         )
         from iai_mcp.store import MemoryStore
 
-        # Guard against test doubles that look like a store but cannot supply
-        # the encryption key the events writer needs.
         if not isinstance(store, MemoryStore):
             return
         emit_best_effort(
@@ -1494,7 +1226,7 @@ def _maybe_emit_snapshot_near_limit(store: Any, estimated_bytes: int) -> None:
             },
             severity="info",
         )
-    except Exception:  # noqa: BLE001 -- telemetry must never break save
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -1519,17 +1251,9 @@ def save(
             centrality_map[str(k)] = float(v.get("centrality") or 0.0)
         payload_record_count = len(centrality_map)
     elif centrality:
-        # No large node_payload this call (the DB->child streaming rebuild
-        # never builds one) -- persist the already-computed compact centrality
-        # directly so save() does not zero a caller's centrality just because
-        # it has no per-node payload to extract it from.
         centrality_map = {str(k): float(v) for k, v in centrality.items()}
         payload_record_count = int(node_count or 0)
 
-    # Serialize per-node degree map — compact (one int per node) so it is kept
-    # through the size-cap shedding that may drop node_payload.  Stored as a
-    # flat {str(node_id): int} map; an absent or empty map degrades gracefully
-    # at load time (callers fall back to the bounded-traversal count).
     serialized_node_degrees: dict[str, int] = {}
     if node_degrees:
         for nid, deg in node_degrees.items():
@@ -1544,15 +1268,9 @@ def save(
         "assignment": _encode_assignment(assignment),
         "rich_club": _encode_rich_club(rich_club),
         "node_payload": {},
-        # Compact, expensive-to-recompute results that must outlive the size-cap
-        # shedding of node_payload. The map is a flat {node_id: centrality}; the
-        # count records the corpus size the cache was built at so drift can be
-        # measured even after node_payload is dropped.
         "centrality": centrality_map,
         "payload_record_count": int(payload_record_count),
         "max_degree": int(max_degree or 0),
-        # Per-node true hebbian degree map (node_id -> int).  Enables bounded
-        # traversal fan-out without clamping the ranking degree numerator.
         "node_degrees": serialized_node_degrees,
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "generation": int(_snapshot_generation()),
@@ -1561,9 +1279,6 @@ def save(
 
     projected_bytes = _estimate_serialised_bytes(data)
     if node_payload:
-        # Must equal _estimate_serialised_bytes' node_payload coefficient
-        # (_NODE_PAYLOAD_BYTES_PER_RECORD + _JSON_DICT_ENTRY_OVERHEAD + 38) —
-        # drift here moves the shed boundary.
         projected_bytes += payload_record_count * (
             _NODE_PAYLOAD_BYTES_PER_RECORD + _JSON_DICT_ENTRY_OVERHEAD + 38
         )
@@ -1574,9 +1289,6 @@ def save(
         for k, v in node_payload.items():
             if not isinstance(v, dict):
                 continue
-            # The cache is JSON, so the vector must be encoded as a list here.
-            # A caller may hand over graph-owned payloads, whose vectors are
-            # float32 buffers — a bare truth test on one raises.
             raw_emb = v.get("embedding")
             if raw_emb is None:
                 raw_emb = []
@@ -1589,20 +1301,12 @@ def save(
                 "pinned": bool(v.get("pinned", False)),
                 "tags": [str(t) for t in raw_tags if t is not None],
                 "language": str(v.get("language", "en") or "en"),
-                # Rank columns: dropping any of these silently kills the
-                # matching rank term for every cache-served recall (aaak
-                # overlap, age decay, stability) until the next rebuild.
                 "aaak_index": str(v.get("aaak_index", "") or ""),
                 "created_at": str(v.get("created_at", "") or ""),
                 "stability": float(v.get("stability", 0.5) or 0.5),
             }
         data["node_payload"] = encoded_node_payload
 
-    # Shedding order: the large rebuildable payload is never built over cap;
-    # if still over cap, drop the assignment's centroids/mid_regions next. The
-    # compact `centrality` map and `payload_record_count` are NEVER shed —
-    # they are the results the warm read path reuses to skip the betweenness
-    # recompute.
     if _estimate_serialised_bytes(data) > MAX_CACHE_BYTES:
         if isinstance(data.get("assignment"), dict):
             data["assignment"]["community_centroids"] = {}
@@ -1671,9 +1375,7 @@ def save_with_generation(
             node_count=node_count,
         )
     finally:
-        # The snapshot on disk carries next_gen; the module epoch must commit
-        # to the SAME value, and only once the bytes are durable. A failed or
-        # raising save leaves the module epoch untouched (no epoch running
+        # A failed or raising save leaves the module epoch untouched (no epoch running
         # ahead of disk) and must not zero the dirty counter.
         with _GEN_LOCK:
             _rebuild_timestamp_override = ""
@@ -1686,13 +1388,6 @@ def save_with_generation(
 
 
 def invalidate_at_root(root: Any) -> None:
-    """Delete the warm-graph snapshot under ``root`` so the next build re-streams
-    the full corpus.
-
-    Takes a store root path directly (not a store handle) so the storage layer
-    can invalidate the snapshot at the moment a row's embedding lands without
-    holding a store reference. Unlinking is key-free — the AES fence is untouched.
-    """
     if root is None:
         return
     path = Path(root) / CACHE_FILENAME
@@ -1704,11 +1399,6 @@ def invalidate_at_root(root: Any) -> None:
 
 
 def invalidate(store: Any) -> None:
-    # Explicit invalidation is a demand for a FRESH build: drop the in-process
-    # warm bundle too, so the next build_runtime_graph rebuilds inline instead
-    # of serving the stale bundle while refreshing behind it (the
-    # stale-while-revalidate path is reserved for ambient churn, where no
-    # caller asked for freshness).
     try:
         if hasattr(store, "_warm_graph_bundle"):
             store._warm_graph_bundle = None
@@ -1718,9 +1408,9 @@ def invalidate(store: Any) -> None:
 
 
 def _rebuild_and_save_rgc(store: Any, *, force: bool = False) -> dict:
-    import multiprocessing
     import time
 
+    from iai_mcp._spawn import spawn_context
     from iai_mcp.community import CommunityAssignment
     from iai_mcp.events import (
         TELEMETRY_RGC_WORKER_CRASH,
@@ -1739,26 +1429,12 @@ def _rebuild_and_save_rgc(store: Any, *, force: bool = False) -> dict:
 
     with _PERSISTENT_GRAPH_LOCK:
         if not force:
-            # Skip the rebuild (and its allocation) only when the cached snapshot
-            # is still usable for recall. The read path's structural source is
-            # the authoritative signal: warm iff overlay/normal, cold otherwise.
-            # It already folds in no-snapshot / parity / epoch / generation==0 /
-            # age+dirty fuse. The dirty counter is a separate write-volume signal,
-            # so a cache can be cold while the counter is zero — gate on both.
             try:
                 structural_source = load_recall_structural(store)[3]
-            except Exception:  # noqa: BLE001 -- a probe failure must never drop a warm-up
-                structural_source = "cold_degrade"  # fail toward rebuilding
+            except Exception:  # noqa: BLE001
+                structural_source = "cold_degrade"
             cache_is_warm = structural_source in ("overlay", "normal")
             if cache_is_warm:
-                # Structural decodability alone does not prove the cache is
-                # USABLE for recall: a cache saved before the centrality
-                # stream landed (or on any path that wrote no node_payload
-                # and no centrality) decodes fine but carries an empty
-                # centrality map. Skipping on structural warmth alone would
-                # inherit that wiped state forever across a restart, since
-                # the dirty counter itself resets to 0 on every process
-                # start. Require populated centrality too.
                 cache_results = try_load_cache_results(store)
                 cache_is_warm = cache_results is not None and len(cache_results[0]) > 0
             if cache_is_warm and get_dirty_counter() <= _fuse_dirty_threshold(store):
@@ -1770,20 +1446,14 @@ def _rebuild_and_save_rgc(store: Any, *, force: bool = False) -> dict:
                     "generation": get_current_generation(),
                 }
 
-        # Estimate the dataset size up-front so the watchdog timeout can be
-        # scaled to the workload. `active_records_count` is the cheap
-        # COUNT(*) under the same predicate used by the streaming SELECT.
         try:
             est_node_count = int(store.active_records_count())
         except Exception:  # noqa: BLE001
             est_node_count = 0
 
-        # Spawn the worker. Spawn-context (not fork) so the child re-imports
-        # cleanly on macOS and Linux; the child closes its end after start so
-        # the parent does not hold a half-of-pipe alive on crash detection.
         first_spawn_flag = not _first_spawn_seen
         timeout_s = _resolve_timeout(est_node_count)
-        ctx = multiprocessing.get_context("spawn")
+        ctx = spawn_context()
         parent_conn, child_conn = ctx.Pipe(duplex=True)
         process = ctx.Process(
             target=_worker_entry_indirection,
@@ -1798,8 +1468,6 @@ def _rebuild_and_save_rgc(store: Any, *, force: bool = False) -> dict:
         node_count = 0
         t0 = time.perf_counter()
         try:
-            # Stream the projection. The dedicated read-only connection means
-            # the shared write lock is never held during streaming.
             ro_conn = open_ro_connection(db_path)
             try:
                 with read_transaction(ro_conn):
@@ -1817,21 +1485,14 @@ def _rebuild_and_save_rgc(store: Any, *, force: bool = False) -> dict:
                     pass
                 ro_conn = None
 
-            # Receive the compact result.
             result = _drain_worker_result(parent_conn, timeout=timeout_s)
 
             process.join(timeout=5.0)
-            # A fully-drained result IS success. exitcode None just means the
-            # child is still tearing down (graph + JIT teardown outgrows the
-            # join window as the corpus scales) — the finally-terminate reaps
-            # it. Raising here threw away a GOOD result and retried the whole
-            # compute every cycle: a permanent full-CPU rebuild loop.
             if process.exitcode not in (0, None):
                 raise WorkerCrashedError(
                     f"worker exited with code {process.exitcode}"
                 )
 
-            # Reassemble parent-side.
             assignment = CommunityAssignment(
                 node_to_community=result["node_to_community"],
                 community_centroids=result["community_centroids"],

@@ -1,5 +1,3 @@
-"""Opt-in latency evidence for the salience_level rank-fusion multiplier."""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -47,10 +45,6 @@ def _mk_rec(text: str, embedding: list[float]) -> MemoryRecord:
 
 @pytest.mark.perf
 def test_salience_level_recall_latency_report(tmp_path):
-    """Opt-in latency evidence: the salience_level multiplier is one
-    getattr/dict-field passthrough (SALIENCE_LEVEL_RANK.get(rec.salience_level))
-    plus one multiply per candidate -- no new store query, decrypt, or I/O.
-    Reported for the record, not gated on a wall-clock ceiling."""
     import time as _time
 
     from iai_mcp.embed import Embedder
@@ -64,7 +58,6 @@ def test_salience_level_recall_latency_report(tmp_path):
     import iai_mcp.runtime_graph_cache as _rgc
     _rgc.save(store, a, rc)
 
-    # Warm call — model + graph caches.
     pipeline.recall_for_response(
         store=store, graph=g, assignment=a, rich_club=rc,
         embedder=embedder, cue="latency filler record 0", session_id="s1",

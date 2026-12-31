@@ -1,7 +1,3 @@
-"""Cursor host wiring: the core capture scripts plus the Cursor-specific
-session-recall and turn-capture wrappers, registered in
-~/.cursor/hooks.json.
-"""
 from __future__ import annotations
 
 import json
@@ -100,9 +96,6 @@ class TestInstaller:
             "hooks": {"stop": [{"command": foreign_cmd}]},
         }))
         install_cursor_hooks()
-        # Uninstall cannot tell this foreign wrapper from a hand-edited own
-        # entry by content alone, so it takes the safe branch: kept, not
-        # silently deleted. The invariant under test is survival, not rc.
         uninstall_cursor_hooks()
         data = json.loads((cursor_home / "hooks.json").read_text())
         cmds = [e["command"] for e in data["hooks"]["stop"]]

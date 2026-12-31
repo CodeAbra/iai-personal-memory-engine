@@ -1,13 +1,3 @@
-"""The anticipation economy is countable, end to end.
-
-Proving "the agent no longer searches" needs three instruments: every
-agent-initiated search leaves a `recall_dispatched` event with its payload
-weight; every pack build leaves a `foresight_pack_built` event with its token
-estimate; every pack actually DELIVERED leaves a line in the serve ledger the
-hook appends. The dashboard's /api/economy folds the three into the numbers
-shown to the user (packs served, tokens injected, searches remaining, saved
-tokens as a conservative lower bound).
-"""
 from __future__ import annotations
 
 import json
@@ -125,10 +115,9 @@ def test_economy_endpoint_folds_all_three_sources(driver, tmp_path, monkeypatch)
             eco = json.loads(resp.read())
         assert eco["packs_built"] == 3
         assert eco["packs_served"] == 2
-        assert eco["tokens_injected_est"] == 500  # (800+1200)/4
+        assert eco["tokens_injected_est"] == 500
         assert eco["agent_searches"] == 2
-        assert eco["avg_search_tokens_est"] == 1000  # 4000/4
-        # 2 served * (220 overhead + (1000 observed - 250 avg pack) premium)
+        assert eco["avg_search_tokens_est"] == 1000
         assert eco["tokens_saved_lower_est"] == 1940
     finally:
         server.shutdown()
@@ -204,8 +193,6 @@ def _serve_one_recall_reply(sock_path: str, reply_obj: dict):
 
 
 def test_socket_recall_fires_by_default_without_the_env_var():
-    """The durable template default is ON: an unset IAI_MCP_PER_TURN_SOCKET_ACCEL
-    must still fire the live socket recall when the daemon socket is present."""
     import shutil
     import tempfile
 
@@ -213,8 +200,6 @@ def test_socket_recall_fires_by_default_without_the_env_var():
         Path(__file__).resolve().parents[1]
         / "src/iai_mcp/_deploy/hooks/iai-mcp-per-turn-recall.sh"
     )
-    # AF_UNIX sun_path is capped near 104 bytes; pytest's own tmp_path nests
-    # deep enough to overflow it, so use a short-lived /tmp dir instead.
     root = Path(tempfile.mkdtemp(dir="/tmp", prefix="iai-recall-"))
     try:
         sock_path = str(root / ".daemon.sock")
@@ -230,14 +215,8 @@ def test_socket_recall_fires_by_default_without_the_env_var():
         env = dict(os.environ)
         env["IAI_MCP_STORE"] = str(root)
         env.pop("IAI_MCP_ROOT", None)
-        env.pop("IAI_MCP_PER_TURN_SOCKET_ACCEL", None)  # unset -> exercise the durable default
-        # Override the autouse conftest fixture's hermetic socket path with
-        # this test's own ephemeral socket -- the hook prefers
-        # IAI_DAEMON_SOCKET_PATH when set, so leaving the fixture's value in
-        # place would point the hook at a socket nothing is listening on.
+        env.pop("IAI_MCP_PER_TURN_SOCKET_ACCEL", None)
         env["IAI_DAEMON_SOCKET_PATH"] = sock_path
-        # Generous client-side socket budget so a contended CI host's listener
-        # scheduling latency can't race the hook's own timeout.
         env["IAI_MCP_RECALL_SOCKET_TIMEOUT"] = "10"
         env["IAI_MCP_FORESIGHT_PACK"] = str(root / "absent-pack.md")
         env["IAI_MCP_WORKING_TIER_CACHE"] = str(root / "absent-wt.md")
@@ -255,8 +234,6 @@ def test_socket_recall_fires_by_default_without_the_env_var():
 
 
 def test_socket_recall_still_disableable_via_explicit_zero():
-    """Setting the env var to '0' still opts a caller out — the flip changes
-    the default, not the ability to turn the accelerator off."""
     import shutil
     import tempfile
 
@@ -295,23 +272,16 @@ def test_socket_recall_still_disableable_via_explicit_zero():
 
 
 def test_savings_floor_without_observed_searches():
-    """Foresight working perfectly means ZERO observed searches — the floor
-    must still credit the avoided call overhead, not collapse to 0."""
     from iai_mcp.brainview import SEARCH_CALL_OVERHEAD_TOK, _savings_lower_est
 
     assert _savings_lower_est(25, 33324, 0) == 25 * SEARCH_CALL_OVERHEAD_TOK
     assert _savings_lower_est(0, 0, 0) == 0
-    # observed premium adds on top of the overhead floor
     assert _savings_lower_est(2, 2000, 1000) == 2 * SEARCH_CALL_OVERHEAD_TOK + 2 * (1000 - 250)
 
 
 def test_deployed_per_turn_hook_and_render_helper_stay_byte_identical_to_template(
     tmp_path, monkeypatch,
 ):
-    """An old hook running next to a stale or missing render helper is a
-    live-failure class: the dated-staleness signal silently disappears.
-    Prove the installer keeps both files byte-identical to the tracked
-    template, using a throwaway HOME -- never ~/.claude."""
     import argparse
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -338,10 +308,6 @@ def test_deployed_per_turn_hook_and_render_helper_stay_byte_identical_to_templat
 
 
 def test_per_turn_recall_block_stays_within_existing_budget():
-    """The dated-staleness render must not blow the pre-existing 3-hit /
-    [:400] per-turn injection budget. Invariant #3 bounds SessionStart;
-    per-turn injection has its own, smaller bound this guards so the
-    render change cannot grow it unbounded."""
     import sys
 
     hooks_dir = Path(__file__).resolve().parents[1] / "src/iai_mcp/_deploy/hooks"

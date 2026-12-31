@@ -1,22 +1,3 @@
-"""Permanent contract for the paired hebbian+contradicts edge fetch.
-
-The recall dispatch's degree-map build and its contradicts traversal build
-run on the identical final candidate set, differing only by their
-``edge_type`` whitelist. This file pins the fold that serves both from ONE
-``incident_edges`` call (``edge_types=["hebbian", "contradicts"]``,
-``top_k=None``) split by edge_type in Python:
-
-- exactly one paired-shape query per dispatch (no separate single-type call
-  for either edge type reaches the store);
-- each consumer's post-split edge set matches a direct single-type reference
-  query over the same candidate ids, on both storage drivers;
-- the per-node top_k cap is deterministic at weight ties, so the warm-path
-  capped hebbian half matches a capped single-type reference EXACTLY, not
-  merely as a set;
-- a paired-fetch failure degrades exactly like today's per-consumer failure
-  path: the degree map stays unset and the timestamp-view build is skipped
-  entirely, so recall_for_response receives tv_maps=None.
-"""
 from __future__ import annotations
 
 import sys
@@ -48,29 +29,11 @@ def _set_driver(monkeypatch: pytest.MonkeyPatch, driver: str) -> None:
 
 
 def _sort_key(t: tuple) -> tuple:
-    """The deterministic tie-break key: (-weight, str(neighbor), edge_type)."""
     neighbor, edge_type, weight = t
     return (-weight, str(neighbor), edge_type)
 
 
-# ---------------------------------------------------------------------------
-# Fixture corpus shared by the store-level tests (Tests 2/3): hub connected
-# to neighbours by BOTH hebbian and contradicts edges, with deliberate weight
-# ties at the top_k=50 cap boundary on the hebbian side.
-# ---------------------------------------------------------------------------
-
-
 def _build_corpus(store: MemoryStore) -> dict[str, UUID]:
-    """Insert records + hand-crafted edges covering every split case.
-
-    Returns named ids:
-      - hub: has hebbian AND contradicts neighbours, src-side and dst-side
-      - src_only_nbr / dst_only_nbr: reachable via one endpoint direction only
-      - self_loop: has a self-loop hebbian edge
-      - tie_0..tie_59: 60 hebbian neighbours of hub all at the SAME weight,
-        so the top_k=50 cap must drop exactly 10, deterministically
-      - outsider: never a queried candidate id
-    """
     ids: dict[str, UUID] = {}
     for name in ("hub", "src_only_nbr", "dst_only_nbr", "self_loop", "outsider"):
         rec = _make(text=f"record {name}")
@@ -83,28 +46,16 @@ def _build_corpus(store: MemoryStore) -> dict[str, UUID]:
         store.insert(rec)
         ids[name] = rec.id
 
-    # hub -> src_only_nbr (hub is src; src-side match), hebbian
     store.boost_edges([(ids["hub"], ids["src_only_nbr"])], delta=0.42, edge_type="hebbian")
-    # dst_only_nbr -> hub (hub is dst; dst-side match), hebbian
     store.boost_edges([(ids["dst_only_nbr"], ids["hub"])], delta=0.55, edge_type="hebbian")
-    # self-loop, hebbian
     store.boost_edges([(ids["self_loop"], ids["self_loop"])], delta=0.31, edge_type="hebbian")
-    # contradicts edge between hub and dst_only_nbr
     store.boost_edges([(ids["hub"], ids["dst_only_nbr"])], delta=0.77, edge_type="contradicts")
-    # contradicts-only neighbour: dst_only_nbr also reachable via contradicts
-    # from src_only_nbr, proving contradicts and hebbian sets are independent
     store.boost_edges([(ids["src_only_nbr"], ids["dst_only_nbr"])], delta=0.20, edge_type="contradicts")
 
-    # 60 tied-weight hebbian neighbours of hub for the top_k=50 cap boundary.
     for name in tie_names:
         store.boost_edges([(ids["hub"], ids[name])], delta=0.60, edge_type="hebbian")
 
     return ids
-
-
-# ---------------------------------------------------------------------------
-# Test 1: exactly one paired query per dispatch.
-# ---------------------------------------------------------------------------
 
 
 class _StubEmbedder:
@@ -183,11 +134,6 @@ def _isolated_keyring(monkeypatch):
 
 
 def _seed_paired_dispatch_corpus(store: MemoryStore, cue_vec: list[float]) -> UUID:
-    """Seed a store whose candidates carry BOTH hebbian and contradicts
-    edges among them, so the fold's non-vacuity precondition holds: dispatch
-    must actually observe edge-type-filtered traversal call(s). Includes
-    extra ANN-similar filler records beyond the edge-connected ones for a
-    realistic multi-candidate recall spread."""
     target_id = uuid4()
     target = _make_rec(target_id, seed=1, surface="paired fold target", embedding=cue_vec)
     store.insert(target)
@@ -196,9 +142,6 @@ def _seed_paired_dispatch_corpus(store: MemoryStore, cue_vec: list[float]) -> UU
     for i, nid in enumerate(neighbor_ids):
         store.insert(_make_rec(nid, seed=50 + i, surface=f"paired fold neighbour {i}"))
 
-    # Extra filler candidates similar enough to the cue to enter the ANN
-    # candidate set but ranked below the token budget cutoff — widens the
-    # candidate set beyond the final hit set.
     for i in range(20):
         store.insert(_make_rec(uuid4(), seed=200 + i, surface=f"filler candidate {i}"))
     flush_record_buffer(store)
@@ -212,9 +155,6 @@ def _seed_paired_dispatch_corpus(store: MemoryStore, cue_vec: list[float]) -> UU
 
 
 def test_dispatch_issues_exactly_one_paired_edge_type_query(tmp_path, monkeypatch):
-    """core.dispatch must serve the hebbian + contradicts traversals from ONE
-    incident_edges call whose edge_types whitelist covers both, never from
-    two separate single-type calls."""
     store = MemoryStore(path=tmp_path / "store")
     cue_vec = _seeded_vec(1)
     _seed_paired_dispatch_corpus(store, cue_vec)
@@ -231,13 +171,6 @@ def test_dispatch_issues_exactly_one_paired_edge_type_query(tmp_path, monkeypatc
 
     monkeypatch.setattr(store, "incident_edges", _spy_incident)
 
-    # The anti-hits enrichment pass (pipeline._find_anti_hits) legitimately
-    # issues its own single-type contradicts call over the FINAL ranked hit
-    # ids — a separate mechanism from the candidate-set traversals this
-    # fold covers. Mark calls made from inside that function directly (by
-    # call-stack identity) rather than inferring it from id-set/order, so a
-    # small fixture where the two sets coincide can never produce a false
-    # pass or a false fail here.
     import iai_mcp.pipeline as _pipeline_mod
 
     anti_hits_call_count = {"n": 0}
@@ -275,11 +208,6 @@ def test_dispatch_issues_exactly_one_paired_edge_type_query(tmp_path, monkeypatc
     )
 
 
-# ---------------------------------------------------------------------------
-# Test 2: consumer identity, both drivers — split-by-type vs separate calls.
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_paired_split_matches_separate_single_type_calls_uncapped(tmp_path, monkeypatch, driver):
     _set_driver(monkeypatch, driver)
@@ -308,24 +236,17 @@ def test_paired_split_matches_separate_single_type_calls_uncapped(tmp_path, monk
     assert set(contr_split.keys()) == set(contr_ref.keys())
 
     for qid in candidates:
-        # top_k=None output is unsorted scan order — compare as sorted lists
-        # under the deterministic key (SET-identity for the uncapped pair).
         assert sorted(hebb_split[qid], key=_sort_key) == sorted(hebb_ref[qid], key=_sort_key), (
             f"hebbian split mismatch for {qid}"
         )
         assert sorted(contr_split[qid], key=_sort_key) == sorted(contr_ref[qid], key=_sort_key), (
             f"contradicts split mismatch for {qid}"
         )
-        # empty-list entry preserved even when a candidate has neither type
         assert qid in hebb_split and qid in contr_split
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_paired_split_capped_hebbian_matches_direct_reference_exactly(tmp_path, monkeypatch, driver):
-    """The warm-path per-node cap (50, highest-weight-first) applied AFTER the
-    split must equal a direct edge_types=["hebbian"], top_k=50 reference call
-    with EXACT list equality — provable only with the deterministic tie-break
-    since 60 tied-weight neighbours share the cap boundary."""
     _set_driver(monkeypatch, driver)
     store = MemoryStore(path=tmp_path)
     ids = _build_corpus(store)
@@ -354,8 +275,6 @@ def test_paired_split_capped_hebbian_matches_direct_reference_exactly(tmp_path, 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_paired_split_covers_every_endpoint_and_type_combination(tmp_path, monkeypatch, driver):
-    """Coverage: src-only, dst-only, both-endpoint, self-loop, only-hebbian,
-    only-contradicts, both, and neither must all split correctly."""
     _set_driver(monkeypatch, driver)
     store = MemoryStore(path=tmp_path)
     ids = _build_corpus(store)
@@ -372,35 +291,24 @@ def test_paired_split_covers_every_endpoint_and_type_combination(tmp_path, monke
     hebb_split = {q: [t for t in lst if t[1] == "hebbian"] for q, lst in paired.items()}
     contr_split = {q: [t for t in lst if t[1] == "contradicts"] for q, lst in paired.items()}
 
-    # hub: both hebbian (src_only_nbr, dst_only_nbr, 60 ties) AND contradicts
-    # (dst_only_nbr) neighbours.
     hub_hebb_neighbors = {str(n) for (n, _et, _wt) in hebb_split[ids["hub"]]}
     hub_contr_neighbors = {str(n) for (n, _et, _wt) in contr_split[ids["hub"]]}
     assert str(ids["src_only_nbr"]) in hub_hebb_neighbors
     assert str(ids["dst_only_nbr"]) in hub_hebb_neighbors
     assert str(ids["dst_only_nbr"]) in hub_contr_neighbors
-    assert len(hub_hebb_neighbors) == 62  # src_only_nbr + dst_only_nbr + 60 ties
+    assert len(hub_hebb_neighbors) == 62
 
-    # src_only_nbr: only-contradicts neighbour (dst_only_nbr), no hebbian.
     assert contr_split[ids["src_only_nbr"]], "src_only_nbr must have a contradicts edge"
     assert not hebb_split[ids["src_only_nbr"]] or all(
         str(n) != str(ids["dst_only_nbr"]) for (n, _et, _wt) in hebb_split[ids["src_only_nbr"]]
     )
 
-    # self_loop: hebbian self-loop appears exactly once, no double-append.
     self_str = str(ids["self_loop"])
     occurrences = [n for (n, _et, _wt) in hebb_split[ids["self_loop"]] if str(n) == self_str]
     assert len(occurrences) == 1
 
-    # outsider: never a candidate elsewhere — but IS itself queried here with
-    # neither edge type, so it must have an empty-list entry for both splits.
     assert hebb_split[ids["outsider"]] == []
     assert contr_split[ids["outsider"]] == []
-
-
-# ---------------------------------------------------------------------------
-# Test 3: tie-break determinism — both drivers, both neighbour-key modes.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -425,18 +333,10 @@ def test_incident_edges_top_k_tie_break_is_deterministic(tmp_path, monkeypatch, 
         f"reference={reference!r}"
     )
 
-    # Re-running must produce the IDENTICAL order (determinism, not just
-    # matching one reference call by chance).
     live_again = store.incident_edges(
         candidates, edge_types=["hebbian"], top_k=50, neighbor_keys_as_str=as_str,
     )
     assert live_again[ids["hub"]] == live[ids["hub"]]
-
-
-# ---------------------------------------------------------------------------
-# Test 4: dispatch-level consumer equivalence — each consumer's edge set must
-# match a direct single-type reference query over the same candidate ids.
-# ---------------------------------------------------------------------------
 
 
 def test_dispatch_consumers_match_direct_reference_calls(tmp_path, monkeypatch):
@@ -469,22 +369,11 @@ def test_dispatch_consumers_match_direct_reference_calls(tmp_path, monkeypatch):
         cand_ids, edge_types=["contradicts"], top_k=None, neighbor_keys_as_str=True,
     )
 
-    # Both references must be non-vacuous: the seeded corpus guarantees each
-    # consumer sees at least one edge among the traversed candidates.
     assert any(v for v in hebb_cold_ref.values()), "hebbian reference is vacuously empty"
     assert any(v for v in contr_ref.values()), "contradicts reference is vacuously empty"
 
 
-# ---------------------------------------------------------------------------
-# Test 5: fail-safe degrade — paired-fetch failure reproduces today's shape.
-# ---------------------------------------------------------------------------
-
-
 def test_paired_fetch_failure_degrades_to_tv_maps_none(tmp_path, monkeypatch):
-    """A failure in the paired-shape incident_edges call (edge_types covering
-    both hebbian and contradicts) must degrade the same way a single-consumer
-    fetch failure would: both tv maps reset and the tv build skipped, so
-    recall_for_response receives tv_maps=None."""
     store = MemoryStore(path=tmp_path / "store")
     cue_vec = _seeded_vec(3)
     _seed_paired_dispatch_corpus(store, cue_vec)

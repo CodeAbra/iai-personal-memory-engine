@@ -1,11 +1,3 @@
-"""Guards for the sqlite3-free runtime contract.
-
-The runtime import graph must not load stdlib sqlite3; only the lazy
-legacy-driver module may reach it, and only when a legacy-format store is
-actually opened. Statically, `import sqlite3` is banned from the runtime
-tree — the legacy module goes through importlib so this stays greppable.
-"""
-
 from __future__ import annotations
 
 import re
@@ -72,7 +64,7 @@ def test_corruption_not_swallowed_by_operational_handler() -> None:
     with pytest.raises(errors.DatabaseError):
         try:
             raise errors.DatabaseError("disk damage")
-        except errors.OperationalError:  # pragma: no cover - must not match
+        except errors.OperationalError:  # pragma: no cover
             pytest.fail("OperationalError handler swallowed bare DatabaseError")
 
 

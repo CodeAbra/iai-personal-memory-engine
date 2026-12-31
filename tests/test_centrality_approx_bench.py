@@ -1,24 +1,3 @@
-"""Fidelity bench that picks the warm-path approximate centrality method.
-
-Exact Brandes betweenness is intractable on the warm envelope at scale, so the
-warm graph child computes a bounded approximation instead. This bench is the
-decision-maker: on synthetic scale-free / community graphs small enough that the
-EXACT baseline is computable in-test, it measures each candidate against exact
-betweenness and asserts the winner clears the fidelity + stability gate.
-
-Gates (per the locked design):
-  - Fidelity: Seed Jaccard@K >= 0.90 median, where K is the real seed count
-    (top 10% by centrality, mirroring ``rich_club_nodes``). Kendall tau on the
-    top-2K union is reported.
-  - Stability: three runs with the same deterministic config produce an
-    IDENTICAL top-K seed set (Jaccard@K == 1.0) -- proves no per-cycle flicker.
-  - Ops: each candidate's wall-clock is a small fraction of exact at the test
-    size; the ratio is reported with an extrapolation note for 30k / 100k.
-
-The winning method (the one that clears fidelity + stability at the lowest cost)
-must match ``centrality_approx.runtime_method()`` so the bench and the runtime
-default cannot diverge.
-"""
 from __future__ import annotations
 
 import math
@@ -39,31 +18,14 @@ from iai_mcp.centrality_approx import (
 from iai_mcp.graph import MemoryGraph
 
 
-# Test sizes: large enough for genuine betweenness variation, small enough that
-# the exact baseline runs in-test in a few seconds.
 SIZES = [1000, 2500]
 SEED_PERCENT = 0.10
-# Fidelity floor with real margin: the sampled estimator lands ~0.89-0.92 on
-# these graphs depending on the numpy/scipy/toolchain build, so a 0.90 gate
-# had zero margin and tripped on runner env drift with the estimator
-# unchanged (observed 0.8957 on CI). A genuine estimator regression drops
-# Jaccard well below this band, not by fractions of a point.
 JACCARD_MEDIAN_GATE = 0.88
 
-# Sampled-betweenness pivot count for the bench. Deliberately a fraction of the
-# smallest test size so the bench exercises a genuine approximation, not a
-# disguised exact pass.
 BENCH_K = 256
 
 
 def _scale_free_community_graph(n: int, seed: int) -> MemoryGraph:
-    """A community-structured, heavy-tailed-degree graph with real bridges.
-
-    Built so betweenness has structure worth approximating: ``c`` dense
-    communities (each an internal random graph) wired together by a sparse set
-    of inter-community bridge edges. The bridges are the high-betweenness nodes
-    the seed set must recover. Fully deterministic from ``seed``.
-    """
     rng = np.random.default_rng(seed)
     ids = [uuid4() for _ in range(n)]
     g = MemoryGraph()
@@ -72,7 +34,6 @@ def _scale_free_community_graph(n: int, seed: int) -> MemoryGraph:
 
     n_comms = max(2, int(math.sqrt(n)) // 2)
     comm_size = n // n_comms
-    # Intra-community edges: a backbone path + random chords for a heavy tail.
     for c in range(n_comms):
         lo = c * comm_size
         hi = n if c == n_comms - 1 else (c + 1) * comm_size
@@ -86,8 +47,6 @@ def _scale_free_community_graph(n: int, seed: int) -> MemoryGraph:
             if a != b:
                 g.add_edge(ids[a], ids[b], weight=1.0)
 
-    # Inter-community bridges: connect a few nodes across communities so the
-    # bridge nodes carry high betweenness.
     n_bridges = max(n_comms, n // 50)
     for _ in range(n_bridges):
         a = int(rng.integers(0, n))
@@ -98,12 +57,6 @@ def _scale_free_community_graph(n: int, seed: int) -> MemoryGraph:
 
 
 def _top_k_set(score_map: dict, k: int) -> set:
-    """The ``k`` highest-scoring node ids, ties broken by node-id sort order.
-
-    The tie-break matches ``rich_club_nodes`` (which sorts ``centrality.items()``
-    by value descending) closely enough for the overlap metric: both rank by
-    score, and the seed set is what feeds recall.
-    """
     ranked = sorted(score_map.items(), key=lambda kv: (-kv[1], str(kv[0])))
     return {nid for nid, _ in ranked[:k]}
 
@@ -118,7 +71,6 @@ def _jaccard(a: set, b: set) -> float:
 
 
 def _kendall_tau_on_union(exact: dict, approx: dict, union_nodes: list) -> float:
-    """Kendall tau-b between exact and approx rankings over ``union_nodes``."""
     n = len(union_nodes)
     if n < 2:
         return 1.0
@@ -135,7 +87,6 @@ def _kendall_tau_on_union(exact: dict, approx: dict, union_nodes: list) -> float
                 concordant += 1
             elif prod < 0:
                 discordant += 1
-            # ties contribute to neither (tau-b denominator handles them)
     denom = concordant + discordant
     if denom == 0:
         return 1.0
@@ -143,13 +94,10 @@ def _kendall_tau_on_union(exact: dict, approx: dict, union_nodes: list) -> float
 
 
 def _exact_centrality(graph: MemoryGraph) -> dict:
-    """Exact betweenness as the bench baseline, percentile-normalized so it is
-    directly comparable to the candidates' normalized output for tau."""
     return graph.centrality()
 
 
 def _evaluate(method: str, k: int) -> dict:
-    """Run ``method`` across all SIZES and aggregate fidelity / stability / ops."""
     jaccards: list[float] = []
     taus: list[float] = []
     exact_times: list[float] = []
@@ -177,8 +125,6 @@ def _evaluate(method: str, k: int) -> dict:
         union = list(exact_top | approx_top)
         taus.append(_kendall_tau_on_union(exact, approx, union))
 
-        # Stability: re-run the candidate three times; the deterministic config
-        # must yield an identical top-K set every time (Jaccard == 1.0).
         runs = [
             _top_k_set(
                 approximate_centrality(graph, method=method, k=k, normalize=False),
@@ -209,7 +155,6 @@ def _evaluate(method: str, k: int) -> dict:
 
 @pytest.fixture(scope="module")
 def bench_results() -> dict:
-    """Evaluate both candidates once for the whole module."""
     sampled = _evaluate(METHOD_SAMPLED_BETWEENNESS, k=BENCH_K)
     harmonic = _evaluate(METHOD_HARMONIC, k=BENCH_K)
     return {
@@ -232,7 +177,6 @@ def _report(label: str, r: dict) -> str:
 
 
 def test_report_both_candidates(bench_results: dict, capsys) -> None:
-    """Always print both candidates' numbers so the decision is auditable."""
     sampled = bench_results[METHOD_SAMPLED_BETWEENNESS]
     harmonic = bench_results[METHOD_HARMONIC]
     with capsys.disabled():
@@ -242,7 +186,6 @@ def test_report_both_candidates(bench_results: dict, capsys) -> None:
 
 
 def test_sampled_betweenness_stability_no_flicker(bench_results: dict) -> None:
-    """The deterministic config produces an identical top-K seed set every run."""
     r = bench_results[METHOD_SAMPLED_BETWEENNESS]
     assert r["stability_min"] == 1.0, (
         f"sampled_betweenness flickers across runs: {_report('sampled', r)}"
@@ -257,8 +200,6 @@ def test_harmonic_stability_no_flicker(bench_results: dict) -> None:
 
 
 def test_winner_passes_fidelity_gate(bench_results: dict) -> None:
-    """At least one candidate clears the fidelity gate, and the runtime default
-    points at a candidate that does (so the bench and runtime cannot diverge)."""
     passing = {
         name: r
         for name, r in bench_results.items()
@@ -278,7 +219,6 @@ def test_winner_passes_fidelity_gate(bench_results: dict) -> None:
 def test_centrality_for_runtime_exact_below_cutoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Below the cutoff the dispatcher returns the exact map verbatim."""
     from iai_mcp.centrality_approx import centrality_for_runtime
 
     monkeypatch.setenv("IAI_MCP_RGC_CENTRALITY_EXACT_BELOW", "5000")
@@ -293,8 +233,6 @@ def test_centrality_for_runtime_exact_below_cutoff(
 def test_centrality_for_runtime_approx_above_cutoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Above the cutoff the dispatcher approximates, and the approximation tracks
-    the exact top-K bridge seeds at the fidelity gate."""
     from iai_mcp.centrality_approx import centrality_for_runtime
 
     monkeypatch.setenv("IAI_MCP_RGC_CENTRALITY_EXACT_BELOW", "100")
@@ -314,7 +252,6 @@ def test_centrality_for_runtime_approx_above_cutoff(
 def test_centrality_for_runtime_deterministic_no_flicker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The approximate dispatch yields a byte-identical map on repeated calls."""
     from iai_mcp.centrality_approx import centrality_for_runtime
 
     monkeypatch.setenv("IAI_MCP_RGC_CENTRALITY_EXACT_BELOW", "100")
@@ -326,15 +263,12 @@ def test_centrality_for_runtime_deterministic_no_flicker(
 
 
 def test_runtime_default_is_lowest_cost_passing(bench_results: dict) -> None:
-    """The runtime default is the cheapest candidate that clears the gate --
-    sampled betweenness preferred when it passes (closest to the exact signal)."""
     passing = {
         name: r
         for name, r in bench_results.items()
         if r["jaccard_median"] >= JACCARD_MEDIAN_GATE and r["stability_min"] == 1.0
     }
     assert passing
-    # Prefer sampled betweenness when it passes; else the cheapest passing method.
     if METHOD_SAMPLED_BETWEENNESS in passing:
         expected = METHOD_SAMPLED_BETWEENNESS
     else:

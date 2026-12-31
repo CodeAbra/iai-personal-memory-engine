@@ -1,7 +1,3 @@
-"""The SLEEP/exception fallback dispatchers pad an absent cue_embedding with
-zeros; recall must embed the cue TEXT itself — ranking by distance to the
-zero vector returns cue-irrelevant memories, breaking 'the hippocampus
-answers correctly on every path' exactly during consolidation."""
 from __future__ import annotations
 
 import pytest

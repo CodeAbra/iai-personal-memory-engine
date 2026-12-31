@@ -1,17 +1,3 @@
-"""Membership-exact proof: the resident Rust rank index vs today's
-LexicalIndex, over a corpus containing an `embedding_pending` row.
-
-`build_runtime_graph` and the live recall path's resident-candidate cache
-both exclude pending rows at the SQL level (matching the vector/cosine
-scan's exclusion), while `LexicalIndex` includes them. Feeding pending rows
-into the Rust index with a zero vector and `pending=True` closes that
-membership gap. The corpus-wide graph built here matches
-`build_runtime_graph`'s active-only scope but skips its
-community-detection/centrality machinery, which is irrelevant to index
-membership -- NOT a stand-in for the recall path's per-call hydrated
-candidate set, whose accumulation is a strict subset by design and out of
-scope for this proof.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -26,7 +12,7 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.store._rank_index import rank_index_for
 from iai_mcp.types import MemoryRecord
 
-_DIM = 16  # small synthetic dim -- keeps this a single-file, native-embedder-free test
+_DIM = 16
 _PENDING_TOKEN = "quirkalphamarker"
 
 
@@ -83,10 +69,6 @@ def _make_rec(rid: UUID, surface: str, embedding: list[float]) -> MemoryRecord:
 
 
 def _build_corpus(store: MemoryStore) -> dict[str, UUID]:
-    """Three ordinary records plus one `embedding_pending` record, all
-    within the `tombstoned_at IS NULL` scope `LexicalIndex`'s build query
-    covers -- the pending row's surface carries a distinctive token so its
-    postings/BM25 inclusion is directly checkable."""
     ids = {"normal_1": uuid4(), "normal_2": uuid4(), "normal_3": uuid4()}
     store.insert(_make_rec(ids["normal_1"], "alpha filler record", _unit_vec(1)))
     store.insert(_make_rec(ids["normal_2"], "beta filler record", _unit_vec(2)))
@@ -109,10 +91,6 @@ def _build_corpus(store: MemoryStore) -> dict[str, UUID]:
 
 
 def _build_corpus_wide_graph(store: MemoryStore) -> MemoryGraph:
-    """Every active, non-pending record -- the same
-    `tombstoned_at IS NULL AND COALESCE(embedding_pending, 0) = 0` scope
-    `retrieve.build_runtime_graph` streams, without its
-    community-detection/centrality machinery."""
     graph = MemoryGraph()
     ids: list[UUID] = []
     for row in store.iter_record_columns(
@@ -181,14 +159,6 @@ def test_pending_row_in_lexical_out_of_cosine(_store: MemoryStore):
         "candidate inclusion, matching today's LexicalIndex"
     )
 
-    # Today's actual cosine-scan candidate source is the corpus-wide graph
-    # (pipeline.py scores over graph._node_payload); it already excludes
-    # pending rows by construction (build_runtime_graph's own SQL filter,
-    # unrelated to this plan). No Rust cosine kernel exists yet at this
-    # phase (no `cosine` token in lib.rs) for the resident `pending` flag
-    # to filter against directly -- the flag + zero vector proven above are
-    # the resident-state contract a future Rust-side cosine consumer
-    # (265-05/06) will filter on to reproduce this same exclusion.
     assert str(ids["pending"]) not in graph._node_payload
 
 

@@ -1,16 +1,3 @@
-"""Every served hit's reason must reconcile with its served score.
-
-Property test at the RecallResponse boundary — the surface users read —
-over randomized corpora. The oracle parses the reason grammar the scorer
-emits and recomputes the score; any future mutator that changes a served
-score without marking itself in the reason turns this red without anyone
-remembering to update a list.
-
-Printed values are rounded (3 decimals per term) and multipliers amplify
-that rounding; tolerance is 2% of |score| with a 2e-3 absolute floor
-(3-decimal printing leaves up to ~5e-4 per active term) — wholesale
-replacements and forgotten multipliers shift scores far beyond it.
-"""
 from __future__ import annotations
 
 import re
@@ -25,15 +12,12 @@ from tests.test_recall_for_response import (
     _flat_assignment,
 )
 
-# Reasons that make no arithmetic claim: fixed labels from non-ranked lanes.
 _FIXED_REASONS = (
     "pending-recency",
     "contradicts-edge neighbour",
     "L0 identity (always skipped)",
     "low-similarity baseline anti-hit",
 )
-# Markers that declare a wholesale score replacement — arithmetic is
-# intentionally not reconcilable past them, but they MUST be present.
 _REPLACEMENT_MARKERS = (
     " | anchored-below-corrector",
     " | capped-below-superseder",
@@ -61,8 +45,6 @@ _TERM_RES = {
 
 
 def reconcile(reason: str, score: float) -> tuple[bool, bool, str]:
-    """Return (claim_checked, ok, detail). claim_checked=False means the
-    reason declares no arithmetic claim (fixed lane or replacement)."""
     if reason in _FIXED_REASONS:
         return False, True, "fixed-lane reason"
     if any(m in reason for m in _REPLACEMENT_MARKERS):
@@ -118,8 +100,6 @@ def reconcile(reason: str, score: float) -> tuple[bool, bool, str]:
 
 
 def test_reason_grammar_oracle_full_grammar() -> None:
-    # A synthetic reason exercising EVERY grammar term, in the exact order
-    # the scorer applies them; the oracle must reconstruct it to the digit.
     base = 1.0 * 0.9 + 0.3 * 0.5 + 0.05 * 0.8 - 0.05 * 0.4 + 0.041 + 0.052
     lerped = 0.7 * base + 0.3 * 0.45
     full = ((lerped * 0.973 + 0.037) * 1.2) * 2.0 * 3.0 + 0.081
@@ -135,14 +115,12 @@ def test_reason_grammar_oracle_full_grammar() -> None:
 
 
 def test_reason_grammar_oracle_self_check() -> None:
-    # A live-shaped served string — must reconcile.
     checked, ok, detail = reconcile(
         "cos 0.888*1 + aaak 0.00*0.3 + deg_norm 0.486*0.0289 "
         "- age 0.00*0.05 + stab 0.050 | xtier 1.05",
         0.999,
     )
     assert checked and ok, detail
-    # A wrong score must NOT reconcile — the oracle has teeth.
     checked, ok, _ = reconcile(
         "cos 0.888*1 + aaak 0.00*0.3 + deg_norm 0.486*0.0289 "
         "- age 0.00*0.05 + stab 0.050 | xtier 1.05",

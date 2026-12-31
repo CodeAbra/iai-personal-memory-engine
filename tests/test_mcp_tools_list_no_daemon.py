@@ -146,8 +146,8 @@ def test_tools_list_returns_without_daemon(
             f"missing={expected - names}, extra={names - expected}"
         )
         assert elapsed < 4.0, (
-            f"tools/list took {elapsed:.2f}s with no daemon — pre-fix "
-            f"regression: wrapper is blocking on bridge.start() before "
+            f"tools/list took {elapsed:.2f}s with no daemon: "
+            f"the wrapper is blocking on bridge.start() before "
             f"serving tools/list."
         )
     finally:

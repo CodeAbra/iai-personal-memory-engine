@@ -1,5 +1,3 @@
-"""Encryption key management commands for the iai-mcp operator CLI."""
-
 from __future__ import annotations
 
 import argparse
@@ -36,7 +34,7 @@ def cmd_crypto_status(args: argparse.Namespace) -> int:
         status["mode"] = mode_octal
         status["mode_secure"] = (st.st_mode & 0o077 == 0)
         status["uid"] = st.st_uid
-        if hasattr(_os, "geteuid"):  # POSIX-only; no effective-uid concept on Windows
+        if hasattr(_os, "geteuid"):
             status["uid_matches_process"] = (st.st_uid == _os.geteuid())
         status["length_bytes"] = length
         status["length_valid"] = (length == KEY_BYTES)
@@ -83,16 +81,16 @@ def _rotate_one_spool_file(
         for k in old_keys:
             try:
                 return decrypt_field(s, k, _SPOOL_AAD)
-            except Exception:  # noqa: BLE001 -- try the next retained generation
+            except Exception:  # noqa: BLE001
                 continue
         return None
 
     for _attempt in range(3):
         pre = path.stat()
         raw = path.read_bytes()
-        # Byte-level line handling: a corrupted (e.g. quarantined) line that
-        # is not valid UTF-8 must not stop the readable lines around it from
-        # re-keying — it is preserved byte-identical instead.
+        # Byte-level line handling: a corrupted (e.g. quarantined) line that is not
+        # valid UTF-8 must not stop the readable lines around it from re-keying — it is
+        # preserved byte-identical instead.
         parts = raw.split(b"\n")
         torn_tail = parts.pop()
         out: list[bytes] = []
@@ -106,7 +104,6 @@ def _rotate_one_spool_file(
             if s and is_encrypted(s):
                 plain = _decrypt_any(s)
                 if plain is None:
-                    # Unreadable under every retained generation; keep as-is.
                     out.append(ln_b + b"\n")
                     continue
                 out.append(
@@ -117,8 +114,6 @@ def _rotate_one_spool_file(
             else:
                 out.append(ln_b + b"\n")
         if torn_tail:
-            # Bytes after the last newline — a concurrent append in flight;
-            # preserved verbatim.
             out.append(torn_tail)
         if not changed:
             return 0
@@ -133,8 +128,6 @@ def _rotate_one_spool_file(
             _os.fsync(fd)
         finally:
             _os.close(fd)
-        # Fence: a hook may append between the read and this swap; replacing
-        # then would drop that turn. Re-stat and retry on any change.
         post = path.stat()
         if (
             post.st_size == pre.st_size
@@ -164,8 +157,6 @@ def _torn_tail_may_need_old_key(path: Path) -> bool:
         return False
     if b"\n" not in chunk:
         if size > len(chunk):
-            # A single unterminated line longer than the window — cannot
-            # classify, keep the generation.
             return True
         tail = chunk
     else:
@@ -176,8 +167,6 @@ def _torn_tail_may_need_old_key(path: Path) -> bool:
         s = tail.decode("utf-8")
     except UnicodeDecodeError:
         return True
-    # A truncated ciphertext line is either prefixed by the marker already
-    # or is a leading fragment of the marker itself.
     return s.startswith(CIPHERTEXT_PREFIX) or CIPHERTEXT_PREFIX.startswith(s)
 
 
@@ -192,9 +181,8 @@ def _rotate_spool_lines(old_keys: "list[bytes]", new_key: bytes, store) -> dict:
     }
     try:
         store_root = Path(store.root).resolve()
-    except Exception:  # noqa: BLE001 -- no resolvable root means no spool to rotate
+    except Exception:  # noqa: BLE001
         return report
-    # Only the default home store carries the spool (and its key).
     if store_root != _spool_root().resolve():
         return report
     spool_dir = deferred_captures_dir()
@@ -202,18 +190,15 @@ def _rotate_spool_lines(old_keys: "list[bytes]", new_key: bytes, store) -> dict:
         return report
 
     def _iter_files(d: Path) -> "list[Path]":
-        # The daemon's spool housekeeping may remove entries concurrently;
-        # a vanished directory must not abort the rotation post-key-swap.
+        # The daemon's spool housekeeping may remove entries concurrently; a vanished
+        # directory must not abort the rotation post-key-swap.
         try:
             return list(d.iterdir())
         except OSError:
             return []
 
-    # Quarantined copies hold the same ciphertext generations as the live
-    # spool — leaving them out would make them permanently unreadable once
-    # a clean rotation drops the retained key. Their failures land in a
-    # separate bucket: a broken file inside the broken-file directory must
-    # never pin the key lifecycle.
+    # Their failures land in a separate bucket: a broken file inside the broken-file
+    # directory must never pin the key lifecycle.
     live = [(p, "spool_files_skipped") for p in _iter_files(spool_dir)]
     quarantine = spool_dir / ".quarantine"
     q = [(p, "quarantine_files_skipped") for p in _iter_files(quarantine)]
@@ -228,16 +213,13 @@ def _rotate_spool_lines(old_keys: "list[bytes]", new_key: bytes, store) -> dict:
             rel = str(path)
         try:
             changed = _rotate_one_spool_file(path, old_keys, new_key)
-        except Exception as exc:  # noqa: BLE001 -- per-file isolation; report, never abort
+        except Exception as exc:  # noqa: BLE001
             report[bucket].append(f"{rel}: {exc}")
             continue
         if changed:
             report["spool_files_re_encrypted"] += 1
             report["spool_lines_re_encrypted"] += changed
         if _torn_tail_may_need_old_key(path):
-            # Bytes after the last newline cannot be re-keyed until the
-            # append completes — if they are (partial) ciphertext, dropping
-            # the outgoing generation would strand that queued turn.
             report[bucket].append(
                 f"{rel}: torn tail may hold ciphertext under the outgoing key"
             )
@@ -259,15 +241,11 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
         _uuid_literal,
     )
 
-    # Rows written by a live daemon between the snapshots below and the key
-    # swap would carry the outgoing generation without being re-encrypted.
-    # The daemon serves the HOME store only, so the check applies only there
-    # — an env-selected store must not be refused by an unrelated daemon.
+    # The daemon serves the HOME store only, so the check applies only there — an
+    # env-selected store must not be refused by an unrelated daemon.
     from iai_mcp.capture import _spool_root
 
     import os as _os
-    # An empty IAI_MCP_STORE is falsy to MemoryStore's resolver — the
-    # preflight must classify it as the home store the same way.
     env_root = _os.environ.get("IAI_MCP_STORE")
     rotating_home_store = (
         not env_root
@@ -282,10 +260,6 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
     user_id = getattr(args, "user_id", None) or "default"
     store = MemoryStore(user_id=user_id)
 
-    # Rotation is defined for key-FILE stores only. A passphrase-derived
-    # key has exactly one generation (the passphrase itself is the recovery
-    # material), and rotate() would silently materialise a key file that
-    # shadows the passphrase — an unrecoverable posture change.
     key_path = store._crypto_key_wrapper._key_file_path()
     if not key_path.exists():
         print(
@@ -298,24 +272,14 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # all_records() decrypts with the CURRENT key and raises a named
-    # HippoIntegrityError on a foreign-generation record — the rotation
-    # aborts here, before anything is written, with the recover-prior-key
-    # runbook in the message.
     decrypted_records = store.all_records()
 
     old_key = store._key()
 
-    # Retain the outgoing key at 0600 until every ciphertext store has
-    # re-encrypted: any crash or unrotatable file mid-rotation leaves data
-    # only this backup can still open. It is deleted only when no row still
-    # depends on an old generation.
     from iai_mcp.crypto import KEY_BYTES as _KEY_BYTES
     from iai_mcp.crypto import write_key_material as _write_key_material
 
     backup_path = key_path.with_name(".crypto.key.pre-rotate")
-    # A prior partial rotation may have retained older generations; keep
-    # them (concatenated KEY_BYTES blocks) until a fully clean rotation.
     prior_keys: list[bytes] = []
     if backup_path.exists():
         raw_backup = backup_path.read_bytes()
@@ -328,10 +292,6 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
     retained = prior_keys + ([old_key] if old_key not in prior_keys else [])
     _write_key_material(backup_path, b"".join(retained))
 
-    # Events decrypt trying every retained generation, so an event stranded
-    # by an earlier partial rotation is healed here. One that no retained
-    # generation opens is left under its original ciphertext — never
-    # overwritten with a placeholder.
     events_tbl = store.db.open_table(EVENTS_TABLE)
     events_df = events_tbl.to_pandas()
     decrypted_events: list[dict] = []
@@ -348,7 +308,7 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
                         raw, k, associated_data=eid.encode("ascii")
                     )
                     break
-                except Exception:  # noqa: BLE001 -- try the next retained generation
+                except Exception:  # noqa: BLE001
                     continue
             if plain is None:
                 undecryptable_event_ids.add(eid)
@@ -366,13 +326,6 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
     record_count = 0
     rotate_failures: list[tuple[str, str]] = []
     for rec in decrypted_records:
-        # Re-encrypt the encrypted columns in-place via a targeted SQL UPDATE.
-        # This avoids all side effects of store.insert (pattern separation,
-        # HNSW index rebuild, edge flush) and is purely a ciphertext swap.
-        # If the UPDATE fails, the original ciphertext under the old key
-        # remains intact on disk — the record is never lost.  On success,
-        # the row already holds the new-key ciphertext and there is nothing
-        # to delete.
         try:
             rid = str(rec.id)
             ad = store._ad(rec.id)
@@ -397,9 +350,6 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
             )
             record_count += 1
         except (OSError, ValueError, RuntimeError) as exc:
-            # Re-encrypt failed.  The original row is still on disk under
-            # the old key — do NOT delete it.  Record the failure so the
-            # operator can see which records could not be rotated.
             rotate_failures.append((str(rec.id), str(exc)))
 
     event_count = 0
@@ -417,20 +367,12 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
             event_update_failures += 1
             continue
 
-    # The deferred spool encrypts under the same home-store key file;
-    # rotating it without re-encrypting the spool would strand every
-    # queued turn as unreadable ciphertext.
     spool_report = _rotate_spool_lines(old_keys, new_key, store)
 
     from iai_mcp.lilli.profile.persistence import reencrypt_profile_blob
 
     profile_rotate = reencrypt_profile_blob(store, old_keys, new_key)
 
-    # Retention is keyed to NEED: the sidecar stays only while some row the
-    # retained generations can still OPEN remains un-rotated. Undecryptable
-    # events open under no retained generation, so keeping key material for
-    # them would retain it forever for nothing — their exit is
-    # `crypto redact-undecryptable`.
     old_generation_still_needed = bool(
         rotate_failures
         or spool_report["spool_files_skipped"]
@@ -438,14 +380,12 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
         or profile_rotate == "stranded"
     )
 
-    # The record/event snapshots above predate the key swap; a row written
-    # in between carries the outgoing generation. Re-scan before dropping it.
     late_records = 0
     late_events = 0
     if not old_generation_still_needed:
         try:
             store.all_records()
-        except Exception:  # noqa: BLE001 -- cannot prove the records are clean; keep the sidecar
+        except Exception:  # noqa: BLE001
             late_records = 1
         try:
             verify_df = events_tbl.to_pandas()
@@ -458,9 +398,9 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
                     decrypt_field(
                         raw, new_key, associated_data=eid.encode("ascii")
                     )
-                except Exception:  # noqa: BLE001 -- any failure means the row is not under the new key
+                except Exception:  # noqa: BLE001
                     late_events += 1
-        except Exception:  # noqa: BLE001 -- cannot prove the events are clean; keep the sidecar
+        except Exception:  # noqa: BLE001
             late_events += 1
     old_generation_still_needed = bool(
         old_generation_still_needed or late_records or late_events
@@ -495,11 +435,8 @@ def cmd_crypto_rotate(args: argparse.Namespace) -> int:
         result["late_events_detected"] = late_events
     if not fully_clean:
         if old_generation_still_needed:
-            # The un-rotated remainder is still openable with the retained key.
             result["pre_rotate_key_retained"] = str(backup_path)
         if rotate_failures or late_records or profile_rotate == "stranded":
-            # A record under an old generation aborts the next rotate at
-            # all_records(); the records must re-key FIRST.
             recovery = (
                 "stop the daemon and active sessions, run `iai-mcp crypto "
                 f"recover-prior-key --prior-key-file {backup_path}` to re-key "
@@ -605,8 +542,6 @@ def cmd_crypto_recover_prior_key(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"cannot read prior key file: {exc}", file=_cli.sys.stderr)
         return 1
-    # One key, or a `.crypto.key.pre-rotate` sidecar holding several
-    # retained generations as concatenated KEY_BYTES blocks.
     if len(prior) == 0 or len(prior) % KEY_BYTES != 0:
         print(
             f"prior key file must be a multiple of {KEY_BYTES} bytes "

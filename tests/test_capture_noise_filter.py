@@ -98,7 +98,6 @@ def test_is_meta_false_line_preserved():
 
 
 def test_hook_drops_local_command_sequence_and_meta(tmp_path: Path):
-    """The inline hook must spool ONLY the genuine prompts around a /model switch."""
     sid = "noise-filter-hook-session"
     home = tmp_path
     (home / ".iai-mcp" / ".capture-state").mkdir(parents=True)
@@ -144,7 +143,7 @@ def test_hook_drops_local_command_sequence_and_meta(tmp_path: Path):
 
 
 def test_command_message_dropped():
-    line = _user_line("<command-message>gsd-map-codebase</command-message>")
+    line = _user_line("<command-message>map-codebase</command-message>")
     result = _parse_transcript_line(line)
     assert result is None, (
         f"command-message line should be filtered (got {result!r}); "
@@ -153,7 +152,7 @@ def test_command_message_dropped():
 
 
 def test_skill_injection_dropped():
-    line = _user_line("Base directory for this skill: /Users/alice/Desktop/ASSET")
+    line = _user_line("Base directory for this skill: /Users/alice/.claude/skills/demo")
     result = _parse_transcript_line(line)
     assert result is None, (
         f"skill-injection line should be filtered (got {result!r}); "
@@ -192,7 +191,7 @@ def test_genuine_line_preserved():
     genuine_text = "what was the session identifier for the last worktree build"
     line = _user_line(genuine_text)
     result = _parse_transcript_line(line)
-    assert result is not None, "genuine user line must not be filtered"
+    assert result is not None, "real user line must not be filtered"
     role, text, *_ = result
     assert role == "user"
     assert text == genuine_text, (
@@ -205,18 +204,13 @@ def test_genuine_line_quoting_marker_preserved():
     line = _user_line(genuine_text)
     result = _parse_transcript_line(line)
     assert result is not None, (
-        "genuine user line containing a noise substring must not be filtered; "
+        "real user line containing a noise substring must not be filtered; "
         "byte-identical storage of real user turns is required"
     )
     role, text, *_ = result
     assert role == "user"
     assert text == genuine_text
 
-
-# ---------------------------------------------------------------------------
-# Key-scheme lockstep: role:user turns key by promptId (fallback uuid);
-# role:assistant turns stay keyed by uuid in BOTH walkers.
-# ---------------------------------------------------------------------------
 
 def test_parse_transcript_line_user_keyed_by_prompt_id():
     text = "genuine enough text for the key scheme lockstep test right here"
@@ -305,19 +299,10 @@ def test_hook_walk_assistant_turn_keyed_by_uuid_not_prompt_id(tmp_path: Path):
     assert turns[0]["source_uuid"] == "hook-assistant-uuid"
 
 
-# ---------------------------------------------------------------------------
-# Immediate-path noise: the raw-slash guard — a slash-command prompt arrives
-# as RAW text on stdin (`/command`), not expanded <command-*> markup — plus
-# the existing _is_noise mirror.
-# ---------------------------------------------------------------------------
-
 def _immediate_payload_run(tmp_path: Path, sid: str, prompt: str, prompt_id: str) -> list[dict]:
     home = tmp_path / f"home-imm-{sid}"
     (home / ".iai-mcp" / ".capture-state").mkdir(parents=True)
     (home / ".iai-mcp" / ".deferred-captures").mkdir(parents=True)
-    # Filler transcript line: keeps this helper representative of the
-    # common case where a transcript already exists alongside the immediate
-    # capture. First-fire (no transcript at all) is covered separately.
     transcript = home / "transcript.jsonl"
     transcript.write_text(_user_line("unrelated filler turn for transcript resolution") + "\n")
     payload = home / "payload.json"
@@ -339,7 +324,6 @@ def test_immediate_path_drops_raw_slash_command(tmp_path: Path):
     prompt = "/deploy extra padding so length clears the floor"
     prompt_id = "slash-guard-prompt-id-0001"
     turns = _immediate_payload_run(tmp_path, "slash-guard-hook", prompt, prompt_id)
-    # only the unrelated filler turn from the transcript walk, no immediate line
     assert not any(t.get("source_uuid") == prompt_id for t in turns), (
         "a raw leading-slash prompt must not reach the immediate spool — "
         "the stdin prompt for a /command arrives RAW (confirmed live), "
@@ -356,14 +340,6 @@ def test_immediate_path_writes_genuine_prompt(tmp_path: Path):
     assert matches[0]["text"] == prompt
     assert matches[0]["role"] == "user"
 
-
-# ---------------------------------------------------------------------------
-# Convergence-point guard: capture_turn() itself rejects structural noise on
-# EVERY route (RPC, CLI, drain workers), not only the transcript-parse walk
-# above. The recorded pollution signature is a query-generation eval
-# harness's own prompt template header -- structural scaffolding, not any
-# specific leaked phrase a user typed.
-# ---------------------------------------------------------------------------
 
 REAL_POLLUTION_SIGNATURE = (
     "Below is one record from a developer's personal memory system.\n\n"
@@ -388,9 +364,6 @@ def _select_driver(driver: str, monkeypatch) -> None:
 def test_capture_turn_rejects_the_real_recorded_pollution_signature(
     driver, tmp_path: Path, monkeypatch,
 ):
-    """The exact eval-harness template shape recorded as the live pollution
-    instance, fed through the REAL capture_turn(), must be rejected as a
-    skip-shaped result and write no record."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.capture import capture_turn
     from iai_mcp.store import MemoryStore
@@ -410,9 +383,6 @@ def test_capture_turn_rejects_the_real_recorded_pollution_signature(
 def test_capture_turn_rejects_generic_noise_at_the_convergence_point(
     driver, tmp_path: Path, monkeypatch,
 ):
-    """A pre-existing _NOISE_PATTERNS signature, fed directly through
-    capture_turn() (not through transcript parsing), proves the coverage
-    extension itself -- every capture_turn caller now sees the guard."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.capture import capture_turn
     from iai_mcp.store import MemoryStore
@@ -432,9 +402,6 @@ def test_capture_turn_rejects_generic_noise_at_the_convergence_point(
 def test_capture_turn_rejects_noise_even_with_working_tier_durable_marker(
     driver, tmp_path: Path, monkeypatch,
 ):
-    """working_tier_durable relaxes only the length floor -- a durable
-    payload that matches the structural noise guard is still rejected by
-    it, not silently exempted."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.capture import capture_turn
     from iai_mcp.store import MemoryStore
@@ -456,9 +423,6 @@ def test_capture_turn_rejects_noise_even_with_working_tier_durable_marker(
 def test_capture_turn_durable_marker_bypasses_only_the_length_floor(
     driver, tmp_path: Path, monkeypatch,
 ):
-    """Control for the test above: a short, non-noise durable payload
-    inserts below MIN_CAPTURE_LEN -- proving the length floor (not the
-    noise guard) is what working_tier_durable relaxes."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.capture import capture_turn
     from iai_mcp.store import MemoryStore
@@ -477,8 +441,6 @@ def test_capture_turn_durable_marker_bypasses_only_the_length_floor(
 def test_capture_turn_ordinary_turn_survives_the_convergence_guard(
     driver, tmp_path: Path, monkeypatch,
 ):
-    """An ordinary multi-sentence conversational turn is stored exactly as
-    today -- the guard must never over-block real dialogue."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.capture import capture_turn
     from iai_mcp.store import MemoryStore

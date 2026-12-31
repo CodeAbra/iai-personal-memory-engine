@@ -1,16 +1,3 @@
-"""Hermes hook wiring (Nous Research terminal agent, >= 0.5.0).
-
-Hermes registers shell hooks in a `hooks:` block of `~/.hermes/config.yaml`.
-There is no YAML dependency in this package, so the installer does a
-text-level merge with one hard safety rule: if the config already has a
-top-level `hooks:` key that we did not write, the file is left alone and
-the block is printed for the user to merge by hand — appending a second
-`hooks:` mapping would corrupt valid YAML.
-
-Recall rides `pre_llm_call` ({"context": ...} envelope, first-turn gated
-inside the wrapper); capture rides `on_session_end` reading Hermes'
-`state.db` — the host keeps no transcript file.
-"""
 from __future__ import annotations
 
 import os
@@ -46,9 +33,9 @@ def _hooks_block(hooks_dir: Path) -> str:
         "hooks:\n"
         "  pre_llm_call:\n"
         f"    - command: \"{hooks_dir / 'iai-mcp-hermes-recall.sh'}\"\n"
-        # Timeout ladder must stay outermost-largest: host 30 > wrapper
-        # subprocess 25 > core CLI 10 — an inverted ladder kills every
-        # non-cache recall before it can land.
+        # Timeout ladder must stay outermost-largest: host 30 > wrapper subprocess 25 >
+        # core CLI 10 — an inverted ladder kills every non-cache recall before it can
+        # land.
         "      timeout: 30\n"
         "  on_session_end:\n"
         f"    - command: \"{hooks_dir / 'iai-mcp-hermes-capture.sh'}\"\n"
@@ -84,8 +71,6 @@ def install_hermes_hooks() -> int:
     if _MARKER in existing:
         print(f"config.yaml already wires {_MARKER} hooks — no change")
     elif any(re.match(r"hooks\s*:", line) for line in existing.splitlines()):
-        # A foreign hooks: mapping exists — a second one would corrupt the
-        # YAML, and rewriting theirs without a YAML parser is guesswork.
         print(
             f"NOT patched: {config} already has a `hooks:` block.\n"
             "Merge these entries into it by hand:\n\n" + block

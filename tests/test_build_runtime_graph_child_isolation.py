@@ -1,20 +1,3 @@
-"""Child-isolated community detection for the runtime graph build.
-
-Three guarantees are pinned here:
-
-  1. Graceful degradation: when the spawn-context child fails, the graph build
-     falls back to in-process community detection so recall is never blocked,
-     and the resulting graph is still correct.
-
-  2. Streaming node-payload equivalence: the per-node payload assembled by the
-     bounded column-streaming build equals the payload a full-corpus build
-     would produce, including the in-parent decryption of the literal surface.
-
-  3. Parent-footprint isolation: running detection in the child leaves the
-     parent resident set materially below the in-parent baseline, because the
-     JIT compilation arenas live in the ephemeral child and the OS reclaims
-     them on exit.
-"""
 from __future__ import annotations
 
 import json
@@ -39,9 +22,6 @@ from tests.conftest_shared import retry_once_on_assertion
 
 @pytest.fixture(autouse=True)
 def _crypto_passphrase(monkeypatch: pytest.MonkeyPatch):
-    # Derive every store's key from a passphrase (the non-interactive path) so
-    # each fresh store directory yields a usable key without a keyring or key
-    # file on disk.
     monkeypatch.setenv("IAI_MCP_CRYPTO_PASSPHRASE", "test-passphrase-not-secret")
     yield
 
@@ -102,13 +82,10 @@ def _seed_store(store: MemoryStore, n: int, seed_base: int = 0) -> None:
 
 
 def _node_payloads(graph) -> dict:
-    """Normalized node-id -> payload mapping for equality comparison."""
     out: dict = {}
     for nid in graph.iter_nodes():
         key = str(nid)
         payload = dict(graph._node_payload.get(key, {}))
-        # Embedding is a list of floats; normalize to a tuple so dict equality
-        # does not depend on list identity.
         if "embedding" in payload:
             payload["embedding"] = tuple(
                 round(float(x), 6) for x in payload["embedding"]
@@ -120,9 +97,6 @@ def _node_payloads(graph) -> dict:
 
 
 def test_streaming_build_decrypts_and_preserves_surfaces(store: MemoryStore):
-    """The streamed build decrypts the literal surface in-parent and carries it
-    into the node payload verbatim — the encrypted blob never leaks into the
-    graph."""
     _seed_store(store, n=12, seed_base=100)
 
     graph, _assignment, _rc = retrieve.build_runtime_graph(store)
@@ -130,10 +104,8 @@ def test_streaming_build_decrypts_and_preserves_surfaces(store: MemoryStore):
     payloads = _node_payloads(graph)
     assert len(payloads) == 12
     surfaces = {p["surface"] for p in payloads.values()}
-    # Each record's plaintext surface is present and decrypted.
     for i in range(12):
         assert f"surface number {100 + i} carrying real text" in surfaces
-    # No payload retains an encrypted blob.
     from iai_mcp.crypto import is_encrypted
 
     for p in payloads.values():
@@ -143,16 +115,11 @@ def test_streaming_build_decrypts_and_preserves_surfaces(store: MemoryStore):
 
 
 def test_streaming_build_node_payload_matches_reference(store: MemoryStore):
-    """The bounded-batch streaming build yields the same node payload as a
-    rebuild over the same corpus. A second build from the cache reproduces the
-    payload, proving the streamed-vs-cached paths agree node-for-node."""
     _seed_store(store, n=20, seed_base=200)
 
     graph_a, _a, _ra = retrieve.build_runtime_graph(store)
     payload_a = _node_payloads(graph_a)
 
-    # Drop the cache so the second build re-streams the corpus rather than
-    # reloading the cached payload, then compare.
     runtime_graph_cache.invalidate(store)
     graph_b, _b, _rb = retrieve.build_runtime_graph(store)
     payload_b = _node_payloads(graph_b)
@@ -172,9 +139,6 @@ def test_streaming_build_node_payload_matches_reference(store: MemoryStore):
 def test_child_crash_falls_back_to_in_process(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """When the detection child crashes, the build degrades to in-process
-    detection so recall never hard-fails — and still produces a populated
-    graph with a community assignment."""
     _seed_store(store, n=15, seed_base=300)
 
     in_process_called = {"n": 0}
@@ -202,14 +166,12 @@ def test_child_crash_falls_back_to_in_process(
     )
     assert assignment is not None
     assert graph.node_count() == 15
-    # The assignment maps every active node to a community.
     assert len(assignment.node_to_community) >= 1
 
 
 def test_child_timeout_falls_back_to_in_process(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """A worker timeout also degrades to in-process detection."""
     _seed_store(store, n=10, seed_base=400)
 
     def _timeout(graph, **kw):
@@ -285,9 +247,6 @@ _RSS_ARM_WORKER = textwrap.dedent(
 def _run_isolation_arm(seed_base: int, in_parent: bool, root: Path) -> int:
     env = os.environ.copy()
     env["IAI_MCP_CRYPTO_PASSPHRASE"] = "test-passphrase-not-secret"
-    # This arm is only ever spawned by the legacy-driver RSS-isolation proof
-    # below (the native engine's per-record write cost exceeds the wall at
-    # this volume), so the child always opens the legacy format explicitly.
     env["LILLI_STORAGE_DRIVER"] = "stdlib"
     proc = subprocess.run(
         [
@@ -312,27 +271,6 @@ def _run_isolation_arm(seed_base: int, in_parent: bool, root: Path) -> int:
 )
 @retry_once_on_assertion
 def test_parent_rss_lower_with_child_isolation(tmp_path: Path):
-    """Building the runtime graph with child isolation keeps the parent RSS
-    materially below the in-parent-detection baseline, proving the detection
-    arenas no longer reside in the parent.
-
-    RSS-isolation proof: it asserts detection-arena residency stays in the
-    ephemeral child vs the parent -- driver-independent, validated under the
-    legacy driver (set explicitly by _run_isolation_arm below). The proof
-    seeds 6000 records across two arms purely to build the graph twice; the
-    native engine's per-record write cost at that volume exceeds the default
-    wall, and the WHERE-detection-runs property the test proves does not
-    depend on the storage driver.
-
-    Each arm runs in its OWN fresh process and reports its own peak RSS
-    (getrusage RUSAGE_SELF, ru_maxrss on Darwin is bytes). The in-parent arm
-    forces detection to run locally by routing the child call straight through
-    the in-process kernel; the isolated arm uses the real spawn-context child.
-    Comparing two independent clean processes is robust to ambient load and to
-    arm ordering — an in-process before/after delta on a shared runner is
-    noise once suite-wide memory pressure collapses the arena cost into
-    already-resident pages.
-    """
     in_parent_peak = _run_isolation_arm(
         seed_base=10_000, in_parent=True, root=tmp_path / "in_parent"
     )

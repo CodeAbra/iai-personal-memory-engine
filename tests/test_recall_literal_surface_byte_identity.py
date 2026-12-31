@@ -1,29 +1,3 @@
-"""SC-4 guard: literal_surface byte-identity across a recall that fires
-reinforce_record(is_retrieval=True).
-
-Every successful ``memory_recall`` dispatch calls ``store.queue_reinforce``
-on the returned hit ids (``core/__init__.py:770-777``), which — absent a
-background queue — synchronously calls ``reinforce_record(rid,
-is_retrieval=True)`` (``_store.py:1304-1323``). That call sets
-``labile_until`` (a datetime metadata column) and boosts an edge weight; it
-MUST NEVER touch ``literal_surface`` (Mottron EPF / double_empathy passive
-invariant — verbatim/lossless recall is non-negotiable).
-
-This test locks that invariant by reading ``literal_surface`` via
-``store.get()`` (the exact AES-GCM decrypt round-trip — no whitespace or
-unicode normalization anywhere on this path) before and after a recall that
-returns the record as a hit, and asserting byte equality.
-
-This closes a coverage gap the 182/183 test suites do not cover: neither
-phase exercised the retrieval-reconsolidation branch specifically against a
-literal_surface byte-identity assertion.
-
-Runs GREEN today — this is a regression lock, not a RED guard. Any future
-plan touching the reconsolidation path must keep this test green.
-
-Dual-driver: parametrizes ``LILLI_STORAGE_DRIVER`` since the assertion
-depends on a real store round-trip (insert, recall, re-fetch).
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -37,10 +11,8 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim; avoids loading the Rust embedder
+_DIM = 16
 
-# Verbatim byte content deliberately including whitespace runs, unicode, and
-# mixed-width characters — anything a lossy normalizer would alter.
 _VERBATIM_SURFACES: list[str] = [
     "line one\n\n  line two with   extra   spaces\t\ttabbed",
     "Ünïcödé çhârs — em dash, füll-width Ａ, and a ¥ sign",
@@ -86,8 +58,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder — a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -154,20 +124,12 @@ def _make_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_literal_surface_byte_identical_after_reinforcing_recall(driver, _make_store, monkeypatch):
-    """Insert records with known verbatim literal_surface bytes, issue a
-    recall that returns them as hits (triggering queue_reinforce ->
-    reinforce_record(is_retrieval=True) on each), then re-fetch and assert
-    byte-for-byte equality against the original strings — no normalization,
-    no truncation, no alteration of any kind."""
     store = _make_store(driver)
     cue_vec = _seeded_vec(31)
 
     record_ids: list[UUID] = []
     for i, surface in enumerate(_VERBATIM_SURFACES):
         rid = uuid4()
-        # First record shares the cue vector exactly so it is guaranteed to
-        # be the top hit; the others get a slight perturbation so they are
-        # still plausible candidates without being identical vectors.
         vec = cue_vec if i == 0 else _seeded_vec(31 + i)
         store.insert(_make_rec(rid, surface, vec))
         record_ids.append(rid)

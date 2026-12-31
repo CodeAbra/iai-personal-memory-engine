@@ -1,10 +1,3 @@
-"""Guard: the shelled `iai_mcp.tools_cli` path the tools MCP server invokes
-never loads a brain module (Hippo, lilli, the brain native extension).
-
-This is the Pitfall-1 guarantee the server's code_search, session_search,
-and stats backing paths all rely on.
-"""
-
 from __future__ import annotations
 
 import json
@@ -236,11 +229,6 @@ def test_dispatch_stats_loads_no_brain_module(tmp_path: Path) -> None:
 
 
 def test_index_admits_planning_tree_and_stays_bounded(tmp_path: Path) -> None:
-    """A fresh index makes a token living only under `.planning/` findable
-    via search-literal, while the superseded-milestone archive, a junk
-    build directory, and a non-allowlisted dot-directory stay invisible --
-    and the walker's own file count, the store's scanned count, and an
-    in-process walker call over the same corpus all agree on one set."""
     import os
 
     corpus = tmp_path / "corpus"

@@ -8,8 +8,6 @@ from iai_mcp import core
 
 
 def _window_covering_now() -> tuple[int, int]:
-    # Same clock as the consumer: the gate reads system-local time (the
-    # clock the presence buckets are produced in), not the config tz.
     now_local = datetime.now().astimezone()
     cur_bucket = (now_local.hour * 60 + now_local.minute) // 30
     start = (cur_bucket - 2) % 48
@@ -53,8 +51,6 @@ def test_inject_sleep_suggestion_no_phrase(
 def test_inject_sleep_suggestion_no_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # No learned window: the night default applies (never dark). Force the
-    # effective window deterministically away from now, then over it.
     monkeypatch.setattr("iai_mcp.daemon_state.load_state", lambda: {})
 
     now_local = datetime.now().astimezone()
@@ -82,8 +78,6 @@ def test_inject_sleep_suggestion_no_window(
 def test_inject_sleep_suggestion_ignores_config_timezone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A store config seeded with a different tz than the system must not
-    # suppress the suggestion: producer and consumer share one clock.
     fake_state = {"quiet_window": _window_covering_now()}
     monkeypatch.setattr(
         "iai_mcp.daemon_state.load_state", lambda: dict(fake_state),

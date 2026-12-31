@@ -269,7 +269,7 @@ def test_cascade_is_read_only(
     stats = asyncio.run(hippea_cascade.run_cascade(store, assignment, top_k=1))
     prov_after = {r.id: len(store.get(r.id).provenance or []) for r in recs}
     assert prov_before == prov_after, (
-        f"C6 violation: provenance mutated by cascade. "
+        f"provenance mutated by cascade. "
         f"before={prov_before} after={prov_after}"
     )
     assert stats["communities_selected"] >= 1

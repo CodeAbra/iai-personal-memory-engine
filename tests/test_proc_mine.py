@@ -1,5 +1,3 @@
-"""Tracer behavioral coverage for the Signal-A cofired-pair miner."""
-
 from __future__ import annotations
 
 import inspect
@@ -65,8 +63,6 @@ def _make_event(ts_gen, session_id, used_ids, *, hit_ids=None):
 
 
 def _repeated_pair_ids(pair, repeats, filler_prefix):
-    """(pair[0], pair[1], filler) blocks repeated `repeats` times -- the
-    filler between blocks stops the reverse pair from ever forming."""
     a, b = pair
     ids = []
     for i in range(repeats):
@@ -137,7 +133,7 @@ def test_inter_event_only_pair_never_gates():
     assert (x, y) not in {c.pair for c in candidates}
 
 
-def test_sub_floor_pair_excluded_has_teeth():
+def test_sub_floor_pair_excluded_only_by_count_floor():
     a, b = str(uuid4()), str(uuid4())
     ts_gen = _ts_seq()
     planted_count = PAIR_COUNT_FLOOR - 1
@@ -158,7 +154,7 @@ def test_sub_floor_pair_excluded_has_teeth():
     assert control_by_pair[(a, b)].count == planted_count
 
 
-def test_sub_session_floor_pair_excluded_has_teeth():
+def test_sub_session_floor_pair_excluded_only_by_session_floor():
     a, b = str(uuid4()), str(uuid4())
     ts_gen = _ts_seq()
     planted_count = PAIR_COUNT_FLOOR + 10
@@ -175,7 +171,7 @@ def test_sub_session_floor_pair_excluded_has_teeth():
     assert control_by_pair[(a, b)].session_count == 1
 
 
-def test_one_below_session_floor_pair_excluded_has_teeth():
+def test_one_below_session_floor_pair_excluded_only_by_session_floor():
     a, b = str(uuid4()), str(uuid4())
     ts_gen = _ts_seq()
     n_sessions = MIN_DISTINCT_SESSIONS - 1

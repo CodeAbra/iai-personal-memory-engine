@@ -1,22 +1,3 @@
-//! iai_mcp_vec_core — exact cosine vector index.
-//!
-//! Flat matrix of L2-normalized vectors; a query is one dot-product sweep
-//! with a bounded top-k heap. At the corpus scales this store serves
-//! (tens of thousands of vectors) an exact sweep answers in single-digit
-//! milliseconds AND returns perfect recall — an approximate graph index
-//! buys nothing until the corpus is orders of magnitude larger.
-//!
-//! The Python surface mirrors the subset of the previous ANN library's API
-//! the storage layer used, so the swap is an import change: labels are
-//! caller-assigned i64s, re-adding an existing label updates its vector in
-//! place, `mark_deleted` hides a label from queries without freeing its
-//! slot, and `knn_query` returns `[1, k]`-shaped label/distance arrays with
-//! cosine DISTANCE (1 - cosine similarity).
-//!
-//! Strict dependency isolation: no embedder deps, no candle. Ships as a
-//! workspace rlib re-exported by the `iai_mcp_native` wrapper as the `vec`
-//! sub-module.
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write as _};
@@ -29,14 +10,11 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 const MAGIC: &[u8; 8] = b"LVECIDX1";
-/// Streaming chunk size for save/load: bounds the transient read/write buffer
-/// so peak allocation is ~1x the file, not the whole file held in one buffer.
 const CHUNK_BYTES: usize = 1 << 20;
 
 struct Inner {
     dim: usize,
     capacity: usize,
-    // Slot-major flat matrix; slot i occupies rows[i*dim .. (i+1)*dim].
     rows: Vec<f32>,
     labels: Vec<i64>,
     deleted: Vec<bool>,
@@ -82,9 +60,6 @@ impl Inner {
             self.deleted[slot] = false;
             return Ok(());
         }
-        // Capacity is a sizing hint, never a wall: a flat matrix grows by
-        // appending, so the fixed-allocation "index full" failure mode of
-        // graph-ANN backends does not exist here.
         if self.labels.len() >= self.capacity {
             self.capacity = (self.labels.len() + 1).next_power_of_two();
         }
@@ -105,8 +80,6 @@ impl Inner {
         let mut q = vec![0.0f32; self.dim];
         self.normalize_into(query, &mut q);
 
-        // (distance, label) pairs; distance = 1 - dot on normalized vectors.
-        // Serial sweep below ~32k live rows; rayon chunk-reduce above.
         let collect_chunk = |lo: usize, hi: usize| -> Vec<(f32, i64)> {
             let mut out: Vec<(f32, i64)> = Vec::with_capacity(k.min(hi - lo));
             for slot in lo..hi {
@@ -149,15 +122,13 @@ impl Inner {
         )
     }
 
-    // crc offset (8) precedes payload (12+), so the real crc is patched in
-    // after a single streamed pass; one sync_all covers both writes.
     fn save(&self, path: &Path) -> std::io::Result<()> {
         let n = self.labels.len();
         let tmp = path.with_extension("tmp-vecidx");
         {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(MAGIC)?;
-            f.write_all(&0u32.to_le_bytes())?; // crc placeholder, patched below
+            f.write_all(&0u32.to_le_bytes())?;
 
             let mut hasher = crc32fast::Hasher::new();
             {
@@ -205,8 +176,6 @@ impl Inner {
         Ok(())
     }
 
-    // Pass 1 verifies the crc before dim/n are trusted for any allocation;
-    // pass 2 re-reads the payload now that n/dim are CRC-verified.
     fn load(path: &Path, capacity: usize) -> Result<Self, String> {
         let mut f = fs::File::open(path).map_err(|e| format!("open {path:?}: {e}"))?;
         let file_len = f
@@ -223,8 +192,6 @@ impl Inner {
             return Err("not an exact-vec index file".to_string());
         }
         let stored_crc = u32::from_le_bytes(header[8..12].try_into().unwrap());
-        // Trusted: derived from the file's own actual size, never from a
-        // header field the payload's own bytes could lie about.
         let payload_len = file_len - 12;
 
         let mut hasher = crc32fast::Hasher::new();
@@ -277,7 +244,6 @@ impl Inner {
     }
 }
 
-/// Stream `count` little-endian `i64`s from `f` into `out`, in ~1 MiB chunks.
 fn read_i64_chunks(
     f: &mut fs::File,
     count: usize,
@@ -300,8 +266,6 @@ fn read_i64_chunks(
     Ok(())
 }
 
-/// Stream `count` bytes from `f` into `out` as bools (non-zero == true), in
-/// ~1 MiB chunks.
 fn read_bool_chunks(
     f: &mut fs::File,
     count: usize,
@@ -321,7 +285,6 @@ fn read_bool_chunks(
     Ok(())
 }
 
-/// Stream `count` little-endian `f32`s from `f` into `out`, in ~1 MiB chunks.
 fn read_f32_chunks(
     f: &mut fs::File,
     count: usize,
@@ -344,7 +307,6 @@ fn read_f32_chunks(
     Ok(())
 }
 
-/// Exact cosine index with the ANN-shaped surface the storage layer calls.
 #[pyclass]
 pub struct ExactIndex {
     inner: Mutex<Inner>,
@@ -452,9 +414,6 @@ impl ExactIndex {
         ))
     }
 
-    /// Raises on a missing label AND on a label that is already deleted —
-    /// callers distinguish "freshly hidden" from "was already hidden" by
-    /// catching RuntimeError, so the double-delete raise is load-bearing.
     fn mark_deleted(&self, label: i64) -> PyResult<()> {
         let mut inner = self.inner.lock().unwrap();
         match inner.label_to_slot.get(&label).copied() {
@@ -473,8 +432,6 @@ impl ExactIndex {
         }
     }
 
-    /// Raises on a missing label AND on a label that is not deleted — the
-    /// refill path treats that raise as "nothing to restore".
     fn unmark_deleted(&self, label: i64) -> PyResult<()> {
         let mut inner = self.inner.lock().unwrap();
         match inner.label_to_slot.get(&label).copied() {
@@ -493,9 +450,6 @@ impl ExactIndex {
         }
     }
 
-    /// Count of occupied slots, INCLUDING mark_deleted ones (parity with the
-    /// previous ANN library's element counting, which the swap accounting
-    /// relies on).
     fn get_current_count(&self) -> usize {
         self.inner.lock().unwrap().labels.len()
     }
@@ -504,8 +458,6 @@ impl ExactIndex {
         self.inner.lock().unwrap().labels.clone()
     }
 
-    /// Vectors for the given labels, in order. Raises on any missing label —
-    /// callers use that raise as the "standby lacks labels" signal.
     fn get_items(&self, labels: Vec<i64>) -> PyResult<Vec<Vec<f32>>> {
         let inner = self.inner.lock().unwrap();
         let mut out = Vec::with_capacity(labels.len());
@@ -644,15 +596,10 @@ mod tests {
         let dir = std::env::temp_dir().join("lvecidx-test");
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Truncated below the 12-byte header: the length check must reject it
-        // before any magic/crc read is attempted.
         let too_short = dir.join("too-short.idx");
         std::fs::write(&too_short, b"LVEC").unwrap();
         assert!(Inner::load(&too_short, 4).is_err());
 
-        // Truncated mid-payload (past the header, short of the full file): the
-        // streaming crc pass must hit EOF via a checked read and return Err,
-        // never panic on a short read.
         let mid = dir.join("mid-truncated.idx");
         idx3().save(&mid).unwrap();
         let mut raw = std::fs::read(&mid).unwrap();
@@ -660,9 +607,6 @@ mod tests {
         std::fs::write(&mid, &raw).unwrap();
         assert!(Inner::load(&mid, 4).is_err());
 
-        // Truncated to exactly the 12-byte header, zero payload bytes: the
-        // crc pass sees an empty payload (never matches a real stored_crc)
-        // and returns Err rather than reading a phantom dim/n.
         let header_only = dir.join("header-only.idx");
         idx3().save(&header_only).unwrap();
         let mut raw = std::fs::read(&header_only).unwrap();
@@ -677,9 +621,6 @@ mod tests {
 
     #[test]
     fn save_format_is_byte_identical_header_and_payload_order() {
-        // A hand-decoded assertion of the on-disk layout — the round-trip
-        // test alone is symmetric and blind to a field-order regression that
-        // happens to still decode back correctly.
         let dir = std::env::temp_dir().join("lvecidx-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("layout.idx");
@@ -718,10 +659,6 @@ mod tests {
 
     #[test]
     fn round_trip_spans_multiple_chunk_boundaries() {
-        // dim=1 keeps per-row cost tiny; label count crosses the label
-        // chunk's element boundary (CHUNK_BYTES/8 == 131072) so the streaming
-        // loop's boundary handling is genuinely exercised, not just its
-        // single-chunk common case.
         let dir = std::env::temp_dir().join("lvecidx-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("chunked.idx");
@@ -747,8 +684,6 @@ mod tests {
         let mut inner = idx3();
         inner.add_one(&[0.0, 0.0, 0.0], 99).unwrap();
         let (labels, dists) = inner.top_k(&[1.0, 0.0, 0.0], 4);
-        // The zero vector's dot is 0 -> distance 1.0, ranked last among
-        // positive-similarity rows, never first.
         assert_ne!(labels[0], 99);
         let pos_99 = labels.iter().position(|&l| l == 99).unwrap();
         assert!((dists[pos_99] - 1.0).abs() < 1e-6);

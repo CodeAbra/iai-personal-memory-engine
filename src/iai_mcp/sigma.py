@@ -21,9 +21,6 @@ SIGMA_N_FLOOR: int = 200
 
 SIGMA_MID_LIFE_THRESHOLD: int = 500
 
-# The native exact APSL kernel materialises an N x N float64 distance matrix.
-# Keep exact parity for the frozen fixtures, then sample the full connected
-# component in bounded batches so a production audit cannot exhaust memory.
 SIGMA_APSL_EXACT_MAX_N: int = 2500
 SIGMA_APSL_SAMPLE_SIZE: int = 512
 SIGMA_APSL_BATCH_SIZE: int = 32
@@ -145,7 +142,6 @@ def _average_shortest_path_length(
     *,
     seed: int,
 ) -> float:
-    """Return APSL for a connected component with bounded large-N memory."""
     if n_nodes <= 1:
         return 0.0
     if n_nodes <= SIGMA_APSL_EXACT_MAX_N:
@@ -276,15 +272,6 @@ def classify_regime(N: int, sigma: Optional[float]) -> str:
 
 
 def compute_topology_snapshot(graph, *, assignment=None) -> dict:
-    """Topology metrics for `graph`.
-
-    Computes community detection in-process by default. The request-synchronous
-    callers (the `topology` health surface, used by `iai status` and the
-    topology tool, plus operator analytics) rely on this near-instant path and
-    pass no `assignment`. Background callers that have already computed the
-    community assignment off the interactive path may pass it in to skip the
-    in-process recompute.
-    """
     from iai_mcp.graph import MemoryGraph
 
     if not isinstance(graph, MemoryGraph):
@@ -338,9 +325,6 @@ def compute_topology_snapshot(graph, *, assignment=None) -> dict:
                 L = 0.0
 
     community_count = 0
-    # ``rich_club_nodes(..., percent=0.10)`` always returns ceil(10% of N)
-    # nodes for a non-empty graph.  Computing exact betweenness centrality only
-    # to discard the ranking made this constant-size ratio O(V*E).
     rich_club_ratio = math.ceil(0.10 * N) / N
     try:
         from iai_mcp.community import detect_communities
@@ -397,12 +381,6 @@ def compute_and_emit(store: "MemoryStore") -> dict:
     else:
         graph = graph_bundle
 
-    # This is the background topology pass (hourly audit + offline sleep step),
-    # off the interactive path. The graph build already detects communities in a
-    # short-lived child, so the daemon does not accumulate JIT compilation
-    # arenas; reuse that assignment. Only when the build did not surface one
-    # (degraded bundle) is detection run in a child here, with the same spawn
-    # failure degrading to the in-process recompute inside the snapshot.
     if assignment is None:
         try:
             from iai_mcp.runtime_graph_cache import compute_assignment_in_child

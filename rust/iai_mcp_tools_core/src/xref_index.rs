@@ -1,23 +1,3 @@
-//! Xref-lane orchestration: an on-disk manifest (own magic, own store
-//! subdir) plus one immutable LXRFIDX1 edge segment per batch. Unlike the
-//! whole-file and symbol lanes, edges carry no BM25 term-stats table --
-//! they are consulted by from-path lookup only, never ranked on their
-//! own, so there is no resident stat to fold across a publish and no
-//! `SegmentSetBuffer` instance is needed here -- the manifest is read
-//! fresh from disk on every call instead. Triggers `xref_compaction`
-//! after publishing, the same way `symbol_index.rs` fires the symbol
-//! lane's compaction, but performs the (merged IN, sources OUT) manifest
-//! swap directly against the plain handle list rather than through that
-//! generic double-buffer.
-//!
-//! The bidirectional (from-symbol/to-symbol) edge query built in this
-//! file is a light CSR keyed by `feature_id(name)`, copied by SHAPE from
-//! `postings.rs`'s CSR builder (compact-id lookup + offsets + flat row
-//! array) -- never its `PostingsCsr` type itself, whose tf/doc_len/avg_len
-//! fields are BM25-specific and carry no meaning for an edge table. It is
-//! rebuilt fresh from every currently-loaded segment on each call, strictly
-//! 1-hop, no traversal/community/centrality machinery.
-
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
@@ -47,11 +27,6 @@ pub enum XrefIndexError {
     WholeFile(#[from] index::IndexError),
 }
 
-/// A lightweight reference to an on-disk xref segment -- an id (unique
-/// among currently active segments) and its file name under the store
-/// root. Never carries the loaded `XrefSegment`. `pub(crate)` so
-/// `xref_compaction.rs` (a sibling module, never a descendant) can build
-/// and swap handles without opening a segment it does not need to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct XrefHandle {
     pub(crate) id: u32,
@@ -62,31 +37,16 @@ fn manifest_path(store_root: &Path) -> PathBuf {
     store_root.join(MANIFEST_FILE)
 }
 
-/// Full on-disk xref manifest state: segment handles plus the two
-/// additive v2 sections -- a `path -> (segment_id, file_id, content_hash)`
-/// index consulted by `append_batch` before scanning, and the
-/// `(segment_id, file_id)` tombstone set consulted at every edge-emit
-/// site. No resident term-stats table (unlike the whole-file/symbol
-/// lanes) -- edges are never ranked on their own.
 pub(crate) struct XrefManifestState {
     pub(crate) handles: Vec<XrefHandle>,
     pub(crate) file_index: HashMap<String, (u32, u32, u64)>,
     pub(crate) tombstones: HashSet<(u32, u32)>,
 }
 
-/// Loads just the segment handle list -- the pre-v2 accessor, kept as-is
-/// so every existing caller/test that treats the manifest as a plain
-/// `Vec<XrefHandle>` is unaffected by the v2 file-index/tombstone
-/// sections.
 pub(crate) fn load_manifest(store_root: &Path) -> Result<Vec<XrefHandle>, XrefIndexError> {
     Ok(load_manifest_full(store_root)?.handles)
 }
 
-/// Loads the on-disk xref manifest in full. Metadata I/O only; never
-/// opens a `xref-*.lxidx` file. Version-aware: an old-magic (v1) manifest
-/// parses with an empty file-index and empty tombstones (safe degrade, no
-/// forced rebuild); a new-magic (v2) manifest additionally carries both
-/// sections.
 pub(crate) fn load_manifest_full(store_root: &Path) -> Result<XrefManifestState, XrefIndexError> {
     let path = manifest_path(store_root);
     if !path.exists() {
@@ -157,8 +117,6 @@ pub(crate) fn load_manifest_full(store_root: &Path) -> Result<XrefManifestState,
         let file_index_count =
             u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        // Lower bound only (path_len u16 + segment_id u32 + file_id u32 +
-        // content_hash u64 = 18 fixed bytes; path bytes are variable).
         need(off, file_index_count.saturating_mul(18))?;
         for _ in 0..file_index_count {
             need(off, 2)?;
@@ -214,8 +172,6 @@ fn save_manifest(store_root: &Path, state: &XrefManifestState) -> Result<(), Xre
         payload.extend_from_slice(name_bytes);
     }
 
-    // v2 sections -- sorted so a manifest re-saved from an unchanged
-    // logical state is byte-stable.
     let mut file_index_entries: Vec<(&String, &(u32, u32, u64))> =
         state.file_index.iter().collect();
     file_index_entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -255,12 +211,6 @@ fn segment_file_name(id: u32) -> String {
     format!("xref-{id}.lxidx")
 }
 
-/// The corpus root a single batch resolves relative imports against: the
-/// longest common ancestor directory of every path's own parent
-/// directory. A single-file batch's corpus root is that file's own
-/// parent -- the narrowest containment boundary the batch itself
-/// supports, so a relative import climbing above it is rejected rather
-/// than silently widened to some larger, unverified boundary.
 fn batch_corpus_root(paths: &[PathBuf]) -> PathBuf {
     let mut root: Option<PathBuf> = None;
     for p in paths {
@@ -284,14 +234,6 @@ fn common_ancestor(a: &Path, b: &Path) -> PathBuf {
     out
 }
 
-/// Scans exactly the given paths for the one recognized import shape and
-/// publishes ONE new immutable edge segment under `store_root` (the xref
-/// lane's own subdir) -- never opens, reads, or re-scans any file
-/// already covered by a prior xref segment. A path whose content is
-/// unchanged since the last append is skipped outright as a genuine
-/// no-op; a path whose content changed has its prior (segment_id,
-/// file_id) tombstoned so its superseded edges stop surfacing at query
-/// time.
 pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), XrefIndexError> {
     if paths.is_empty() {
         return Ok(());
@@ -304,8 +246,6 @@ pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), XrefInde
     let (segment, new_tombstones) =
         XrefSegment::build_incremental(paths, &corpus_root, &state.file_index)?;
     if segment.files.is_empty() && new_tombstones.is_empty() {
-        // Every path in this batch is already current -- no new segment,
-        // no tombstone, manifest stays byte-identical -- a genuine no-op.
         return Ok(());
     }
 
@@ -328,11 +268,6 @@ pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), XrefInde
 
     if xref_compaction::should_compact(state.handles.len()) {
         let prior_handles = state.handles.clone();
-        // The append above is already durable in the manifest -- a
-        // compaction failure (e.g. one unloadable source segment) must
-        // degrade to "compaction skipped this round", never fail the
-        // append that already succeeded. Otherwise a single bad segment
-        // wedges every future append past the threshold permanently.
         match xref_compaction::compact(store_root, &state.handles, &state.tombstones) {
             Ok((merged_handle, source_ids)) => {
                 match XrefSegment::load(&store_root.join(&merged_handle.file_name)) {
@@ -344,11 +279,6 @@ pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), XrefInde
                             .collect();
                         next_handles.push(merged_handle.clone());
 
-                        // Rebuild the file-index wholesale from the merged
-                        // segment -- compaction merges every active
-                        // segment, so the merged file table is now the
-                        // complete, authoritative set of every currently
-                        // tracked path.
                         let mut rebuilt_file_index: HashMap<String, (u32, u32, u64)> =
                             HashMap::new();
                         for (slot, f) in merged_seg.files.iter().enumerate() {
@@ -356,9 +286,6 @@ pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), XrefInde
                                 .insert(f.path.clone(), (merged_handle.id, slot as u32, f.content_hash));
                         }
 
-                        // Tombstones referencing a now-deleted source
-                        // segment are permanently reclaimed here -- never
-                        // carried forward as dead weight.
                         let remaining_tombstones: HashSet<(u32, u32)> = state
                             .tombstones
                             .into_iter()
@@ -392,18 +319,6 @@ pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), XrefInde
     Ok(())
 }
 
-/// Merges a base BM25 ranking with xref-injected adjacency files. A base
-/// hit's presence and its position relative to every other base hit are
-/// never altered by injection: `ranked` starts as `base` verbatim
-/// (deduplicated, order preserved), and every injected file is appended
-/// strictly after the LAST base hit -- never spliced between two base
-/// hits, so a base hit can never be evicted or reordered. Injected files
-/// are visited in referencing-hit order and deduplicated against both the
-/// base and any file injected earlier in the same call. The caller
-/// controls the output's upper bound by how large a `base` slice it
-/// passes in -- this function itself never drops an element of `base`,
-/// regardless of `base`'s length. Returns the merged rows plus the count
-/// of rows that came from injection.
 fn merge_base_with_injections(
     base: &[(String, f64)],
     edges_by_from: &HashMap<String, Vec<String>>,
@@ -431,19 +346,6 @@ fn merge_base_with_injections(
     (ranked, injected_count)
 }
 
-/// Runs the whole-file BM25 search over `store_root` (the existing search
-/// path in `index.rs`) for its own top-`k` hits, then looks up every file
-/// each of those hits references via `xref_store_root`'s edge table. A
-/// base hit is never demoted, evicted, or reordered by injection -- see
-/// `merge_base_with_injections`, which this function feeds exactly the
-/// top-`k` base ranking (never more), so the base portion of the result
-/// is always identical to the plain whole-file baseline's own top `k`.
-/// With zero injected files the result is exactly that top `k`; with one
-/// or more injected files the result holds those `k` base hits plus the
-/// injected files appended after them, so it may exceed `k` rows. An
-/// injected file's score is inherited from the referencing hit that
-/// reached it -- callers rendering scores should not read two equal
-/// scores as independently verified equal relevance.
 pub fn search(
     store_root: &Path,
     xref_store_root: &Path,
@@ -469,9 +371,6 @@ pub fn search(
             let Some(to_slot) = edge.to_slot else {
                 continue;
             };
-            // Tombstone filter applied at BOTH the from-path and to-path
-            // emit sites -- either end being superseded invalidates this
-            // edge for injection.
             if manifest.tombstones.contains(&(handle.id, edge.from_slot))
                 || manifest.tombstones.contains(&(handle.id, to_slot))
             {
@@ -487,8 +386,6 @@ pub fn search(
     Ok(ranked)
 }
 
-/// One edge, joined against its own segment's file table so a caller
-/// gets ready-to-use paths without holding an `XrefSegment` handle.
 struct EdgeRow {
     from_path: String,
     to_path: Option<String>,
@@ -496,11 +393,6 @@ struct EdgeRow {
     kind: XrefKind,
 }
 
-/// A light CSR keyed by `feature_id(name.to_lowercase())`: `token_lookup`
-/// maps a feature id to a compact index, `offsets`/`row_ids` are the flat
-/// CSR pair. Copied by shape from `postings.rs`'s two-pass counting
-/// builder -- no tf/doc_len/BM25 fields, which mean nothing for an edge
-/// table.
 struct SymbolCsr {
     token_lookup: HashMap<u32, u32>,
     offsets: Vec<u32>,
@@ -510,7 +402,7 @@ struct SymbolCsr {
 fn build_symbol_csr(rows: &[EdgeRow]) -> SymbolCsr {
     let mut token_lookup: HashMap<u32, u32> = HashMap::new();
     let mut token_row_count: Vec<u32> = Vec::new();
-    let mut raw: Vec<(u32, u32)> = Vec::new(); // (compact_id, row_idx)
+    let mut raw: Vec<(u32, u32)> = Vec::new();
 
     for (idx, row) in rows.iter().enumerate() {
         let fid = feature_id(&row.name.to_lowercase());
@@ -551,9 +443,6 @@ fn build_symbol_csr(rows: &[EdgeRow]) -> SymbolCsr {
     }
 }
 
-/// Loads every active segment under `xref_store_root` and flattens their
-/// edges into join-ready rows. Skips (never fails on) an unloadable
-/// sibling segment, matching `search`'s own fail-soft posture.
 fn load_all_edge_rows(xref_store_root: &Path) -> Result<Vec<EdgeRow>, XrefIndexError> {
     let manifest = load_manifest_full(xref_store_root)?;
     let mut rows = Vec::new();
@@ -569,10 +458,6 @@ fn load_all_edge_rows(xref_store_root: &Path) -> Result<Vec<EdgeRow>, XrefIndexE
             }
         };
         for edge in &seg.edges {
-            // Tombstone filter applied at BOTH the from-path and to-path
-            // emit sites, feeding both discovery directions
-            // (`definitions_for_reference`/`call_sites_for_definition`)
-            // that consume this row set.
             if manifest.tombstones.contains(&(handle.id, edge.from_slot))
                 || edge
                     .to_slot
@@ -593,15 +478,6 @@ fn load_all_edge_rows(xref_store_root: &Path) -> Result<Vec<EdgeRow>, XrefIndexE
     Ok(rows)
 }
 
-/// From-symbol direction: every edge whose reference target is `name`
-/// (case-insensitive, whole-name match), regardless of resolution state
-/// -- lets a caller starting from a REFERENCE reach its definition
-/// candidate(s) (the `Some` half of each pair), while an unresolved
-/// reference still surfaces as a `None` rather than vanishing. The
-/// returned `XrefKind` distinguishes an `Import` row from a `Call` row
-/// to the SAME target -- callers must never fold two edges of differing
-/// kind into one, since that discards which reference shape produced
-/// each row.
 pub fn definitions_for_reference(
     xref_store_root: &Path,
     name: &str,
@@ -623,13 +499,7 @@ pub fn definitions_for_reference(
         .collect())
 }
 
-/// To-symbol direction: every RESOLVED edge whose definition target is
-/// `name` AND whose resolved file is `def_path` -- lets a caller starting
-/// from a DEFINITION (identified by its file, since a bare name alone
-/// does not uniquely name a definition) surface its referencing call
-/// sites. Consults the SAME CSR `definitions_for_reference` builds --
-/// one exact-name index, two discovery directions.
-#[allow(dead_code)] // called by this file's own tests; not yet wired to lib.rs/PyO3
+#[allow(dead_code)]
 pub fn call_sites_for_definition(
     xref_store_root: &Path,
     def_path: &str,
@@ -667,12 +537,6 @@ mod tests {
 
     #[test]
     fn merge_base_with_injections_never_evicts_a_base_hit_below_k() {
-        // Base ranking of 3 hits (A, B, C) with k=2 conceptually smaller
-        // than the base itself: A references X, an injected file not
-        // present in the base at all. Before the CR-01 fix, splicing X in
-        // immediately after A and truncating to k=2 would evict C from
-        // the returned window even though C outranks nothing that
-        // displaced it -- exactly the measured regression.
         let base = vec![
             ("A".to_string(), 0.9),
             ("B".to_string(), 0.8),
@@ -708,10 +572,6 @@ mod tests {
 
     #[test]
     fn merge_base_with_injections_treats_every_base_hit_as_an_injection_source() {
-        // search() now feeds merge_base_with_injections exactly the
-        // top-k base slice (never the wider overfetch window) -- so
-        // every hit in that slice, not just the first, must still be
-        // able to contribute injected files. B (not A) references X.
         let base = vec![("A".to_string(), 0.9), ("B".to_string(), 0.8)];
         let mut edges_by_from: HashMap<String, Vec<String>> = HashMap::new();
         edges_by_from.insert("B".to_string(), vec!["X".to_string()]);
@@ -914,9 +774,6 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let xref_store_root = dir.join("xref");
 
-        // def_file both defines AND calls the name (a within-file Call
-        // edge back onto its own slot); importer_file reaches the same
-        // name through a resolved cross-file Import edge.
         let def_file = write_file(
             &dir,
             "def_file.py",
@@ -946,8 +803,6 @@ mod tests {
             "the to-symbol direction must surface every resolved edge whose target is this definition"
         );
 
-        // A different (unrelated) file path must never be treated as the
-        // definition's owner just because the name matches.
         let elsewhere = call_sites_for_definition(&xref_store_root, "/nonexistent/path.py", "zebracorn_helper")
             .unwrap();
         assert!(elsewhere.is_empty());
@@ -1102,10 +957,6 @@ mod tests {
         let store_root = dir.join("xref");
 
         let def_old = write_file(&dir, "def_old.py", "def zebracornoldtarget():\n    return 1\n");
-        // Import-only, no invocation -- an invocation would also scan as a
-        // Call candidate against importer's OWN (empty) def index, adding
-        // an unrelated Unresolved edge under the same name and making
-        // `definitions_for_reference` return two rows instead of one.
         let importer = write_file(
             &dir,
             "importer.py",
@@ -1124,10 +975,6 @@ mod tests {
             "sanity: the old target must resolve before the file changes"
         );
 
-        // The importer's content changes to reference a brand-new target
-        // file (never previously indexed) -- avoids the pre-existing
-        // same-batch-only resolution limitation that would apply if the
-        // new target were an UNCHANGED sibling re-included in this batch.
         let def_new = write_file(&dir, "def_new.py", "def zebracornnewtarget():\n    return 2\n");
         write_file(
             &dir,

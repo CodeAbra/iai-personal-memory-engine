@@ -1,8 +1,3 @@
-"""Windows daemon install: a per-user Task Scheduler task (logon trigger,
-restart-on-failure) registered from a rendered XML, started through a .cmd
-wrapper that carries the environment and stream redirects the XML format
-cannot express. All platform-neutral: rendering and command wiring are
-exercised with schtasks mocked, so the suite runs anywhere."""
 from __future__ import annotations
 
 import os
@@ -30,21 +25,12 @@ def test_windows_task_xml_renders_and_parses(monkeypatch):
         "a long-lived daemon must not be killed by the default 3-day limit"
     )
 
-    # Real test host is non-Windows: no <UserId> element, no leftover token.
     user_id = root.find(f"{ns}Triggers/{ns}LogonTrigger/{ns}UserId")
     assert user_id is None
     assert "{USER_SID}" not in rendered
 
 
 class _NTNamespacedOS:
-    """Proxies the real os module but reports os.name == 'nt'.
-
-    A blanket monkeypatch of the real os module's .name attribute breaks
-    pathlib (WindowsPath cannot instantiate on a non-Windows interpreter);
-    this proxy is swapped in only as _daemon.py's own module-level `os`
-    binding, leaving pathlib's own os reference untouched.
-    """
-
     name = "nt"
 
     def __getattr__(self, item):
@@ -93,8 +79,6 @@ def test_windows_sid_resolution_rejects_malformed_shape(monkeypatch):
     monkeypatch.setattr(_daemon, "os", _NTNamespacedOS())
 
     class _Result:
-        # No comma-separated SID field: a locale/banner mismatch, not a
-        # whoami failure. Non-emptiness alone would accept this as a SID.
         stdout = "some unexpected banner line\r\n"
         returncode = 0
 
@@ -169,7 +153,6 @@ def test_install_registers_and_runs_the_task(monkeypatch, tmp_path):
     assert (tmp_path / "daemon-start.cmd").exists()
     xml_path = tmp_path / "task.xml"
     assert xml_path.exists()
-    # Task Scheduler expects its XML in UTF-16 (its own export encoding).
     ET.fromstring(xml_path.read_text(encoding="utf-16"))
 
     create = next(c for c in calls if "/Create" in c)

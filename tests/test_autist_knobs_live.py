@@ -96,7 +96,7 @@ def test_interest_boost_live():
     assert r_bad["status"] == "error"
 
 
-def test_HIPPEA_precision_spec_added_wire_to_autist_03():
+def test_precision_spec_is_a_range_or_an_enum():
     if "HIPPEA_precision" in PROFILE_KNOBS:
         spec = PROFILE_KNOBS["HIPPEA_precision"]
         assert "float_range:" in spec.value_schema

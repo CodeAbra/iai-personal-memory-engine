@@ -247,8 +247,8 @@ def test_old_formula_would_have_ranked_hub_above_verbatim(tmp_path):
     hub_old = W_COSINE * hub_cos + W_DEGREE * log(1.0 + hub_deg)
     verbatim_old = W_COSINE * verbatim_cos + W_DEGREE * log(1.0 + verbatim_deg)
     assert hub_old > verbatim_old, (
-        "OLD formula must rank hub above verbatim — otherwise the R2 "
-        "fix would not change ordering and the new test would be vacuous. "
+        "the raw log-degree formula must rank hub above verbatim — "
+        "otherwise the ordering test above would be vacuous. "
         f"hub_old={hub_old:.4f} verbatim_old={verbatim_old:.4f} "
         f"hub_cos={hub_cos:.4f} verbatim_cos={verbatim_cos:.4f} "
         f"hub_deg={hub_deg} verbatim_deg={verbatim_deg}"

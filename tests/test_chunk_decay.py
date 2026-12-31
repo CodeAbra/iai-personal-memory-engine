@@ -1,6 +1,3 @@
-"""Behavioral coverage for decay_proc_chunks: tombstone retirement, tier
-scope, and bidirectional dry_run."""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -9,23 +6,18 @@ from uuid import uuid4
 
 import pandas as pd
 
-from iai_mcp.lilli.cycle.chunk import (
-    CHUNK_DECAY_AGE_DAYS,
-    CHUNK_DECAY_STALENESS_DAYS,
-    decay_proc_chunks,
-    persist_proc_chunk,
-)
+from iai_mcp.lilli.cycle import chunk as chunk_module
+from iai_mcp.lilli.cycle.chunk import persist_proc_chunk
 from iai_mcp.lilli.cycle.proc_mine import (
     MIN_DISTINCT_SESSIONS,
     PAIR_COUNT_FLOOR,
     CofirePairCandidate,
 )
+from iai_mcp.lilli.cycle.sleep_pipeline import SleepPipeline
 from iai_mcp.store import RECORDS_TABLE, MemoryStore
 from iai_mcp.types import MemoryRecord, SCHEMA_VERSION_CURRENT
 
 _MINT_TS = datetime(2026, 1, 1, tzinfo=timezone.utc)
-# 500 days clears both CHUNK_DECAY_AGE_DAYS and CHUNK_DECAY_STALENESS_DAYS
-# with a wide margin -- eligibility does not depend on the exact chosen values.
 _DECAY_NOW = _MINT_TS + timedelta(days=500)
 
 
@@ -66,6 +58,13 @@ def _backdate(store: MemoryStore, record_id, *, created_at: datetime, last_revie
     )
 
 
+def _mint_old_chunk(store: MemoryStore, *, last_reviewed: datetime = _MINT_TS):
+    chunk_id = persist_proc_chunk(store, _candidate(("alice", "bob")))
+    assert chunk_id is not None
+    _backdate(store, chunk_id, created_at=_MINT_TS, last_reviewed=last_reviewed)
+    return chunk_id
+
+
 def _insert_semantic_record(store: MemoryStore, *, created_at: datetime, last_reviewed: datetime | None):
     rec = MemoryRecord(
         id=uuid4(),
@@ -95,98 +94,71 @@ def _insert_semantic_record(store: MemoryStore, *, created_at: datetime, last_re
     return rec.id
 
 
-def test_decay_constants_are_positive_ints():
-    assert isinstance(CHUNK_DECAY_AGE_DAYS, int) and CHUNK_DECAY_AGE_DAYS > 0
-    assert isinstance(CHUNK_DECAY_STALENESS_DAYS, int) and CHUNK_DECAY_STALENESS_DAYS > 0
+def _run_proc_mine(store: MemoryStore, tmp_path: Path, monkeypatch, *, now: datetime) -> None:
+    monkeypatch.setattr(
+        "iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: now,
+    )
+    pipeline = SleepPipeline(
+        store=store, lifecycle_state_path=tmp_path / "lifecycle_state.json",
+    )
+    done, payload = pipeline._step_proc_mine(None)
+    assert done is True, payload
 
 
-def test_forced_stale_procedural_chunk_is_retired(tmp_path):
+def _assert_live(store: MemoryStore, record_id) -> None:
+    row = _row_for(store.db.open_table(RECORDS_TABLE).to_pandas(), record_id)
+    assert row is not None, "the record was deleted"
+    assert not _is_tombstoned(row), (
+        f"the record was hidden, tombstoned_at={row['tombstoned_at']!r}"
+    )
+    assert row["live"] == 1
+
+
+def test_chunk_module_has_no_decay_settings():
+    for name in (
+        "decay_proc_chunks",
+        "CHUNK_DECAY_AGE_DAYS",
+        "CHUNK_DECAY_STALENESS_DAYS",
+    ):
+        assert not hasattr(chunk_module, name), f"the chunk module defines {name}"
+
+
+def test_stale_procedural_chunk_stays_live(tmp_path, monkeypatch):
     store = _fresh_store(tmp_path)
-    chunk_id = persist_proc_chunk(store, _candidate(("alice", "bob")))
-    assert chunk_id is not None
+    chunk_id = _mint_old_chunk(store)
 
-    _backdate(store, chunk_id, created_at=_MINT_TS, last_reviewed=_MINT_TS)
+    _run_proc_mine(store, tmp_path, monkeypatch, now=_DECAY_NOW)
 
-    result = decay_proc_chunks(store, now=_DECAY_NOW, dry_run=False)
-    assert result["quarantined"] == 1
-    assert result["retired"] == 1
-
-    tbl = store.db.open_table(RECORDS_TABLE)
-    row = _row_for(tbl.to_pandas(), chunk_id)
-    assert row is not None  # decay NEVER deletes; it tombstones in place
-    assert _is_tombstoned(row)
-    assert not bool(row["live"])
+    _assert_live(store, chunk_id)
 
 
-def test_reinforced_chunk_survives_same_decay_pass(tmp_path):
+def test_reinforced_chunk_survives_same_decay_pass(tmp_path, monkeypatch):
     store = _fresh_store(tmp_path)
-    chunk_id = persist_proc_chunk(store, _candidate(("alice", "bob")))
-    assert chunk_id is not None
+    chunk_id = _mint_old_chunk(store, last_reviewed=_DECAY_NOW - timedelta(days=5))
 
-    # created_at is old enough to clear the age clause on its own; only the
-    # fresh last_reviewed keeps this chunk out of the staleness clause.
-    fresh_reviewed = _DECAY_NOW - timedelta(days=5)
-    _backdate(store, chunk_id, created_at=_MINT_TS, last_reviewed=fresh_reviewed)
+    _run_proc_mine(store, tmp_path, monkeypatch, now=_DECAY_NOW)
 
-    result = decay_proc_chunks(store, now=_DECAY_NOW, dry_run=False)
-    assert result["quarantined"] == 0
-    assert result["retired"] == 0
-
-    tbl = store.db.open_table(RECORDS_TABLE)
-    row = _row_for(tbl.to_pandas(), chunk_id)
-    assert row is not None
-    assert not _is_tombstoned(row)
-    assert bool(row["live"])
+    _assert_live(store, chunk_id)
 
 
-def test_tier_scope_negative_control_semantic_record_survives(tmp_path):
+def test_chunk_and_semantic_record_both_stay_live(tmp_path, monkeypatch):
     store = _fresh_store(tmp_path)
-    chunk_id = persist_proc_chunk(store, _candidate(("alice", "bob")))
-    assert chunk_id is not None
-    _backdate(store, chunk_id, created_at=_MINT_TS, last_reviewed=_MINT_TS)
-
+    chunk_id = _mint_old_chunk(store)
     semantic_id = _insert_semantic_record(store, created_at=_MINT_TS, last_reviewed=_MINT_TS)
 
-    result = decay_proc_chunks(store, now=_DECAY_NOW, dry_run=False)
-    assert result["quarantined"] == 1  # only the procedural chunk
+    _run_proc_mine(store, tmp_path, monkeypatch, now=_DECAY_NOW)
 
-    tbl = store.db.open_table(RECORDS_TABLE)
-    df = tbl.to_pandas()
-
-    chunk_row = _row_for(df, chunk_id)
-    assert chunk_row is not None
-    assert _is_tombstoned(chunk_row)
-
-    semantic_row = _row_for(df, semantic_id)
-    assert semantic_row is not None
-    assert not _is_tombstoned(semantic_row)
-    assert bool(semantic_row["live"])
+    _assert_live(store, chunk_id)
+    _assert_live(store, semantic_id)
 
 
-def test_dry_run_is_bidirectionally_load_bearing(tmp_path):
+def test_repeated_nights_leave_the_chunk_live(tmp_path, monkeypatch):
     store = _fresh_store(tmp_path)
-    chunk_id = persist_proc_chunk(store, _candidate(("alice", "bob")))
-    assert chunk_id is not None
-    _backdate(store, chunk_id, created_at=_MINT_TS, last_reviewed=_MINT_TS)
+    chunk_id = _mint_old_chunk(store)
 
-    dry_result = decay_proc_chunks(store, now=_DECAY_NOW, dry_run=True)
-    assert dry_result["quarantined"] == 1
-    assert dry_result["retired"] == 0
-
-    tbl = store.db.open_table(RECORDS_TABLE)
-    row = _row_for(tbl.to_pandas(), chunk_id)
-    assert row is not None
-    assert not _is_tombstoned(row)
-    assert bool(row["live"])
-
-    live_result = decay_proc_chunks(store, now=_DECAY_NOW, dry_run=False)
-    assert live_result["quarantined"] == 1
-    assert live_result["retired"] == 1
-
-    row = _row_for(store.db.open_table(RECORDS_TABLE).to_pandas(), chunk_id)
-    assert row is not None
-    assert _is_tombstoned(row)
-    assert not bool(row["live"])
+    for now in (_DECAY_NOW, _DECAY_NOW + timedelta(days=365)):
+        _run_proc_mine(store, tmp_path, monkeypatch, now=now)
+        _assert_live(store, chunk_id)
 
 
 def test_chunk_module_never_reads_erasure_env():

@@ -1,24 +1,3 @@
-"""Boot self-heal of a stale/undersized on-disk ANN index.
-
-A store's on-disk ``records.hnsw`` can fall behind live SQLite: the index file
-holds fewer elements than the live record count (the SQLite table is the source
-of truth). When such a store is reopened, the boot-integrity check MUST detect
-the divergence from the *loaded index element count* and rebuild the index from
-SQLite, so recall serves every live record — not just the subset that happened
-to be in the stale file.
-
-These tests reproduce that skew hermetically in ``tmp_path`` (never the real
-store or the live daemon): seed a healthy store, overwrite its index file with
-one built from only the first ``N - k`` rows, reopen, and assert the reopened
-index self-heals to the live SQLite count AND serves a previously-missing
-record as its own nearest neighbour at distance ~0.
-
-Parametrized over both storage drivers (the default stdlib SQLite backend and
-the lilli engine) so the self-heal is proven on both boot paths. The lilli arm
-skips only if the native engine is genuinely unavailable in the runtime; it
-never masks the stdlib arm.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -33,7 +12,7 @@ from iai_mcp.types import MemoryRecord
 
 _DIM = 32
 _N_RECORDS = 200
-_N_MISSING = 50  # rows dropped from the stale on-disk index (mirrors a real skew)
+_N_MISSING = 50
 
 
 def _lilli_available() -> bool:
@@ -64,8 +43,6 @@ _DRIVER_PARAMS = [
 
 @pytest.fixture(autouse=True)
 def _small_embed_dim(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use a small embedding dimension so the suite stays fast and never loads
-    the real embedder (raw float32 vectors are written directly)."""
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(_DIM))
 
 
@@ -115,11 +92,6 @@ def _seed_store(tmp_path, n: int, seed: int = 7) -> MemoryStore:
 
 
 def _label_vectors(store: MemoryStore) -> tuple[np.ndarray, np.ndarray]:
-    """Read (vec_label, embedding) for the active corpus directly from sqlite.
-
-    Returns parallel arrays: labels (int64) and normalized float32 vectors,
-    ordered by vec_label (the same order the rebuild path uses).
-    """
     db = store.db
     with db._conn_lock:
         rows = db._conn.execute(
@@ -152,18 +124,6 @@ def _live_sqlite_count(store: MemoryStore) -> int:
 def _seed_then_write_stale_index(
     tmp_path, keep: int
 ) -> tuple[int, np.ndarray, int]:
-    """Seed a healthy store, then leave a stale on-disk index in its place.
-
-    Returns (live_count, missing_query_vector, missing_label).
-
-    The store's ``close()`` always persists its in-memory (healthy) index to the
-    on-disk path, so the stale file MUST be written AFTER the store is fully
-    closed — otherwise close would overwrite it with a complete index and the
-    skew would never reach the reopen. The stale index holds only the first
-    ``keep`` (vec_label, embedding) rows ordered by vec_label; everything from
-    ``keep`` onward stays in SQLite but is absent from the file — the
-    stale/undersized skew.
-    """
     store = _seed_store(tmp_path, _N_RECORDS)
     try:
         labels, vecs = _label_vectors(store)
@@ -171,12 +131,11 @@ def _seed_then_write_stale_index(
         assert keep < live_count, "stale index must hold FEWER rows than SQLite"
         hnsw_path = store.db._hnsw_path
         tmp_index_path = store.db._hnsw_tmp_path
-        # The harness must never reach outside the pytest tmp_path sandbox.
         assert (
             "tmp" in str(hnsw_path) or str(hnsw_path).startswith("/private")
         ), hnsw_path
     finally:
-        store.close()  # persists a HEALTHY index — the stale write comes next.
+        store.close()
 
     cap = max(live_count * 2, keep * 2, 16)
     idx = hnswlib.Index(space="cosine", dim=_DIM)
@@ -184,13 +143,10 @@ def _seed_then_write_stale_index(
     idx.add_items(vecs[:keep], labels[:keep])
     assert idx.get_current_count() == keep
 
-    # Pick a record that is present in SQLite but ABSENT from the stale index.
-    missing_idx = keep  # first dropped row
+    missing_idx = keep
     missing_label = int(labels[missing_idx])
     missing_vec = vecs[missing_idx].copy()
 
-    # Overwrite the (now healthy) on-disk file with the stale one, and clear any
-    # sibling .tmp so the boot loader cannot pick a healthier candidate.
     idx.save_index(str(hnsw_path))
     if tmp_index_path.exists():
         tmp_index_path.unlink()
@@ -200,8 +156,6 @@ def _seed_then_write_stale_index(
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_boot_rebuilds_stale_index(tmp_path, monkeypatch, driver):
-    """A reopened store whose on-disk index holds fewer rows than live SQLite
-    must self-heal the loaded index to the live count."""
     _set_driver(monkeypatch, driver)
 
     live_count, _missing_vec, _missing_label = _seed_then_write_stale_index(
@@ -221,8 +175,6 @@ def test_boot_rebuilds_stale_index(tmp_path, monkeypatch, driver):
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_recall_serves_missing_record(tmp_path, monkeypatch, driver):
-    """After the self-heal, a probe equal to a previously-missing record's
-    embedding returns that record as its top hit at distance ~0."""
     _set_driver(monkeypatch, driver)
 
     _live_count, missing_vec, missing_label = _seed_then_write_stale_index(

@@ -6,16 +6,9 @@ from typing import Callable
 
 logger = logging.getLogger(__name__)
 
-# id(store) is reused by CPython once the object is freed; every family that
-# keys a module-level dict/cache on id(store) MUST register its purge here so
-# construction-time purge_store() clears it before a fresh store can inherit
-# a dead store's entry.
 _REGISTRY_LOCK = threading.RLock()
 _PURGE_CALLBACKS: list[Callable[[int], None]] = []
 
-# A persistently-failing family purge leaves a ghost that would otherwise
-# surface only in error logs; counted here so it is observable without a
-# store (this module stays a leaf -- no events.write_event / TELEMETRY_*).
 _PURGE_FAILURE_COUNTS: dict[str, int] = {}
 
 
@@ -36,7 +29,7 @@ def purge_store(store_id: int) -> None:
     for fn in callbacks:
         try:
             fn(store_id)
-        except Exception as exc:  # noqa: BLE001 -- one bad family must not block the rest
+        except Exception as exc:  # noqa: BLE001
             name = getattr(fn, "__name__", repr(fn))
             with _REGISTRY_LOCK:
                 _PURGE_FAILURE_COUNTS[name] = _PURGE_FAILURE_COUNTS.get(name, 0) + 1

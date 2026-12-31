@@ -1,47 +1,3 @@
-"""Honest per-recall synchronous engine execute() count against a real store.
-
-Usage (against an isolated store copy — NEVER live prod):
-
-    source .venv/bin/activate
-    LILLI_STORAGE_DRIVER=lilli python bench/crossing_count_probe.py --arm both
-    LILLI_STORAGE_DRIVER=lilli python bench/crossing_count_probe.py --warm-bundle --arm new
-
-The store path defaults to $IAI_ISO; pass --store-path to override. Reads
-the isolated copy only — never opens ~/.iai-mcp.
-
-Four monkeypatched seams give the honest total (naively wrapping only the
-caller-facing execute() undercounts by exactly the acquisition count):
-  - HippoDB.ro_conn                        acquisition count
-  - RoConnPool._FenceRetryingConn.execute  caller-issued pooled statements
-  - RoConnPool._borrow_prepared            the pool's own borrow-time
-                                            "SELECT 1 FROM records LIMIT 1"
-                                            fence probe, which runs on
-                                            slot.conn directly and bypasses
-                                            _FenceRetryingConn entirely
-  - _MutationSignallingConn.execute        still-synchronous writer executes
-
-Every counter is keyed by thread identity and gated on being inside
-dispatch() on the main thread, so the async write-queue drain thread's
-activity never pollutes the recall path's own count.
-
-The --arm flag toggles IAI_MCP_CROSSING_CONSOLIDATION_OFF so the same
-harness measures the pre-consolidation ("legacy", switch ON) and
-consolidated ("new", switch OFF) code paths back-to-back in one process.
-Before any consolidation lands, both arms report the same total — that
-equality is the harness's own self-check.
-
---warm-bundle builds the runtime graph bundle in-process before measuring,
-so hop1/hop2 neighbor lookups serve from the in-RAM adjacency instead of
-falling through to a DB scan (the cold-bundle artifact a bare MemoryStore
-construction with no daemon otherwise always hits).
-
-Reinforcement/provenance writes are a normal side effect of the real
-dispatch() path with async writes enabled (matching bench/full_recall_
-latency_probe.py's own methodology and the SC-2 probe) — the harness runs
-the production recall path unmodified, it does not insert, delete, or
-otherwise reshape any record itself.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -64,8 +20,6 @@ CROSSING_KILL_SWITCH_ENV = "IAI_MCP_CROSSING_CONSOLIDATION_OFF"
 
 
 class _CrossingCounters:
-    """Thread-keyed counters for one measured arm."""
-
     def __init__(self) -> None:
         self.main_ident = threading.get_ident()
         self.in_dispatch = False
@@ -95,7 +49,6 @@ class _CrossingCounters:
 
 
 def _install_patches(counters: _CrossingCounters):
-    """Patch the four seams; return a restore callback."""
     from iai_mcp.hippo._db import HippoDB, _MutationSignallingConn
     from iai_mcp.hippo._ro_pool import RoConnPool
 
@@ -166,9 +119,6 @@ def _run_dispatch_n(store, counters: _CrossingCounters, n: int, cue: str) -> Non
 
 
 def measure_arm(store, n: int, cue: str, *, legacy: bool) -> _CrossingCounters:
-    """Measure one arm against an already-open store: legacy=True forces
-    the pre-consolidation path (switch ON), legacy=False selects the
-    default/new path (switch OFF)."""
     if legacy:
         os.environ[CROSSING_KILL_SWITCH_ENV] = "1"
     else:
@@ -177,7 +127,7 @@ def measure_arm(store, n: int, cue: str, *, legacy: bool) -> _CrossingCounters:
     counters = _CrossingCounters()
     restore = _install_patches(counters)
     try:
-        _run_dispatch_n(store, counters, 1, cue)  # warm-up, discarded
+        _run_dispatch_n(store, counters, 1, cue)
         counters.reset()
         _run_dispatch_n(store, counters, n, cue)
     finally:
@@ -264,11 +214,11 @@ def run(store_path: str, n: int, arm: str, warm_bundle: bool, cue: str) -> dict[
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Honest per-recall synchronous engine execute() count."
+        description="Per-recall synchronous engine execute() count."
     )
     parser.add_argument(
         "--store-path", default=os.environ.get("IAI_ISO"),
-        help="Isolated real-store copy (defaults to $IAI_ISO, NEVER live prod)",
+        help="copy of a store, never the live one (default: $IAI_ISO)",
     )
     parser.add_argument("--n", type=int, default=20, help="Warm recalls per arm (default 20)")
     parser.add_argument(
@@ -284,7 +234,7 @@ def main() -> None:
 
     if os.environ.get("LILLI_STORAGE_DRIVER") != "lilli":
         print(
-            "ERROR: this probe measures the production driver's honest count; "
+            "ERROR: this probe measures the production driver's count; "
             "run with LILLI_STORAGE_DRIVER=lilli.",
             file=sys.stderr,
         )
@@ -294,6 +244,7 @@ def main() -> None:
         print("ERROR: no store path -- set $IAI_ISO or pass --store-path", file=sys.stderr)
         sys.exit(1)
 
+    os.environ["IAI_MCP_STORE"] = args.store_path
     run(args.store_path, args.n, args.arm, args.warm_bundle, args.cue)
 
 

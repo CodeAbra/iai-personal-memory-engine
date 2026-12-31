@@ -1,12 +1,3 @@
-"""Ambient injection stays attributed to its origin.
-
-Parallel conversations share one store; the anticipation pack and the
-recent-work feed are the two surfaces where one session's thread can leak
-into another as if it were its own. The pack is per-session (the global
-file remains a fallback for hosts without a session id), and every
-recent-work line names its origin so the reader attributes instead of
-guessing.
-"""
 from __future__ import annotations
 
 import json
@@ -69,11 +60,7 @@ def test_parallel_sessions_each_keep_their_own_pack(tmp_path):
     body_b = pack_b.read_text(encoding="utf-8")
     assert "Coral reefs host" in body_b
 
-    # B's refresh must not have starved A: A's file still serves A's topic.
     assert "hippocampus consolidates" in pack_a.read_text(encoding="utf-8")
-    # Sid-carrying sessions own ONLY their per-session file — the global
-    # pack/state pair belongs to id-less writers alone, so two parallel
-    # refreshes can never tear it.
     assert not foresight.pack_path(store).exists()
 
 
@@ -113,7 +100,6 @@ def test_per_session_state_isolates_served_ledgers(tmp_path):
         store, "sess-A"
     ).read_text(encoding="utf-8")
 
-    # A different session asking the same thing is NOT blocked by A's ledger.
     _turn(store, "How does hippocampal memory consolidation happen?", "sess-B")
     pack_b = foresight.pack_path(store, "sess-B")
     assert pack_b.is_file()
@@ -139,7 +125,6 @@ def test_stale_session_packs_are_garbage_collected(tmp_path):
 
     assert not stale_pack.exists()
     assert not stale_state.exists()
-    # The unsuffixed global pack is out of the sweep's reach by construction.
     assert fresh_global.exists()
 
 
@@ -172,7 +157,6 @@ def test_hook_prefers_this_sessions_pack(tmp_path):
     assert "own-session anticipation line" in proc.stdout
     assert "other-session global line" not in proc.stdout
 
-    # A session with no pack of its own and a foreign global stays silent.
     proc = subprocess.run(
         [str(_HOOK)], input='{"session_id": "sidC", "prompt": "x"}',
         capture_output=True, text=True, env=env, timeout=10,

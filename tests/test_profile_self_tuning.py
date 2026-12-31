@@ -1,12 +1,3 @@
-"""Persist-on-set durability, pin-at-set-time, and the extensible tuning
-spec registry for the autistic-cognition profile.
-
-Assertions on the durable blob read and decrypt the raw ``_hippo_meta`` row
-directly -- never through ``profile_get``, which returns the registry
-default for a missing key and would make "the write ran" indistinguishable
-from "the write never happened".
-"""
-
 from __future__ import annotations
 
 import json
@@ -49,9 +40,6 @@ from iai_mcp.lilli.cycle.sleep_pipeline._knob_tune_specs import (
 
 @pytest.fixture(autouse=True)
 def _restore_live_profile():
-    """Idiom from tests/test_knobs_applied_telemetry.py:250-251 -- in-place
-    restore keeps core.LIVE_KNOBS aliased to core._profile_state the same
-    way production hydration must."""
     saved_state = dict(core._profile_state)
     saved_posterior = dict(core._posterior_state)
     saved_hydrated = set(core._profile_hydrated_stores)
@@ -94,11 +82,6 @@ def _read_raw_meta(store: MemoryStore, key: str) -> "str | None":
     return row["value"] if row is not None else None
 
 
-# ---------------------------------------------------------------------------
-# Task 1: persist-on-set, pin-at-set-time, source discriminator, whitelist
-# ---------------------------------------------------------------------------
-
-
 def test_user_set_persists_blob_immediately(tmp_path) -> None:
     store = MemoryStore(path=tmp_path)
     state = default_state()
@@ -118,7 +101,6 @@ def test_user_set_pins_knob_at_set_time(tmp_path) -> None:
 
     blob = _read_decrypted_blob(store)
     assert "dunn_quadrant" in blob["pins"]
-    # Must parse as an ISO-8601 timestamp -- raises ValueError otherwise.
     datetime.fromisoformat(blob["pins"]["dunn_quadrant"])
 
 
@@ -160,7 +142,6 @@ def test_profile_updated_event_source_tuner_is_not_pinned(tmp_path) -> None:
     events = query_events(store, kind="profile_updated", limit=10)
     assert events
     assert events[0]["data"]["source"] == "tuner"
-    # A non-user set never writes the durable blob -- no pin, no persist.
     assert load_profile_state(store) is None
 
 
@@ -180,9 +161,6 @@ def test_pins_accumulate_across_successive_user_sets(tmp_path) -> None:
 
 
 def test_user_set_to_incumbent_value_still_pins(tmp_path) -> None:
-    """The pin means 'the user chose this', not 'the value moved' -- a
-    user who re-asserts the value the knob already holds is locking it
-    against auto-tuning just as much as one who changes it."""
     store = MemoryStore(path=tmp_path)
     state = default_state()
     assert state["dunn_quadrant"] == "neutral"
@@ -215,7 +193,6 @@ def test_user_set_with_failed_persist_does_not_report_bare_ok(
         "a failed durable persist must not be disguised as full success"
     )
     assert result["persisted"] is False
-    # The live in-process value still updates this session.
     assert state["dunn_quadrant"] == "seeking"
     events = query_events(store, kind="profile_state_unreadable", limit=10)
     assert events, "a failed persist must surface a warning event"
@@ -226,8 +203,6 @@ def test_user_set_with_failed_persist_does_not_report_bare_ok(
 def test_user_set_with_persist_returning_false_does_not_report_bare_ok(
     tmp_path, monkeypatch,
 ) -> None:
-    """The non-exceptional failure path: save_profile_state returns False
-    (e.g. store.db is not a real HippoDB) rather than raising."""
     store = MemoryStore(path=tmp_path)
     state = default_state()
 
@@ -309,7 +284,6 @@ def test_save_preserves_undecryptable_existing_blob_as_orphan(tmp_path) -> None:
     assert events[0]["severity"] == "warning"
     assert events[0]["data"]["reason"] == "preserved_before_overwrite"
 
-    # The new blob is written and readable.
     blob = load_profile_state(store)
     assert blob is not None
     assert blob["knobs"]["masking_off"] is True
@@ -329,8 +303,6 @@ def test_save_never_overwrites_an_earlier_orphan(tmp_path) -> None:
     first_orphan = _read_raw_meta(store, PROFILE_META_ORPHAN_KEY)
     assert first_orphan == wrong_ct
 
-    # A second undecryptable row appears (e.g. a restore under the wrong key
-    # again) -- the FIRST orphan must never be clobbered.
     other_wrong_ct = encrypt_field(
         json.dumps({"version": 1, "knobs": {}, "posterior": {}, "pins": {}}),
         store._key(),
@@ -352,11 +324,6 @@ def test_save_on_readable_existing_blob_does_not_write_orphan(tmp_path) -> None:
     assert _read_raw_meta(store, PROFILE_META_ORPHAN_KEY) is None
 
 
-# ---------------------------------------------------------------------------
-# Task 2: the extensible TuningSpec registry
-# ---------------------------------------------------------------------------
-
-
 def test_registry_populated_specs_are_signal_backed() -> None:
     assert "wake_depth" in TUNING_SPECS
     assert "inertia_awareness" in TUNING_SPECS
@@ -367,7 +334,6 @@ def test_registry_populated_specs_are_signal_backed() -> None:
         assert callable(spec.observe) and callable(spec.apply)
 
 
-# User-set-only: none of these may ever gain a TUNING_SPECS entry.
 NOT_TUNABLE_KNOBS = (
     "interest_boost",
     "dunn_quadrant",
@@ -504,9 +470,6 @@ def test_inertia_observe_false_below_gap_threshold() -> None:
 
 
 def test_observe_never_raises_on_partial_or_malformed_rows() -> None:
-    """A missing session_id/timestamp, a naive timestamp mixed with aware
-    ones, and an unparsable timestamp must all degrade to skipped rows, never
-    an uncaught exception out of the nightly step."""
     rows = [
         {},
         {"session_id": None, "timestamp": "2026-01-01T00:00:00+00:00"},
@@ -579,9 +542,6 @@ def test_seed_incumbent_posterior_is_a_noop_for_bool_knobs() -> None:
 
 
 def test_incumbent_defended_once_then_overtaken_by_sustained_signal() -> None:
-    """A single night of implicit signal cannot beat the seeded incumbent;
-    a real signal sustained across ~7 qualifying nights does -- bounded,
-    not never."""
     posterior: dict = {}
     state = {"wake_depth": "minimal"}
     seed_incumbent_posterior("wake_depth", "minimal", posterior)
@@ -615,11 +575,6 @@ def test_named_window_and_event_bound_constants_exist() -> None:
     assert MAX_EVENTS > 0
 
 
-# ---------------------------------------------------------------------------
-# The registry-driven KNOB_TUNE step -- composed, real behavior
-# ---------------------------------------------------------------------------
-
-
 def _seed_sessions(
     store: MemoryStore,
     n: int,
@@ -630,11 +585,6 @@ def _seed_sessions(
     gap_seconds: float = 60.0,
     session_prefix: str = "alice",
 ) -> list[str]:
-    """Write N distinct session_started events (+ a matching first_turn_recall
-    for the leading `recall_fraction` of them), unbuffered so `query_events`
-    sees them -- a buffered write sits in the in-memory event buffer and is
-    invisible to the tuner, passing a negative control for the wrong reason.
-    """
     session_ids: list[str] = []
     recall_count = int(round(n * recall_fraction))
     for i in range(n):
@@ -682,8 +632,6 @@ def test_composed_wake_depth_moves_after_sustained_signal_and_survives_reopen(
 
     pipe = SleepPipeline(store, lifecycle_state_path=tmp_path / "lifecycle.json")
 
-    # Night one: ample signal, but the incumbent defense holds -- durability
-    # lands immediately even though the value has not moved yet.
     done, _payload = pipe._step_knob_tune(None)
     assert done is True
     blob = _read_decrypted_blob(store)
@@ -756,10 +704,6 @@ def test_below_threshold_control_reports_skipped_insufficient_samples(
 def test_single_qualifying_night_does_not_flip_the_incumbent(
     tmp_path, monkeypatch,
 ) -> None:
-    """One night with sufficient sample count, all voting the same direction,
-    is a single 0.3-weight bayesian_update call -- far short of the 3.0-mass
-    incumbent seed. Step-level regression for the one-weak-sample flip guarded
-    at the unit level by seed_incumbent_posterior."""
     store = MemoryStore(path=tmp_path)
     now = datetime.now(timezone.utc)
     monkeypatch.setattr("iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: now)
@@ -782,8 +726,6 @@ def test_pin_control_prevents_move_and_preserves_pinned_value(
 ) -> None:
     store = MemoryStore(path=tmp_path)
     local_state = default_state()
-    # Deliberately divergent from core._profile_state's live "minimal" --
-    # proves the tuner reconciles from the durable pin, not the live global.
     profile_set("wake_depth", "deep", local_state, store=store)
 
     now = datetime.now(timezone.utc)
@@ -810,12 +752,6 @@ def test_pin_control_prevents_move_and_preserves_pinned_value(
 def test_user_set_to_incumbent_value_pins_and_tuner_keeps_skipping(
     tmp_path, monkeypatch,
 ) -> None:
-    """An explicit user set to the value a knob already holds (e.g. locking
-    wake_depth at its 'minimal' seed default) must pin it just as firmly as
-    a value-changing set -- sibling test
-    test_composed_wake_depth_moves_after_sustained_signal_and_survives_reopen
-    proves the SAME seeded signal moves an unpinned wake_depth to 'standard'
-    within 11 nights, so a pin that fails to hold here is observable."""
     store = MemoryStore(path=tmp_path)
     local_state = default_state()
     assert local_state["wake_depth"] == "minimal"
@@ -905,8 +841,6 @@ def test_interrupt_mid_loop_leaves_globals_pristine(tmp_path, monkeypatch) -> No
     assert sorted(PROFILE_KNOBS)[-1] == "wake_depth"
 
     def _seed_both_knobs(target_store: MemoryStore) -> None:
-        # Long, evenly-spaced gaps vote inertia_awareness True; every session
-        # recalls, voting wake_depth deeper -- both specs clear min_samples.
         _seed_sessions(
             target_store, max(MIN_SESSIONS_FOR_WAKE_DEPTH, MIN_SESSIONS_FOR_INERTIA),
             base=now - timedelta(days=1),
@@ -943,9 +877,6 @@ def test_interrupt_mid_loop_leaves_globals_pristine(tmp_path, monkeypatch) -> No
 
     def interrupt_check() -> bool:
         calls["n"] += 1
-        # Fires on the 4th call (idx=3, interest_boost) -- after
-        # inertia_awareness (idx=2) was already proposed, before wake_depth
-        # (idx=9, last).
         return calls["n"] >= 4
 
     done2, payload2 = pipe._step_knob_tune(interrupt_check)

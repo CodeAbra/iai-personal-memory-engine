@@ -26,7 +26,6 @@ class _RecordingEmbedder:
         return [self.embed(t) for t in texts]
 
     def embed_result_for(self, text: str) -> list[float]:
-        """Recompute the deterministic vector without recording the call."""
         v = [0.0] * EMBED_DIM
         v[hash(text) % EMBED_DIM] = 1.0
         return v
@@ -61,11 +60,6 @@ def test_capture_embeds_with_date_prefix_surface_verbatim(
     assert result["status"] == "inserted"
 
     assert recording_embedder.inputs, "embedder was never called"
-    # capture_turn's own embed call carries the date prefix, but a
-    # working-tier goal-priming embed on the same shared embedder can
-    # follow it with the bare text -- find the capture embed by its shape
-    # (mirrors test_capture_embed_date_blend_bounded_component's own
-    # filtered lookup below) rather than assuming it is the last call.
     date_prefixed_inputs = [
         s for s in recording_embedder.inputs if _DATE_PREFIX_RE.match(s)
     ]
@@ -119,7 +113,6 @@ def test_capture_embed_date_blend_bounded_component(
     result = _capture(store, text)
     assert result["status"] == "inserted"
 
-    # Two encoder calls: the verbatim text and the bare date phrase.
     assert text in recording_embedder.inputs
     date_inputs = [
         s for s in recording_embedder.inputs if _DATE_PHRASE_RE.match(s)
@@ -137,7 +130,6 @@ def test_capture_embed_date_blend_bounded_component(
     expected = [t + 0.15 * p for t, p in zip(v_text, perp)]
     norm = sum(x * x for x in expected) ** 0.5
     expected = [x / norm for x in expected]
-    # float32 storage quantization bounds the round-trip error.
     assert rec.embedding == pytest.approx(expected, abs=1e-6)
     assert rec.literal_surface == text
 

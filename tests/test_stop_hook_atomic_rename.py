@@ -1,9 +1,3 @@
-"""Stop-hook contract: the hook fires after EVERY assistant response, so it
-must (a) run the cheap incremental capture-turn-deferred — never the
-full-transcript capture, which floods the spool by gigabytes on long
-sessions — (b) capture BEFORE rotating the live spool so the final response
-lands in the rotated file, and (c) leave the per-session offset state alone —
-wiping it forces a full transcript re-read on the next capture."""
 from __future__ import annotations
 
 import json
@@ -96,9 +90,6 @@ def test_stop_hook_captures_incrementally_then_renames_live_file(tmp_path):
         "full-transcript capture on a per-response event floods the spool"
     )
 
-    # The capture runs BEFORE the rotation: at CLI time the live spool is
-    # still under its active name, so the just-captured turn is included in
-    # the file the drain claims.
     snap_path = Path(str(shim_log) + ".dirsnap")
     assert snap_path.exists(), "directory snapshot must be recorded by the shim"
     snap = snap_path.read_text().splitlines()

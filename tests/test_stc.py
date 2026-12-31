@@ -349,5 +349,5 @@ def test_stc_upgrade_pass_NOT_in_default_strong_events_no_recursion(
     )
     assert events[0]["data"]["trigger_event_type"] == "fake_test_emit"
 
-if __name__ == "__main__":  # pragma: no cover -- direct-run convenience
+if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))

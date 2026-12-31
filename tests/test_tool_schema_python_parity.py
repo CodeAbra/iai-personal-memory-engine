@@ -228,7 +228,7 @@ def test_ts_schema_advertises_every_python_param_key() -> None:
             )
 
     assert not offenders, (
-        "V3-02 schema/dispatch parity broken:\n"
+        "schema/dispatch parity broken:\n"
         + "\n".join(offenders)
         + f"\n\nFiles to fix:\n  TS schema: {TOOLS_TS}\n  Python dispatch: {CORE_PY}"
     )

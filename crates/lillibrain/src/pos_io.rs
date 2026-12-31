@@ -1,16 +1,3 @@
-//! Cross-platform positional file I/O.
-//!
-//! The WAL, journal, and pager code writes and reads fixed-size pages at known
-//! offsets. On Unix that's spelled `FileExt::{read_exact_at, write_all_at}`.
-//! Windows has `seek_read` / `seek_write`, but they can short-read/short-write
-//! and they don't provide read_exact / write_all semantics on their own.
-//!
-//! `PosIo` gives every platform the read_exact_at / write_all_at surface the
-//! rest of the crate expects. The Unix impl is a straight delegation. The
-//! Windows impl loops around `seek_read` / `seek_write`, matching the Unix
-//! trait's short-transfer behaviour so callers can treat both platforms the
-//! same.
-
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 

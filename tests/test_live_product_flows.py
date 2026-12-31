@@ -1,13 +1,3 @@
-"""Highest-value product flows driven over the real running daemon.
-
-Every daemon-served flow asserts ``_source=='daemon'`` so a dead daemon can
-never pass; the token-budget flow drives the real dispatch method over the
-in-process socket transport; the daemon-down flow proves the awake-memory
-invariant (the hippocampus answers daemon-independently); the sleep control-plane flow drives the real
-``force_rem`` control message and asserts its deterministic, persisted
-effect.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -42,9 +32,6 @@ def live_daemon(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> "SimpleNamespace":
-    # Every flow in this file spawns an isolated daemon; a couple terminate
-    # it mid-test (_kill_test_daemons/proc.terminate()). The real prod
-    # daemon, if any, must stay alive and untouched throughout.
     prod_pid = _prod_daemon_pid()
     gen = spawn_live_daemon(tmp_path, monkeypatch)
     ns = next(gen)
@@ -62,7 +49,7 @@ def test_capture_round_trips_to_recall_over_daemon(
     live_daemon: SimpleNamespace,
 ) -> None:
     nonce = uuid4().hex[:16]
-    marker_text = f"alice load-bearing capture round trip marker {nonce}"
+    marker_text = f"alice capture round trip marker {nonce}"
 
     result_cap = live_daemon.iai("capture", marker_text)
     assert result_cap.returncode == 0, (
@@ -272,10 +259,6 @@ def test_force_rem_control_message_persists_pending_flag(
         f"flow failed"
     )
 
-    # Best-effort tail: only meaningful once the tick loop has actually
-    # driven a real sleep_step_completed row -- an empty log makes
-    # check_cc_background_liveness a vacuous PASS, so that composition
-    # never stands in for the mandatory assertion above.
     skip_if_loaded()
 
     from iai_mcp.lifecycle_event_log import LifecycleEventLog
@@ -298,9 +281,6 @@ def test_force_rem_control_message_persists_pending_flag(
 
     from iai_mcp.daemon import TICK_INTERVAL_SEC
 
-    # Past at least one tick (the pending flag is only consumed on a tick),
-    # plus margin for the first pipeline step to complete and log a row --
-    # a bound shorter than one tick interval could never fire by construction.
     poll_bound_sec = TICK_INTERVAL_SEC + 15.0
     deadline = time.monotonic() + poll_bound_sec
     row: "dict | None" = None

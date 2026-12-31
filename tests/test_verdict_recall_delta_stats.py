@@ -1,15 +1,3 @@
-"""The Delta conditional Recall@K verdict metric engine's statistics
-core (pure, synthetic-input, no store dependency) plus the
-measurement-only entity-anchor ceiling expansion's controls: the
-gold-peek-rejection fence, the size-matched shuffled-anchor null arm,
-the two-sided A/A stability floor, the planted-rescue positive control,
-the cannot-false-green control, the UNDERPOWERED-below-N_min control,
-and the src/ measurement-only import fence.
-
-Every test here runs on synthetic, fabricated content (never real
-memory content) -- the "core" subset (selected via ``-k core``) touches
-no store at all.
-"""
 from __future__ import annotations
 
 import ast
@@ -42,7 +30,7 @@ from bench.fhrr_verdict_recall_delta import (
     verdict_predicate,
 )
 from tests.test_eval_copy_store_warm_baseline import (
-    _reset_graph_cache_generation_epoch,  # noqa: F401 -- autouse fixture
+    _reset_graph_cache_generation_epoch,  # noqa: F401
     _select_driver,
 )
 
@@ -59,9 +47,6 @@ def test_core_conditional_recall_delta_empty_input() -> None:
 
 
 def test_core_conditional_recall_delta_arm_agnostic() -> None:
-    """The identical function, called on two different 'arm' columns,
-    computes each arm's delta -- no branching on arm identity anywhere
-    in its signature or body."""
     params = inspect.signature(conditional_recall_delta).parameters
     assert "arm" not in params and "arm_name" not in params
 
@@ -77,14 +62,6 @@ def test_core_conditional_recall_delta_arm_agnostic() -> None:
 
 
 def test_core_bootstrap_ci_resamples_clusters_not_rows() -> None:
-    """One giant all-rescued cluster plus many singleton never-rescued
-    clusters: resampling ROWS would almost always include some of the
-    giant cluster's many rescued rows and rarely produce an all-zero
-    bootstrap replicate, pushing the lower bound toward positive.
-    Resampling CLUSTERS treats the giant cluster as ONE draw among many,
-    so a bootstrap replicate that never draws it (all singleton
-    never-rescued clusters) is common, and the lower bound stays at or
-    below zero."""
     pairs = [(0, 1)] * 40 + [(0, 0)] * 10
     cluster_ids = ["giant"] * 40 + [f"single-{i}" for i in range(10)]
 
@@ -135,8 +112,6 @@ def test_core_verdict_predicate_underpowered_distinct_from_nonpass() -> None:
 
 
 def test_core_verdict_predicate_underpowered_regardless_of_point_delta() -> None:
-    """Even a strongly positive point-delta with a positive CI must still
-    report UNDERPOWERED when the denominator is below N_min."""
     outcome = verdict_predicate(
         delta=0.95, ci_low=0.8, distinct_rescues=50, regression_flags={},
         eligible_missed_n=1, n_min=N_MIN,
@@ -162,9 +137,6 @@ def test_core_verdict_predicate_rescue_floor_gates_pass() -> None:
 
 
 def test_core_posting_list_provenance_is_scalar_not_dict() -> None:
-    """posting_list_provenance is a corpus-level constant for the whole
-    run, not a per-query distribution -- the output must be the single
-    provenance string, never a per-arm count dict."""
     entity_provenance = _posting_list_provenance(({"anchor": {1}}, "entity_tag"))
     literal_provenance = _posting_list_provenance(({}, "literal_surface"))
 
@@ -175,28 +147,16 @@ def test_core_posting_list_provenance_is_scalar_not_dict() -> None:
 
 
 def test_core_token_budget_matches_recall_accuracy_real() -> None:
-    """The baseline-serving dispatch (recall_accuracy_real._BUDGET_TOKENS)
-    and the membership-capture dispatch (this module's
-    _TOKEN_BUDGET_PER_QUERY) must resolve to the SAME candidate pool for
-    the same query -- a future edit to either constant without the other
-    would silently desync run_verdict's cause-attribution reading."""
     from bench.recall_accuracy_real import _BUDGET_TOKENS
 
     assert _TOKEN_BUDGET_PER_QUERY == _BUDGET_TOKENS
 
 
 def test_core_n_min_below_labelled_set_floor() -> None:
-    """The pre-registered floor must sit below the labelled fixture's
-    initial 30-50 query size, or a faithful low-miss-rate baseline would
-    be structurally forced into UNDERPOWERED."""
     assert N_MIN < 30
 
 
 def test_core_validate_verdict_fixture_dict_accepts_holdout_shape() -> None:
-    """The holdout tail-gold fixture's own key contract
-    (``scripts/label_holdout_tail_cues.py``'s ``_write_fixture`` output:
-    ``cue_id``/``cue_text``/``gold_record_id``/``cluster_id``) -- NOT the
-    ``relevant_record_ids`` shape a different fixture family uses."""
     raw = {
         "schema_version": 1,
         "cues": [
@@ -245,8 +205,6 @@ def test_core_estimate_tokens_matches_production_heuristic() -> None:
 
 
 def test_core_baseline_precision_at_k_is_not_recall_at_k() -> None:
-    """With exactly one relevant id per cue, precision@k == 1/k when
-    served, 0 when missed -- that only equals recall@k at k=1."""
     baseline_rows = [
         {"served": True}, {"served": True}, {"served": False}, {"served": False},
     ]
@@ -268,8 +226,6 @@ def test_core_baseline_precision_at_k_equals_recall_only_at_k1() -> None:
 
 
 def test_core_select_null_arm_cue_id_picks_different_cluster() -> None:
-    """Adjacent fixture entries can share cluster_id (and thus entity
-    anchors); the null-arm partner must come from a DIFFERENT cluster."""
     missed_cue_ids = ["c0", "c1", "c2", "c3"]
     cluster_id_by_cue_id = {"c0": "A", "c1": "A", "c2": "B", "c3": "B"}
 
@@ -301,9 +257,6 @@ def test_core_select_null_arm_cue_id_none_when_all_same_cluster() -> None:
 
 
 def test_core_null_arm_delta_is_none_not_zero_when_unmeasurable() -> None:
-    """run_verdict's ``null_delta = conditional_recall_delta(null_pairs) if
-    null_pairs else None`` contract: an empty null_pairs list (every row
-    unmeasurable) must report None, not a self-referential 0.0."""
     empty_null_pairs: "list[tuple[int, int]]" = []
     null_delta = conditional_recall_delta(empty_null_pairs) if empty_null_pairs else None
     assert null_delta is None
@@ -321,10 +274,6 @@ def _null_pairs_from_selection(missed_cue_ids, cluster_id_by_cue_id) -> "list[tu
 
 
 def test_core_null_arm_n_is_full_when_two_or_more_clusters_present() -> None:
-    """As long as the missed set spans >=2 clusters, EVERY row has a
-    different-cluster partner (the candidate condition is symmetric
-    across rows) -- null_arm_n must equal the full eligible-missed
-    count, exposing that null_arm_delta covers the whole denominator."""
     missed_cue_ids = ["c0", "c1", "c2", "c3"]
     cluster_id_by_cue_id = {"c0": "A", "c1": "A", "c2": "A", "c3": "B"}
 
@@ -337,9 +286,6 @@ def test_core_null_arm_n_is_full_when_two_or_more_clusters_present() -> None:
 
 
 def test_core_null_arm_n_is_zero_when_only_one_cluster_present() -> None:
-    """A missed set confined to a single cluster has no different-cluster
-    partner for ANY row -- null_arm_n must be 0 and null_arm_delta None,
-    never a self-referential same-cluster draw."""
     missed_cue_ids = ["c0", "c1", "c2"]
     cluster_id_by_cue_id = {"c0": "A", "c1": "A", "c2": "A"}
 
@@ -351,17 +297,7 @@ def test_core_null_arm_n_is_zero_when_only_one_cluster_present() -> None:
     assert null_delta is None
 
 
-# ---------------------------------------------------------------------------
-# Two-sided A/A stability floor (synthetic): fed through the SAME
-# lower-only cluster_stratified_bootstrap_ci via ci_high = -ci(-signed).
-# ---------------------------------------------------------------------------
-
-
 def test_aa_stability_floor_straddles_zero() -> None:
-    """Two independent rebuilds of the SAME underlying (noise-only)
-    process: the signed per-query outcome (run2 - run1) has no real
-    signal, so the two-sided interval derived from the SAME lower-only
-    bootstrap function must bracket zero."""
     import numpy as np
 
     rng = np.random.default_rng(7)
@@ -381,8 +317,6 @@ def test_aa_stability_floor_straddles_zero() -> None:
 
 
 def test_aa_stability_floor_degenerate_under_zero_noise() -> None:
-    """Deterministic dispatch (identical outcome on both runs) collapses
-    the two-sided interval to a point at zero."""
     n = 30
     signed_pairs = [(0, 0)] * n
     negated_pairs = [(0, 0)] * n
@@ -395,15 +329,7 @@ def test_aa_stability_floor_degenerate_under_zero_noise() -> None:
     assert ci_high == pytest.approx(0.0)
 
 
-# ---------------------------------------------------------------------------
-# Planted-rescue positive control / cannot-false-green / UNDERPOWERED
-# end-to-end (synthetic paired outcomes through the full core).
-# ---------------------------------------------------------------------------
-
-
 def test_planted_rescue_control_drives_pass() -> None:
-    """Injecting >=10 genuine rescues, spread across enough clusters and
-    past N_min, must drive the lower-95% CI positive and PASS."""
     n_rescued = 14
     n_missed_only = 6
     pairs = [(0, 1)] * n_rescued + [(0, 0)] * n_missed_only
@@ -424,9 +350,6 @@ def test_planted_rescue_control_drives_pass() -> None:
 
 
 def test_cannot_false_green_with_few_rescues() -> None:
-    """A slightly positive point-delta from only 1-2 real rescues, well
-    under the distinct-rescue floor, must NOT pass even if the CI
-    happens to clear zero."""
     pairs = [(0, 1)] * 2 + [(0, 0)] * 18
     cluster_ids = [f"cluster-{i}" for i in range(20)]
 
@@ -458,12 +381,6 @@ def test_underpowered_when_denominator_below_n_min() -> None:
     assert outcome != VERDICT_NON_PASS
 
 
-# ---------------------------------------------------------------------------
-# Measurement-only entity-anchor ceiling expansion -- fabricated seeded
-# temp stores only, never real memory content.
-# ---------------------------------------------------------------------------
-
-
 def _tagged_record(text: str, tags: "list[str]"):
     from tests.test_eval_copy_store_warm_baseline import _dense_vec, _make_record
 
@@ -493,8 +410,6 @@ def test_ceiling_expansion_entity_tag_path(driver, tmp_path, monkeypatch) -> Non
 
 
 def test_ceiling_expansion_literal_surface_fallback(tmp_path) -> None:
-    """No entity tags anywhere in the corpus: the fallback must build a
-    literal_surface posting list instead of returning empty."""
     from iai_mcp.store import MemoryStore
 
     from tests.test_eval_copy_store_warm_baseline import _dense_vec, _flush, _make_record
@@ -523,9 +438,6 @@ def test_ceiling_expansion_raises_when_unmeasurable(tmp_path) -> None:
 
 
 def test_ceiling_expansion_ignores_gold_only_tag(tmp_path) -> None:
-    """A gold record tagged with an entity the CUE never mentions must
-    never be recovered -- proving the anchor set is cue-derived only,
-    never gold-peeked."""
     from iai_mcp.store import MemoryStore
 
     from tests.test_eval_copy_store_warm_baseline import _flush
@@ -595,10 +507,6 @@ def test_shuffled_anchor_expansion_is_size_matched(tmp_path) -> None:
 
 
 def test_shuffled_anchor_null_arm_stays_flat_through_core(tmp_path) -> None:
-    """A correct-anchor arm that genuinely rescues gold, run through the
-    SAME core function as a size-matched shuffled-anchor arm that never
-    touches the true anchor, must show a clearly positive correct-arm
-    delta against a flat (near-zero) null-arm delta."""
     from iai_mcp.store import MemoryStore
 
     from tests.test_eval_copy_store_warm_baseline import _flush
@@ -667,12 +575,6 @@ def test_build_edge_adjacency_and_spread_signal(driver, tmp_path, monkeypatch) -
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Measurement-only fence: src/ must never import the ceiling-expansion
-# helper or this module.
-# ---------------------------------------------------------------------------
-
-
 def test_measurement_only_fence_src_never_imports_ceiling_expansion() -> None:
     src_root = _REPO_ROOT / "src"
     offenders: "list[str]" = []
@@ -687,9 +589,6 @@ def test_measurement_only_fence_src_never_imports_ceiling_expansion() -> None:
 
 
 def test_measurement_only_fence_module_not_referenced_by_ast_import(tmp_path) -> None:
-    """A stronger structural check alongside the substring scan: no
-    ``import``/``from ... import`` statement anywhere in src/ names this
-    module."""
     src_root = _REPO_ROOT / "src"
     for path in src_root.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

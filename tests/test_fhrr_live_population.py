@@ -1,10 +1,3 @@
-"""FHRR stop-write regression: a REAL production consolidation cycle on a
-seeded store leaves new-minted semantic records carrying the clean
-``hv_tier='bsc'`` / empty ``structure_hv_payload`` default, measured by
-record-id set-difference so backfilled/pre-existing rows can never inflate
-the numerator. Covers both mint entry paths: the direct CLUSTER_SUMMARY step
-and the dynamically-driven REM leg (run_heavy_consolidation).
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -65,9 +58,6 @@ def _seed_member(store, i: int) -> MemoryRecord:
 
 
 def _seed_cluster(store) -> list[MemoryRecord]:
-    """Distinct-embedding episodic members ring-wired with hebbian edges well
-    above CLUSTER_EDGE_MIN_WEIGHT (0.05) and CLUSTER_MIN_SIZE (3), so a real
-    community forms and is not dedup-folded."""
     members = [_seed_member(store, i) for i in range(_MEMBER_COUNT)]
     pairs = [
         (members[i].id, members[(i + 1) % len(members)].id)
@@ -82,10 +72,6 @@ def _snapshot_ids(store) -> set:
 
 
 def _measure_new_semantic_hv_default(store, ids_before: set) -> tuple[int, int, set]:
-    """Returns (N, M, new_ids): N = count of newly-minted semantic records
-    (fold-excluded by construction — a fold rewrites the id to the survivor,
-    so it never appears in the set-difference); M = count of those N carrying
-    the clean hv_tier='bsc' / empty structure_hv_payload default."""
     ids_after = _snapshot_ids(store)
     new_ids = ids_after - ids_before
 
@@ -119,9 +105,6 @@ def test_real_cluster_summary_cycle_mints_bsc_default_hv_tier(driver, tmp_path, 
     store = MemoryStore(path=tmp_path)
     _seed_cluster(store)
 
-    # _process_cluster_summaries flushes these itself at its own start, but a
-    # test must flush FIRST too — otherwise buffered seed rows land AFTER the
-    # ids_before snapshot and pollute new_ids with non-semantic records.
     flush_record_buffer(store)
     flush_edge_buffer(store)
 
@@ -152,22 +135,12 @@ def test_real_cluster_summary_cycle_mints_bsc_default_hv_tier(driver, tmp_path, 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_rem_leg_run_heavy_consolidation_mints_bsc_default_hv_tier(driver, tmp_path, monkeypatch) -> None:
-    """Dynamically drives run_heavy_consolidation — exactly what
-    dream.run_rem_cycle invokes (same internally-constructed
-    BudgetLedger/RateLimitLedger, same llm_enabled=False + has_api_key=False
-    gate-off) — on a FRESH seeded store, proving the REM entry path reaches
-    the same shared mint site and lands the clean default. Not a read-only
-    call-graph assertion: the cycle actually runs."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.guard import BudgetLedger, RateLimitLedger
     from iai_mcp.sleep import SleepConfig, run_heavy_consolidation
     from iai_mcp.store import MemoryStore
     from iai_mcp.store._buffers import flush_edge_buffer, flush_record_buffer
 
-    # A FRESH store — reusing a store already summarized by a prior cycle
-    # would coverage-skip its clusters (_cluster_already_summarized) and
-    # legitimately mint zero new summaries, which is not what this test
-    # measures.
     store = MemoryStore(path=tmp_path / "rem")
     _seed_cluster(store)
 

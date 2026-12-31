@@ -52,11 +52,6 @@ def write_turn_direct(
 
     idem_t = _idem_tag(session_id, role, ts_norm, text, source_uuid=source_uuid)
 
-    # Thread the SAME at-rest key provider the normal write path uses (see
-    # MemoryStore.__init__). Only a lazy callable crosses into the engine —
-    # never the key bytes — so _encrypt_for_uuid encrypts literal_surface /
-    # provenance at rest exactly like the daemon path. Without this, the
-    # provider defaults to None and every encrypt call no-ops to plaintext.
     _crypto_key_wrapper = CryptoKey(user_id="default", store_root=root)
 
     def _key_provider() -> bytes:
@@ -110,15 +105,11 @@ def write_turn_direct(
                 directive=bool(directive),
             )
 
-        # The daemon is never a gatekeeper: a daemon-down capture must feed
-        # the same freshness surfaces the normal path does, so per-turn
-        # context injection keeps working from files alone. The working
-        # tier's own live-horizon guard keeps replayed history out.
         try:
             from iai_mcp.store_watermark import emit as _emit_watermark
 
             _emit_watermark(db._hippo_dir, ts_norm)
-        except Exception as exc:  # noqa: BLE001 -- sidecar is advisory
+        except Exception as exc:  # noqa: BLE001
             log.debug("direct-write watermark emit failed: %s", exc)
         try:
             from types import SimpleNamespace
@@ -134,7 +125,7 @@ def write_turn_direct(
                 ),
                 store=SimpleNamespace(root=root),
             )
-        except Exception as exc:  # noqa: BLE001 -- hook isolation
+        except Exception as exc:  # noqa: BLE001
             log.debug("direct-write working feed failed: %s", exc)
 
         return {
@@ -197,10 +188,6 @@ def _insert_row_with_embedding(
     directive: bool = False,
 ) -> None:
     blob = struct.pack(f"<{len(embedding)}f", *embedding)
-    # Encrypt the confidential columns at rest with the same uuid-derived
-    # associated data the deferred-embed path (insert_pending_row) uses, so an
-    # eager-embedded direct write is indistinguishable from the daemon path on
-    # disk. No-op when no key provider is configured.
     literal_surface = db._encrypt_for_uuid(record_id, literal_surface)
     provenance_json = db._encrypt_for_uuid(record_id, provenance_json)
     with db._conn_lock:

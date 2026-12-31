@@ -1,13 +1,3 @@
-"""Codex MCP-server registration for the iai-tools server.
-
-Surgical upsert of only the `[mcp_servers.iai-tools]` table (and its
-`.env` sub-table) in the Codex config.toml. Never re-serializes the
-whole file and never writes a backup copy -- the live file holds
-unrelated secrets in other tables, and those bytes must survive
-untouched. The read side uses the stdlib TOML reader for the
-idempotency check; the write side is a bounded text edit of only the
-table's own byte range.
-"""
 from __future__ import annotations
 
 import sys
@@ -90,10 +80,6 @@ def _render_table(entry: dict) -> str:
 
 
 def _split_table_path(inner: str) -> "list[str]":
-    # Splits on '.' outside quotes and strips one layer of quoting per
-    # segment, so `mcp_servers."iai-tools"` normalizes the same as
-    # `mcp_servers.iai-tools` -- tomllib treats both identically and the
-    # text scanner must agree, or install/uninstall corrupt the file.
     parts: "list[str]" = []
     current: "list[str]" = []
     quote: "str | None" = None
@@ -119,12 +105,6 @@ def _normalize_table_path(inner: str) -> str:
 
 
 def _header_kind_and_path(line: str) -> "tuple[str, str | None] | None":
-    # Returns (kind, path) for any line that is a TOML table header --
-    # 'table' for `[a.b]`, 'array' for `[[a.b]]` (path unused, an
-    # array-of-tables is never a match for our fixed single-table
-    # entry). Returns None only for lines that are NOT a header at all,
-    # so a trailing `# comment` after `]` never hides a header from the
-    # boundary scan.
     s = line.strip()
     if not s.startswith("["):
         return None
@@ -197,11 +177,6 @@ def _toml_parses(text: str) -> bool:
 
 
 def _report_ambiguity_refusal(config_path: Path, text: str, verb: str) -> None:
-    # `existing is None` from _existing_entry collapses two distinct causes
-    # (a TOML syntax error anywhere in the file, or a genuinely absent
-    # table) into one value -- disambiguate here so the refusal message
-    # points at the real cause instead of sending the user hunting for a
-    # header problem that isn't there.
     if not _toml_parses(text):
         print(f"NOT {verb}: {config_path} does not parse as TOML — fix it, then rerun.")
         return

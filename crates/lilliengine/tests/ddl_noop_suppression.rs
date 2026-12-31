@@ -1,7 +1,3 @@
-//! No-op DDL must not grow the meta history: every reopen replays the whole
-//! DDL history, so a per-boot IF-NOT-EXISTS re-record bloats the meta tree
-//! without bound and taxes every open and read-only snapshot refresh.
-
 use lilliengine::conn::Connection;
 use tempfile::tempdir;
 
@@ -72,11 +68,6 @@ fn vacuum_compacts_a_bloated_ddl_history() {
     let path = dir.path().join("t.lilli");
     let path = path.to_str().unwrap();
 
-    // Simulate a store written before suppression: force duplicate rows via
-    // repeated boots of a build that recorded them. The public API no longer
-    // creates duplicates, so seed them through the meta layer contract:
-    // repeated boots now record nothing, and VACUUM on a clean store is a
-    // no-op that must still succeed.
     let mut conn = boot(path);
     conn.execute("VACUUM", vec![]).unwrap();
     let before = schema_rows(&mut conn);

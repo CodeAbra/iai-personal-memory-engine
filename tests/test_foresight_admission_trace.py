@@ -1,12 +1,3 @@
-"""Off-by-default per-candidate admission trace on the foresight pack path.
-
-`refresh_pack`'s public report previously exposed only aggregate
-`skipped_*` counters, never which specific candidate was admitted at what
-raw cosine/rank or which lane packed or dropped it (see the "unattributed"
-comment in `test_baseline_knowledge_vs_chatter.py`). This instrument closes
-that gap for diagnostic use, entirely behind an opt-in env flag: unset, the
-report shape and every other code path stay byte-identical to today.
-"""
 from __future__ import annotations
 
 import pytest
@@ -41,9 +32,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _quiet_reserves(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Deterministic single-lane admission: no assistant-tail spool reads,
-    no derived-cue reserve, no goal blend -- isolates the primary window
-    the trace instrument targets."""
     monkeypatch.setenv(foresight.FORESIGHT_ASSISTANT_TAIL_OFF_ENV, "1")
     monkeypatch.setenv(foresight.FORESIGHT_MULTI_CUE_OFF_ENV, "1")
     monkeypatch.setenv(foresight.FORESIGHT_GOAL_WEIGHT_ENV, "0")
@@ -59,9 +47,6 @@ def _seed(store: MemoryStore, text: str) -> None:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_admission_trace_absent_by_default(driver, tmp_path, monkeypatch):
-    """The flag unset -> the report carries no admission_trace at all, not
-    an empty list -- an empty list would still let a caller pay for
-    dict-building it never asked for; None is the explicit off signal."""
     _select_driver(driver, monkeypatch)
     _quiet_reserves(monkeypatch)
     monkeypatch.delenv(foresight.FORESIGHT_TRACE_ENV, raising=False)
@@ -152,12 +137,6 @@ def test_admission_trace_captures_per_candidate_cosine_rank_lane_when_enabled(
 def test_admission_trace_reserve_lane_pack_is_not_overwritten_by_later_primary_skip(
     driver, tmp_path, monkeypatch,
 ):
-    """The reserve lane runs first and packs a salience-flagged record that
-    also clears the primary window; the primary lane then re-examines the
-    same candidate and skips it as a duplicate. The final trace entry must
-    keep the reserve lane's "packed" verdict, not the primary lane's later
-    duplicate-content skip -- a record that IS in packed_ids must never be
-    traced as skipped."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv(foresight.FORESIGHT_TRACE_ENV, "1")
 

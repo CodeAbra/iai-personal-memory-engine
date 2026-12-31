@@ -1,4 +1,3 @@
-
 import { describe, it, afterEach } from "node:test";
 import { strict as assert } from "node:assert";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -231,9 +230,6 @@ describe("PythonCoreBridge: handleSocketDeath", () => {
       await bridge.start();
 
       const pending = bridge.call("hanging_method");
-      // Attach the rejection expectation BEFORE the socket dies below, so the
-      // synchronous reject in handleSocketDeath is always observed and never
-      // escapes as an unhandledRejection during the gap before the assertion.
       const rejection = assert.rejects(
         () => pending,
         (err: Error) => err.message.includes("daemon_unreachable"),
@@ -245,9 +241,6 @@ describe("PythonCoreBridge: handleSocketDeath", () => {
 
       await rejection;
     } finally {
-      // The socket death above triggers one reconnect to the still-listening
-      // server; disconnect the bridge and drop every server-side connection
-      // before close() so it is not left waiting on a live handle.
       bridge.disconnect();
       for (const c of connections) { try { c.destroy(); } catch {  } }
       await new Promise<void>((r) => server.close(r));

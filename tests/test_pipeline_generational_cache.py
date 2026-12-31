@@ -107,16 +107,6 @@ def test_records_view_cache_copy_on_serve_isolation(tmp_path, monkeypatch):
     _populate(store, n=25)
     graph, assignment, rich_club = build_runtime_graph(store)
 
-    # A "ghost" node: present on the graph with no resolvable embedding
-    # there (embedding=[]), so it is excluded from the initial records_cache
-    # build (pipeline.py's "embedding" in node guard) but a real store-
-    # backed record. _collect_graph_pool's own store fallback resolves it
-    # fresh via store.get_batch and writes it into the per-call records_cache
-    # dict (pipeline.py:673-674) -- this isolates that dict-key write site;
-    # the field-mutation write sites (community_id, profile_modulation_gain)
-    # are covered separately by
-    # test_records_view_cache_community_and_gain_never_mutate_shared_object
-    # below.
     ghost_rec = _make(text="widened ghost record", vec=list(cue_vec))
     store.insert(ghost_rec)
     ghost_id = ghost_rec.id
@@ -144,19 +134,6 @@ def test_records_view_cache_copy_on_serve_isolation(tmp_path, monkeypatch):
 
 
 def test_records_view_cache_community_and_gain_never_mutate_shared_object(tmp_path, monkeypatch):
-    """SimpleRecordView is a mutable dataclass; a HIT re-copies the SAME
-    object instances that live in graph._records_view_cache. The ranking
-    loop must never write community_id / profile_modulation_gain onto those
-    shared objects -- doing so would leak one call's per-cue result onto a
-    later call that reuses the same cached graph with a different cue.
-
-    Reuses one graph across two cues via the real _recall_core path: cue A
-    resolves a community hit for a target record, cue B does not. Asserts
-    the shared cached object never carries either field (proven right after
-    cue A, before cue B even runs), that cue B's served community_id is not
-    cue A's leaked value, and that cue B's result matches a call against a
-    genuinely fresh (never-mutated) cache.
-    """
     from iai_mcp.lilli.profile.knobs import profile_modulation_for_record
 
     store = MemoryStore(path=str(tmp_path / "store"))
@@ -188,13 +165,11 @@ def test_records_view_cache_community_and_gain_never_mutate_shared_object(tmp_pa
             profile_state=profile_state,
         )
 
-    # Warm-up call with no community hit -- establishes the base cache.
     _call_with_gate("warm-up cue", [], {})
     base = graph._records_view_cache[1]
     target_id = next(iter(base))
     assignment.mid_regions = {fake_community: [target_id]}
 
-    # Call A: cue that DOES resolve a community hit for target_id.
     result_a = _call_with_gate(
         "cue A community hit", [fake_community], {fake_community: 1.0},
     )
@@ -206,9 +181,6 @@ def test_records_view_cache_community_and_gain_never_mutate_shared_object(tmp_pa
         "test setup must actually exercise the profile-modulation-gain branch"
     )
 
-    # The shared cached object must never be field-mutated -- checked BEFORE
-    # cue B runs, isolating "does A leak onto the cache" from "does B read
-    # A's leak".
     cached_rec = graph._records_view_cache[1][target_id]
     assert cached_rec.community_id is None, (
         "the shared cached SimpleRecordView must never be field-mutated -- "
@@ -219,8 +191,6 @@ def test_records_view_cache_community_and_gain_never_mutate_shared_object(tmp_pa
         "cue A's profile_modulation_gain leaked onto the object"
     )
 
-    # Call B: SAME graph, cache HIT (no mutation between calls), cue that
-    # does NOT resolve a community hit for target_id.
     result_b = _call_with_gate("cue B no community hit", [], {})
     hit_b = next(h for h in result_b.scored_hits if h.record_id == target_id)
     assert hit_b.community_id is None, (
@@ -232,9 +202,6 @@ def test_records_view_cache_community_and_gain_never_mutate_shared_object(tmp_pa
         "is the cross-call field leak this test guards against"
     )
 
-    # Non-vacuous against a genuinely fresh cache too: force a rebuild (no
-    # prior mutation history on the new objects at all) and confirm cue B's
-    # result is unchanged.
     graph._records_view_cache = None
     result_fresh = _call_with_gate("cue B no community hit", [], {})
     hit_fresh = next(h for h in result_fresh.scored_hits if h.record_id == target_id)
@@ -243,9 +210,6 @@ def test_records_view_cache_community_and_gain_never_mutate_shared_object(tmp_pa
         result_fresh._profile_gains.get(target_id) or {}
     )
 
-    # Direct proof the downstream reader (knobs.py) sees the call-local
-    # value, not a residual object field -- the shared object's field stays
-    # None even though this call resolves a real community_id_override.
     assert profile_modulation_for_record(
         cached_rec, profile_state, community_id_override=fake_community,
     ), "profile_modulation_for_record must honor an explicit override"
@@ -265,18 +229,13 @@ def test_records_view_cache_never_caches_store_fallback(tmp_path, monkeypatch):
     cached_before = getattr(graph, "_records_view_cache", None)
     assert cached_before is not None, "a normal call must populate the cache first"
 
-    # Bump the version (a genuine MISS trigger) AND force the sweep to
-    # resolve zero nodes from the graph on the SAME call -- this reaches the
-    # store-fallback branch (pipeline.py) on a call that is NOT a HIT, so a
-    # bug that caches the fallback unconditionally on any MISS (rather than
-    # only a fully graph-resolved MISS) would still be caught.
     store.insert(_make(text="version bump", vec=list(cue_vec)))
     monkeypatch.setattr(graph, "iter_nodes", lambda: iter(()))
     _call(store, graph, assignment, rich_club, cue_vec)
 
     assert graph._records_view_cache == cached_before, (
         "a store-fallback (partial/unresolved) sweep must never overwrite "
-        "the generational cache -- even though the version had genuinely "
+        "the generational cache -- even though the version had "
         "moved on, the stale cached entry must be left exactly as it was"
     )
 
@@ -314,8 +273,6 @@ def test_records_view_cache_kill_switch_forces_unconditional_rebuild(tmp_path, m
 
 
 def test_degree_map_cache_retired_no_such_attribute(tmp_path):
-    """`_degree_map_cache` is retired (memo-drop): the graph never carries
-    this attribute, on the first call or any later one."""
     store = MemoryStore(path=str(tmp_path / "store"))
     cue_vec = _unit_vec(6)
     _populate(store, n=25)
@@ -330,8 +287,6 @@ def test_degree_map_cache_retired_no_such_attribute(tmp_path):
 
 
 def test_degree_recomputed_every_call(tmp_path):
-    """Retired (memo-drop): `graph.degrees(...)` runs on every recall, not
-    only on a cache miss -- there is no cache left to hit."""
     store = MemoryStore(path=str(tmp_path / "store"))
     cue_vec = _unit_vec(7)
     _populate(store, n=25)
@@ -397,16 +352,6 @@ def test_degree_stage_bucket_appears_in_stage_profile(tmp_path, monkeypatch):
     )
 
 
-# ---------------------------------------------------------------------------
-# Per-write-surface staleness regression: every surface that mutates the live
-# graph must invalidate the cache; every SQL-only surface must be proven
-# orthogonal -- serving no view staler than a genuinely fresh rebuild would.
-# Each test first proves the cache is a warm HIT before the mutation under
-# test, so a passing test cannot be explained by the cache never having been
-# warm in the first place.
-# ---------------------------------------------------------------------------
-
-
 def _prove_records_cache_warm_hit(store, graph, assignment, rich_club, cue_vec, cue="probe cue"):
     _call(store, graph, assignment, rich_club, cue_vec, cue=cue)
     version_before, base_before = graph._records_view_cache
@@ -432,18 +377,12 @@ def _prove_records_cache_warm_hit(store, graph, assignment, rich_club, cue_vec, 
 
 
 def _fresh_degree_map(graph) -> "tuple[dict, float]":
-    """`_degree_map_cache` is retired -- degree is recomputed every call, so
-    the "before" snapshot these staleness tests compare against is just a
-    direct, uncached `graph.degrees(...)` sweep."""
     degree = {
         str(nid): deg
         for nid, deg in graph.degrees(exclude_types=graph.RANKING_DEGREE_EXCLUDED)
     }
     max_deg = float(max(degree.values(), default=0))
     return degree, max_deg
-
-
-# --- Positive surfaces: bump the version, next recall reflects the change ---
 
 
 def test_staleness_insert_surface_bumps_and_reflects_new_record(tmp_path):
@@ -490,12 +429,6 @@ def test_staleness_delete_surface_bumps_and_rebuilds_view(tmp_path):
         "a delete must invalidate the cache, not silently keep serving the "
         "pre-delete view"
     )
-    # Not a hardcoded presence/absence assertion: the invariant under test is
-    # that the cache reflects a genuine rebuild of the CURRENT live graph
-    # (tombstoned records can still be served elsewhere, e.g. the
-    # live-recency rail, under existing semantics unrelated to this cache).
-    # Prove the rebuild is real by comparing directly against the graph's
-    # own current node set, which is ground truth for what remove_node did.
     live_ids = set(graph.iter_nodes())
     assert target_id not in live_ids, (
         "remove_node must have actually dropped the deleted id from the "
@@ -537,11 +470,6 @@ def test_staleness_payload_update_surface_bumps_and_reflects_change(tmp_path):
 
 
 def test_staleness_centrality_surface_bumps_and_reflects_change(tmp_path):
-    """Mirrors retrieve.py's `_apply_centrality_map`, which for each node in
-    a freshly computed community-rebuild centrality map calls exactly
-    `graph.set_node_centrality(rid, float(cval))` -- exercising that same
-    call directly proves the cache invalidates on this write surface
-    without spinning up a full betweenness-centrality computation."""
     store = MemoryStore(path=str(tmp_path / "store"))
     cue_vec = _unit_vec(23)
     _populate(store, n=20)
@@ -592,19 +520,7 @@ def test_staleness_edge_add_surface_bumps_degree_cache(tmp_path):
     )
 
 
-# --- Negative surfaces: SQL-only writes, honest orthogonality -------------
-#
-# None of these writes reach the live graph (_node_payload/_adj) -- they
-# never touch _pool_content_version, so a recall (cached or freshly
-# rebuilt) is equally unaware of them until the next graph-syncing write.
-# The cache introduces ZERO new staleness relative to today's uncached
-# path: a store-only write that never mutates the in-memory graph cannot be
-# made stale by a cache keyed on the graph's content version.
-
-
 def test_staleness_boost_edges_surface_is_orthogonal(tmp_path):
-    """SQL edges table only (_store.py:3415) -- boost_edges never touches
-    the live graph's _adj."""
     store = MemoryStore(path=str(tmp_path / "store"))
     cue_vec = _unit_vec(25)
     _populate(store, n=20)
@@ -623,7 +539,7 @@ def test_staleness_boost_edges_surface_is_orthogonal(tmp_path):
     fresh_degree, _max_deg_after = _fresh_degree_map(graph)
     assert fresh_degree == degree_before, (
         "boost_edges must not change the live graph's adjacency -- a "
-        "genuinely fresh degree sweep, taken right now, must equal the "
+        "fresh degree sweep, taken right now, must equal the "
         "pre-boost value"
     )
 
@@ -631,7 +547,6 @@ def test_staleness_boost_edges_surface_is_orthogonal(tmp_path):
 
 
 def test_staleness_add_contradicts_edge_surface_is_orthogonal(tmp_path):
-    """SQL edges buffer only (_store.py:3713), no graph hook."""
     store = MemoryStore(path=str(tmp_path / "store"))
     cue_vec = _unit_vec(26)
     _populate(store, n=20)
@@ -651,17 +566,13 @@ def test_staleness_add_contradicts_edge_surface_is_orthogonal(tmp_path):
     fresh_degree, _max_deg_after = _fresh_degree_map(graph)
     assert fresh_degree == degree_before, (
         "add_contradicts_edge must not change the live graph's adjacency "
-        "-- a genuinely fresh degree sweep must equal the pre-write value"
+        "-- a fresh degree sweep must equal the pre-write value"
     )
 
     _call(store, graph, assignment, rich_club, cue_vec)
 
 
 def test_staleness_add_tags_surface_is_orthogonal(tmp_path):
-    """Bare SQL `records` update, no `_fire_graph_sync_hook` (_store.py:1844)
-    -- add_tags never reaches graph._node_payload, so any recall (cached or
-    freshly rebuilt) is equally blind to the new tag until the next
-    graph-syncing write."""
     store = MemoryStore(path=str(tmp_path / "store"))
     cue_vec = _unit_vec(27)
     _populate(store, n=20)
@@ -680,9 +591,6 @@ def test_staleness_add_tags_surface_is_orthogonal(tmp_path):
     assert graph._pool_content_version == version_before, (
         "add_tags is bare SQL and must never bump _pool_content_version"
     )
-    # The live graph payload is the sole source of truth records_cache reads
-    # from -- prove it is untouched, so a genuinely fresh rebuild would be
-    # equally unaware of the new tag.
     assert graph.get_payload(target_id).get("tags") == payload_tags_before, (
         "add_tags must never write into graph._node_payload"
     )
@@ -697,8 +605,6 @@ def test_staleness_add_tags_surface_is_orthogonal(tmp_path):
 
 
 def test_staleness_set_aaak_index_surface_is_orthogonal(tmp_path):
-    """Bare SQL column update (_store.py:1869), no hook -- the generic
-    ``update()`` does not carry aaak_index, and neither does this verb."""
     store = MemoryStore(path=str(tmp_path / "store"))
     cue_vec = _unit_vec(28)
     _populate(store, n=20)
@@ -732,7 +638,6 @@ def test_staleness_set_aaak_index_surface_is_orthogonal(tmp_path):
 
 
 def test_staleness_remove_tags_surface_is_orthogonal(tmp_path):
-    """Bare SQL `records` update (_store.py:1888), no hook."""
     store = MemoryStore(path=str(tmp_path / "store"))
     cue_vec = _unit_vec(29)
     _populate(store, n=20)
@@ -742,8 +647,6 @@ def test_staleness_remove_tags_surface_is_orthogonal(tmp_path):
         store, graph, assignment, rich_club, cue_vec
     )
     target_id = next(iter(base_before))
-    # Setup: add a tag via the same SQL-only surface (never touches the
-    # graph), so there is something real to remove.
     store.add_tags(target_id, ["to_be_removed"])
     payload_tags_before = list(graph.get_payload(target_id).get("tags") or [])
     assert "to_be_removed" not in payload_tags_before, (
@@ -767,13 +670,6 @@ def test_staleness_remove_tags_surface_is_orthogonal(tmp_path):
 
 
 def test_staleness_entity_anchor_backfill_surface_is_orthogonal(tmp_path):
-    """backfill_entity_anchors (migrate/_entity_backfill.py) receives only
-    `store`, never `graph` -- it structurally cannot call a graph mutator.
-    It routes exclusively through store.add_tags/store.remove_tags/
-    store.set_aaak_index (bare SQL, no hook) and, on a real write, drops
-    the on-disk runtime_graph_cache.json rather than touching
-    _pool_content_version -- it runs without a live daemon graph in the
-    common case."""
     from iai_mcp.migrate._entity_backfill import backfill_entity_anchors
 
     store = MemoryStore(path=str(tmp_path / "store"))

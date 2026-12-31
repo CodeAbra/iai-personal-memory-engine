@@ -1,8 +1,3 @@
-"""Regression gate for the zero-vector-sink CLASS: any write or recall path
-whose embedding defaults to zeros produces records that are semantically
-invisible (cosine ~0 to everything) while occupying ANN slots. Two review
-rounds found members of this class one at a time; these tests pin every
-known sink shut."""
 from __future__ import annotations
 
 import pytest
@@ -28,9 +23,6 @@ def seeded(tmp_path, monkeypatch):
 
 
 def test_contradict_without_vector_stores_a_real_embedding(seeded):
-    """memory_contradict's dispatcher pads an omitted vector with zeros; the
-    corrector must be re-embedded or the CURRENT belief becomes semantically
-    unfindable while the superseded one keeps surfacing."""
     from uuid import UUID
 
     from iai_mcp.retrieve import contradict
@@ -48,7 +40,6 @@ def test_contradict_without_vector_stores_a_real_embedding(seeded):
     assert any(v != 0.0 for v in new_rec.embedding), (
         "corrector stored with a zero embedding — semantically invisible"
     )
-    # And it must actually surface on a matching cue.
     from iai_mcp.embed import embedder_for_store
 
     cue_vec = list(embedder_for_store(store).embed(
@@ -80,8 +71,6 @@ def test_l0_identity_seed_has_real_embedding(tmp_path, monkeypatch):
 
 
 def test_reflection_embed_failure_skips_insert(tmp_path, monkeypatch):
-    """A reflection whose embed failed must NOT be inserted (zero-embedded
-    junk); the pipeline step skips and reports."""
     from iai_mcp import dmn_reflection as dmn
     from iai_mcp.store import MemoryStore
 

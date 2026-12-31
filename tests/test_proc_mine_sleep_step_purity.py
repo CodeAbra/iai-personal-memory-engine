@@ -1,17 +1,3 @@
-"""Structural guards proving the procedural-mine sleep step stays sleep-only.
-
-Two guards:
-  1. The awake recall dispatch surface (pipeline.py, core/__init__.py,
-     retrieve.py, session.py) carries zero references to the procedural-mine
-     step symbols — a forward-looking regression guard against a future
-     refactor pulling chunk/mine symbols onto the latency-sensitive recall
-     path.
-  2. The step's own source carries no reference to the dead
-     ``temporal_sequence`` edge type.
-
-Pure text scan — no store, no embedder.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

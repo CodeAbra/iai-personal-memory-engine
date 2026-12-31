@@ -1,20 +1,3 @@
-"""RED tests for the labelled eval-set assertions: zero false-merge, and
-strictly-stronger-than-the-old-0.95-threshold near-dup detection.
-
-Exercises the write-time pattern-separation gate (``_pattern_separation_gate_with_hits``,
-called unconditionally from ``store.insert()``) against the labelled eval set in
-``tests/_dedup_eval_fixture.py``. Every assertion reads the ACTUAL records-table
-row count, never the ``pattern_separation_pass`` event's ``action`` field alone —
-the event fires with ``dry_run_mode=True`` even when nothing was actually skipped.
-
-RED today: the "strengthened" assertions (the (near_dup_threshold, 0.95)
-band) depend on a two-stage exact-confirm the write-time gate does not yet
-have — the ANN-approximate top-8 prefilter alone is not guaranteed to surface
-every candidate in that band the way an exact scan would. The distinct-stays-
-distinct and verbatim-byte-identity assertions are regression guards; they may
-already pass against current code.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -25,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from _dedup_eval_fixture import (  # noqa: E402 — test helper; sys.path manipulated above
+from _dedup_eval_fixture import (  # noqa: E402
     DEDUP_EVAL_PAIRS,
     DISTINCT_PAIRS,
     STRICTLY_STRONGER_THAN_95_PAIRS,
@@ -88,8 +71,6 @@ def _reset_patsep_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(EMBED_DIM))
     monkeypatch.delenv("IAI_MCP_EMBED_MODEL", raising=False)
-    # MANDATORY: dry-run defaults True under pytest; the SKIP row-count effect
-    # is invisible otherwise.
     monkeypatch.setenv("IAI_MCP_PATSEP_DRY_RUN", "false")
 
 
@@ -104,15 +85,6 @@ def _make_store(tmp_path: Path) -> MemoryStore:
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 @pytest.mark.parametrize("pair", DEDUP_EVAL_PAIRS, ids=lambda p: p.name)
 def test_eval_pair_row_count_matches_verdict(driver, pair, tmp_path, monkeypatch):
-    """Each labelled pair's actual row-count effect matches its expected verdict.
-
-    "duplicate" => SKIP-merge, row count unchanged (still 1).
-    "distinct"  => INSERT, row count becomes 2.
-
-    RED for the strengthened-merge band today: an ANN-approximate-only gate's
-    top-8 prefilter may not treat a (near_dup_threshold, 0.95)-band candidate
-    as strongly as an exact-confirm stage would.
-    """
     _select_driver(driver, monkeypatch)
     store = _make_store(tmp_path)
     try:
@@ -145,7 +117,6 @@ def test_eval_pair_row_count_matches_verdict(driver, pair, tmp_path, monkeypatch
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_zero_false_merge_across_distinct_pairs(driver, tmp_path, monkeypatch):
-    """Every 'distinct'-labelled pair produces TWO rows (false-merge rate == 0)."""
     _select_driver(driver, monkeypatch)
     store = _make_store(tmp_path)
     try:
@@ -176,14 +147,6 @@ def test_zero_false_merge_across_distinct_pairs(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_strictly_stronger_than_old_capture_threshold(driver, tmp_path, monkeypatch):
-    """A (near_dup_threshold, 0.95)-band pair the OLD 0.95 capture
-    threshold would have INSERTED is SKIP-merged by the strengthened
-    write-time gate — this is the trivial-corpus case where the ANN top-k
-    prefilter already sees the true near-dup (no distractors to push it out
-    of the window). This assertion is a regression guard: it may already
-    pass today (the ANN prefilter alone suffices at tiny corpus size), and
-    it MUST still pass once the exact-confirm stage is wired in.
-    """
     _select_driver(driver, monkeypatch)
     store = _make_store(tmp_path)
     try:
@@ -217,29 +180,6 @@ def test_strictly_stronger_than_old_capture_threshold(driver, tmp_path, monkeypa
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_ann_prefilter_total_miss_still_caught_by_exact_confirm(driver, tmp_path, monkeypatch):
-    """The actual failure mode this gate must close: a true near-dup that
-    the ANN top-k prefilter's approximate window misses entirely (pushed
-    out of the top-``cfg.top_k`` window by closer distractor records) is still
-    exact-confirmed and SKIP-merged, because the exact-cosine authority scans
-    the WHOLE corpus, not just the ANN's approximate top-k.
-
-    Construction: seed ``cfg.top_k`` (default 8) distractor records strictly
-    CLOSER to the anchor than the true near-dup candidate (cosines between
-    the candidate's cosine and 1.0), so the ANN top-k prefilter's window is
-    fully occupied by distractors and the true candidate falls outside it —
-    while the exact-confirm scan (over the full corpus) still finds it.
-
-    RED today: the write-time gate's near-dup branch only consults
-    ``hits = self.query_similar(..., k=cfg.top_k)`` — an ANN top-k query —
-    with no second-stage exact-confirm. When the true near-dup is pushed
-    outside that top-k window, today's code treats ``hits[0]`` (a distractor)
-    as the top hit; if that distractor's cosine is also >= near_dup_threshold,
-    the record collapses into the WRONG neighbour rather than exact-confirming
-    against the ANN candidate specifically evaluated — or, if distractors
-    themselves are all above threshold, the candidate is never compared
-    against its true near-dup at all. This test targets the exact-confirm
-    mechanism directly, independent of trivial-corpus behaviour.
-    """
     _select_driver(driver, monkeypatch)
     store = _make_store(tmp_path)
     try:
@@ -252,15 +192,12 @@ def test_ann_prefilter_total_miss_still_caught_by_exact_confirm(driver, tmp_path
         )
         store.insert(anchor)
 
-        # 8 distractors at cosines strictly between the true candidate's
-        # cosine (0.93) and 1.0, all pointing at the SAME anchor axis so they
-        # compete for the ANN top-k window ahead of the true candidate.
         distractor_cosines = [0.999, 0.998, 0.997, 0.996, 0.995, 0.994, 0.9935, 0.9931]
         for i, cos in enumerate(distractor_cosines):
             distractor = _make_record(
                 embedding=_make_embedding_at_cosine(cos, axis_index=distractor_axis, embed_dim=EMBED_DIM),
                 literal_surface=f"distractor record {i} unrelated to the anchor's actual content",
-                never_merge=True,  # distractors must never merge with each other or the anchor
+                never_merge=True,
             )
             store.insert(distractor)
 
@@ -291,9 +228,6 @@ def test_ann_prefilter_total_miss_still_caught_by_exact_confirm(driver, tmp_path
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_verbatim_literal_surface_untouched_after_merge(driver, tmp_path, monkeypatch):
-    """After a MERGE, the surviving record's literal_surface is byte-identical
-    to what was first stored — mirrors test_promotion_preserves_literal_surface.
-    """
     _select_driver(driver, monkeypatch)
     store = _make_store(tmp_path)
     try:

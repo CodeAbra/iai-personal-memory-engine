@@ -16,10 +16,8 @@ log = logging.getLogger(__name__)
 
 
 MAX_RETRIES_DEFAULT: int = 5
-"""Maximum number of re-salting attempts before returning the best seen candidate."""
 
 SIMILARITY_THRESHOLD_DEFAULT: float = 0.85
-"""Maximum allowed similarity between the output and any background hypervector."""
 
 _TELEMETRY_SEPARATION_RETRIES_KIND: str = "separation_retries_used"
 
@@ -97,7 +95,7 @@ def _emit_retries_telemetry(
             },
             domain="lilli.ops.separation",
         )
-    except Exception:  # noqa: BLE001 — telemetry must never crash separation
+    except Exception:  # noqa: BLE001
         log.warning("separation_retries_used telemetry emit failed (non-fatal)", exc_info=True)
 
 

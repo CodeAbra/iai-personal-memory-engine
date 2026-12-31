@@ -1,22 +1,9 @@
-//! Process spawn: builds a `std::process::Command` that writes stdout/stderr
-//! directly to the given fds -- no parent-buffered pipe. On unix the child
-//! becomes its own process group leader and runs under `setrlimit` caps
-//! applied by an async-signal-safe `pre_exec` closure (see `rlimit.rs`); on
-//! a platform with neither mechanism, the child's own pid is the only
-//! handle a caller ever gets, and no resource caps are enforced.
-
 use std::fs::File;
 use std::process::{Child, Command, Stdio};
 
 use super::rlimit::EffectiveLimits;
 use super::ExecError;
 
-/// Opaque process-group handle: wraps the pgid on unix, a zero-sized
-/// placeholder elsewhere. `meta_pgid`/`signal` are the only crossings of
-/// this boundary -- no `libc::pid_t` appears in any signature outside this
-/// type's own unix-gated body, so a later platform-specific group-kill arm
-/// (e.g. a Windows job-object handle) is a leaf change here, not a caller
-/// refactor.
 #[derive(Debug, Clone, Copy)]
 pub struct ProcGroup {
     #[cfg(unix)]
@@ -41,14 +28,11 @@ impl ProcGroup {
         self.pgid as i32
     }
 
-    /// `-1` sentinel: no POSIX process group exists to record.
     #[cfg(not(unix))]
     pub fn meta_pgid(&self) -> i32 {
         -1
     }
 
-    /// Signals the whole process group. Best-effort: a group that already
-    /// exited yields ESRCH, which is not an error condition here.
     #[cfg(unix)]
     pub(crate) fn signal(&self, sig: i32) {
         // SAFETY: pgid is the process group created via `process_group(0)`
@@ -65,10 +49,6 @@ pub struct SpawnedChild {
     pub group: ProcGroup,
 }
 
-/// The only call site of `Command::new` in this crate for a
-/// user-requested command. `sandbox::ensure_sandbox_ready` runs first,
-/// as this function's own first statement -- no caller can reach
-/// `Command::spawn` without passing it.
 pub fn spawn_bounded(
     program: &str,
     args: &[String],
@@ -106,20 +86,8 @@ pub fn spawn_bounded(
     Ok(SpawnedChild { child, group })
 }
 
-/// Runs a short-lived, fixed system command to completion and returns its
-/// captured output. Distinct from `spawn_bounded`: this crate's own
-/// `command_new_is_confined_to_spawn_rs` guard requires every
-/// `Command::new` call to live in this file, so a caller that needs to
-/// invoke a hardcoded administrative tool (never a user- or
-/// agent-supplied program or arguments -- e.g. Windows `icacls` to
-/// tighten a file's ACL) routes through here rather than adding a second
-/// `Command::new` call site elsewhere. No sandbox gate, no resource
-/// limits: there is no arbitrary-command threat surface to gate when the
-/// program name is a literal chosen by this crate's own code.
-///
-/// Callers must only ever pass a fixed, non-user-controlled program and
-/// argument list -- this is a convention this function does not enforce
-/// structurally.
+/// Callers must only ever pass a fixed, non-user-controlled program and argument list -- this
+/// is a convention this function does not enforce structurally.
 pub fn run_fixed_command(program: &str, args: &[String]) -> std::io::Result<std::process::Output> {
     Command::new(program).args(args).output()
 }

@@ -1,10 +1,3 @@
-"""Pure lexical epistemic-status classification for capture-time text.
-
-Precision-over-recall on the ``fact`` label: a wrong ``fact`` tag misleads
-every future recall of the record, so ``fact`` patterns stay deliberately
-narrow and are checked LAST, after hedge/speculation/opinion signals. Pure
-string processing, no I/O, no import of capture/store/embed modules.
-"""
 from __future__ import annotations
 
 import re
@@ -13,9 +6,6 @@ from iai_mcp.types import EPISTEMIC_STATUS_ENUM
 
 EPISTEMIC_TEXT_SCAN_CAP = 2000
 
-# Every pattern anchored with \b, IGNORECASE, no nested quantifiers
-# (house ReDoS rule, mirrors entity_anchors.py / capture.py's
-# _CORRECTION_PATTERNS shape).
 
 _ESTIMATE_PATTERNS: "list[tuple[str, re.Pattern]]" = [
     ("approximately", re.compile(r"\bapproximately\b", re.IGNORECASE)),
@@ -51,8 +41,6 @@ _OPINION_PATTERNS: "list[tuple[str, re.Pattern]]" = [
     ("my-opinion", re.compile(r"\bin my opinion\b", re.IGNORECASE)),
 ]
 
-# fact requires an explicit assertion/measurement marker word -- no bare
-# copula or numeric-only trigger (kills fact precision).
 _FACT_PATTERNS: "list[tuple[str, re.Pattern]]" = [
     ("confirmed", re.compile(r"\bconfirmed\b", re.IGNORECASE)),
     ("measured", re.compile(r"\bmeasured\b", re.IGNORECASE)),
@@ -63,9 +51,6 @@ _FACT_PATTERNS: "list[tuple[str, re.Pattern]]" = [
     ("the-fact-is", re.compile(r"\bthe fact is\b", re.IGNORECASE)),
 ]
 
-# Priority order protects fact precision: a hedge/speculation/opinion
-# signal always wins over a bare assertion when both are present in the
-# same text ("I think it is confirmed" is a hedge, not a fact).
 _GROUPS: "list[tuple[str, list[tuple[str, re.Pattern]]]]" = [
     ("estimate", _ESTIMATE_PATTERNS),
     ("hypothesis", _HYPOTHESIS_PATTERNS),
@@ -75,11 +60,6 @@ _GROUPS: "list[tuple[str, list[tuple[str, re.Pattern]]]]" = [
 
 
 def classify_epistemic_status(text: str) -> str:
-    """Classify capture text into one of EPISTEMIC_STATUS_ENUM.
-
-    Fail-safe by construction: never raises, always returns an enum
-    member. "" / None / non-str / whitespace-only -> "unknown".
-    """
     if not isinstance(text, str):
         return "unknown"
     scanned = text[:EPISTEMIC_TEXT_SCAN_CAP]

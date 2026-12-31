@@ -1,23 +1,3 @@
-"""Label-free recall drop-out differential gate for the reconsolidation
-valence write.
-
-Modeled on the token-economy-deprefix comparator (`dropped = (p1 & p2) - b`,
-`tests/test_token_economy_deprefix_recall_differential.py`) and the CI-safe
-synthetic cue corpus (`tests/_synthetic_cue_corpus.py`) -- a wholly
-synthetic, non-owner corpus, never the real store.
-
-The A/A floor below dispatches two probes against ONE shared, unrebuilt
-graph object: with no rebuild between them, exact top-k equality bounds
-DISPATCH determinism on a fixed graph -- it does not by itself license
-attributing every B-leg drop-out to the valence write, since the B leg
-rebuilds its own graph and inherits that rebuild's own jitter. The A/B
-no-drop assertion below is what carries the safety claim: an id A/A-stable
-in the OFF leg must not be absent from the ON leg (a gain is benign; only a
-drop is a regression).
-
-Diagnostics on failure carry record ids, cue indices, and counts only, never
-cue text or stored content.
-"""
 from __future__ import annotations
 
 import sys
@@ -48,32 +28,13 @@ from iai_mcp.store import MemoryStore  # noqa: E402
 
 _SEED = 0
 _TOP_K = 10
-# Wider window used only to pick a topic-local planted-labile target: a
-# candidate absent from every other cue's full ranked response (not merely
-# its top-k) is far enough from that cue's k-boundary that a bounded
-# STABILITY_BOOST_ON_RECALL delta cannot plausibly push it across it. Sized
-# against the live-path-shaped corpus (800 records, 40 activity clusters of
-# 20 near-duplicate paraphrases each) -- a 64-record corpus returns most of
-# itself per cue and admits no uncontested candidate at all.
 _CONTESTED_WINDOW = 40
 _RECORDS_PER_TOPIC = 20
-
-
-# ---------------------------------------------------------------------------
-# Pure comparator (store-independent) -- copies the drop-out shape from
-# test_token_economy_deprefix_recall_differential.py's `_comparator`.
-# ---------------------------------------------------------------------------
 
 
 def _comparator(
     per_cue: "dict[object, dict[str, set[UUID]]]",
 ) -> "dict[object, set[UUID]]":
-    """An id is a regression for a cue iff it is A/A-stable (present in both
-    p1 and p2) AND absent from b. An id present in p1 but not p2 is excused
-    as dispatch noise; a reshuffle within the retrieved set is never a
-    regression -- only drop-out is. Returns cue-key -> dropped id set,
-    omitting cues with no drop-out.
-    """
     dropped_by_cue: "dict[object, set[UUID]]" = {}
     for cue_key, sets in per_cue.items():
         stable = sets["p1"] & sets["p2"]
@@ -103,11 +64,6 @@ def test_comparator_gain_is_benign():
     assert _comparator(per_cue) == {}
 
 
-# ---------------------------------------------------------------------------
-# Shared harness helpers
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture(autouse=True)
 def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
     import keyring as _keyring
@@ -131,12 +87,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _build_gate_store(driver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Fresh live-path-shaped synthetic corpus (800 records, 40 activity
-    clusters), valence never written. This scale is required (a smaller
-    64-record corpus returns most of itself per cue, leaving no
-    genuinely topic-local candidate to plant valence on). Zero
-    read-consistency is required so the B leg's sleep step observes the
-    just-written `labile_until` value within the same process."""
     _select_driver(driver, monkeypatch)
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / f"valence-differential-{driver}"
@@ -152,8 +102,6 @@ def _build_gate_store(driver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def _dispatch_hits(store, graph, assignment, rich_club, embedder, cue, session_id: str):
-    """Full ranked response, unsliced -- callers truncate to `_TOP_K` for the
-    drop-out comparator or `_CONTESTED_WINDOW` for target selection."""
     response = recall_for_response(
         store=store, graph=graph, assignment=assignment, rich_club=rich_club,
         embedder=embedder, cue=cue.text, session_id=session_id,
@@ -177,15 +125,8 @@ def _mark_labile(store: MemoryStore, record_id: UUID) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Recall drop-out differential gate
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_recall_drop_out_differential_floor_and_non_vacuity(tmp_path, monkeypatch, driver):
-    """A/A exact floor on one shared OFF graph, A/B no-drop across every
-    cue, and non-vacuity (planted valence moves rank and fires "xval")."""
     store, records, cues, embedder = _build_gate_store(driver, tmp_path, monkeypatch)
     _freeze_age_penalty(monkeypatch)
 
@@ -210,11 +151,6 @@ def test_recall_drop_out_differential_floor_and_non_vacuity(tmp_path, monkeypatc
         i: {h.record_id for h in p1_hits[i][:_CONTESTED_WINDOW]} for i in range(len(cues))
     }
 
-    # Locate a record ranked 2nd or 3rd in its own topic cue's top-k (solidly
-    # inside, not on the k-boundary) and absent from every OTHER cue's wider
-    # ranked window (topic-local, not a globally-borderline record whose
-    # boost would evict unrelated cues' tail candidates) -- the
-    # planted-labile target below.
     target_id: "UUID | None" = None
     target_cue_index: "int | None" = None
     for cue_index, group in zip(specific_indices, topic_records):
@@ -314,17 +250,8 @@ def test_recall_drop_out_differential_floor_and_non_vacuity(tmp_path, monkeypatc
     )
 
 
-# ---------------------------------------------------------------------------
-# Cannot-false-green control
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_comparator_flags_planted_tombstone_regression(tmp_path, monkeypatch, driver):
-    """A genuine storage-mutation regression (deleting an A/A-stable
-    record, NOT writing valence) must be flagged by the same comparator the
-    differential gate above trusts -- proving the harness can fail before it
-    is trusted to pass."""
     store, records, cues, embedder = _build_gate_store(driver, tmp_path, monkeypatch)
     monkeypatch.delenv("IAI_MCP_VALENCE_WRITE_OFF", raising=False)
 

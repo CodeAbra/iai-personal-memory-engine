@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""Sleep ablation: does recall survive a consolidation cycle?
+
+Stores a small corpus of facts, look-alikes and noise, probes every fact, runs
+one consolidation cycle without an LLM, and probes again. Reports recall@10 and
+the mean rank of the expected record before and after.
+"""
 from __future__ import annotations
 
 import argparse
@@ -23,13 +29,15 @@ if _SRC_PATH not in sys.path:
 if _ROOT_PATH not in sys.path:
     sys.path.insert(0, _ROOT_PATH)
 
+from bench.adapters.throwaway_store import throwaway_store  # noqa: E402
+
 
 PRODUCTION_STORE = Path.home() / ".iai-mcp"
 
-BENCH_PASSPHRASE = "bench-throwaway-v83"
+BENCH_PASSPHRASE = "iai-mcp-bench-sleep-ablation"
 
 DEFAULT_STORE_BASE = "/tmp/iai-bench-store-ablation"
-DEFAULT_OUTPUT = "bench/results/v8.3/sleep_ablation.json"
+DEFAULT_OUTPUT = "bench/results/sleep_ablation.json"
 DEFAULT_SEEDS = [13, 42, 137]
 DEFAULT_K = 10
 K_PROBE = 50
@@ -373,7 +381,7 @@ def run_one_seed(
     from iai_mcp.pipeline import recall_for_benchmark
     from iai_mcp.retrieve import build_runtime_graph
     from iai_mcp.sleep import SleepConfig, run_heavy_consolidation
-    from iai_mcp.store import MemoryStore, flush_edge_buffer, flush_record_buffer
+    from iai_mcp.store import flush_edge_buffer, flush_record_buffer
     from iai_mcp.types import MemoryRecord
 
     diagnostics: dict[str, Any] = {
@@ -385,77 +393,29 @@ def run_one_seed(
         "post_probe_ok": False,
     }
 
-    store_dir.mkdir(parents=True, exist_ok=True)
-
-    _env_snap = {
-        "IAI_MCP_STORE": os.environ.get("IAI_MCP_STORE"),
-        "IAI_MCP_CRYPTO_PASSPHRASE": os.environ.get("IAI_MCP_CRYPTO_PASSPHRASE"),
-    }
-    os.environ["IAI_MCP_STORE"] = str(store_dir)
     if not os.environ.get("IAI_MCP_CRYPTO_PASSPHRASE"):
         os.environ["IAI_MCP_CRYPTO_PASSPHRASE"] = BENCH_PASSPHRASE
 
-    def _restore_env() -> None:
-        for k2, prior in _env_snap.items():
-            if prior is None:
-                os.environ.pop(k2, None)
-            else:
-                os.environ[k2] = prior
+    with throwaway_store(store_dir) as store:
+        embedder = Embedder(model_key=embedder_key)
 
-    store = MemoryStore(path=store_dir)
-    embedder = Embedder(model_key=embedder_key)
+        _ = embedder.embed_batch(["warm-up " + str(i) for i in range(WARMUP_PASSES)])
 
-    _ = embedder.embed_batch(["warm-up " + str(i) for i in range(WARMUP_PASSES)])
+        facts, confusors = _build_corpus(seed)
+        noise_texts = _build_noise(seed)
+        now = datetime.now(timezone.utc)
 
-    facts, confusors = _build_corpus(seed)
-    noise_texts = _build_noise(seed)
-    now = datetime.now(timezone.utc)
+        cluster_all_uuids: dict[str, list[UUID]] = {}
 
-    cluster_all_uuids: dict[str, list[UUID]] = {}
+        try:
+            target_texts = [f.text for f in facts]
+            target_embs = embedder.embed_batch(target_texts)
 
-    try:
-        target_texts = [f.text for f in facts]
-        target_embs = embedder.embed_batch(target_texts)
-
-        for fact, emb in zip(facts, target_embs):
-            rec = MemoryRecord(
-                id=fact.record_uuid,
-                tier="episodic",
-                literal_surface=fact.text,
-                aaak_index="",
-                embedding=list(emb),
-                community_id=None,
-                centrality=0.0,
-                detail_level=2,
-                pinned=False,
-                stability=0.0,
-                difficulty=0.0,
-                last_reviewed=None,
-                never_decay=False,
-                never_merge=False,
-                provenance=[{
-                    "ts": now.isoformat(),
-                    "cue": fact.text[:60],
-                    "session_id": f"ablation-ingest-s{seed}",
-                }],
-                created_at=now,
-                updated_at=now,
-                tags=["bench-sleep-ablation", f"cluster:{fact.cluster_id}", f"seed:{seed}"],
-                language="en",
-            )
-            store.insert(rec)
-            cluster_all_uuids.setdefault(fact.cluster_id, []).append(fact.record_uuid)
-
-        conf_texts = [c[0] for c in confusors]
-        conf_cluster_ids = [c[1] for c in confusors]
-        if conf_texts:
-            conf_embs = embedder.embed_batch(conf_texts)
-            for text, cluster_id, emb in zip(conf_texts, conf_cluster_ids, conf_embs):
-                uid = uuid4()
+            for fact, emb in zip(facts, target_embs):
                 rec = MemoryRecord(
-                    id=uid,
+                    id=fact.record_uuid,
                     tier="episodic",
-                    literal_surface=text,
+                    literal_surface=fact.text,
                     aaak_index="",
                     embedding=list(emb),
                     community_id=None,
@@ -469,211 +429,238 @@ def run_one_seed(
                     never_merge=False,
                     provenance=[{
                         "ts": now.isoformat(),
-                        "cue": text[:60],
-                        "session_id": f"ablation-confusor-s{seed}",
+                        "cue": fact.text[:60],
+                        "session_id": f"ablation-ingest-s{seed}",
                     }],
                     created_at=now,
                     updated_at=now,
-                    tags=["bench-sleep-ablation", f"cluster:{cluster_id}", "confusor",
-                          f"seed:{seed}"],
+                    tags=["bench-sleep-ablation", f"cluster:{fact.cluster_id}", f"seed:{seed}"],
                     language="en",
                 )
                 store.insert(rec)
-                cluster_all_uuids.setdefault(cluster_id, []).append(uid)
+                cluster_all_uuids.setdefault(fact.cluster_id, []).append(fact.record_uuid)
 
-        noise_embs = embedder.embed_batch(noise_texts)
-        for text, emb in zip(noise_texts, noise_embs):
-            rec = MemoryRecord(
-                id=uuid4(),
-                tier="episodic",
-                literal_surface=text,
-                aaak_index="",
-                embedding=list(emb),
-                community_id=None,
-                centrality=0.0,
-                detail_level=1,
-                pinned=False,
-                stability=0.0,
-                difficulty=0.0,
-                last_reviewed=None,
-                never_decay=False,
-                never_merge=False,
-                provenance=[{
-                    "ts": now.isoformat(),
-                    "cue": text[:60],
-                    "session_id": f"ablation-noise-s{seed}",
-                }],
-                created_at=now,
-                updated_at=now,
-                tags=["bench-sleep-ablation", "noise", f"seed:{seed}"],
-                language="en",
+            conf_texts = [c[0] for c in confusors]
+            conf_cluster_ids = [c[1] for c in confusors]
+            if conf_texts:
+                conf_embs = embedder.embed_batch(conf_texts)
+                for text, cluster_id, emb in zip(conf_texts, conf_cluster_ids, conf_embs):
+                    uid = uuid4()
+                    rec = MemoryRecord(
+                        id=uid,
+                        tier="episodic",
+                        literal_surface=text,
+                        aaak_index="",
+                        embedding=list(emb),
+                        community_id=None,
+                        centrality=0.0,
+                        detail_level=2,
+                        pinned=False,
+                        stability=0.0,
+                        difficulty=0.0,
+                        last_reviewed=None,
+                        never_decay=False,
+                        never_merge=False,
+                        provenance=[{
+                            "ts": now.isoformat(),
+                            "cue": text[:60],
+                            "session_id": f"ablation-confusor-s{seed}",
+                        }],
+                        created_at=now,
+                        updated_at=now,
+                        tags=["bench-sleep-ablation", f"cluster:{cluster_id}", "confusor",
+                              f"seed:{seed}"],
+                        language="en",
+                    )
+                    store.insert(rec)
+                    cluster_all_uuids.setdefault(cluster_id, []).append(uid)
+
+            noise_embs = embedder.embed_batch(noise_texts)
+            for text, emb in zip(noise_texts, noise_embs):
+                rec = MemoryRecord(
+                    id=uuid4(),
+                    tier="episodic",
+                    literal_surface=text,
+                    aaak_index="",
+                    embedding=list(emb),
+                    community_id=None,
+                    centrality=0.0,
+                    detail_level=1,
+                    pinned=False,
+                    stability=0.0,
+                    difficulty=0.0,
+                    last_reviewed=None,
+                    never_decay=False,
+                    never_merge=False,
+                    provenance=[{
+                        "ts": now.isoformat(),
+                        "cue": text[:60],
+                        "session_id": f"ablation-noise-s{seed}",
+                    }],
+                    created_at=now,
+                    updated_at=now,
+                    tags=["bench-sleep-ablation", "noise", f"seed:{seed}"],
+                    language="en",
+                )
+                store.insert(rec)
+
+            flush_record_buffer(store)
+            diagnostics["insert_ok"] = True
+            diagnostics["n_targets"] = len(facts)
+            diagnostics["n_confusors"] = len(confusors)
+            diagnostics["n_noise"] = len(noise_texts)
+            diagnostics["n_total"] = len(facts) + len(confusors) + len(noise_texts)
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"insert: {exc!r}")
+            return [], diagnostics
+
+        try:
+            for cluster_id, uuids in cluster_all_uuids.items():
+                if len(uuids) < 2:
+                    continue
+                pairs = [
+                    (uuids[i], uuids[j])
+                    for i in range(len(uuids))
+                    for j in range(i + 1, len(uuids))
+                ]
+                store.boost_edges(pairs, delta=0.15, edge_type="hebbian")
+            flush_edge_buffer(store)
+            diagnostics["clusters_seeded"] = len(cluster_all_uuids)
+            diagnostics["clusters_min_size"] = min(len(v) for v in cluster_all_uuids.values())
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"seed_edges: {exc!r}")
+            return [], diagnostics
+
+        try:
+            pre_record_count = store.db.open_table("records").to_pandas().shape[0]
+            pre_edge_count = store.db.open_table("edges").to_pandas().shape[0]
+            diagnostics["pre_record_count"] = pre_record_count
+            diagnostics["pre_edge_count"] = pre_edge_count
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"pre_snapshot: {exc!r}")
+
+        try:
+            graph_pre, assignment_pre, rich_club_pre = build_runtime_graph(store)
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"build_graph_pre: {exc!r}")
+            return [], diagnostics
+
+        pre_outcomes: dict[str, dict[str, Any]] = {}
+        try:
+            for fact in facts:
+                resp = recall_for_benchmark(
+                    store=store,
+                    graph=graph_pre,
+                    assignment=assignment_pre,
+                    rich_club=rich_club_pre,
+                    embedder=embedder,
+                    cue=fact.probe,
+                    session_id=f"ablation-pre-s{seed}",
+                    k_hits=K_PROBE,
+                    mode="concept",
+                )
+                hits = list(resp.hits) if hasattr(resp, "hits") else []
+                rank = _find_rank(hits, str(fact.record_uuid), K_PROBE)
+                pre_outcomes[fact.fact_id] = {
+                    "recall_at_k": (rank is not None and rank <= k),
+                    "rank": rank,
+                    "mrr": _mrr(rank),
+                }
+            diagnostics["pre_probe_ok"] = True
+            diagnostics["pre_recall_at_10"] = round(
+                sum(1 for v in pre_outcomes.values() if v["recall_at_k"]) / max(len(pre_outcomes), 1),
+                6,
             )
-            store.insert(rec)
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"pre_probe: {exc!r}")
+            return [], diagnostics
 
-        flush_record_buffer(store)
-        diagnostics["insert_ok"] = True
-        diagnostics["n_targets"] = len(facts)
-        diagnostics["n_confusors"] = len(confusors)
-        diagnostics["n_noise"] = len(noise_texts)
-        diagnostics["n_total"] = len(facts) + len(confusors) + len(noise_texts)
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"insert: {exc!r}")
-        _restore_env()
-        return [], diagnostics
-
-    try:
-        for cluster_id, uuids in cluster_all_uuids.items():
-            if len(uuids) < 2:
-                continue
-            pairs = [
-                (uuids[i], uuids[j])
-                for i in range(len(uuids))
-                for j in range(i + 1, len(uuids))
-            ]
-            store.boost_edges(pairs, delta=0.15, edge_type="hebbian")
-        flush_edge_buffer(store)
-        diagnostics["clusters_seeded"] = len(cluster_all_uuids)
-        diagnostics["clusters_min_size"] = min(len(v) for v in cluster_all_uuids.values())
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"seed_edges: {exc!r}")
-        _restore_env()
-        return [], diagnostics
-
-    try:
-        pre_record_count = store.db.open_table("records").to_pandas().shape[0]
-        pre_edge_count = store.db.open_table("edges").to_pandas().shape[0]
-        diagnostics["pre_record_count"] = pre_record_count
-        diagnostics["pre_edge_count"] = pre_edge_count
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"pre_snapshot: {exc!r}")
-
-    try:
-        graph_pre, assignment_pre, rich_club_pre = build_runtime_graph(store)
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"build_graph_pre: {exc!r}")
-        _restore_env()
-        return [], diagnostics
-
-    pre_outcomes: dict[str, dict[str, Any]] = {}
-    try:
-        for fact in facts:
-            resp = recall_for_benchmark(
+        consolidation_result: dict[str, Any] = {}
+        try:
+            cfg = SleepConfig()
+            cfg.llm_enabled = False
+            budget = BudgetLedger(store)
+            rate = RateLimitLedger(store)
+            consolidation_result = run_heavy_consolidation(
                 store=store,
-                graph=graph_pre,
-                assignment=assignment_pre,
-                rich_club=rich_club_pre,
-                embedder=embedder,
-                cue=fact.probe,
-                session_id=f"ablation-pre-s{seed}",
-                k_hits=K_PROBE,
-                mode="concept",
+                session_id=f"ablation-consolidation-s{seed}",
+                config=cfg,
+                budget=budget,
+                rate=rate,
+                has_api_key=False,
             )
-            hits = list(resp.hits) if hasattr(resp, "hits") else []
-            rank = _find_rank(hits, str(fact.record_uuid), K_PROBE)
-            pre_outcomes[fact.fact_id] = {
-                "recall_at_k": (rank is not None and rank <= k),
-                "rank": rank,
-                "mrr": _mrr(rank),
-            }
-        diagnostics["pre_probe_ok"] = True
-        diagnostics["pre_recall_at_10"] = round(
-            sum(1 for v in pre_outcomes.values() if v["recall_at_k"]) / max(len(pre_outcomes), 1),
-            6,
-        )
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"pre_probe: {exc!r}")
-        _restore_env()
-        return [], diagnostics
+            flush_record_buffer(store)
+            flush_edge_buffer(store)
 
-    consolidation_result: dict[str, Any] = {}
-    try:
-        cfg = SleepConfig()
-        cfg.llm_enabled = False
-        budget = BudgetLedger(store)
-        rate = RateLimitLedger(store)
-        consolidation_result = run_heavy_consolidation(
-            store=store,
-            session_id=f"ablation-consolidation-s{seed}",
-            config=cfg,
-            budget=budget,
-            rate=rate,
-            has_api_key=False,
-        )
-        flush_record_buffer(store)
-        flush_edge_buffer(store)
+            tier = consolidation_result.get("tier", "unknown")
+            if tier not in ("tier0",):
+                diagnostics["errors"].append(
+                    f"WARNING: consolidation tier={tier!r}; expected tier0"
+                )
 
-        tier = consolidation_result.get("tier", "unknown")
-        if tier not in ("tier0",):
-            diagnostics["errors"].append(
-                f"WARNING: consolidation tier={tier!r}; expected tier0"
+            diagnostics["consolidation_ok"] = True
+            diagnostics["consolidation_result"] = consolidation_result
+            diagnostics["consolidation_tier"] = tier
+            diagnostics["no_llm_fired"] = (tier == "tier0")
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"consolidation: {exc!r}")
+            return [], diagnostics
+
+        try:
+            post_record_count = store.db.open_table("records").to_pandas().shape[0]
+            post_edge_count = store.db.open_table("edges").to_pandas().shape[0]
+            diagnostics["post_record_count"] = post_record_count
+            diagnostics["post_edge_count"] = post_edge_count
+            diagnostics["records_added"] = post_record_count - pre_record_count
+            diagnostics["edges_added"] = post_edge_count - pre_edge_count
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"post_snapshot: {exc!r}")
+
+        try:
+            graph_post, assignment_post, rich_club_post = build_runtime_graph(store)
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"build_graph_post: {exc!r}")
+            return [], diagnostics
+
+        outcomes: list[ProbeOutcome] = []
+        try:
+            for fact in facts:
+                resp = recall_for_benchmark(
+                    store=store,
+                    graph=graph_post,
+                    assignment=assignment_post,
+                    rich_club=rich_club_post,
+                    embedder=embedder,
+                    cue=fact.probe,
+                    session_id=f"ablation-post-s{seed}",
+                    k_hits=K_PROBE,
+                    mode="concept",
+                )
+                hits = list(resp.hits) if hasattr(resp, "hits") else []
+                rank_post = _find_rank(hits, str(fact.record_uuid), K_PROBE)
+                pre = pre_outcomes.get(fact.fact_id, {})
+                rank_pre = pre.get("rank")
+                outcomes.append(ProbeOutcome(
+                    fact_id=fact.fact_id,
+                    seed=seed,
+                    cluster_id=fact.cluster_id,
+                    cue=fact.probe,
+                    expected_uuid=str(fact.record_uuid),
+                    recall_at_10_pre=pre.get("recall_at_k", False),
+                    recall_at_10_post=(rank_post is not None and rank_post <= k),
+                    rank_pre=rank_pre,
+                    rank_post=rank_post,
+                    mrr_pre=pre.get("mrr", 0.0),
+                    mrr_post=_mrr(rank_post),
+                ))
+            diagnostics["post_probe_ok"] = True
+            diagnostics["post_recall_at_10"] = round(
+                sum(1 for o in outcomes if o.recall_at_10_post) / max(len(outcomes), 1), 6
             )
+        except Exception as exc:  # noqa: BLE001
+            diagnostics["errors"].append(f"post_probe: {exc!r}")
 
-        diagnostics["consolidation_ok"] = True
-        diagnostics["consolidation_result"] = consolidation_result
-        diagnostics["consolidation_tier"] = tier
-        diagnostics["no_llm_fired"] = (tier == "tier0")
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"consolidation: {exc!r}")
-        _restore_env()
-        return [], diagnostics
-
-    try:
-        post_record_count = store.db.open_table("records").to_pandas().shape[0]
-        post_edge_count = store.db.open_table("edges").to_pandas().shape[0]
-        diagnostics["post_record_count"] = post_record_count
-        diagnostics["post_edge_count"] = post_edge_count
-        diagnostics["records_added"] = post_record_count - pre_record_count
-        diagnostics["edges_added"] = post_edge_count - pre_edge_count
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"post_snapshot: {exc!r}")
-
-    try:
-        graph_post, assignment_post, rich_club_post = build_runtime_graph(store)
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"build_graph_post: {exc!r}")
-        _restore_env()
-        return [], diagnostics
-
-    outcomes: list[ProbeOutcome] = []
-    try:
-        for fact in facts:
-            resp = recall_for_benchmark(
-                store=store,
-                graph=graph_post,
-                assignment=assignment_post,
-                rich_club=rich_club_post,
-                embedder=embedder,
-                cue=fact.probe,
-                session_id=f"ablation-post-s{seed}",
-                k_hits=K_PROBE,
-                mode="concept",
-            )
-            hits = list(resp.hits) if hasattr(resp, "hits") else []
-            rank_post = _find_rank(hits, str(fact.record_uuid), K_PROBE)
-            pre = pre_outcomes.get(fact.fact_id, {})
-            rank_pre = pre.get("rank")
-            outcomes.append(ProbeOutcome(
-                fact_id=fact.fact_id,
-                seed=seed,
-                cluster_id=fact.cluster_id,
-                cue=fact.probe,
-                expected_uuid=str(fact.record_uuid),
-                recall_at_10_pre=pre.get("recall_at_k", False),
-                recall_at_10_post=(rank_post is not None and rank_post <= k),
-                rank_pre=rank_pre,
-                rank_post=rank_post,
-                mrr_pre=pre.get("mrr", 0.0),
-                mrr_post=_mrr(rank_post),
-            ))
-        diagnostics["post_probe_ok"] = True
-        diagnostics["post_recall_at_10"] = round(
-            sum(1 for o in outcomes if o.recall_at_10_post) / max(len(outcomes), 1), 6
-        )
-    except Exception as exc:  # noqa: BLE001
-        diagnostics["errors"].append(f"post_probe: {exc!r}")
-
-    _restore_env()
-    return outcomes, diagnostics
+        return outcomes, diagnostics
 
 
 def _outcomes_to_dicts(outcomes: list[ProbeOutcome]) -> list[dict]:
@@ -754,6 +741,8 @@ def aggregate(
         })
 
     n_seeds = max(len(recall_pre_vals), 1)
+    mean_rank_pre = sum(r["mean_rank_pre"] for r in per_seed_rows) / n_seeds
+    mean_rank_post = sum(r["mean_rank_post"] for r in per_seed_rows) / n_seeds
     mean_r10_pre = sum(recall_pre_vals) / n_seeds
     mean_r10_post = sum(recall_post_vals) / n_seeds
     mean_mrr_pre = sum(mrr_pre_vals) / n_seeds
@@ -767,19 +756,8 @@ def aggregate(
             "mrr_pre": round(mean_mrr_pre, 6),
             "mrr_post": round(mean_mrr_post, 6),
             "mrr_delta": round(mean_mrr_post - mean_mrr_pre, 6),
-            "interpretation": (
-                "positive: recall@10 improved after consolidation"
-                if mean_r10_post > mean_r10_pre
-                else (
-                    "neutral: recall@10 preserved 1.000 through consolidation; "
-                    "MRR fell slightly because 4 cluster summaries added by "
-                    "consolidation occasionally outrank specific targets for "
-                    "broad topic probes (schema records go to patterns_observed, "
-                    "not hits[]); all targets remain in top-10"
-                    if abs(mean_r10_post - mean_r10_pre) < 0.01
-                    else "negative: recall@10 declined after consolidation (investigate)"
-                )
-            ),
+            "mean_rank_pre": round(mean_rank_pre, 3),
+            "mean_rank_post": round(mean_rank_post, 3),
         },
         "per_seed": per_seed_rows,
         "per_probe": flat_probes,
@@ -787,27 +765,18 @@ def aggregate(
 
 
 def _build_env_metadata(
-    store_base: Path,
     seed_list: list[int],
     embedder_model: str,
 ) -> dict[str, Any]:
+    import iai_mcp
+
     def _git(args: list[str]) -> str:
         try:
             return subprocess.check_output(
                 ["git"] + args, cwd=_ROOT_PATH, text=True, stderr=subprocess.DEVNULL
             ).strip()
         except Exception:  # noqa: BLE001
-            return "unknown"
-
-    def _pkg(pkg: str) -> str:
-        try:
-            from importlib.metadata import version
-            return version(pkg)
-        except Exception:  # noqa: BLE001
-            return "unknown"
-
-    sha = _git(["rev-parse", "--short", "HEAD"])
-    dirty = _git(["status", "--porcelain"]) != ""
+            return ""
 
     cpu_brand = "unknown"
     try:
@@ -824,21 +793,17 @@ def _build_env_metadata(
     except Exception:  # noqa: BLE001
         pass
 
-    return {
+    env: dict[str, Any] = {
         "benchmark": "sleep_ablation",
-        "version": "v8.3",
         "run_utc": datetime.now(timezone.utc).isoformat(),
         "seed_list": seed_list,
-        "store_base": str(store_base),
         "embedder_model": embedder_model,
-        "git_sha": sha,
-        "git_dirty": dirty,
         "cpu_brand": cpu_brand,
         "ram_gb": ram_gb,
         "os": platform.system(),
         "os_version": platform.release(),
         "python_version": platform.python_version(),
-        "iai_mcp_version": _pkg("iai-mcp"),
+        "iai_mcp_version": iai_mcp.__version__,
         "consolidation_entry_point": "run_heavy_consolidation (sleep.py)",
         "consolidation_llm": "disabled (llm_enabled=False, has_api_key=False)",
         "ground_truth": "UUID-based (_find_rank vs inserted record UUID)",
@@ -849,21 +814,20 @@ def _build_env_metadata(
             "Candidate pool: K_PROBE=50 for rank/MRR sensitivity; recall@10 threshold. "
             "Hebbian edges seeded within each cluster (targets+confusors) to trigger "
             "_build_hebbian_clusters. Consolidation is the only state change between "
-            "PRE and POST probes."
+            "the two rounds of probes."
         ),
-        "reproduce_cmd": (
-            "IAI_MCP_STORE=/tmp/iai-bench-store-ablation "
-            "IAI_MCP_CRYPTO_PASSPHRASE=bench-throwaway-v83 "
-            "python bench/sleep_ablation.py "
-            "--seeds 13 42 137 "
-            "--output bench/results/v8.3/sleep_ablation.json"
-        ),
+        "reproduce_cmd": "python bench/sleep_ablation.py --seeds 13 42 137",
     }
+    sha = _git(["rev-parse", "--short", "HEAD"])
+    if sha:
+        env["git_commit"] = sha
+        env["git_uncommitted_changes"] = bool(_git(["status", "--porcelain"]))
+    return env
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Sleep-ablation benchmark: recall before vs after consolidation."
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--seeds", type=int, nargs="+", default=DEFAULT_SEEDS)
     parser.add_argument("--store-dir", default=DEFAULT_STORE_BASE)
@@ -878,7 +842,7 @@ def main() -> int:
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    print(f"Sleep-ablation bench | seeds={args.seeds} | k={args.k}")
+    print(f"Sleep ablation | seeds={args.seeds} | k={args.k}")
     print(f"  store_base: {store_base}")
     print(f"  output:     {output_path}")
     print()
@@ -922,7 +886,7 @@ def main() -> int:
 
     wall_sec = time.perf_counter() - wall_start
     result = aggregate(per_seed_outcomes, per_seed_diagnostics)
-    env_meta = _build_env_metadata(store_base, args.seeds, args.embedder)
+    env_meta = _build_env_metadata(args.seeds, args.embedder)
 
     output_json = {
         **env_meta,
@@ -943,7 +907,8 @@ def main() -> int:
     print(f"  MRR        before: {s['mrr_pre']:.4f}")
     print(f"  MRR        after:  {s['mrr_post']:.4f}")
     print(f"  MRR        delta:  {s['mrr_delta']:+.4f}")
-    print(f"  {s['interpretation']}")
+    print(f"  mean rank  before: {s['mean_rank_pre']:.2f}")
+    print(f"  mean rank  after:  {s['mean_rank_post']:.2f}")
     print()
 
     for row in result["per_seed"]:

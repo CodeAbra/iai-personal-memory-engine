@@ -61,7 +61,7 @@ def _patch_embedder(monkeypatch):
     monkeypatch.setattr(embed_mod, "Embedder", _FakeEmbedder)
     yield
 
-def test_schema_d21_thresholds_encoded():
+def test_schema_thresholds_encoded():
     from iai_mcp import schema
 
     assert schema.AUTO_INDUCT_COOCCURRENCE == 5
@@ -214,10 +214,6 @@ def test_autistic_threshold_stricter_than_nt():
 
 
 def test_user_approval_tier_is_reachable(tmp_path):
-    """Moderate co-occurrence (3-4) must land in pending_user_approval, and
-    the band between approval and auto (5-8) must not vanish: confidence is
-    count/10, so a confidence gate re-checked inside the approval band could
-    never pass and the tier was dead code."""
     from iai_mcp.lilli.cycle.schema import induce_schemas_tier0
     from iai_mcp.store import flush_record_buffer
 
@@ -244,9 +240,6 @@ def test_user_approval_tier_is_reachable(tmp_path):
         store.close()
 
 def test_idem_tags_never_form_patterns(tmp_path):
-    """idem: hashes are per-record-unique; a pattern containing one is noise
-    and must never surface as a candidate, even when the same idem tag
-    somehow repeats past the auto threshold."""
     from iai_mcp.schema import induce_schemas_tier0
 
     store = MemoryStore(path=tmp_path)

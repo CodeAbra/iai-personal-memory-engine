@@ -1,13 +1,3 @@
-"""Contracts: the daemon's runtime state file and wake signal follow the
-active store root, never the home store, when IAI_MCP_STORE is set.
-
-An isolated daemon (spawned with its own IAI_MCP_STORE) must never read or
-write the home store's runtime state file, and must never consume a wake
-signal left for the home-store daemon. With the environment variable unset,
-resolution must stay byte-identical to the pre-existing home-rooted
-defaults — no behavior change for the default store.
-"""
-
 from __future__ import annotations
 
 import json
@@ -88,8 +78,6 @@ def test_wake_signal_path_honors_store_env(
     assert not resolved.exists()
 
     home_wake = Path.home() / ".iai-mcp" / "wake.signal"
-    # The isolated resolve/consume cycle above must never have touched the
-    # home store's wake signal file.
     assert wake_signal_path() == resolved.parent / "wake.signal"
     assert not (tmp_path / "wake.signal").exists()
     assert home_wake != resolved

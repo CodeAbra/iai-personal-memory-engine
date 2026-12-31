@@ -1,18 +1,3 @@
-"""End-to-end coverage for package-scoped dependency indexing across the
-Python, Node, and Rust ecosystems: resolving one installed package
-(subprocessing the TARGET interpreter for Python, a local filesystem walk
-for Node/Rust), indexing it into a store separate from the project source
-store, and searching that store.
-
-`code_search`/`iai-tools` resolve their default store under `Path.home()`,
-bound at IMPORT time -- an in-process `store_root=` override cannot reach
-that path. The isolation test below runs the real CLI as a subprocess
-with `HOME` pointed at a fresh temp directory, mirroring
-tests/test_tools_xref_reverse_query.py's hermetic pattern. Tests that only
-exercise an explicit `root=`/`store_root=` override (never the default
-store resolution) run in-process for speed.
-"""
-
 from __future__ import annotations
 
 import json
@@ -26,11 +11,6 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
-
-
-# --------------------------------------------------------------------------
-# CLI subprocess helpers (mirrors test_tools_xref_reverse_query.py)
-# --------------------------------------------------------------------------
 
 
 def _cli_env(home_dir: Path) -> dict:
@@ -70,11 +50,6 @@ def _run_iai_mcp_cli(home_dir: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-# --------------------------------------------------------------------------
-# Synthetic Python project + venv helpers
-# --------------------------------------------------------------------------
-
-
 def _venv_site_packages(venv_dir: Path) -> Path:
     candidates = list(venv_dir.glob("lib/python*/site-packages"))
     assert candidates, f"no site-packages directory found under {venv_dir}"
@@ -102,18 +77,11 @@ def _add_package(
     return pkg_dir
 
 
-# -- Isolation: dependency indexing must never touch the source store -----
-
-
 def test_dependency_index_does_not_touch_source_store(tmp_path: Path) -> None:
     home_dir = tmp_path / "home"
     home_dir.mkdir()
     corpus = tmp_path / "corpus"
     corpus.mkdir()
-    # Single-token markers with no shared substrings once tokenized: an
-    # underscore-joined name like SOURCE_MARKER_TOKEN/DEP_MARKER_TOKEN would
-    # split into shared sub-tokens ("marker", "token") and falsely appear
-    # to leak across stores.
     source_marker = "srcmarker" + uuid.uuid4().hex
     dep_marker = "depmarker" + uuid.uuid4().hex
     (corpus / "widget.py").write_text(f"{source_marker} = 1\n")
@@ -152,9 +120,6 @@ def test_dependency_index_does_not_touch_source_store(tmp_path: Path) -> None:
     assert dep_leak["hits"] == [], "the dependency store must never contain the project source marker"
 
 
-# -- Resolution: must run in the TARGET interpreter, not this process's ---
-
-
 def test_resolve_python_package_in_target_interpreter(tmp_path: Path) -> None:
     from iai_mcp.tools.dependency import resolve_package_location
 
@@ -172,9 +137,6 @@ def test_resolve_python_package_in_target_interpreter(tmp_path: Path) -> None:
         "a package absent from the target env must return a clean not-found, "
         "never a wrong-env hit resolved from this test process's own interpreter"
     )
-
-
-# -- Package-scoped search: one store never leaks another package's hits --
 
 
 def test_dependency_search_scoped_to_one_package(tmp_path: Path) -> None:
@@ -206,9 +168,6 @@ def test_dependency_search_scoped_to_one_package(tmp_path: Path) -> None:
     assert bob_hits, "boblib's own store must return its own marker"
 
 
-# -- Not-indexed signal: distinguishable from a genuine zero-hit search ---
-
-
 def test_dependency_search_reports_not_indexed(tmp_path: Path) -> None:
     home_dir = tmp_path / "home"
     home_dir.mkdir()
@@ -219,9 +178,6 @@ def test_dependency_search_reports_not_indexed(tmp_path: Path) -> None:
     )
     assert result["status"] == "not_indexed"
     assert result["hits"] == []
-
-
-# -- Truncation surfaced: cap breach reported, never silently dropped ------
 
 
 def test_dependency_index_reports_truncated_when_cap_reached(
@@ -244,9 +200,6 @@ def test_dependency_index_reports_truncated_when_cap_reached(
     assert report["indexed"] <= 3
 
 
-# -- Index-target XOR: exactly one of {path} or {ecosystem+package+dir} ---
-
-
 def test_index_target_rejects_both_path_and_dependency_spec(tmp_path: Path) -> None:
     home_dir = tmp_path / "home"
     home_dir.mkdir()
@@ -263,9 +216,6 @@ def test_index_target_rejects_both_path_and_dependency_spec(tmp_path: Path) -> N
     neither = _run_cli(home_dir, "index")
     assert neither.returncode != 0
     assert "supply either" in neither.stderr
-
-
-# -- Cross-surface parity: iai-tools and iai-mcp tools share one body -----
 
 
 def test_both_cli_surfaces_return_identical_dependency_hits(tmp_path: Path) -> None:
@@ -300,9 +250,6 @@ def test_both_cli_surfaces_return_identical_dependency_hits(tmp_path: Path) -> N
     assert iai_tools_search.stdout.strip(), "the search must actually find the indexed marker"
 
 
-# -- Freshness gate: unchanged lockfile hash skips, changed hash reindexes -
-
-
 def test_dependency_freshness_gate_skips_unchanged_and_reindexes_changed(tmp_path: Path) -> None:
     from iai_mcp.tools import dependency_store_root_for, manifest_scope
     from iai_mcp.tools.dependency import index_dependency_gated
@@ -328,10 +275,6 @@ def test_dependency_freshness_gate_skips_unchanged_and_reindexes_changed(tmp_pat
     )
 
     (project_dir / "requirements.txt").write_text("alicelib==2.0\n")
-    # Content also changes -- the store's generation only advances when the
-    # native index sees genuinely different content, verified empirically:
-    # re-indexing byte-identical content is a no-op at the generation level
-    # even on an unconditional (ungated) call.
     _venv_site_packages(project_dir / ".venv").joinpath("alicelib", "core.py").write_text(
         "VALUE = 2\n"
     )
@@ -360,9 +303,6 @@ def test_dependency_freshness_lock_prevents_concurrent_reindex(tmp_path: Path) -
     assert not store_root.exists(), "a held lock must prevent any indexing side effect"
 
 
-# -- Node/Rust resolvers + cross-ecosystem path containment ---------------
-
-
 _CARGO_INDEX_DIRNAME = "index.crates.io-testfixture"
 
 
@@ -375,7 +315,6 @@ def _make_cargo_home(tmp_path: Path) -> Path:
 def test_resolve_package_location(tmp_path: Path, monkeypatch) -> None:
     from iai_mcp.tools.dependency import resolve_package_location
 
-    # Node: upward walk finds node_modules/<package> from a nested cwd.
     project_root = tmp_path / "monorepo"
     nested = project_root / "packages" / "app"
     nested.mkdir(parents=True)
@@ -387,12 +326,10 @@ def test_resolve_package_location(tmp_path: Path, monkeypatch) -> None:
     assert resolved_node is not None
     assert resolved_node.resolve() == node_pkg_dir.resolve()
 
-    # Node: absent at every level is a clean not-found.
     empty_project = tmp_path / "empty-project"
     empty_project.mkdir()
     assert resolve_package_location("node", "neverinstalled", empty_project) is None
 
-    # Rust: exactly one matching version dir resolves to it.
     cargo_home = _make_cargo_home(tmp_path)
     crate_dir = cargo_home / "registry" / "src" / _CARGO_INDEX_DIRNAME / "alicecrate-1.0.0"
     crate_dir.mkdir()
@@ -438,14 +375,8 @@ def test_resolve_rejects_path_escape(tmp_path: Path) -> None:
             resolve_package_location(ecosystem, "../../etc/passwd", tmp_path)
 
 
-# -- Structural scope fence: no bulk indexing, no network fetch -----------
-
-
 _DEPENDENCY_MODULE_PATH = REPO / "src" / "iai_mcp" / "tools" / "dependency.py"
 
-# Fragment-built so this guard's own source never spells a forbidden
-# shape contiguously -- a network-transport or package-install token
-# assembled here at runtime, never as a whole literal.
 _URLLIB_TOKEN = "urllib" + "." + "request"
 _HTTP_CLIENT_TOKEN = "http" + "." + "client"
 _SOCKET_TOKEN = "socket" + "." + "socket("
@@ -470,21 +401,10 @@ _PKG_MANAGER_VERB_TOKENS = tuple(
 
 _FORBIDDEN_TOKENS = _NETWORK_TRANSPORT_TOKENS + _PKG_MANAGER_VERB_TOKENS
 
-# Network-capable CLI tools a subprocess call could shell out to instead of
-# importing a transport library -- the guard above only catches the latter
-# shape, leaving this the more likely accidental-introduction vector in a
-# module that already spawns subprocess.run.
 _NETWORK_CLI_TOOLS = ("curl", "wget", "scp", "ssh", "rsync")
 
 
 def _subprocess_call_argv_text(source: str) -> str:
-    """Every string literal appearing inside a subprocess.run/Popen/call/
-    check_call/check_output or os.system/os.popen call anywhere in
-    `source`, joined in source order -- the argv-string surface a shell-
-    executed network tool would have to name. AST-aware so a future
-    `subprocess.run(["curl", "-O", url])` is caught structurally, not by
-    a source-substring guess a renamed variable could dodge.
-    """
     import ast
 
     tree = ast.parse(source)
@@ -560,16 +480,7 @@ def test_only_single_named_package_index_entry() -> None:
         assert "packages" not in params, f"{entry_point} must not accept a plural 'packages' collection"
 
 
-# -- Never fall back to a bare PATH-resolved interpreter -------------------
-
-
 def test_python_resolution_without_venv_returns_clean_not_found(tmp_path: Path) -> None:
-    """A project dir with no known venv shape must never resolve via the
-    calling process's own inherited PATH interpreter -- reproduced with
-    `pip`, a package virtually guaranteed importable in whatever
-    interpreter is running this test, so a regression would silently
-    resolve a wrong-environment hit instead of a clean not-found.
-    """
     from iai_mcp.tools.dependency import _python_interpreter_for, resolve_package_location
 
     project_dir = tmp_path / "no-venv-project"
@@ -584,9 +495,6 @@ def test_python_resolution_without_venv_returns_clean_not_found(tmp_path: Path) 
     )
 
 
-# -- An editable (pip install -e) install resolves, not not-found ---------
-
-
 def test_resolve_python_package_editable_install_outside_site_packages(tmp_path: Path) -> None:
     from iai_mcp.tools.dependency import resolve_package_location
 
@@ -598,9 +506,6 @@ def test_resolve_python_package_editable_install_outside_site_packages(tmp_path:
     pkg_dir.mkdir(parents=True)
     (pkg_dir / "__init__.py").write_text("")
 
-    # A .pth-redirect is one of the two documented editable-install shapes
-    # (PEP 660 finder-based, and this older .pth-redirect style) -- both put
-    # the resolved location outside every site-packages root.
     (site_packages / "editable-redirect.pth").write_text(str(src_dir) + "\n")
 
     resolved = resolve_package_location("python", "editablepkg", project_dir)
@@ -611,16 +516,12 @@ def test_resolve_python_package_editable_install_outside_site_packages(tmp_path:
     assert resolved.resolve() == pkg_dir.resolve()
 
 
-# -- Exactly-cap eligible files must not report truncated ------------------
-
-
 def test_dependency_index_not_truncated_when_files_exactly_equal_cap(
     tmp_path: Path, monkeypatch
 ) -> None:
     from iai_mcp.tools.dependency import DEPENDENCY_INDEX_MAX_FILES_ENV, index_dependency
 
     project_dir = _make_project_with_venv(tmp_path)
-    # __init__.py + 2 extra modules == 3 eligible files, exactly the cap.
     _add_package(
         project_dir,
         "alicelib",
@@ -635,9 +536,6 @@ def test_dependency_index_not_truncated_when_files_exactly_equal_cap(
     assert report["truncated"] is False, (
         "exactly-cap eligible files with nothing dropped must not report truncated"
     )
-
-
-# -- A package name containing '/' must never crash ------------------------
 
 
 def test_index_dependency_scoped_npm_package_clean_refusal(tmp_path: Path) -> None:
@@ -662,9 +560,6 @@ def test_cli_index_scoped_npm_package_returns_clean_error_not_traceback(tmp_path
     assert proc.returncode == 1
     assert "Traceback" not in proc.stderr, f"CLI must never surface a raw traceback: {proc.stderr}"
     assert "not found" in proc.stderr
-
-
-# -- The freshness gate is wired into the real CLI entry point -------------
 
 
 def test_cli_index_reuses_on_unchanged_lockfile_and_reindexes_on_change(tmp_path: Path) -> None:
@@ -704,11 +599,6 @@ def test_cli_index_reuses_on_unchanged_lockfile_and_reindexes_on_change(tmp_path
 def test_dependency_freshness_gate_never_seeds_watermark_on_failed_resolution(
     tmp_path: Path,
 ) -> None:
-    """A failed resolution (not-found, ambiguous, malformed segment) must
-    never write the freshness watermark -- otherwise a second identical
-    call with an unchanged lockfile would report `reused, resolved: True`
-    for a package that was never actually indexed.
-    """
     from iai_mcp.tools.dependency import index_dependency_gated
 
     project_dir = tmp_path / "proj"
@@ -728,9 +618,6 @@ def test_dependency_freshness_gate_never_seeds_watermark_on_failed_resolution(
         "a not-found package must stay not-found on a second call with the same "
         "lockfile, never a false 'reused, resolved: True' from a wrongly-seeded watermark"
     )
-
-
-# -- An ambiguous match must never render as a genuine not-found -----------
 
 
 def test_cli_index_ambiguous_rust_version_message_differs_from_not_found(tmp_path: Path) -> None:
@@ -758,12 +645,9 @@ def test_cli_index_ambiguous_rust_version_message_differs_from_not_found(tmp_pat
     assert proc.returncode == 1
     assert "ambiguous" in proc.stderr
     assert "not found" not in proc.stderr, (
-        "an ambiguous multi-version match must never render identically to a genuine not-found: "
+        "an ambiguous multi-version match must never render identically to a real not-found: "
         f"{proc.stderr!r}"
     )
-
-
-# -- Lock stale-timeout is configurable via env, not hardcoded -------------
 
 
 def test_dependency_lock_stale_seconds_configurable_via_env(tmp_path: Path, monkeypatch) -> None:
@@ -779,7 +663,6 @@ def test_dependency_lock_stale_seconds_configurable_via_env(tmp_path: Path, monk
     old_mtime = time.time() - 5
     os.utime(lock_dir, (old_mtime, old_mtime))
 
-    # Default stale window (60s) must not consider a 5s-old lock stale.
     assert _acquire_dependency_lock(lock_dir) is None
 
     monkeypatch.setenv(DEPENDENCY_LOCK_STALE_SECONDS_ENV, "1")

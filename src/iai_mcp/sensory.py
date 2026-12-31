@@ -1,9 +1,4 @@
-"""Sensory tier: named formalization of the pre-encode capture buffer.
-
-Thin wrapper over the existing write/read/promote mechanisms in
-``iai_mcp.capture`` — no reimplementation. The awake recall path must never
-import this module.
-"""
+"""The awake recall path must never import this module."""
 
 from __future__ import annotations
 
@@ -44,14 +39,6 @@ def trace_promotion(
     *,
     exclude_session_id: str = "-",
 ) -> dict[str, Any]:
-    """Observe a sensory entry's raw text before and after promotion.
-
-    Reads the pending sensory events for ``session_id``, runs promotion via
-    ``sensory_promote``, then returns both snapshots for a test to assert
-    the raw text landed unchanged in a resulting Hippo record. Adds no new
-    read/write/promotion mechanism — a synchronous wrapper around the two
-    existing calls only.
-    """
     pending_before = sensory_pending(session_id=session_id)
     counts = sensory_promote(store, exclude_session_id=exclude_session_id)
     pending_after = sensory_pending(session_id=session_id)

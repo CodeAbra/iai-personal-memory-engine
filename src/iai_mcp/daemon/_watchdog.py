@@ -25,8 +25,6 @@ log = logging.getLogger(__name__)
 
 
 def _pkg():
-    # the package object is the single source of truth so the daemon's own
-    # writes and a test monkeypatch hit the SAME slot and stay visible
     return sys.modules["iai_mcp.daemon"]
 
 
@@ -64,19 +62,6 @@ WATCHDOG_PROBE_TIMEOUT_SEC: float = float(
 WATCHDOG_FAILURE_DEBOUNCE_N: int = int(
     os.environ.get("IAI_MCP_WATCHDOG_FAILURE_DEBOUNCE_N", "3"),
 )
-# Watchdog ceiling (4.0 GiB). Recalibrated 2026-06-19 against the post-v9.3
-# corpus (25k+ episodic records, 270 MB SQLite, 17+ MB hnsw, plus the steady-state
-# warm-on-WAKE cache footprint and the deferred-capture drain loop). The previous
-# 2.5 GiB cap was set in mid-June when the corpus + warm caches sat near 1.72 GiB;
-# the warm plateau has since grown past 2.5 GiB on live observation, and the
-# watchdog was firing repeatedly on legitimate steady state (six kills in one day
-# during normal SLEEP cycles). The hnswlib index rebuild now runs in a spawn-
-# context child worker (so OPTIMIZE_HIPPO no longer adds a per-cycle transient
-# inside daemon address space), but the warm plateau itself needs the higher cap
-# to leave headroom for VACUUM page cache + the parallel deferred-capture drain.
-# The cap still catches a runaway leak — 4 GiB is well above the warm-plus-
-# transient peak and well below physical memory pressure on the 64 GiB host.
-# Operator-overridable via the env var.
 WATCHDOG_RSS_HARD_CAP_BYTES: int = int(
     os.environ.get("IAI_MCP_WATCHDOG_RSS_HARD_CAP_BYTES", "4294967296"),
 )
@@ -99,9 +84,6 @@ WATCHDOG_CRISIS_MODE_EXPIRY_SEC: int = int(
     os.environ.get("IAI_MCP_CRISIS_MODE_EXPIRY_SEC", "259200"),
 )
 
-# Resident-set breadcrumb cadence: every tick during SLEEP (heavy consolidation),
-# every ~10th tick otherwise. A continuous, jq-able RSS + region-count sample so
-# plateau drift is visible long before a pressure kill.
 _RSS_BREADCRUMB_INTERVAL_NORMAL_SEC: float = float(
     os.environ.get("IAI_MCP_RSS_BREADCRUMB_INTERVAL_NORMAL_SEC", "300.0"),
 )
@@ -143,12 +125,8 @@ async def _hippea_cascade_loop(
     from iai_mcp.daemon_state import daemon_state_path, load_state
     from iai_mcp.hippea_cascade import _install_warm, compute_and_fetch_warm
     from iai_mcp.lock_protocol import check_consolidation_intent
-    # late import so the package attribute is re-fetched and a monkeypatch stays visible
     from iai_mcp.daemon import write_event
 
-    # mtime short-circuit: this loop polls a small JSON file around the clock
-    # and the file is idle almost always — skip the read+parse when it has not
-    # changed since the last tick and that tick carried no pending request.
     _last_state_mtime_ns: "int | None" = None
     _last_had_pending = False
     while not shutdown.is_set():
@@ -175,9 +153,6 @@ async def _hippea_cascade_loop(
                 elif await asyncio.to_thread(
                     check_consolidation_intent, store.root / "hippo" / ".lock",
                 ):
-                    # existence-only, not staleness-aware — safe: the 5s poll
-                    # cadence re-checks next tick, so a stale flag only costs
-                    # extra cycles, never a hang
                     log.debug("hippea cascade deferred: consolidation intent pending")
                 else:
                     try:
@@ -240,10 +215,9 @@ async def _hippea_cascade_loop(
                             log.debug("cascade state clear failed: %s", exc)
                     finally:
                         setattr(_pkg(), "_last_cascade_completed_at", _clock())
-        except Exception:  # noqa: BLE001 -- cascade loop MUST NOT crash
+        except Exception:  # noqa: BLE001
             log.warning("hippea cascade loop iteration failed", exc_info=True)
         try:
-            # re-fetch from the package so a test patch on the poll cadence is honored
             from iai_mcp.daemon import HIPPEA_CASCADE_POLL_SEC
             await asyncio.wait_for(
                 shutdown.wait(), timeout=HIPPEA_CASCADE_POLL_SEC,
@@ -261,7 +235,7 @@ def _watchdog_active_task_names() -> list[str]:
                 continue
             name = t.get_name() or "?"
             out.append(name)
-    except (RuntimeError, AttributeError) as exc:  # noqa: BLE001 -- introspection failure non-fatal
+    except (RuntimeError, AttributeError) as exc:  # noqa: BLE001
         log.debug("watchdog task introspection failed: %s", exc)
     return out[:5]
 
@@ -271,8 +245,6 @@ async def _cpu_watchdog_loop(store, shutdown: asyncio.Event) -> None:
 
     import psutil
 
-    # late import / re-fetch so the package attributes are resolved at call time
-    # and test monkeypatches on these names stay visible
     from iai_mcp.daemon import (
         write_event,
         load_state,
@@ -284,7 +256,7 @@ async def _cpu_watchdog_loop(store, shutdown: asyncio.Event) -> None:
     proc = psutil.Process(os.getpid())
     try:
         proc.cpu_percent(interval=None)
-    except (OSError, psutil.Error) as exc:  # noqa: BLE001 -- prime failure non-fatal
+    except (OSError, psutil.Error) as exc:  # noqa: BLE001
         log.debug("psutil cpu_percent prime failed: %s", exc)
 
     samples: deque[float] = deque(maxlen=WATCHDOG_SAMPLE_WINDOW)
@@ -301,7 +273,7 @@ async def _cpu_watchdog_loop(store, shutdown: asyncio.Event) -> None:
         try:
             cpu_pct = proc.cpu_percent(interval=None)
             samples.append(cpu_pct)
-        except (OSError, psutil.Error) as exc:  # noqa: BLE001 -- psutil flakiness must not crash
+        except (OSError, psutil.Error) as exc:  # noqa: BLE001
             log.debug("cpu_percent sample failed: %s", exc)
             continue
 
@@ -318,7 +290,7 @@ async def _cpu_watchdog_loop(store, shutdown: asyncio.Event) -> None:
             try:
                 state = await asyncio.to_thread(load_state)
                 fsm_state = state.get("fsm_state", "?")
-            except (OSError, ValueError, json.JSONDecodeError) as exc:  # noqa: BLE001 -- introspection only
+            except (OSError, ValueError, json.JSONDecodeError) as exc:  # noqa: BLE001
                 log.debug("watchdog load_state failed: %s", exc)
 
             uptime_sec: float | None = None
@@ -343,7 +315,7 @@ async def _cpu_watchdog_loop(store, shutdown: asyncio.Event) -> None:
                     payload,
                     severity="critical",
                 )
-            except (OSError, RuntimeError) as exc:  # noqa: BLE001 -- ledger emit failure non-fatal
+            except (OSError, RuntimeError) as exc:  # noqa: BLE001
                 log.debug("daemon_cpu_overload event write failed: %s", exc)
                 continue
 
@@ -380,24 +352,9 @@ def _evaluate_watchdog(
     big = rss is not None and rss > contributor_floor
     in_grace = uptime_sec < cold_start_grace_sec
 
-    # Hard-cap fast path: a single sample over the resident-set hard cap is a
-    # runaway, not a transient. The cap sits well above the legitimate warm
-    # plateau and is the last line before the host reaches memory-pressure
-    # territory, so it must kill on the FIRST over-cap sample — bypassing the
-    # cold-start grace (a runaway during the post-boot drain is exactly the
-    # scenario the cap exists to catch), the failure debounce (there is no
-    # blip to ride out once resident memory is genuinely over the ceiling),
-    # and the recovery circuit breaker (a respawn loop is safer than jetsam).
-    # The grace + debounce + breaker still govern the transient paths below
-    # (a probe wedge, or system-wide pressure where another process owns RAM).
     if leak:
         return ("kill", "leak")
 
-    # Grace covers the wedge too: a cold boot legitimately serves no socket
-    # until the store open + embedder warmup complete, and that window grows
-    # with the corpus. A wedge verdict before grace expires kills every boot
-    # at the first debounced probe — a crashloop where the daemon never gets
-    # far enough to serve (observed live at 35k records: death at ~30s).
     mem_trigger = (not in_grace) and (pressure and big)
     wedge_trigger = (not in_grace) and (not probe_ok)
 
@@ -449,7 +406,7 @@ def _vm_pressure_level() -> int | None:
         if rc != 0:
             return None
         return struct.unpack("i", buf.raw[:4])[0]
-    except Exception:  # noqa: BLE001 -- unreadable pressure must never crash/kill
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -458,38 +415,20 @@ def _own_rss_bytes() -> int | None:
         import psutil
 
         return psutil.Process().memory_info().rss
-    except Exception:  # noqa: BLE001 -- psutil flakiness must not crash/kill
+    except Exception:  # noqa: BLE001
         return None
 
 
-# macOS proc_pid_rusage flavor for the rusage_info_v2 record. The struct grew
-# across OS versions (v0..v6); v2 is the lowest flavor that already exposes
-# ri_phys_footprint, the "charged" memory the kernel grades against jetsam.
 _RUSAGE_INFO_V2: int = 2
 
 
 def _phys_footprint_bytes() -> int | None:
-    """Return this process's macOS phys_footprint in bytes, or None.
-
-    phys_footprint is the kernel's "charged" memory — the same number the
-    memory-pressure / jetsam machinery grades a process against, and the value
-    Activity Monitor shows as "Memory". Unlike resident_size it EXCLUDES
-    reusable (MADV_FREE) pages an allocator has freed but not yet returned to
-    the kernel, so it does not over-report a heap that has shed work.
-
-    Read via libSystem's proc_pid_rusage(getpid(), RUSAGE_INFO_V2, &info).
-    macOS-only: on any other platform (no such syscall) it returns None so the
-    caller falls back to resident_size. Fail-soft — any ctypes/symbol/struct
-    error returns None and never raises, so the watchdog can never crash here.
-    """
     if platform.system() != "Darwin":
         return None
     try:
         import ctypes
 
         class _RUsageInfoV2(ctypes.Structure):
-            # Field layout mirrors <sys/resource.h> struct rusage_info_v2 exactly;
-            # the kernel writes the whole record, so the buffer must be full size.
             _fields_ = [
                 ("ri_uuid", ctypes.c_uint8 * 16),
                 ("ri_user_time", ctypes.c_uint64),
@@ -525,21 +464,11 @@ def _phys_footprint_bytes() -> int | None:
         if footprint <= 0:
             return None
         return footprint
-    except Exception:  # noqa: BLE001 -- unreadable footprint must never crash/kill
+    except Exception:  # noqa: BLE001
         return None
 
 
 def _own_charged_bytes() -> tuple[int | None, int | None, int | None]:
-    """Return (charged, rss, phys): decision number, resident set, footprint.
-
-    ``charged`` is what the watchdog grades against the hard cap. On macOS it is
-    phys_footprint (the jetsam metric) when readable, otherwise resident_size;
-    on every other platform it is resident_size. ``rss`` is always the resident
-    set (or None) and ``phys`` is the raw phys_footprint (or None when
-    unreadable / non-macOS) — both kept so the breadcrumb can log RSS and
-    phys_footprint side by side, exposing the phantom delta (rss - phys): the
-    reusable pages an allocator has freed but not returned to the kernel.
-    """
     rss = _own_rss_bytes()
     phys = _phys_footprint_bytes()
     charged = phys if phys is not None else rss
@@ -565,19 +494,7 @@ def _maybe_emit_rss_breadcrumb(
     now_mono: float,
     phys_footprint: int | None = None,
 ) -> None:
-    """Append a throttled resident-set breadcrumb to the watchdog log.
-
-    Cadence: every tick (30 s) during SLEEP, every ~10th tick (300 s) otherwise.
-    The breadcrumb is a JSON line carrying the RSS, the macOS phys_footprint (the
-    charged-memory / jetsam metric), the vmmap region count, the VM_ALLOCATE
-    virtual size, the FSM state and the current pressure level. Logging BOTH RSS
-    and phys_footprint makes the phantom delta (rss - phys_footprint) — the
-    reusable pages an allocator has freed but not returned to the kernel —
-    directly visible in the watchdog log. It coexists with the watchdog's
-    space-delimited kill-lines: a JSON line's second whitespace token is never a
-    kill kind, so recovery-timestamp parsing skips it. Never raises — a
-    breadcrumb failure must not crash the tick.
-    """
+    """Never raises — a breadcrumb failure must not crash the tick."""
     interval = (
         _RSS_BREADCRUMB_INTERVAL_SLEEP_SEC
         if fsm_state == LifecycleState.SLEEP.value
@@ -595,7 +512,7 @@ def _maybe_emit_rss_breadcrumb(
         )
 
         region_count, vm_allocate_kib = _vmmap_summary_counts()
-    except Exception:  # noqa: BLE001 -- region sampling is best-effort
+    except Exception:  # noqa: BLE001
         pass
 
     line = (
@@ -626,15 +543,13 @@ def _self_kill(reason: str, kind: str) -> None:
     try:
         line = f"{_iso_now()} {kind} reason={reason} pid={os.getpid()}\n".encode()
         _write_breadcrumb(line)
-    except Exception:  # noqa: BLE001 -- breadcrumb is best-effort ONLY
+    except Exception:  # noqa: BLE001
         pass
     if hasattr(signal, "SIGKILL"):
         os.kill(os.getpid(), signal.SIGKILL)
     else:
-        # No SIGKILL on this platform (Windows): os.kill from a background
-        # thread cannot deliver it, so a wedged daemon would never die —
-        # hard-exit. POSIX must NOT fall through here: the _exit races the
-        # pending SIGKILL and wins, reporting a clean exit code for a kill.
+        # POSIX must NOT fall through here: the _exit races the pending SIGKILL and
+        # wins, reporting a clean exit code for a kill.
         os._exit(1)
 
 
@@ -674,14 +589,14 @@ def _capture_blackbox(
 
         try:
             faulthandler.dump_traceback(log_fd, all_threads=True)
-        except Exception:  # noqa: BLE001 -- faulthandler failure is non-fatal
+        except Exception:  # noqa: BLE001
             pass
 
         try:
             os.write(log_fd, b"--- end dump ---\n")
         except OSError:
             pass
-    except Exception:  # noqa: BLE001 -- capture failure must never crash the watchdog
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -748,15 +663,6 @@ def _check_sleep_cycle_staleness(
     *,
     threshold_sec: float = WATCHDOG_SLEEP_STALE_THRESHOLD_SEC,
 ) -> tuple[bool, dict]:
-    """Predicate: lifecycle stuck in SLEEP for too long.
-
-    Returns (is_stale, context_dict). context_dict is empty when is_stale=False;
-    when is_stale=True it carries the fields the caller copies into the
-    daemon_sleep_cycle_stale event payload.
-
-    Never raises. Malformed state, missing keys, or unparseable timestamps all
-    return (False, {}) so a watchdog tick is never blocked by state-file decay.
-    """
     try:
         if state.get("current_state") != LifecycleState.SLEEP.value:
             return (False, {})
@@ -789,7 +695,7 @@ def _check_sleep_cycle_staleness(
             "attempt": attempt,
             "crisis_mode": bool(state.get("crisis_mode", False)),
         })
-    except Exception:  # noqa: BLE001 -- predicate MUST NEVER crash the watchdog
+    except Exception:  # noqa: BLE001
         return (False, {})
 
 
@@ -798,16 +704,6 @@ def _check_crisis_mode_expiry(
     now: datetime,
     threshold_sec: int = WATCHDOG_CRISIS_MODE_EXPIRY_SEC,
 ) -> tuple[bool, dict]:
-    """Decide whether crisis_mode has exceeded its self-heal threshold.
-
-    Never raises. Returns (expired, ctx):
-      - expired=True  -> caller MUST clear crisis_mode + emit
-        crisis_mode_auto_expired.
-      - expired=False, ctx={"backfilled_since_ts": iso} -> caller MUST
-        backfill since_ts without emitting (legacy or malformed state
-        observed for the first time).
-      - expired=False, ctx={} -> no-op (not in crisis, or within threshold).
-    """
     try:
         if not bool(state.get("crisis_mode", False)):
             return (False, {})
@@ -826,9 +722,6 @@ def _check_crisis_mode_expiry(
             now = now.replace(tzinfo=timezone.utc)
         elapsed_sec = (now - since_dt).total_seconds()
         if elapsed_sec < 0:
-            # since_ts is in the future (clock skew / forward-stamp corruption).
-            # Re-anchor to now so the safety net still fires ~threshold later
-            # instead of wedging crisis on forever.
             return (False, {"backfilled_since_ts": now.isoformat()})
         if elapsed_sec <= threshold_sec:
             return (False, {})
@@ -845,7 +738,7 @@ def _check_crisis_mode_expiry(
             "current_state": state.get("current_state"),
             "backfilled": False,
         })
-    except Exception:  # noqa: BLE001 -- predicate MUST NEVER crash the tick
+    except Exception:  # noqa: BLE001
         return (False, {})
 
 
@@ -885,7 +778,6 @@ def _watchdog_tick(
     phys_fn=None,
     blackbox_fn=None,
 ) -> tuple[float, int]:
-    # late import so the package attribute is re-fetched and a monkeypatch stays visible
     from iai_mcp.daemon import write_event
 
     probe_fn = probe_fn or _probe_status_roundtrip
@@ -895,18 +787,11 @@ def _watchdog_tick(
         probe_ok = asyncio.run(
             probe_fn(sock_path, WATCHDOG_PROBE_TIMEOUT_SEC)
         )
-    except Exception:  # noqa: BLE001 -- a probe failure counts as not-ok, never crashes
+    except Exception:  # noqa: BLE001
         probe_ok = False
 
     pressure_level = pressure_fn()
 
-    # The watchdog grades the hard cap against "charged" memory: macOS
-    # phys_footprint (the jetsam metric, excludes reusable MADV_FREE pages) when
-    # readable, otherwise resident_size. resident_size is logged ALONGSIDE so the
-    # phantom delta (rss - phys_footprint) stays visible. When a caller injects a
-    # resident-set source (the test/fallback seam) it acts as the resident set,
-    # and the charged number falls back to it unless a phys source is also
-    # injected — mirroring the non-macOS / unreadable-footprint path.
     if rss_fn is not None:
         rss = rss_fn()
         phys = phys_fn() if phys_fn is not None else None
@@ -918,8 +803,6 @@ def _watchdog_tick(
     else:
         charged, rss, phys = _own_charged_bytes()
 
-    # Continuous resident-set breadcrumb (informational, no kill). Reads the FSM
-    # state from the same source as the staleness check (lifecycle current_state).
     try:
         from iai_mcp.lifecycle_state import load_state as _load_lc
 
@@ -928,7 +811,7 @@ def _watchdog_tick(
         _maybe_emit_rss_breadcrumb(
             rss, pressure_level, _fsm, now_mono=time.monotonic(), phys_footprint=phys
         )
-    except Exception:  # noqa: BLE001 -- the breadcrumb must never crash the watchdog
+    except Exception:  # noqa: BLE001
         pass
 
     leak = charged is not None and charged > WATCHDOG_RSS_HARD_CAP_BYTES
@@ -941,11 +824,6 @@ def _watchdog_tick(
         else 1e9
     )
     in_grace = uptime_sec < WATCHDOG_COLD_START_GRACE_SEC
-    # A hard-cap leak counts as failing regardless of grace — the kill decision
-    # in _evaluate_watchdog fast-paths it past grace + debounce, so the tick's
-    # own failing/consecutive accounting must agree (otherwise a leak during
-    # grace would look "healthy" to the breadcrumb/forensic bookkeeping while
-    # the daemon is being killed).
     mem_trigger = leak or ((not in_grace) and pressure and big)
     tick_failing = (not probe_ok) or mem_trigger
     consecutive_failures = consecutive_failures + 1 if tick_failing else 0
@@ -969,7 +847,7 @@ def _watchdog_tick(
                     consecutive_failures,
                     WATCHDOG_FAILURE_DEBOUNCE_N,
                 )
-            except Exception:  # noqa: BLE001 -- capture failure must never interrupt the watchdog
+            except Exception:  # noqa: BLE001
                 pass
 
     recovery_timestamps = _load_recovery_timestamps(
@@ -992,7 +870,6 @@ def _watchdog_tick(
         recovery_window_sec=WATCHDOG_RECOVERY_WINDOW_SEC,
     )
 
-    # --- sleep-cycle-staleness alert (informational, no kill) ---
     try:
         from iai_mcp.lifecycle_state import load_state as _load_lifecycle
         from iai_mcp.events import query_events as _query_events
@@ -1002,12 +879,7 @@ def _watchdog_tick(
         )
         if is_stale:
             started_at = ctx["sleep_cycle_started_at"]
-            # Fast-path: in-process dedup skips a DB hit for ticks after the
-            # first emit within this process lifetime.
             if getattr(_pkg(), "_last_sleep_stale_started_at", "") != started_at:
-                # Durable dedup: scan the ledger for a prior event from the same
-                # stuck cycle (same started_at = same on-disk cycle identity) so
-                # the alert fires at most once per cycle even across daemon restarts.
                 already_emitted = False
                 try:
                     prior_events = _query_events(
@@ -1017,10 +889,9 @@ def _watchdog_tick(
                         if ev.get("data", {}).get("sleep_cycle_started_at") == started_at:
                             already_emitted = True
                             break
-                except Exception:  # noqa: BLE001 -- ledger read failure → treat as no prior
+                except Exception:  # noqa: BLE001
                     pass
                 if already_emitted:
-                    # Prime the in-process fast-path so later ticks skip the DB hit.
                     setattr(_pkg(), "_last_sleep_stale_started_at", started_at)
                 else:
                     try:
@@ -1031,9 +902,9 @@ def _watchdog_tick(
                             severity="critical",
                         )
                         setattr(_pkg(), "_last_sleep_stale_started_at", started_at)
-                    except Exception:  # noqa: BLE001 -- ledger emit failure non-fatal
+                    except Exception:  # noqa: BLE001
                         log.debug("daemon_sleep_cycle_stale emit failed", exc_info=True)
-    except Exception:  # noqa: BLE001 -- staleness check MUST NEVER crash the watchdog
+    except Exception:  # noqa: BLE001
         log.debug("sleep-cycle staleness check failed", exc_info=True)
 
     if action == "kill":
@@ -1054,7 +925,7 @@ def _watchdog_tick(
                 },
                 severity="critical",
             )
-        except Exception:  # noqa: BLE001 -- a loud-event emit failure is non-fatal
+        except Exception:  # noqa: BLE001
             log.debug("watchdog needs_operator emit failed", exc_info=True)
 
     return (_next_poll_interval(pressure_level), consecutive_failures)
@@ -1098,7 +969,7 @@ def _liveness_watchdog(store, stop_event, sock_path: str | None = None) -> None:
             next_interval, consecutive_failures = _watchdog_tick(
                 store, sock_path, log_path, consecutive_failures
             )
-        except Exception:  # noqa: BLE001 -- the watchdog must NEVER crash the daemon
+        except Exception:  # noqa: BLE001
             log.debug("watchdog tick failed", exc_info=True)
             next_interval = WATCHDOG_LIVENESS_POLL_SEC
         stop_event.wait(timeout=next_interval)

@@ -1,5 +1,3 @@
-"""Directives always inject, including under the cheapest wake depth."""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -83,9 +81,6 @@ def _pinned_hi_detail_record(text: str) -> MemoryRecord:
 
 
 def test_minimal_wake_depth_still_skips_the_expensive_segments(tmp_path):
-    """Minimal wake depth renders a non-empty identity floor and a small
-    bounded critical-facts sample, while still skipping the expensive
-    topic-community and rich-memory segments the deeper depths add."""
     store = MemoryStore(path=tmp_path)
 
     from iai_mcp.core import _seed_l0_identity
@@ -107,8 +102,6 @@ def test_minimal_wake_depth_still_skips_the_expensive_segments(tmp_path):
 
 
 def test_minimal_floor_caps_at_the_named_constant(tmp_path):
-    """The minimal-mode critical-facts floor never grows past its bound,
-    even when far more pinned high-detail records exist than the cap."""
     from iai_mcp.session import MINIMAL_FLOOR_MAX_RECORDS
 
     store = MemoryStore(path=tmp_path)

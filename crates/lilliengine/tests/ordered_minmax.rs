@@ -1,11 +1,3 @@
-//! Ordered-index fast paths: the MIN/MAX index-seek and the predicate-aware
-//! ordered LIMIT-k walk.
-//!
-//! Each test asserts byte-identical results between a connection with the
-//! target column indexed (fast path) and one without (scan path) — a
-//! differential oracle catching divergence in value, ordering, tie handling,
-//! NULL handling, or output shape.
-
 use lillibrain::Value;
 use lilliengine::conn::Connection;
 use tempfile::tempdir;
@@ -23,10 +15,6 @@ fn t(s: &str) -> Value {
     Value::Text(s.to_string())
 }
 
-/// Open two identically-populated connections: one with the declared indexes
-/// (fast paths eligible) and one without (scan path). Rows: vec_label 1..=n
-/// auto-injected; every third row tombstoned; every fifth row pending;
-/// created_at ascending except a NULL every seventh row.
 fn open_pair(n: i64) -> (tempfile::TempDir, Connection, Connection) {
     let dir = tempdir().unwrap();
     let mk = |name: &str, with_indexes: bool| -> Connection {
@@ -69,7 +57,6 @@ fn open_pair(n: i64) -> (tempfile::TempDir, Connection, Connection) {
     (dir, indexed, scan)
 }
 
-/// Fetch every result row of `sql` as a comparable Vec of (name, Value) rows.
 fn all_rows(conn: &mut Connection, sql: &str, params: Vec<Value>) -> Vec<Vec<(String, Value)>> {
     let mut cur = conn.execute(sql, params).unwrap();
     let mut out = Vec::new();
@@ -85,8 +72,6 @@ fn all_rows(conn: &mut Connection, sql: &str, params: Vec<Value>) -> Vec<Vec<(St
     out
 }
 
-/// Assert `sql` produces byte-identical rows on the indexed and scan
-/// connections.
 fn assert_differential(
     sql: &str,
     params: Vec<Value>,
@@ -142,15 +127,12 @@ fn min_max_on_empty_table_matches_scan() {
 #[test]
 fn min_max_stays_fresh_across_writes() {
     let (_dir, mut indexed, mut scan) = open_pair(20);
-    // Warm the ordered index first.
     assert_differential(
         "SELECT MAX(vec_label) FROM records",
         vec![],
         &mut indexed,
         &mut scan,
     );
-    // Insert / delete / update on BOTH, then re-compare: the built index must
-    // reflect maintained state, never a stale snapshot.
     for conn in [&mut indexed, &mut scan] {
         conn.execute(
             "INSERT INTO records (id, tombstoned_at, embedding_pending, created_at, n) \
@@ -184,9 +166,6 @@ fn min_max_stays_fresh_across_writes() {
 #[test]
 fn ordered_walk_with_residual_predicate_matches_scan() {
     let (_dir, mut indexed, mut scan) = open_pair(60);
-    // The boot-probe boundary shape: a lower bound on the ordered column PLUS
-    // residual conjuncts on other columns — the strict lower-bound-only gate
-    // declines this, so it exercises the predicate-aware walk.
     let sql = "SELECT vec_label, id FROM records \
                WHERE vec_label >= ? AND tombstoned_at IS NULL \
                AND COALESCE(embedding_pending, 0) = 0 \
@@ -220,9 +199,6 @@ fn ordered_walk_asc_desc_limits_offsets_match_scan() {
 
 #[test]
 fn ordered_walk_includes_null_ordered_values_like_scan() {
-    // created_at carries NULLs (every seventh row): ascending order puts them
-    // FIRST, descending LAST — the walk must cover the NULL bucket exactly as
-    // the scan path's NULLs-first collation does.
     let (_dir, mut indexed, mut scan) = open_pair(30);
     for sql in [
         "SELECT created_at, vec_label FROM records ORDER BY created_at LIMIT 6",
@@ -234,10 +210,6 @@ fn ordered_walk_includes_null_ordered_values_like_scan() {
 
 #[test]
 fn ordered_walk_ties_keep_scan_order() {
-    // created_at collides across rows (i % 60 wraps and repeats i and i+60
-    // patterns are absent at n=50, but seconds repeat between differing rows
-    // via the % 60 formula when i differs by 60 — instead force explicit
-    // duplicates here).
     let (_dir, mut indexed, mut scan) = open_pair(0);
     for conn in [&mut indexed, &mut scan] {
         for i in 1..=12_i64 {

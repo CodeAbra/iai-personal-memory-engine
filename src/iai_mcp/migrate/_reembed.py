@@ -25,17 +25,6 @@ log = logging.getLogger(__name__)
 
 
 def _create_canonical_staging(db, table_name: str = STAGING_TABLE):
-    """Create a staging table from the CANONICAL records DDL, not from a
-    pyarrow-derived column list. Arrow schemas carry names and types but no
-    SQL constraints, so an arrow-derived staging table loses
-    ``vec_label INTEGER PRIMARY KEY AUTOINCREMENT`` and ``id UNIQUE`` — after
-    the swap, inserts leave ``vec_label`` NULL (the rowid alias is gone) and
-    the next label-map load crashes the daemon into a restart loop. The SQL
-    DDL is embedding-dim independent (the column is a BLOB), so the canonical
-    text is correct for any target dim; live columns added after the DDL was
-    written are aligned by the same reconcile pass the boot path uses. Every
-    full-table staging swap (re-embed, crypto recovery) shares this builder
-    so the constraints never drift between callers."""
     from iai_mcp.hippo._table import _DDL_RECORDS, _pa_type_to_sqlite
 
     ddl = _DDL_RECORDS.replace(
@@ -110,9 +99,6 @@ def _stage_record_to_table(
     rec: MemoryRecord,
     new_embedding: list[float],
 ) -> None:
-    # Copy the authoritative SQL row byte-for-byte and replace only the vector.
-    # Rebuilding from MemoryRecord would drop storage-only fields such as
-    # vec_label, tombstones and pending state, and would decrypt/re-encrypt text.
     with store.db.ro_conn() as conn:
         source_row = conn.execute(
             "SELECT * FROM records WHERE id = ?", (str(rec.id),)
@@ -196,9 +182,6 @@ def _stage_loop(
             last_staged_id = rec_id_str
             idx += 1
 
-        # One fsynced checkpoint per provider batch keeps the migration
-        # crash-safe without rewriting a growing JSON list for every row.
-        # Resume reconstructs the authoritative staged-id set from the table.
         if last_staged_id is not None:
             _progress_write(
                 store,
@@ -299,9 +282,6 @@ def _validate_and_swap(
         )
     ts = int(time.time())
     old_name = f"{OLD_TABLE_PREFIX}{ts}"
-    # The two renames and dimension metadata are one storage transition. A
-    # crash can therefore expose either the complete old layout or the
-    # complete new layout, never a 1024d table advertised as 384d.
     with store.db._conn_lock:
         with _txn(store.db._conn):
             store.db._conn.execute(
@@ -316,9 +296,6 @@ def _validate_and_swap(
             )
     store._embed_dim = target_dim
 
-    # The swapped-in table holds only vectors this embedder produced — restamp
-    # the store identity, or the generation guard would refuse the store its
-    # own operator just migrated correctly.
     from iai_mcp.embed import (
         EmbedderConfigError,
         EmbedIdentityMismatch,
@@ -328,14 +305,11 @@ def _validate_and_swap(
     try:
         stamp_store_embed_identity(store, target_embedder)
     except (EmbedderConfigError, EmbedIdentityMismatch):
-        # A typed stamp refusal means the rewritten vectors CANNOT be
-        # attested — swallowing it would leave the old stamp standing as a
-        # false attestation over a success-shaped result. The swap itself
-        # is complete, so clear the checkpoint: a resume must not re-stage
-        # a finished migration.
+        # The swap itself is complete, so clear the checkpoint: a resume must not
+        # re-stage a finished migration.
         _progress_clear(store)
         raise
-    except Exception as exc:  # noqa: BLE001 -- stamp fault must never undo the swap
+    except Exception as exc:  # noqa: BLE001
         log.error("reembed dim-migration identity stamp failed: %s", exc)
 
     _progress_clear(store)
@@ -363,9 +337,6 @@ def migrate_reembed_to_current_dim(
 ) -> dict:
     t0 = time.time()
 
-    # A caller may migrate in the same process that just captured records.
-    # Make the buffered writes authoritative before counting or staging them;
-    # otherwise a small corpus can be swapped as an apparently empty table.
     from iai_mcp.store import flush_record_buffer
 
     flush_record_buffer(store)

@@ -1,27 +1,3 @@
-"""Label-map / active-buffer consistency under repeated rebuild + churn.
-
-The recall ANN index is double-buffered: the rebuild builds into a reused
-standby buffer (mark-deleted-all + add with slot replacement) and commits via
-an atomic tuple-swap of the active / standby buffers under the recall lock,
-together with a label-map repopulation from SQLite — so a concurrent reader
-always sees a consistent (buffer, label_map) pair.
-
-These tests pin the recall-visible consistency invariant across many
-insert / tombstone / untombstone churn cycles:
-
-  * ``len(_label_map)`` equals the SQLite non-tombstoned & non-pending count;
-  * the label-map keys equal the SQLite live ``vec_label`` set exactly;
-  * every live record resolves to its own vector through the active buffer at
-    near-zero distance (no stale or missing entry);
-  * the boot / fresh-allocation rebuild path carries no soft-deleted slots, so
-    the raw element count equals the live count there.
-
-Note: on the steady-state *reuse* path, ``_hnsw.get_current_count()`` is the
-raw element count and legitimately includes soft-deleted slots when the corpus
-shrinks; those slots are excluded from recall and from the label map. The
-invariant is over the recall-visible state, not the raw element count.
-"""
-
 from __future__ import annotations
 
 import random
@@ -95,8 +71,6 @@ def _live_labels(db) -> set[int]:
 
 
 def _assert_recall_visible_consistent(db) -> None:
-    """Every live row resolves to its own vector and the label map matches
-    SQLite's live vec_label set exactly."""
     sqlite_labels = _live_labels(db)
     assert set(db._label_map.values()) == sqlite_labels, (
         "label map vec_labels diverged from SQLite live set"
@@ -159,8 +133,6 @@ def test_rebuild_churn_keeps_label_map_consistent(tmp_path):
 
 
 def test_boot_fresh_rebuild_has_no_soft_delete_inflation(tmp_path):
-    """On the boot / fresh-allocation path (no standby reuse) the raw element
-    count must equal the live count — no soft-deleted slots carry over."""
     rng = np.random.default_rng(7)
     store = MemoryStore(path=tmp_path)
     try:
@@ -169,7 +141,6 @@ def test_boot_fresh_rebuild_has_no_soft_delete_inflation(tmp_path):
             store.insert(_make_record(_unit_vec(rng)))
         flush_record_buffer(store)
 
-        # Force the fresh-allocation branch by clearing the standby buffer.
         db._hnsw_standby = None
         db._rebuild_index_from_sqlite()
 
@@ -183,14 +154,6 @@ def test_boot_fresh_rebuild_has_no_soft_delete_inflation(tmp_path):
 
 
 def test_reuse_rebuild_keeps_every_live_label_resolvable(tmp_path):
-    """Direct record-loss guard for the steady-state reuse-path rebuild.
-
-    A reuse-path rebuild refills the standby with labels that OVERLAP the labels
-    already present in the reused buffer. The slot-reuse refill can drop a live
-    record on some graph-builder draws; this asserts the post-rebuild active
-    buffer still resolves EVERY live SQLite label (count and membership), with no
-    "Label not found", so a dropped record is repaired before the swap commits.
-    """
     rng = np.random.default_rng(123)
     store = MemoryStore(path=tmp_path)
     try:
@@ -202,8 +165,6 @@ def test_reuse_rebuild_keeps_every_live_label_resolvable(tmp_path):
         flush_record_buffer(store)
         db._rebuild_index_from_sqlite()
 
-        # A few churn cycles that keep most labels (heavy overlap) so the
-        # reuse-path refill repeatedly exercises same-label slot reuse.
         for cyc in range(12):
             random.seed(1000 + cyc)
             for _ in range(random.randint(0, 5)):
@@ -228,9 +189,6 @@ def test_reuse_rebuild_keeps_every_live_label_resolvable(tmp_path):
                     " WHERE tombstoned_at IS NULL"
                     " AND COALESCE(embedding_pending, 0) = 0"
                 ).fetchall()
-            # Every live vector resolves to its own label through the active
-            # buffer — a dropped label would surface as a wrong nearest or
-            # "Label not found".
             with db._hnsw_lock:
                 resolved = set()
                 for r in rows:
@@ -239,9 +197,8 @@ def test_reuse_rebuild_keeps_every_live_label_resolvable(tmp_path):
                     assert int(found[0][0]) == int(r["vec_label"])
                     assert float(dist[0][0]) < 1e-4
                     resolved.add(int(r["vec_label"]))
-                # No live label missing from the active buffer.
                 assert resolved == sqlite_labels
-                db._hnsw.get_items(list(sqlite_labels))  # raises if any dropped
+                db._hnsw.get_items(list(sqlite_labels))
     finally:
         store.close()
 

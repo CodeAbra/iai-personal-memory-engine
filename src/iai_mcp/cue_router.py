@@ -31,9 +31,6 @@ RU_HISTORICAL_TRIGGERS: list[tuple[str, re.Pattern]] = [
     ("historical-ru-ranee",      re.compile(r'\bранее\b', re.IGNORECASE)),
 ]
 
-# Correction-seeking span: 'вспомни' alone qualifies (fires even alongside a
-# historical word like 'ранее'); 'напомни' requires an immediate current-
-# practice companion ('как мы'/'правильн*') or it stays historical-eligible.
 RU_CORRECTION_TRIGGERS: list[tuple[str, re.Pattern]] = [
     ("ru-correction-vspomni", re.compile(
         r'\bвспомни(?:ть)?\b\s*(?:мне\s*[,:]?\s*)?(?:как(?:\s+мы)?\s+)?(?:правильн\w*\s*)?',
@@ -62,8 +59,6 @@ EN_CORRECTION_TRIGGERS: list[tuple[str, re.Pattern]] = [
 
 
 def strip_correction_trigger(text: str) -> str:
-    """Remove the matched correction-seeking trigger span, leaving the
-    topical remainder as the cue text to embed."""
     if not text:
         return text
     stripped = text
@@ -97,10 +92,8 @@ def _classify_cue(text: str) -> tuple[str, str | None, str | None]:
         or any(pat.search(text) for _lbl, pat in RU_CORRECTION_TRIGGERS)
     )
 
-    # A correction-seeking cue must stay on the default (None) intent path:
-    # that path is what carries apply_stale_downweight/apply_supersede_cap.
-    # Flipping it to historical_verbatim would disable supersession for
-    # exactly the turn class this trigger targets.
+    # A correction-seeking cue must stay on the default (None) intent path: that path is
+    # what carries apply_stale_downweight/apply_supersede_cap.
     intent: str | None = None
     if not is_correction:
         for _lbl, pat in EN_HISTORICAL_TRIGGERS:

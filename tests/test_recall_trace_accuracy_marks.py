@@ -1,17 +1,3 @@
-"""Recall-trace observability of the accuracy marks.
-
-With ``IAI_MCP_RECALL_TRACE=1`` set, ``core.dispatch``'s ``memory_recall``
-branch returns a ``_recall_trace_ms`` list of ``(name, cumulative_ms)`` tuples
-(see ``core/__init__.py:_trace_mark``). This asserts the marks the recall
-path still fires:
-
-- ``soft_gate`` (graded community-gate bonus)
-- ``multi_seed`` (widened seed sources)
-- ``cleanup_attractor`` (thresholded cleanup() attractor)
-
-Dual-driver: every test parametrizes ``LILLI_STORAGE_DRIVER`` since each
-dispatch exercises a real ``MemoryStore`` insert + recall round-trip.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -25,7 +11,7 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim; avoids loading the Rust embedder
+_DIM = 16
 
 
 @pytest.fixture(autouse=True)
@@ -66,8 +52,6 @@ def _clear_authority_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder — a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -82,13 +66,6 @@ def _seeded_vec(seed: int) -> list[float]:
 
 
 def _orthogonal_vec(seed: int) -> list[float]:
-    """A unit vector with near-zero cosine similarity to _seeded_vec(seed).
-
-    In a low-dimensional (16-d) space, two independently-drawn ``_seeded_vec``
-    calls are not reliably low-cosine against each other — the shift by -0.5
-    before normalizing is what keeps this genuinely orthogonal-ish, matching
-    the low-confidence-inducing filler this fixture's docstring requires.
-    """
     rng = np.random.default_rng(seed + 9000)
     v = rng.random(_DIM).astype(np.float32) - 0.5
     return (v / np.linalg.norm(v)).tolist()
@@ -146,10 +123,6 @@ def _store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MemoryStore:
 
 
 def _seed_small_corpus(store: MemoryStore, cue_vec: list[float]) -> None:
-    """A small, low-confidence-inducing corpus: no near-duplicate cluster, so
-    the top cosine stays below the high-confidence threshold and the
-    hit-count-above-threshold stays low — the low-confidence signal the
-    soft_gate mark should fire on."""
     target_id = uuid4()
     target = _make_rec(target_id, seed=1, surface="the associative target record", embedding=cue_vec)
     store.insert(target)
@@ -163,7 +136,6 @@ def _seed_small_corpus(store: MemoryStore, cue_vec: list[float]) -> None:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_trace_contains_soft_gate_mark(driver, _store, monkeypatch):
-    """IAI_MCP_RECALL_TRACE=1 trace MUST contain a `soft_gate` mark (plan 02)."""
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     store = _store(driver)
     cue_vec = _seeded_vec(1)
@@ -175,13 +147,12 @@ def test_trace_contains_soft_gate_mark(driver, _store, monkeypatch):
     marks = {name for name, _ms in resp.get("_recall_trace_ms", [])}
     assert "soft_gate" in marks, (
         f"expected 'soft_gate' trace mark, got marks={sorted(marks)} — "
-        "graded community-gate bonus (plan 02) not yet wired"
+        "the graded community-gate bonus did not run"
     )
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_trace_contains_multi_seed_and_cleanup_attractor_marks(driver, _store, monkeypatch):
-    """Same trace MUST contain `multi_seed` and `cleanup_attractor` marks (plan 04)."""
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     store = _store(driver)
     cue_vec = _seeded_vec(2)
@@ -193,11 +164,11 @@ def test_trace_contains_multi_seed_and_cleanup_attractor_marks(driver, _store, m
     marks = {name for name, _ms in resp.get("_recall_trace_ms", [])}
     assert "multi_seed" in marks, (
         f"expected 'multi_seed' trace mark, got marks={sorted(marks)} — "
-        "widened seed sources (plan 04) not yet wired"
+        "the widened seed sources did not run"
     )
     assert "cleanup_attractor" in marks, (
         f"expected 'cleanup_attractor' trace mark, got marks={sorted(marks)} — "
-        "thresholded cleanup() attractor (plan 04) not yet wired"
+        "the thresholded cleanup() attractor did not run"
     )
 
 

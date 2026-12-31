@@ -31,16 +31,6 @@ class UnknownMethodError(Exception):
 
 
 def _passes_mode_filter(record: MemoryRecord, cue_mode: str) -> bool:
-    """True when *record* is eligible to surface under *cue_mode*.
-
-    Verbatim recall excludes non-episodic records (schema/pattern surfaces) —
-    the same predicate `retrieve.recall` applies to its baseline candidates.
-    Any tier that guarantees a record's presence (e.g. the exact-similarity
-    authority) must still respect this exclusion: presence of a real memory is
-    never license to resurrect a record class the active mode deliberately
-    filters out. Procedural records are excluded unconditionally, regardless
-    of cue_mode.
-    """
     if record.tier == "procedural":
         return False
     if cue_mode != "verbatim":
@@ -55,9 +45,6 @@ from cachetools import TTLCache as _CoreTTLCache
 _CORE_WARM_LRU: _CoreTTLCache = _CoreTTLCache(maxsize=50, ttl=300)
 _CORE_CASCADE_FIRED_PER_SESSION: set[str] = set()
 
-# Crisis-state is cached for 1 s so the recall hot path does at most one
-# filesystem read per TTL window, not one per call. A 1 s TTL still reflects
-# any crisis flip (S2 tick cadence is 30 s) well within the safety margin.
 _CRISIS_STATE_CACHE: _CoreTTLCache = _CoreTTLCache(maxsize=1, ttl=1)
 
 
@@ -65,40 +52,19 @@ _profile_state: dict[str, Any] = profile.default_state()
 
 _posterior_state: dict[str, Any] = {}
 
-#: Boot-cached expiry of a re-exposure probe opened by the nightly tuner --
-#: one comparison on the display path, no per-turn store hit. None means no
-#: probe is active. Loaded once at hydration, re-loaded on the next daemon
-#: boot after the nightly step writes a fresh `task_support_probe` event.
 _task_support_probe_active_until: "datetime | None" = None
 
 _arousal_state: object | None = None
 
-# Suppresses the recall_dispatched telemetry event and the arousal update
-# for the memory_recall call a claim_check dispatch makes internally --
-# scoped to this call only via a contextvar (never a params key, which the
-# schema-parity extractor would force advertising). Defined in a leaf
-# module so pipeline/retrieve/events can gate on it without importing core.
 from iai_mcp.recall_suppression import recall_suppressed as _claim_check_active
 
-#: Bounds how long a later recall WAITS to share an in-flight embedder
-#: build -- not the build itself. A recall that wins a free lock becomes
-#: the sole builder and pays the full build cost.
 _BOOT_WINDOW_EMBED_BUILD_TIMEOUT_SEC = 0.44
 
 
 class _EmbedderBuildNotReadyDegrade(Exception):
-    """Internal signal: the boot-window bounded wait elapsed with no shared
-    embedder build ready. Never crosses the recall dispatcher -- caught
-    locally and routed to the existing zero-cue degrade path."""
-
+    pass
 
 def _embedder_ready_bounded(store) -> bool:
-    """True when a full-quality embedder build is available within
-    `_BOOT_WINDOW_EMBED_BUILD_TIMEOUT_SEC`. False ONLY on a bounded-wait
-    timeout (`_EmbedderBuildNotReady`) -- an identity/config refusal
-    propagates, never becomes a False. The embedder cache is monotonic once
-    built, so a True result cannot go stale before the immediately-following
-    recall."""
     from iai_mcp.embed import try_embedder_for_store
 
     return (
@@ -112,10 +78,6 @@ def _embedder_ready_bounded(store) -> bool:
 def _fallback_recall(
     store, params: dict, *, embedder_ready: bool, cue_mode: str, budget_tokens: int,
 ):
-    """The single dispatch shared by every degraded/fallback recall site: a
-    caller opts out of `retrieve.recall`'s own unbounded re-embed fallback
-    ONLY when it has already proven (or assumed) no embedder is ready --
-    never blindly, so re-embed quality is preserved whenever one is."""
     cue_embedding = params.get("cue_embedding") or [0.0] * EMBED_DIM
     return retrieve.recall(
         store=store,
@@ -132,27 +94,15 @@ _last_injection_ids: list[str] = []
 
 _profile_lock: threading.RLock = threading.RLock()
 
-#: Snapshot cache for the deep topology surface. The deep compute walks the
-#: full graph (clustering + APSL + sigma baselines + community detection);
-#: serving it per-call let a status poller stack unbounded multi-minute
-#: dispatches and starve the daemon for hours. At most ONE deep compute runs
-#: at a time (non-blocking acquire = single-flight); concurrent and TTL-fresh
-#: callers are served from the cache.
 _TOPOLOGY_SNAPSHOT_TTL_S: float = 900.0
 _topology_cache: dict[str, Any] | None = None
 _topology_cache_at: float = 0.0
-#: The cache is process-global; a multi-store process (tests, CLI, brain
-#: view) must never serve one store's snapshot for another.
+# The cache is process-global; a multi-store process (tests, CLI, brain view) must never serve
+# one store's snapshot for another.
 _topology_cache_key: str | None = None
 _topology_state_lock: threading.Lock = threading.Lock()
 _topology_inflight: threading.Lock = threading.Lock()
 
-#: Server-side debounce for the per-turn refresh RPC, keyed on the
-#: caller-supplied session_id. The daemon is one long-lived process, so a
-#: module-level dict persists across requests; a bare dict write is atomic
-#: under the GIL, no lock needed. OrderedDict + move_to_end on every write
-#: keeps FIFO order so eviction is O(1) popitem, no iteration. Capped so a
-#: caller cannot grow it unbounded by rotating session ids.
 _SESSION_REFRESH_LAST_RENDER: OrderedDict[str, float] = OrderedDict()
 _SESSION_REFRESH_DEBOUNCE_S: float = 30.0
 _SESSION_REFRESH_MAX_ENTRIES: int = 512
@@ -170,18 +120,10 @@ LIVE_KNOBS: dict[str, Any] = _profile_state
 DEFERRED_KNOBS: frozenset[str] = frozenset(profile.DEFERRED_KNOB_NAMES)
 assert len(DEFERRED_KNOBS) == 0, "all 9 autistic-kernel knobs live"
 
-#: Store roots already hydrated in this process -- hydration reads the
-#: store's durable profile blob at most once per root, not once per call.
 _profile_hydrated_stores: set[str] = set()
 
 
 def ensure_profile_hydrated(store: "MemoryStore") -> dict:
-    """Hydrate ``_profile_state`` / ``_posterior_state`` from *store* the
-    first time this process sees that store root; a no-op on every call
-    after. Shared by the daemon boot sequence and the lazy dispatch path so
-    neither double-reads the blob. Never raises -- a hydration failure is
-    logged and the live state is left as it was.
-    """
     key = _topology_store_key(store)
     with _profile_lock:
         if key in _profile_hydrated_stores:
@@ -191,24 +133,23 @@ def ensure_profile_hydrated(store: "MemoryStore") -> dict:
         from iai_mcp.lilli.profile.persistence import hydrate_profile
 
         result = hydrate_profile(store, _profile_state, _posterior_state)
-    except Exception:  # noqa: BLE001 -- hydration must never break a caller
+    except Exception:  # noqa: BLE001
         logger.debug("profile hydration failed for store %s", key, exc_info=True)
         result = {"hydrated": False, "error": True}
     try:
         _load_task_support_probe_cache(store)
-    except Exception:  # noqa: BLE001 -- probe cache load must never break a caller
+    except Exception:  # noqa: BLE001
         logger.debug("task_support_probe_cache_load_failed for store %s", key, exc_info=True)
     try:
         from iai_mcp.lilli.profile.community_names import load_community_names
 
         set_community_names(load_community_names(store).get("reverse_index", {}))
-    except Exception:  # noqa: BLE001 -- community-name hydration must never break a caller
+    except Exception:  # noqa: BLE001
         logger.debug("community_names_cache_load_failed for store %s", key, exc_info=True)
     return result
 
 
 def task_support_probe_active(now: "datetime | None" = None) -> bool:
-    """True while a nightly-opened re-exposure probe window is still open."""
     if _task_support_probe_active_until is None:
         return False
     now = now or datetime.now(timezone.utc)
@@ -216,23 +157,14 @@ def task_support_probe_active(now: "datetime | None" = None) -> bool:
 
 
 def set_task_support_probe_active_until(value: "datetime | None") -> None:
-    """Set the boot-cached probe expiry. The nightly scheduler calls this
-    on open so the SAME process sees the probe without waiting for a restart."""
     global _task_support_probe_active_until
     _task_support_probe_active_until = value
 
 
-#: Boot-cached community_names reverse index (community_id -> topic name).
-#: Loaded from the persisted map by `ensure_profile_hydrated` on the first
-#: dispatch after a restart, then kept current by the nightly
-#: COMMUNITY_NAMING step. Empty only when no naming cycle has ever run for
-#: this store.
 _community_names_cache: "dict[str, str]" = {}
 
 
 def get_community_names() -> "dict[str, str]":
-    """The live process dict, not a copy -- a per-recall consumer pays one
-    dict lookup, never an O(communities) copy."""
     return _community_names_cache
 
 
@@ -263,8 +195,6 @@ def _load_task_support_probe_cache(store: "MemoryStore") -> None:
 
 
 def _crisis_degraded_last_resort() -> dict:
-    # Fresh dict with a fresh ``hits`` list per call, so no two responses ever
-    # alias the same list object.
     return {
         "hits": [],
         "_degraded": True,
@@ -273,16 +203,6 @@ def _crisis_degraded_last_resort() -> dict:
 
 
 def _crisis_degraded_recall(store: MemoryStore, params: dict) -> dict:
-    """Serve recall through the bypass-safe tier while consolidation is
-    stuck in crisis_mode.
-
-    Consolidation health must never zero recall: this tier reads only
-    consolidation-independent structures (raw ANN similarity plus the
-    exact-cosine authority), never runtime_graph_cache, community
-    assignments, or any other consolidation-maintained structure. Hits are
-    empty ONLY when the data genuinely has no match or this tier itself
-    fails -- never as an unconditional policy choice.
-    """
     from iai_mcp.embed import EmbedderConfigError, EmbedIdentityMismatch
     try:
         from iai_mcp.cue_router import _classify_cue
@@ -308,9 +228,6 @@ def _crisis_degraded_recall(store: MemoryStore, params: dict) -> dict:
         _live_auth_ids: set = set()
         if os.environ.get("IAI_MCP_EXACT_AUTHORITY_OFF") != "1":
             try:
-                # build_if_cold=False: a cold matrix kicks a background build
-                # and this recall proceeds authority-degraded — index
-                # maintenance never sits on the awake recall path.
                 _authority_pairs = store.exact_top_k(
                     _cue_vec, k=10, build_if_cold=False,
                 )
@@ -336,16 +253,11 @@ def _crisis_degraded_recall(store: MemoryStore, params: dict) -> dict:
                 if _auth_new:
                     for _arid, _arec in store.get_batch(_auth_new).items():
                         _candidate_recs[_arid] = _arec
-            except Exception as _ea_exc:  # noqa: BLE001 -- a broken authority
-                # must never break the degraded tier.
+            except Exception as _ea_exc:  # noqa: BLE001
                 logger.debug("crisis_degraded_authority_failed: %s", _ea_exc)
                 _authority_pairs = []
                 _live_auth_ids = set()
 
-        # Merge: authority hits head-ranked first (deduped by id, in
-        # authority score order), then ANN pairs by score descending. The
-        # mode filter applies to every candidate -- authority presence is
-        # never license to resurrect a mode-excluded record class.
         _ordered_ids: list = []
         _seen_ids: set = set()
         for _rid, _score in _authority_pairs:
@@ -372,12 +284,8 @@ def _crisis_degraded_recall(store: MemoryStore, params: dict) -> dict:
                     continue
                 if is_excludable_noise(_rec):
                     continue
-            except Exception as _filter_exc:  # noqa: BLE001 -- fail toward leak: a
-                # broken predicate must serve the candidate, never empty this tier.
+            except Exception as _filter_exc:  # noqa: BLE001
                 logger.debug("crisis_degraded_filter_failed: %s", _filter_exc)
-            # Per-hit build + serialize: one hit that fails to assemble or
-            # serialize is skipped, never collapsing the whole response to
-            # the last-resort empty.
             try:
                 _session_id = None
                 if _rec.provenance:
@@ -395,8 +303,7 @@ def _crisis_degraded_recall(store: MemoryStore, params: dict) -> dict:
                     salience_level=_rec.salience_level,
                 )
                 _hits_json.append(_hit_to_json(_hit))
-            except Exception as _hit_exc:  # noqa: BLE001 -- skip the bad hit,
-                # keep the rest of the degraded response.
+            except Exception as _hit_exc:  # noqa: BLE001
                 logger.debug("crisis_degraded_hit_skipped: %s", _hit_exc)
                 continue
 
@@ -410,11 +317,8 @@ def _crisis_degraded_recall(store: MemoryStore, params: dict) -> dict:
             "_reason": "daemon_consolidation_stuck",
         }
     except (EmbedderConfigError, EmbedIdentityMismatch):
-        # An embedder-selection refusal is misconfiguration, not a broken
-        # tier — serving an empty answer would hide it behind a shrug.
         raise
-    except Exception as exc:  # noqa: BLE001 -- a broken degraded tier must
-        # never escape as an exception; last-resort empty response only.
+    except Exception as exc:  # noqa: BLE001
         logger.warning("crisis_degraded_recall_failed: %s", exc)
         return _crisis_degraded_last_resort()
 
@@ -422,15 +326,6 @@ def _crisis_degraded_recall(store: MemoryStore, params: dict) -> dict:
 def _incident_edges_warm(
     store: "MemoryStore", ids: list, top_k: "int | None" = 5,
 ) -> dict:
-    """Incident edges served from the in-process warm graph's RAM adjacency.
-
-    The store implementation runs `src IN (...) OR dst IN (...)` over the
-    whole edges table per recall hop — an engine scan the warm graph already
-    holds in memory. Edge weights lag until the next bundle refresh, the same
-    bounded staleness the bundle's centrality carries. Falls back to the
-    store when no warm bundle exists (cold boot, tests without a build).
-    Ordering and shape mirror store.incident_edges exactly.
-    """
     from iai_mcp.store._store import _is_canonical_uuid_str
 
     memo = getattr(store, "_warm_graph_bundle", None)
@@ -446,12 +341,8 @@ def _incident_edges_warm(
             continue
         try:
             items = list(nbrs.items())
-        except RuntimeError:  # concurrent sync-hook mutation — one re-snapshot
+        except RuntimeError:
             items = list(nbrs.items())
-        # str-keyed rows first (skip a UUID() construction per neighbor);
-        # canonical labels sort identically raw vs str(UUID(label)) — every
-        # _adj key is str(UUID_obj) by construction, so the raw-label sort
-        # matches the canonicalized sort exactly for every reachable key.
         str_rows = [
             (nbr_label, str(attrs.get("edge_type", "hebbian")), float(attrs.get("weight", 1.0)))
             for nbr_label, attrs in items
@@ -464,12 +355,6 @@ def _incident_edges_warm(
 
 
 class _ResidentHitView:
-    """Reconstructs the shape the hydrate block expects from a cached
-    `_ResidentFields` entry plus the embedding row `published_view()`
-    resolves for it -- used ONLY for ids the resident-cache split below
-    already proved were hydrated by a prior call, so literal_surface is
-    never decrypted a second time for the same id."""
-
     __slots__ = (
         "id", "embedding", "literal_surface", "aaak_index", "created_at",
         "stability", "tier", "tags", "language", "community_id",
@@ -478,10 +363,6 @@ class _ResidentHitView:
 
     def __init__(self, node_id: UUID, fields, embedding) -> None:
         self.id = node_id
-        # An ndarray row from published_view(), never a list and never
-        # None -- callers using the `_rec.embedding or []` idiom raise on
-        # array truthiness; the ephemeral-graph build below branches on
-        # `is not None` instead.
         self.embedding = embedding
         self.literal_surface = fields.literal_surface
         self.aaak_index = fields.aaak_index
@@ -497,10 +378,6 @@ class _ResidentHitView:
 
 
 def _resident_split(handle, ids: list) -> "tuple[list, list]":
-    """Bulk membership split against the handle's resident-candidate cache:
-    ids already hydrated by a prior call skip a fresh decrypt; ids never
-    seen (or since evicted by a write) still fetch through
-    store.get_batch exactly as before."""
     resident: list = []
     miss: list = []
     for _rid in ids:
@@ -512,20 +389,6 @@ def _resident_split(handle, ids: list) -> "tuple[list, list]":
 
 
 def _resident_hit_views(handle, resident_ids: list) -> "tuple[dict, list]":
-    """Resolve resident-hit candidate views for `resident_ids` against the
-    handle's resident-candidate cache, sourcing embeddings and pending
-    flags from `hit_view_source()`'s single-lock (matrix, slot_map,
-    pending) triple -- called only when there are resident hits to
-    resolve, avoiding an unnecessary export on a miss-only batch, and
-    guaranteed aligned to one committed buffer even under a concurrent
-    `snapshot()`. An id present in the cache but absent from the
-    published slot_map (fed this call, not yet drained) is returned in
-    `miss`, as is any id whose cache entry was evicted between the split
-    and this resolve, and as is any id the pending flag marks
-    `embedding_pending` -- that slot's matrix row is `_build()`'s
-    fabricated `np.zeros(dim)` fill, never a real embedding, so a
-    pending id is always routed to a store re-fetch instead of being
-    served a zero vector as though it were scored content."""
     views: dict = {}
     miss: list = []
     if not resident_ids:
@@ -542,16 +405,11 @@ def _resident_hit_views(handle, resident_ids: list) -> "tuple[dict, list]":
 
 
 def _resident_feed(handle, fetched: dict) -> None:
-    """Populate the resident-candidate cache from freshly hydrated rank-view
-    records and forward the same records to the Rust index's pending
-    queue -- the only place new content enters either structure, so a
-    later residency check never sees an id the index handle was not also
-    fed."""
     for _rid, _rec in fetched.items():
         handle.resident.put(_rec)
         try:
             handle.feed("upsert", _rec)
-        except Exception as exc:  # noqa: BLE001 -- index feed isolation, never break recall
+        except Exception as exc:  # noqa: BLE001
             logger.debug("rank_resident_feed_failed id=%s: %s", _rid, exc)
 
 
@@ -561,18 +419,11 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
     ensure_profile_hydrated(store)
     if method == "memory_recall":
         _recall_t0 = _time.perf_counter()
-        # Stamp the foreground-activity beacon so polite background loops
-        # (the deferred-capture drain and friends) yield the shared writer
-        # connection and the GIL to this live read.
         try:
             from iai_mcp.concurrency import foreground_touch as _fg_touch
             _fg_touch()
-        except Exception:  # noqa: BLE001 -- the beacon is advisory
+        except Exception:  # noqa: BLE001
             pass
-        # Opt-in phase trace (IAI_MCP_RECALL_TRACE=1): cumulative
-        # milliseconds-since-dispatch at each recall phase boundary, returned
-        # as `_recall_trace_ms` so an operator can attribute a slow recall to
-        # its exact phase without a profiler attached.
         _trace_spans: "list | None" = (
             [] if os.environ.get("IAI_MCP_RECALL_TRACE") == "1" else None
         )
@@ -583,18 +434,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     (_name, round((_time.perf_counter() - _recall_t0) * 1000.0, 1))
                 )
 
-        # crisis_mode honest-degrade: when consolidation is stuck (the
-        # scheduler is looping a deferred step and cannot advance), the warm
-        # recall path serves stale schema-dominated results. Honour the
-        # always-available invariant by serving recall through the
-        # bypass-safe tier (ANN + exact-cosine authority, both
-        # consolidation-independent) rather than an unconditional empty
-        # response -- consolidation health must never zero recall. The
-        # client is still told via `_degraded` to prefer bank-recall for a
-        # non-degraded answer.
-        # The dispatch stays OUTSIDE the guard's try: the broad except is
-        # for a failing crisis-state read only, and folding the tier call
-        # into it would swallow the tier's own fail-loud refusals.
         _crisis_active = False
         try:
             _crisis_state = _CRISIS_STATE_CACHE.get("crisis")
@@ -603,7 +442,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 _crisis_state = _ls_load_cm()
                 _CRISIS_STATE_CACHE["crisis"] = _crisis_state
             _crisis_active = bool(_crisis_state.get("crisis_mode", False))
-        except Exception as exc:  # noqa: BLE001 -- never let the guard crash recall
+        except Exception as exc:  # noqa: BLE001
             logger.debug("crisis_mode load_state failed; serving warm path: %s", exc)
         _trace_mark("crisis_load")
         if _crisis_active:
@@ -641,7 +480,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 "level": _arousal_state.level,
                 "mode": _arousal_retrieval_params.mode,
             }
-        except Exception as exc:  # noqa: BLE001 -- graceful degradation
+        except Exception as exc:  # noqa: BLE001
             logger.debug("arousal_budget_init_failed: %s", exc)
             _arousal_budget_tokens = 1500
             _arousal_diag = None
@@ -651,26 +490,10 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         _embedder_build_degraded = False
         _structural_source: str = ""
         _authority_pairs: list = []
-        # Set True only when merge_authority_hits actually folds at least one
-        # authority hit into the response -- never merely because seeding
-        # found candidates (the merge can still no-op on an empty
-        # _auth_hits, throw, or never run at all on the cortex-fallback
-        # path).
         _exact_authority_used = False
-        # Reused by the pask_teachback membership guard and the trajectory-
-        # coupling embedding reuse below -- pre-declared here (not just
-        # inside the recall try block) because both run unconditionally,
-        # including on the records_count==0 path, the cortex-fallback path,
-        # and any exception before the recall try block reaches its own
-        # assignment. None on every one of those paths means "no candidate-
-        # set data available", which correctly forces each site's own-query/
-        # get_batch fallback.
         _all_cand_ids: "list | None" = None
         _candidate_recs: "dict | None" = None
         _contr_edges: "dict | None" = None
-        # Emptiness gate via the corpus-count cache (O(1) warm): a raw
-        # count_rows on the lilli engine re-scans every leaf page, and this
-        # gate sits on a per-call read path.
         records_count = store.active_records_count()
         _trace_mark("count")
         if records_count == 0:
@@ -691,10 +514,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 try_embedder_for_store,
             )
             from iai_mcp.pipeline import _crossing_consolidation_off, recall_for_response
-            # State detection and the recall dispatch keep separate guards:
-            # folding the dispatch into the detection except would swallow
-            # the tier's fail-loud refusals (the crisis guard had the same
-            # bug).
             _daemon_sleeping = False
             try:
                 from iai_mcp.daemon_state import load_state as _ds_load
@@ -702,13 +521,11 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 _daemon_sleeping = (
                     _ds.get("current_state", "WAKE") in ("SLEEP", "DREAMING")
                 )
-            except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("cqrs_sleep_detection_failed: %s", exc)
             _trace_mark("daemon_state")
             if _daemon_sleeping:
                 try:
-                    # Bounded acquire; an identity/config refusal propagates
-                    # through this call, caught by the except clause below.
                     resp = _fallback_recall(
                         store, params,
                         embedder_ready=_embedder_ready_bounded(store),
@@ -718,7 +535,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     _cortex_fallback = True
                 except (EmbedderConfigError, EmbedIdentityMismatch):
                     raise
-                except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("cqrs_sleep_recall_failed; warm path: %s", exc)
             if not _cortex_fallback:
                 try:
@@ -731,15 +548,8 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     )
                     _trace_mark("embed_acquire")
                     if embedder is None:
-                        # BUILD-NOT-READY within the bound: never block a
-                        # boot-window recall on a cold construction --
-                        # EmbedIdentityMismatch/config errors still raised
-                        # through try_embedder_for_store above, unswallowed.
                         raise _EmbedderBuildNotReadyDegrade()
 
-                    # Stage profile flag read here (rather than at its
-                    # original hydrate-block site below) so the structural
-                    # load immediately below can be timed too.
                     _stage_profile_on = os.environ.get("IAI_MCP_STAGE_PROFILE") == "1"
                     _structural_t0 = _time.perf_counter() if _stage_profile_on else 0.0
                     assignment, rc, _cached_max_degree, _structural_source, _cached_node_degrees = _rgc.load_recall_structural(store)
@@ -751,12 +561,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
 
                     _encode_ms: "float | None" = None
                     _encode_t0 = _time.perf_counter()
-                    # One cue vector drives ANN selection, the exact-cosine
-                    # authority AND the pipeline rank: a valid supplied
-                    # cue_embedding replaces the server-side embed end-to-end
-                    # (tool-schema contract) -- never just one stage, which
-                    # would select candidates by one vector and rank by
-                    # another.
                     from iai_mcp.embed import _valid_cue_vec
                     _cue_vec = _valid_cue_vec(
                         params.get("cue_embedding"), store.embed_dim,
@@ -783,11 +587,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                 pass
                             raise NativeError(f"recall cue encode failed: {_emb_exc}") from _emb_exc
 
-                    # hydrate/fetch stage bucket (IAI_MCP_STAGE_PROFILE=1):
-                    # splits the ANN-seed decode from the get_batch decodes
-                    # below so the owner can see which fetch dominates.
-                    # (_stage_profile_on read earlier, at the structural-load
-                    # site, so that stage can be timed too.)
                     _hydrate_ann_ms = 0.0
                     _hydrate_getbatch_ms = 0.0
 
@@ -802,11 +601,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     _candidate_recs: dict = {_r.id: _r for _r, _s in _ann_pairs}
                     _trace_mark("ann")
 
-                    # ann substage split (IAI_MCP_STAGE_PROFILE=1 only): the
-                    # native scan, the chunked SQL vec_label resolution and
-                    # the per-row rank-view decode, plus rows fetched vs
-                    # served -- the over-decode ratio (query_similar
-                    # over-fetches by over_fetch_factor then trims to k).
                     if _ann_substage_timings:
                         _ann_scan_ms = float(_ann_substage_timings.get("escalation_knn_query_ms", 0.0) or 0.0)
                         _ann_inlist_ms = float(_ann_substage_timings.get("escalation_inlist_fetch_ms", 0.0) or 0.0)
@@ -817,49 +611,21 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                         _ann_scan_ms = _ann_inlist_ms = _ann_decode_ms = 0.0
                         _ann_rows_fetched = _ann_rows_served = 0.0
 
-                    # Persistent, store-resident rank index handle -- one
-                    # per store, never rebuilt per call. Fed here from the
-                    # ANN hydrate; the hop/rich-club stages below both feed
-                    # it further and read its bounded resident-candidate
-                    # cache to skip a redundant decrypt for an id a prior
-                    # call already hydrated.
                     from iai_mcp.store._rank_index import rank_index_for
                     _rank_handle = rank_index_for(store)
                     _resident_feed(_rank_handle, _candidate_recs)
 
-                    # Exact-similarity authority: a bounded exact-cosine scan
-                    # that backstops the fast (approximate) index above. The
-                    # scan is ~0.5 ms measured, always-on, and its ids are
-                    # seeded into the candidate set now so hop-1/hop-2 spread
-                    # can follow associative threads from guaranteed-correct
-                    # memories. The merge that makes the authority hits
-                    # unconditionally head-ranked happens later, after the
-                    # graph pipeline returns.
                     _authority_pairs: list = []
                     _live_auth_ids: set = set()
                     _authority_block_t0 = _time.perf_counter() if _stage_profile_on else 0.0
                     _hgb_before_authority = _hydrate_getbatch_ms
                     if os.environ.get("IAI_MCP_EXACT_AUTHORITY_OFF") != "1":
                         try:
-                            # build_if_cold=False: a cold matrix kicks a
-                            # background build and this recall proceeds
-                            # authority-degraded — index maintenance never
-                            # sits on the awake recall path.
                             _authority_pairs = store.exact_top_k(
                                 _cue_vec, k=10, build_if_cold=False,
                             )
                             _trace_mark("auth_topk")
                             if _authority_pairs:
-                                # Liveness re-check against live SQL. Neither
-                                # by-id resolution nor the resolved record
-                                # object can prove liveness on their own: the
-                                # store's get/get_batch apply no tombstone
-                                # filter, and the record type carries no
-                                # tombstone field to inspect. Only a plaintext
-                                # id-set SQL query can prove which of these ids
-                                # are still live, so a stale matrix (or an
-                                # ever-missed invalidate seam) can never
-                                # surface an erased record here.
                                 _auth_id_strs = [str(_rid) for _rid, _s in _authority_pairs]
                                 if _crossing_consolidation_off():
                                     with store.db.ro_conn() as _conn:
@@ -887,9 +653,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                         if _stage_profile_on:
                                             _hydrate_getbatch_ms += (_time.perf_counter() - _hgb_t0) * 1000.0
                                 else:
-                                    # Liveness SELECT and get_batch share ONE
-                                    # ro_conn() scope; conn=_conn below must
-                                    # reference this same open connection.
                                     with store.db.ro_conn() as _conn:
                                         _live_rows = _conn.execute(
                                             "SELECT id FROM records WHERE id IN (%s)"
@@ -918,18 +681,12 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                                 _hydrate_getbatch_ms += (_time.perf_counter() - _hgb_t0) * 1000.0
                             else:
                                 _trace_mark("auth_liveness")
-                        except Exception as _ea_exc:  # noqa: BLE001 -- a broken
-                            # authority must never break recall.
+                        except Exception as _ea_exc:  # noqa: BLE001
                             logger.debug("exact_authority_seed_failed: %s", _ea_exc)
                             _authority_pairs = []
                             _live_auth_ids = set()
 
                     if _stage_profile_on:
-                        # exact_top_k + the liveness SELECT + list
-                        # comprehensions only -- the nested get_batch calls
-                        # above already accrue into _hydrate_getbatch_ms via
-                        # their own _hgb_t0 timers, so that delta is
-                        # subtracted out here to avoid double-counting.
                         _authority_scan_ms = (
                             (_time.perf_counter() - _authority_block_t0) * 1000.0
                             - (_hydrate_getbatch_ms - _hgb_before_authority)
@@ -956,12 +713,12 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                         _hop1_fetched: dict = {}
                         if _hop1_all_miss:
                             _hgb_t0 = _time.perf_counter() if _stage_profile_on else 0.0
-                            _hop1_fetched = store.get_batch(_hop1_all_miss, decode="rank")
+                            _hop1_fetched = store.get_batch(
+                                _hop1_all_miss, decode="rank", live_only=True,
+                            )
                             _resident_feed(_rank_handle, _hop1_fetched)
                             if _stage_profile_on:
                                 _hydrate_getbatch_ms += (_time.perf_counter() - _hgb_t0) * 1000.0
-                        # Insertion order: resident ids (cache hit or
-                        # slot-miss refetch) before miss ids.
                         for _hrid in _hop1_resident:
                             if _hrid in _hop1_hits:
                                 _candidate_recs[_hrid] = _hop1_hits[_hrid]
@@ -991,12 +748,12 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                         _hop2_fetched: dict = {}
                         if _hop2_all_miss:
                             _hgb_t0 = _time.perf_counter() if _stage_profile_on else 0.0
-                            _hop2_fetched = store.get_batch(_hop2_all_miss, decode="rank")
+                            _hop2_fetched = store.get_batch(
+                                _hop2_all_miss, decode="rank", live_only=True,
+                            )
                             _resident_feed(_rank_handle, _hop2_fetched)
                             if _stage_profile_on:
                                 _hydrate_getbatch_ms += (_time.perf_counter() - _hgb_t0) * 1000.0
-                        # Insertion order: resident ids (cache hit or
-                        # slot-miss refetch) before miss ids.
                         for _hrid2 in _hop2_resident:
                             if _hrid2 in _hop2_hits:
                                 _candidate_recs[_hrid2] = _hop2_hits[_hrid2]
@@ -1020,12 +777,12 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     _rc_fetched: dict = {}
                     if _rc_miss:
                         _hgb_t0 = _time.perf_counter() if _stage_profile_on else 0.0
-                        _rc_fetched = store.get_batch(_rc_miss, decode="rank")
+                        _rc_fetched = store.get_batch(
+                            _rc_miss, decode="rank", live_only=True,
+                        )
                         _resident_feed(_rank_handle, _rc_fetched)
                         if _stage_profile_on:
                             _hydrate_getbatch_ms += (_time.perf_counter() - _hgb_t0) * 1000.0
-                    # Insertion order: resident ids (cache hit or
-                    # slot-miss refetch) before miss ids.
                     for _rcrid in _rc_resident:
                         if _rcrid in _rc_hits:
                             _candidate_recs[_rcrid] = _rc_hits[_rcrid]
@@ -1035,13 +792,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                         if _rcrid not in _rc_resident and _rcrid in _rc_fetched:
                             _candidate_recs[_rcrid] = _rc_fetched[_rcrid]
 
-                    # Repeat-seen candidate-id overlap (IAI_MCP_STAGE_PROFILE=1
-                    # only): the fraction of this call's candidate ids already
-                    # resident from the store's prior call -- the exact
-                    # quantity fetch-avoidance would monetize. Read-only
-                    # against _candidate_recs; the prior-ids attribute is
-                    # REPLACED each call (bounded to one generation), never
-                    # accumulated.
                     _candidate_overlap_fraction: "float | None" = None
                     if _stage_profile_on:
                         _prior_candidate_ids = getattr(store, "_layer1_prior_candidate_ids", None)
@@ -1059,16 +809,10 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                         except AttributeError:
                             pass
 
-                    # Persistent Rust index snapshot: the handle is one per
-                    # store, never rebuilt per call, so a second (and every
-                    # later) recall never re-triggers the full Python-side
-                    # rebuild in _RankIndexHandle._build -- only the Rust
-                    # engine's own generation-tagged drain of whatever this
-                    # call's _resident_feed calls queued.
                     _hops_snapshot_t0 = _time.perf_counter() if _stage_profile_on else 0.0
                     try:
                         _rank_handle.snapshot()
-                    except Exception as exc:  # noqa: BLE001 -- a broken index snapshot degrades to Python-only scoring, never breaks recall
+                    except Exception as exc:  # noqa: BLE001
                         logger.debug("rank_index_snapshot_failed: %s", exc)
                     _hops_snapshot_ms = (
                         (_time.perf_counter() - _hops_snapshot_t0) * 1000.0
@@ -1079,10 +823,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     _ge_populate_t0 = _time.perf_counter() if _stage_profile_on else 0.0
                     graph = MemoryGraph()
                     for _rec in _candidate_recs.values():
-                        # A resident hit's `.embedding` is an ndarray
-                        # (published_view()'s matrix row); the `or []` idiom
-                        # raises on multi-element array truthiness, so the
-                        # empty case is checked with `is not None` instead.
                         _rec_embedding = (
                             _rec.embedding if _rec.embedding is not None else []
                         )
@@ -1108,26 +848,20 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                             if _nbr in _candidate_recs:
                                 try:
                                     graph.add_edge(_qid, _nbr, weight=_wt, edge_type=_et)
-                                except Exception:  # noqa: BLE001 — edge add fail-safe
+                                except Exception:  # noqa: BLE001
                                     pass
                     for _qid2, _nbr_list2 in _hop2_edges.items():
                         for (_nbr2, _et2, _wt2) in _nbr_list2:
                             if _nbr2 in _candidate_recs:
                                 try:
                                     graph.add_edge(_qid2, _nbr2, weight=_wt2, edge_type=_et2)
-                                except Exception:  # noqa: BLE001 — edge add fail-safe
+                                except Exception:  # noqa: BLE001
                                     pass
                     _ge_populate_ms = (
                         (_time.perf_counter() - _ge_populate_t0) * 1000.0
                         if _stage_profile_on else 0.0
                     )
 
-                    # The hebbian degree-map traversal and the contradicts
-                    # traversal both run over the identical final candidate
-                    # set, differing only in which edge type they keep. Fetch
-                    # both types in one call and split the result in Python —
-                    # halves the edge-materialization volume on this pass
-                    # without changing either consumer's edge set.
                     _HEBB_TRAVERSAL_CAP = 50
                     _all_cand_ids = list(_candidate_recs.keys())
                     _paired_edges: "dict | None" = None
@@ -1140,7 +874,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                             top_k=None,
                             neighbor_keys_as_str=True,
                         )
-                    except Exception as _pf_exc:  # noqa: BLE001 — degrade gracefully
+                    except Exception as _pf_exc:  # noqa: BLE001
                         logger.debug("layer1_paired_edge_fetch_failed: %s", _pf_exc)
                         _paired_fetch_failed = True
                     _ge_incident_ms = (
@@ -1150,10 +884,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     _ge_split_t0 = _time.perf_counter() if _stage_profile_on else 0.0
                     _ge_contr_fetch_ms = 0.0
 
-                    # Single inline bucketed pass over the fetched paired
-                    # edges — the hebbian and contradicts consumers below
-                    # each read their own pre-split dict instead of two
-                    # separate comprehensions re-scanning the same result.
                     _hebb_split: dict = {}
                     _contr_edges: dict = {}
                     if not _paired_fetch_failed:
@@ -1171,26 +901,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     try:
                         if _paired_fetch_failed:
                             raise RuntimeError("paired edge fetch unavailable")
-                        # Per-node edge budget for the hebbian traversal — bounds
-                        # the fan-out for latency without clamping the ranking degree.
-                        # A hub with true degree > _HEBB_TRAVERSAL_CAP returns a
-                        # capped edge list here but its REAL degree still feeds
-                        # deg_norm (read from the cached per-node map below).
-                        #
-                        # Warm path: bound the traversal (cheap) and read the true
-                        # per-node degree from the cached map so an over-cap hub
-                        # keeps its real degree (deg_norm numerator unchanged vs
-                        # the unbounded pass).
-                        #
-                        # Cold path (empty cache — e.g. immediately after a cache
-                        # version bump, before the daemon rebuilds): the map is
-                        # unavailable, so len(traversal) IS the ranking degree.
-                        # A bounded traversal would flatten every hub with true
-                        # degree >= the cap to the same value and corrupt hub
-                        # ranking on the first recall. Keep the degree-count
-                        # split UNBOUNDED on the cold path so len() is the true
-                        # degree; the bound is a warm-path-only latency
-                        # optimization and pays off only when the map exists.
                         if _cached_node_degrees:
                             _global_edges_hebb = {
                                 _q: sorted(_lst, key=lambda _t: (-_t[2], str(_t[0]), _t[1]))[:_HEBB_TRAVERSAL_CAP]
@@ -1201,13 +911,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                 for _cid, _nbrs in _global_edges_hebb.items()
                             }
                         else:
-                            _global_edges_hebb = _hebb_split  # cold path: true unbounded degree count
-                            # Hebbian-only ON PURPOSE: a node whose only edge
-                            # is contradicts must not gain rank from it — on a
-                            # small candidate set that degree alone lifts an
-                            # irrelevant contradicted record into hits, which
-                            # both pollutes recall and starves the anti-hit
-                            # channel (it only flags non-hits).
+                            _global_edges_hebb = _hebb_split
                             graph._global_degree = {
                                 str(_cid): len(_nbrs)
                                 for _cid, _nbrs in _global_edges_hebb.items()
@@ -1218,7 +922,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                             _local_max = max(graph._global_degree.values(), default=0)
                             if _local_max > 0:
                                 graph._max_degree = _local_max
-                    except Exception as _gd_exc:  # noqa: BLE001 — degrade gracefully
+                    except Exception as _gd_exc:  # noqa: BLE001
                         logger.debug("layer1_global_degree_failed: %s", _gd_exc)
 
                     _tv_outgoing_l1: dict[str, list[str]] = {}
@@ -1230,10 +934,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                             _ca = getattr(_rec, "created_at", None)
                             if _ca is not None:
                                 _tv_ts_l1[str(_rec.id)] = _ca
-                        # String-neighbour mode: _tv_outgoing_l1 needs str keys
-                        # and str values; the candidate-presence check is done
-                        # against the string form of candidate ids so no UUID
-                        # is constructed from the neighbour string.
                         _cand_str_set = {str(_k) for _k in _candidate_recs}
                         _contr_dst_ids = []
                         for _src_id, _edges in _contr_edges.items():
@@ -1247,9 +947,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                         pass
                         if _contr_dst_ids:
                             _ge_contr_fetch_t0 = _time.perf_counter() if _stage_profile_on else 0.0
-                            # rank decode: this fetch only ever reads .id and
-                            # .created_at below — two fewer AES fields decrypted
-                            # per record than the default full decode.
                             _contr_recs = store.get_batch(_contr_dst_ids, decode="rank")
                             if _stage_profile_on:
                                 _ge_contr_fetch_ms += (_time.perf_counter() - _ge_contr_fetch_t0) * 1000.0
@@ -1257,7 +954,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                 _ca = getattr(_cr, "created_at", None)
                                 if _ca is not None:
                                     _tv_ts_l1[str(_cr.id)] = _ca
-                    except Exception as _tv_exc:  # noqa: BLE001 — degrade gracefully
+                    except Exception as _tv_exc:  # noqa: BLE001
                         logger.debug("layer1_tv_build_failed: %s", _tv_exc)
                         _tv_outgoing_l1, _tv_ts_l1 = {}, {}
                     _ge_split_ms = (
@@ -1306,30 +1003,12 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                             }
                             if _stage_profile_on else None
                         ),
-                        # Live recall dispatch requests the hybrid Rust
-                        # scorer; the pre-Rust Python reference stays the
-                        # function-level default for every other caller
-                        # (direct pipeline callers, tests, CLI/fallback
-                        # entry points) and for a structural_weight>0.0
-                        # override, so byte-for-byte behavior there is
-                        # untouched. IAI_MCP_RECALL_RUST_SCORER_OFF forces
-                        # the reference path even here.
                         use_rust_scorer=True,
                         retrieval_weights=_retrieval_weights,
                     )
                     resp.ann_path_used = True
                     _trace_mark("pipeline")
 
-                    # Winner-feature read off the resident Rust index: a
-                    # bulk cross-check that the salience-level rank the
-                    # scoring pass used for each served hit matches what
-                    # the resident index independently carries for that
-                    # id -- a real, runtime-observable read of the index
-                    # (not inferred from code shape), counted on the store
-                    # so a test can assert it actually ran. A mismatch is
-                    # logged, never fatal: this tracer proves reachability,
-                    # it does not yet make the index authoritative over the
-                    # scoring pass for this field.
                     if resp.hits:
                         try:
                             from iai_mcp.types import SALIENCE_LEVEL_RANK as _SALIENCE_LEVEL_RANK
@@ -1348,15 +1027,9 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                         "resident=%s scored=%s",
                                         _hit.record_id, _resident_rank, _scored_rank,
                                     )
-                        except Exception as exc:  # noqa: BLE001 -- a broken cross-check must never break recall
+                        except Exception as exc:  # noqa: BLE001
                             logger.debug("rank_index_winner_feature_read_failed: %s", exc)
 
-                    # Authority merge: union the exact-similarity hits found
-                    # above (head, exact-cos order) with the graph pipeline's
-                    # associative hits (tail, existing rank order) and re-pack
-                    # the token budget over the union. Authority hits ARE
-                    # final hits, so each one gets its real decrypted surface
-                    # here rather than any deferred/candidate-only surface.
                     if _authority_pairs:
                         try:
                             from iai_mcp.pipeline import merge_authority_hits
@@ -1372,20 +1045,11 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                             _auth_hits = []
                             for _rid, _acos in _authority_pairs:
                                 if str(_rid) not in _live_auth_ids:
-                                    # not proven live by the id-set liveness
-                                    # query -- must never surface as a hit
                                     continue
                                 _arec = _auth_full_recs.get(_rid)
                                 if _arec is None:
-                                    # unresolvable (bounded index staleness);
-                                    # never fabricate a hit for it
                                     continue
                                 if not _passes_mode_filter(_arec, cue_mode):
-                                    # The authority guarantees presence of real
-                                    # memories, never resurrection of a record
-                                    # class the active recall mode deliberately
-                                    # excludes (e.g. schema/meta records under a
-                                    # verbatim cue).
                                     continue
                                 _auth_hits.append(MemoryHit(
                                     record_id=_rid,
@@ -1403,28 +1067,12 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                     salience_level=_arec.salience_level,
                                 ))
                             if _auth_hits:
-                                # This authority merge is unconditional by design: exact_top_k
-                                # (k=10, build_if_cold=False) is measured ~0.5ms, so there is no
-                                # latency case for gating it. The confidence signal drives ONLY
-                                # the pre-rank widen in pipeline.py (see the conf_escalate
-                                # branch in _recall_core), never this merge.
                                 _auth_budget = params.get("budget_tokens") or _arousal_budget_tokens
                                 resp.hits, resp.budget_used = merge_authority_hits(
                                     resp.hits, _auth_hits, _auth_budget,
                                 )
                                 _exact_authority_used = True
 
-                                # The authority guarantees INCLUSION in the
-                                # response (no false negatives), never a frozen
-                                # ORDER: temporal-validity downweight (fresh
-                                # outranks stale/contradicted) is a correctness
-                                # signal and must still apply across the merged
-                                # union, including the authority head. Apply it
-                                # here -- the freshly-built authority hits never
-                                # went through it -- then re-sort by score.
-                                # Sorting only ever reorders; merge_authority_hits
-                                # already fixed which hits are present and the
-                                # token budget, so no hit can be dropped here.
                                 from iai_mcp.retrieve import (
                                     apply_stale_downweight as _apply_stale_downweight,
                                     derive_temporal_validity as _derive_temporal_validity,
@@ -1440,9 +1088,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                     sort_served_hits as _sort_served_hits,
                                 )
                                 _sort_served_hits(resp.hits)
-                        except Exception as _em_exc:  # noqa: BLE001 -- a broken
-                            # merge must never break recall; degrade to the
-                            # pipeline-only hits already computed above.
+                        except Exception as _em_exc:  # noqa: BLE001
                             logger.debug("exact_authority_merge_failed: %s", _em_exc)
 
                     _trace_mark("merge")
@@ -1458,20 +1104,13 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                             severity="info",
                             session_id=params.get("session_id", "unknown"),
                         )
-                    except Exception:  # noqa: BLE001 -- telemetry must never break recall
+                    except Exception:  # noqa: BLE001
                         pass
                 except NativeError:
                     raise
                 except (EmbedderConfigError, EmbedIdentityMismatch):
-                    # An embedder-selection refusal (foreign vector space,
-                    # misconfigured model, mismatched vector identity) must
-                    # surface — degrading to a zero cue vector would
-                    # silently serve garbage recall.
                     raise
                 except _EmbedderBuildNotReadyDegrade:
-                    # Correctness backstop, not an SLA path: the boot-window
-                    # embedder build was not ready within the bound -- Hippo
-                    # still answers, degraded, rather than blocking.
                     logger.warning(
                         "recall_embedder_build_not_ready; degrading boot-window "
                         "recall within %.2fs bound",
@@ -1480,15 +1119,8 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     try:
                         if not _claim_check_active.get():
                             _update_arousal(_arousal_state, "error")
-                    except Exception:  # noqa: BLE001 -- arousal update fail-safe
+                    except Exception:  # noqa: BLE001
                         pass
-                    # The bounded acquire ABOVE (embed_acquire) already proved
-                    # no embedder is available within the bound -- do not
-                    # re-acquire here, that would waste a second full bound on
-                    # an already-degraded path. A re-embed fallback would
-                    # re-enter the same unbounded construction wait, turning
-                    # this "bounded" backstop into an unbounded one that
-                    # tracks whatever the concurrent build costs.
                     resp = _fallback_recall(
                         store, params,
                         embedder_ready=False,
@@ -1496,15 +1128,13 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                         budget_tokens=params.get("budget_tokens") or _arousal_budget_tokens,
                     )
                     _embedder_build_degraded = True
-                except Exception as exc:  # noqa: BLE001 -- soft availability fallback
+                except Exception as exc:  # noqa: BLE001
                     logger.warning("recall_pipeline_fallback: %s", exc)
                     try:
                         if not _claim_check_active.get():
                             _update_arousal(_arousal_state, "error")
-                    except Exception:  # noqa: BLE001 -- arousal update fail-safe
+                    except Exception:  # noqa: BLE001
                         pass
-                    # Bounded acquire; an identity/config refusal from this
-                    # acquire propagates out of this handler, not re-caught.
                     resp = _fallback_recall(
                         store, params,
                         embedder_ready=_embedder_ready_bounded(store),
@@ -1515,17 +1145,14 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
             from iai_mcp.core._serving_filter import exclude_serving_noise
             resp.hits = exclude_serving_noise(store, resp.hits)
             resp.anti_hits = exclude_serving_noise(store, resp.anti_hits)
-        except Exception as exc:  # noqa: BLE001 -- a filter bug must never
-            # break recall; degrade to unfiltered hits.
+        except Exception as exc:  # noqa: BLE001
             logger.debug("serving_noise_filter_failed: %s", exc)
 
         try:
             if not _claim_check_active.get():
-                # Must read resp.hits AFTER the noise filter above -- an
-                # all-noise match set must report a miss, not a success.
                 _arousal_event = "recall_success" if resp.hits else "recall_failed"
                 _update_arousal(_arousal_state, _arousal_event)
-        except Exception:  # noqa: BLE001 -- arousal update fail-safe
+        except Exception:  # noqa: BLE001
             pass
 
         response = {
@@ -1546,11 +1173,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
             response["_source"] = "cold-structural-degrade"
         if _embedder_build_degraded:
             response["_source"] = "embedder-build-degrade"
-        # Additive: distinguishes a full-quality structural read (normal,
-        # overlay) from a fast degraded one (last_good, cold_degrade) that
-        # the _source markers above do not fully cover -- last_good carries
-        # no _source of its own (full hits, degraded rank) and would
-        # otherwise be indistinguishable from a real full-quality answer.
         if _structural_source:
             response["_structural_source"] = _structural_source
         if _trace_spans is not None:
@@ -1561,10 +1183,8 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         try:
             _recall_ms = (_time.perf_counter() - _recall_t0) * 1000
             response["_recall_latency_ms"] = round(_recall_ms, 1)
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("recall_latency_measure_failed: %s", exc)
-        # Every agent-initiated search leaves a countable trace with its
-        # payload weight — the denominator of the anticipation economy.
         try:
             if not _claim_check_active.get():
                 from iai_mcp.events import write_event as _we
@@ -1580,20 +1200,20 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     session_id=params.get("session_id", "-"),
                     buffered=True,
                 )
-        except Exception as exc:  # noqa: BLE001 -- telemetry MUST NOT break recall
+        except Exception as exc:  # noqa: BLE001
             logger.debug("recall_dispatched_emit_failed: %s", exc)
         try:
             from iai_mcp.curiosity import get_pending_questions_cached
             _qs = get_pending_questions_cached(store, limit=2)
             if _qs:
                 response["curiosity_signals"] = _qs
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("curiosity_signals_failed: %s", exc)
         try:
             if not _claim_check_active.get():
                 _reinforce_ids = [hit.record_id for hit in resp.hits]
                 store.queue_reinforce(_reinforce_ids)
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("labile_write_failed: %s", exc)
         try:
             if not _claim_check_active.get():
@@ -1608,7 +1228,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     >= WAKE_COACTIVATION_MIN_SCORE
                 ]
                 potentiate_coactivation(store, _wire_ids)
-        except Exception as exc:  # noqa: BLE001 -- plasticity MUST NOT break recall
+        except Exception as exc:  # noqa: BLE001
             logger.debug("coactivation_potentiate_failed: %s", exc)
         _inject_sleep_suggestion(
             response,
@@ -1625,7 +1245,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 response, _profile_state,
                 probe_active=task_support_probe_active(),
             )
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("apply_profile_failed: %s", exc)
         try:
             from iai_mcp.daemon_config import _load_pask_config
@@ -1642,16 +1262,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 if _crossing_consolidation_off():
                     teachback = verify_hit_set(store, hit_ids)
                 else:
-                    # Reuse _paired_edges' already-fetched contradicts subset
-                    # -- ONLY when every hit_id is a member of
-                    # _all_cand_ids, the frozen candidate set _paired_edges
-                    # was fetched against. pipeline.py builds its own
-                    # candidate pool independently of this dispatch-level
-                    # fetch (lex-fusion ids, multi-seed-widened ids) -- a
-                    # served hit can therefore be sourced outside
-                    # _all_cand_ids, in which case the guard falls back to
-                    # verify_hit_set's own exact query so no served-hit
-                    # contradiction is dropped.
                     _contradicts_arg = None
                     if (
                         _all_cand_ids is not None
@@ -1677,9 +1287,9 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                             severity="info",
                             buffered=True,
                         )
-                except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("pask_teachback_event_failed: %s", exc)
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("pask_teachback_failed: %s", exc)
         try:
             if resp.hits and not _claim_check_active.get():
@@ -1697,14 +1307,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                 _emb_cache[h.record_id] = rec.embedding
                         embeddings = list(_emb_cache.values())
                     else:
-                        # Each top-5 hit's embedding is already
-                        # resident (plaintext, pre-rank) in _candidate_recs
-                        # moments earlier in this same dispatch --
-                        # get_batch is called only for ids ABSENT from it
-                        # (escalation-sourced hits). Iterates in _top_hits
-                        # order (skipping misses) so np.mean below sees the
-                        # identical float32 summation order as the legacy
-                        # unconditional get_batch, not just the same set.
                         _emb_cache = {}
                         _miss_ids = []
                         for h in _top_hits:
@@ -1712,10 +1314,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                                 _candidate_recs.get(h.record_id)
                                 if _candidate_recs is not None else None
                             )
-                            # A resident hit's `.embedding` is an ndarray --
-                            # `and` truthiness on it raises, so emptiness is
-                            # checked with `len()` under an explicit
-                            # `is not None` guard instead.
                             _cand_embedding = (
                                 getattr(_cand, "embedding", None)
                                 if _cand is not None else None
@@ -1740,7 +1338,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 else:
                     _last_injection_embedding = None
                     _last_injection_ids = []
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("trajectory_coupling_store_failed: %s", exc)
             _last_injection_embedding = None
             _last_injection_ids = []
@@ -1773,9 +1371,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         }
 
     if method == "brain_view":
-        # Server side of the dashboard relay: while the daemon is alive it is
-        # the single writer, so the view's verbs run HERE against the live
-        # store and the HTTP process stays a thin client.
         from iai_mcp.brainview import BRAIN_VIEW_VERBS, view_for_store
 
         verb = str(params.get("verb") or "")
@@ -1787,24 +1382,16 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         return getattr(view_for_store(store), verb)(**kwargs)
 
     if method == "memory_search":
-        # Scoped hybrid search: a lexical (identifier-exact) lane beside the
-        # semantic one. This is the agent-facing replacement for an external
-        # code-index tool — framed as hints, never as ground truth.
         query = str(params.get("query") or "").strip()
         if not query:
             return {"hits": [], "frame": "empty query"}
         try:
             k = max(1, min(int(params.get("k") or 8), 24))
         except (TypeError, ValueError):
-            # A raw socket client can send any JSON type; a bad k must not
-            # raise out of dispatch.
+            # A raw socket client can send any JSON type; a bad k must not raise out
+            # of dispatch.
             k = 8
 
-        # Reciprocal-rank fusion: BM25 and cosine live on incomparable
-        # scales, so any score-first sort degrades hybrid to lexical-first
-        # (k lexical matches evict EVERY semantic hit however strong).
-        # 1/(60+rank) per lane sums naturally, so a record both lanes agree
-        # on still rises to the top.
         merged: dict = {}
         try:
             for lex_rank, (rec, score) in enumerate(store.lexical_search(query, k=k)):
@@ -1816,7 +1403,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     "score": float(score),
                     "_rrf": 1.0 / (60.0 + lex_rank),
                 }
-        except Exception as exc:  # noqa: BLE001 -- one lane failing must not blank the other
+        except Exception as exc:  # noqa: BLE001
             logger.debug("memory_search lexical lane failed: %s", exc)
         try:
             from iai_mcp.embed import embed_query, embedder_for_store
@@ -1881,9 +1468,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         else:
             query_hv = bytes(STRUCTURE_HV_BYTES)
 
-        # The cap is pushed into the ITERATION, never applied after a
-        # full-table materialization — all_records() would hold the whole
-        # corpus in memory just to slice it.
         import itertools as _it
 
         records = list(_it.islice(
@@ -1926,7 +1510,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         upd = retrieve.reinforce_edges(store, ids)
         try:
             retrieve.emit_retrieval_reinforced(store, session_id=session_id, ids=ids)
-        except Exception as exc:  # noqa: BLE001 -- reinforce must not fail on telemetry
+        except Exception as exc:  # noqa: BLE001
             logger.warning("retrieval_reinforced event write failed: %s", exc)
         return {
             "edges_boosted": upd.edges_boosted,
@@ -1971,16 +1555,10 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                     severity="info",
                     session_id=params.get("session_id", "-"),
                 )
-            except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("trajectory_coupling_measure_failed: %s", exc)
             _last_injection_embedding = None
             _last_injection_ids = []
-        # memory_capture is reachable by an unsupervised assistant call: this
-        # RPC path must never mint a directive, so no caller-supplied value
-        # (any params key) is ever forwarded to capture_turn's `directive`
-        # kwarg -- only the explicit `iai capture --directive` command
-        # (direct-store write) and the typed-marker human-transcript-drain
-        # path may set one.
         result = capture_turn(
             store,
             cue=params.get("cue", ""),
@@ -1989,7 +1567,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
             session_id=params.get("session_id", "-"),
             role=params.get("role", "user"),
             live_turn=True,
-            # never_merge and directive rows still land their own row.
             near_dup_gate=True,
             epistemic_status=params.get("epistemic_status", "unknown"),
             salience_level=params.get("salience_level", "unflagged"),
@@ -2026,8 +1603,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
             _agent_complete_id_raw if isinstance(_agent_complete_id_raw, str) else None
         )
         _agent_model_param = _agent_model_raw if isinstance(_agent_model_raw, str) else None
-        # Spawn requires all three fields together -- a partial set is a no-op, never a
-        # partial registry entry.
         if _agent_id_param and _agent_role_param and _agent_artifact_param:
             from iai_mcp import daemon_state, session
             daemon_state.register_running_agent(
@@ -2116,7 +1691,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
 
         try:
             flush_event_buffer(store)
-        except Exception as exc:  # noqa: BLE001 -- best-effort flush; never abort the read
+        except Exception as exc:  # noqa: BLE001
             logger.debug("temporal_recall_flush_skipped err=%s", str(exc)[:80])
 
         cue = params.get("cue") or ""
@@ -2196,8 +1771,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
             "hits": hits_out,
             "changed_since_events": events_out,
         }
-        # Unscoped queries omit the field entirely: the MCP output schema
-        # types _scope as string, and an explicit null fails validation.
         if as_of_norm is not None or changed_since_norm is not None:
             result["_scope"] = "committed_by_time_t"
         return result
@@ -2268,9 +1841,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         }
 
     if method == "status_light":
-        # Liveness + headline numbers with ZERO graph work: the awake path
-        # must answer instantly, so this surface reads only the O(1) corpus
-        # count and whatever topology snapshot the cache already holds.
         records_count = store.active_records_count()
         topo_key = _topology_store_key(store)
         with _topology_state_lock:
@@ -2288,9 +1858,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         from iai_mcp import sigma as sigma_mod
         from iai_mcp.events import write_event
 
-        # Emptiness gate via the corpus-count cache (O(1) warm): a raw
-        # count_rows on the lilli engine re-scans every leaf page, and this
-        # gate sits on a per-call read path.
         records_count = store.active_records_count()
         if records_count == 0:
             return {
@@ -2311,9 +1878,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         if cache_fresh:
             return dict(cached_snapshot)
         if not _topology_inflight.acquire(blocking=False):
-            # A deep compute is already running; never stack another one.
-            # Serve the stale snapshot when there is one; otherwise answer
-            # with an honest shape-stable placeholder.
             if cached_snapshot is not None:
                 return dict(cached_snapshot)
             return {
@@ -2325,10 +1889,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
             graph_bundle = retrieve.build_runtime_graph(store)
             if isinstance(graph_bundle, tuple):
                 graph = graph_bundle[0]
-                # The bundle already carries the community assignment; passing
-                # it through skips a full in-process re-detection per snapshot.
-                # A degraded bundle assignment (no centroids) would report a
-                # zero community count — fall back to detection instead.
                 bundle_assignment = (
                     graph_bundle[1] if len(graph_bundle) > 1 else None
                 )
@@ -2366,9 +1926,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
     if method == "session_start_payload":
         from iai_mcp.session import assemble_session_start, SessionStartPayload
         sid = params.get("session_id", "-")
-        # Emptiness gate via the corpus-count cache (O(1) warm): a raw
-        # count_rows on the lilli engine re-scans every leaf page, and this
-        # gate sits on a per-call read path.
         records_count = store.active_records_count()
         if records_count == 0:
             empty = SessionStartPayload(
@@ -2407,7 +1964,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
                 _cap = len(_existing) + _user_model_cfg.prefetch_top_k
                 if len(payload.l2) > _cap:
                     payload.l2 = payload.l2[:_cap]
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             import logging
             logging.getLogger(__name__).warning(
                 "user_model_prefetch_failed",
@@ -2430,10 +1987,6 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         caller_watermark = params.get("watermark") or ""
         refreshing_session_id = params.get("session_id", "-")
 
-        # caught_up: every promotion step ran to completion, so new_max_ts covers
-        # everything captured so far and the caller may advance its watermark.
-        # Any skipped/partial/failed step fails closed — an advanced watermark
-        # would hide the still-pending turns from every later delta.
         caught_up = True
         try:
             if drain_left_pending(drain_deferred_captures(store)):
@@ -2489,8 +2042,8 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         now_monotonic = _time.monotonic()
         last_render = _SESSION_REFRESH_LAST_RENDER.get(refreshing_session_id, 0.0)
         if now_monotonic - last_render < _SESSION_REFRESH_DEBOUNCE_S:
-            # Suppressed, not caught up: the caller must keep its watermark so
-            # the delta renders on the next prompt past the window.
+            # Suppressed, not caught up: the caller must keep its watermark so the
+            # delta renders on the next prompt past the window.
             return {"rendered": "", "new_max_ts": new_max_ts, "caught_up": False}
 
         rendered = render_session_delta(
@@ -2538,7 +2091,7 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
         dry_run = bool(params.get("dry_run", False))
         try:
             deferred_dir = _Path(store.root) / ".deferred-captures"
-        except Exception:  # noqa: BLE001 -- deferred_dir=None triggers default resolution
+        except Exception:  # noqa: BLE001
             deferred_dir = None
         result = drain_permanent_failed_files(store, deferred_dir=deferred_dir, dry_run=dry_run)
         return result
@@ -2550,14 +2103,13 @@ def dispatch(store: MemoryStore, method: str, params: dict) -> dict:
 
 
 def _rss_stats_snapshot() -> dict:
-    """Return the daemon's process-local resident-set + allocator snapshot."""
     try:
         from iai_mcp.lilli.cycle.sleep_pipeline._rss_probe import (
             capture_step_snapshot,
         )
 
         return capture_step_snapshot(include_vmmap=True)
-    except Exception:  # noqa: BLE001 -- the read method must always return a dict
+    except Exception:  # noqa: BLE001
         return {
             "rss_kib": None,
             "vmmap_region_count": None,
@@ -2597,7 +2149,7 @@ async def _send_to_daemon(
         try:
             writer.close()
             await writer.wait_closed()
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("socket_writer_close_failed: %s", exc)
 
 
@@ -2613,14 +2165,11 @@ def _inject_sleep_suggestion(
 
         state = load_state()
         now = datetime.now(timezone.utc)
-        # System-local tz: the presence stamps and the consolidation gate
-        # bucket in system local time — the wind-down consumer must read
-        # the same clock or the gate drifts from the data.
         tz = datetime.now().astimezone().tzinfo
         suggestion = detect_wind_down(cue, language, state, now, tz)
         if suggestion:
             response["sleep_suggestion"] = suggestion
-    except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+    except Exception as exc:  # noqa: BLE001
         logger.debug("sleep_suggestion_failed: %s", exc)
 
 
@@ -2660,7 +2209,7 @@ def _inject_overnight_digest(response: dict, store: MemoryStore | None = None) -
             "daemon_uptime_hours": digest.get("daemon_uptime_hours", 0),
             "timed_out_cycles": digest.get("timed_out_cycles", 0),
         }
-    except Exception as exc:  # noqa: BLE001 -- hot path must never break
+    except Exception as exc:  # noqa: BLE001
         response["overnight_digest"] = dict(_EMPTY_OVERNIGHT_DIGEST)
         if store is not None:
             try:
@@ -2671,7 +2220,7 @@ def _inject_overnight_digest(response: dict, store: MemoryStore | None = None) -
                     {"error": str(exc)[:500]},
                     severity="warning",
                 )
-            except Exception as exc2:  # noqa: BLE001 -- MCP boundary fail-safe
+            except Exception as exc2:  # noqa: BLE001
                 logger.debug("digest_inject_error_event_failed: %s", exc2)
 
 
@@ -2695,7 +2244,7 @@ def _first_turn_recall_hook(
         try:
             from iai_mcp.hippea_cascade import snapshot_warm_ids
             warm_hit_ids = snapshot_warm_ids()
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("snapshot_warm_ids_failed: %s", exc)
             warm_hit_ids = []
 
@@ -2715,7 +2264,7 @@ def _first_turn_recall_hook(
                 )
                 try:
                     _warm_batch = store.get_batch(list(warm_ids))
-                except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("warm_lru_store_get_batch_failed: %s", exc)
                     _warm_batch = {}
                 for rid in warm_ids:
@@ -2726,7 +2275,7 @@ def _first_turn_recall_hook(
                 if _CORE_WARM_LRU:
                     warm_hit_ids = list(_CORE_WARM_LRU.keys())
                     warm_lru_source = "core_fallback"
-            except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("core_cascade_failed: %s", exc)
 
         cue_embedding = params.get("cue_embedding") or [0.0] * EMBED_DIM
@@ -2755,9 +2304,9 @@ def _first_turn_recall_hook(
                 {"session_id": str(session_id), "cue_len": len(cue)},
                 severity="info",
             )
-        except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("first_turn_recall_event_failed: %s", exc)
-    except Exception as exc:  # noqa: BLE001 -- MCP boundary fail-safe
+    except Exception as exc:  # noqa: BLE001
         logger.debug("first_turn_recall_hook_failed: %s", exc)
 
 
@@ -2772,7 +2321,7 @@ def main() -> None:
         tz = load_user_tz()
         sys.stderr.write(f"iai-mcp: timezone={tz.key}\n")
         sys.stderr.flush()
-    except Exception as e:  # noqa: BLE001 pragma: no cover -- boot diagnostics must not break
+    except Exception as e:  # noqa: BLE001
         sys.stderr.write(f"iai-mcp: timezone detection failed: {e}\n")
         sys.stderr.flush()
 
@@ -2792,7 +2341,7 @@ def main() -> None:
             sys.stdout.write(
                 json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\n"
             )
-        except Exception as e:  # noqa: BLE001 -- MCP boundary fail-safe
+        except Exception as e:  # noqa: BLE001
             err = {
                 "jsonrpc": "2.0",
                 "id": req_id,

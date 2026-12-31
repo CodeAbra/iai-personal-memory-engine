@@ -1,8 +1,10 @@
 {
   "name": "iai-mcp-wrapper",
-  "version": "3.3.0",
-  "description": "TypeScript MCP wrapper for IAI-MCP Python core",
+  "version": "3.3.1",
+  "private": true,
+  "description": "MCP server for iai-memory: a TypeScript front end to the local engine",
   "author": "Areg Noya",
+  "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
   "bin": {

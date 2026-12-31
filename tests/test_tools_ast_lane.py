@@ -1,17 +1,3 @@
-"""End-to-end coverage for the Python AST index lane: its own on-disk
-segment/manifest store, the `index_all` 4th-step publish, and
-go-to-definition -- the `goto-def` `code_search` lane and its
-`iai-tools search-goto-def` CLI counterpart, both rendering off the SAME
-`goto_definition` glue body.
-
-`code_search`/`iai-tools` resolve their default store under
-`Path.home()`, bound at IMPORT time -- an in-process `store_root=`
-override cannot reach that path. Every test here runs the real CLI (or
-the built MCP server) as a subprocess with `HOME` pointed at a fresh
-temp directory, mirroring tests/test_tools_xref_reverse_query.py's
-hermetic pattern.
-"""
-
 from __future__ import annotations
 
 import json
@@ -26,11 +12,6 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 WRAPPER = REPO / "mcp-wrapper"
-
-
-# --------------------------------------------------------------------------
-# CLI subprocess helpers (mirrors test_tools_xref_reverse_query.py)
-# --------------------------------------------------------------------------
 
 
 def _cli_env(home_dir: Path) -> dict:
@@ -69,11 +50,6 @@ def _new_home_and_corpus(tmp_path: Path) -> "tuple[Path, Path]":
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     return home_dir, corpus
-
-
-# --------------------------------------------------------------------------
-# MCP server subprocess helpers (mirrors test_tools_xref_reverse_query.py)
-# --------------------------------------------------------------------------
 
 
 def _wrapper_dist() -> Path:
@@ -178,12 +154,6 @@ def _terminate(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
-
-
-# --------------------------------------------------------------------------
-# Same-file go-to-def, resolved, round-tripped across a second, separate
-# CLI process (proves persistence, not an in-memory shortcut).
-# --------------------------------------------------------------------------
 
 
 def test_goto_def_resolves_a_same_file_definition_end_to_end(tmp_path: Path) -> None:
@@ -321,12 +291,6 @@ def test_mcp_code_search_goto_def_lane_requires_from_path(
         _terminate(proc)
 
 
-# --------------------------------------------------------------------------
-# The AST lane as a full 4th lockstep lane: coexistence, cross-file-via-
-# import resolution, broken-file degradation, and the honest status axis.
-# --------------------------------------------------------------------------
-
-
 def test_index_all_builds_a_4th_ast_store_alongside_whole_symbol_xref(tmp_path: Path) -> None:
     home_dir, corpus = _new_home_and_corpus(tmp_path)
     (corpus / "alpha.py").write_text("def zebracorncoexist():\n    return 1\n")
@@ -357,7 +321,6 @@ def test_goto_def_resolves_cross_file_via_an_already_resolved_import(tmp_path: P
     assert payload["hits"][0]["path"] == str(def_file.resolve())
     assert payload["hits"][0]["line"] == 1
 
-    # Own-file definition still wins first.
     own_file_payload = _run_cli_json(
         home_dir, "search-goto-def", "cross_file_target", "--from-path", str(def_file)
     )
@@ -448,10 +411,6 @@ def test_index_all_skips_ast_parsing_for_the_command_output_store(tmp_path: Path
 
 
 def test_ast_lane_converges_after_a_crash_between_the_rust_and_ast_publish(tmp_path: Path) -> None:
-    # Explicit store roots throughout -- never the `default_*_store_root()`
-    # accessors, whose `_DEFAULT_IAI_ROOT` binds to the REAL `Path.home()`
-    # at module-import time and cannot be redirected by mutating
-    # `os.environ["HOME"]` from inside an already-running process.
     sys.path.insert(0, str(REPO / "src"))
     from iai_mcp.tools import goto_definition, index_all
     import iai_mcp_tools_core as _native
@@ -469,17 +428,11 @@ def test_ast_lane_converges_after_a_crash_between_the_rust_and_ast_publish(tmp_p
     symbol_root.mkdir(parents=True, exist_ok=True)
     xref_root.mkdir(parents=True, exist_ok=True)
 
-    # Simulates a crash AFTER the Rust 3-lane index_all returns but BEFORE
-    # the Python-side AST step runs -- the AST lane is left one batch
-    # behind, but loadable (there is simply no AST store yet). A go-to-def
-    # query against it must report not_indexed, never raise.
     _native.index_all(str(root), str(symbol_root), str(xref_root), [str(target_file)])
     assert not ast_root.exists() or not any(ast_root.iterdir())
     result = goto_definition("zebracornconverge", from_path=str(target_file), ast_store_root=ast_root)
     assert result["status"] == "not_indexed"
 
-    # The next full index_all call, given the SAME explicit roots,
-    # converges the AST lane.
     index_all(
         [str(target_file)],
         store_root=root,
@@ -489,13 +442,6 @@ def test_ast_lane_converges_after_a_crash_between_the_rust_and_ast_publish(tmp_p
     )
     converged = goto_definition("zebracornconverge", from_path=str(target_file), ast_store_root=ast_root)
     assert converged["status"] == "resolved"
-
-
-# --------------------------------------------------------------------------
-# stale-path pre-gate: a re-index re-parses only a changed file; a cold
-# index parses every file; the stale set comes solely from the AST
-# manifest's own file_index content hashes.
-# --------------------------------------------------------------------------
 
 
 def test_stale_paths_gate_reindex_reparses_only_the_changed_file(tmp_path: Path) -> None:
@@ -525,7 +471,6 @@ def test_stale_paths_gate_reindex_reparses_only_the_changed_file(tmp_path: Path)
     n_files_before, gen_before = _native.ast_manifest_stats(str(ast_root))
     assert n_files_before == 2
 
-    # Change only `a.py`; `b.py` is byte-identical.
     a.write_text("def a_def():\n    return 999\n")
 
     stale = _native.stale_paths(str(ast_root), [str(a.resolve()), str(b.resolve())])
@@ -542,7 +487,7 @@ def test_stale_paths_gate_reindex_reparses_only_the_changed_file(tmp_path: Path)
     )
     n_files_after, gen_after = _native.ast_manifest_stats(str(ast_root))
     assert n_files_after == 2
-    assert gen_after > gen_before, "re-indexing the genuinely changed file must bump generation"
+    assert gen_after > gen_before, "re-indexing the changed file must bump generation"
 
 
 def test_cold_index_of_a_fresh_ast_store_treats_every_file_as_stale(tmp_path: Path) -> None:
@@ -561,13 +506,6 @@ def test_cold_index_of_a_fresh_ast_store_treats_every_file_as_stale(tmp_path: Pa
     assert set(stale) == {str(a.resolve()), str(b.resolve())}, (
         "a fresh AST store's empty file_index must report every path stale"
     )
-
-
-# --------------------------------------------------------------------------
-# index_all's AST step degrades one bad file rather than aborting the
-# whole batch -- both a re-read failure (file removed/truncated between
-# the earlier decodability check and here) and a native publish failure.
-# --------------------------------------------------------------------------
 
 
 def test_index_all_degrades_a_file_that_disappears_before_the_ast_reread(
@@ -706,16 +644,6 @@ def test_index_all_survives_a_native_ast_publish_failure(
     )
 
 
-# --------------------------------------------------------------------------
-# Source hygiene: this plan's own touched source must carry no
-# planning-process identifier (phase/plan/task/wave/decision code, internal
-# doc ref, "Constitutional" framing) in any comment/string/name. Native
-# grep/rg/find are hard-blocked -- implemented with plain Python string/regex
-# matching instead. Filters out this guard's own defining lines rather than
-# gating a raw match count at zero, so the pattern's own definition never
-# self-trips the scan.
-# --------------------------------------------------------------------------
-
 _PLANNING_MARKER_RE = re.compile(
     r"\bCODE-\d+\b"
     r"|\bPhase\s+\d+\b"
@@ -740,9 +668,6 @@ _TOUCHED_SOURCE_FILES = [
 
 
 def test_touched_source_carries_no_planning_process_identifiers() -> None:
-    # Scoped to the production surfaces this plan modified -- NOT this test
-    # module itself, whose own meta-commentary about the check necessarily
-    # names the very substrings the check looks for.
     offenders: list[str] = []
     for path in _TOUCHED_SOURCE_FILES:
         text = path.read_text()

@@ -71,12 +71,3 @@ def test_trajectory_bench_main_runs(tmp_path, capsys):
 
     code = main(n_sessions=5, store_path=tmp_path)
     assert code in (0, 1)
-
-
-def test_trajectory_bench_accepts_real_logs_flag(tmp_path):
-    from bench.trajectory import main
-
-    code = main(
-        n_sessions=3, real_logs_path=None, store_path=tmp_path,
-    )
-    assert code in (0, 1)

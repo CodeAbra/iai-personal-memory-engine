@@ -92,10 +92,6 @@ def test_save_creates_json_file(store):
     assert "key" in data
 
 def test_rank_columns_survive_cache_round_trip(store):
-    # Every rank column the payload carries must survive save->load with a
-    # NON-EMPTY value: the serializer whitelists keys, and a key missing
-    # there silently kills the matching rank term (aaak overlap, age
-    # decay, stability) for every cache-served recall until a rebuild.
     assignment = _make_assignment()
     nid = uuid4()
     payload = {
@@ -251,10 +247,6 @@ def test_build_runtime_graph_invalidates_on_record_added(store, tmp_path):
         wraps=runtime_graph_cache.compute_assignment_in_child,
     ) as detect_spy:
         retrieve.build_runtime_graph(store)
-        # Stale-while-revalidate: the window-crossing writes invalidate the
-        # warm bundle, the awake call serves the stale bundle immediately,
-        # and the rebuild (with detection) runs on the single-flight
-        # refresher thread — join it before asserting.
         refresher = getattr(store, "_graph_refresh_thread", None)
         if refresher is not None:
             refresher.join(timeout=120)
@@ -404,7 +396,6 @@ def test_save_writes_ciphertext_no_plaintext_surface(store):
 
 def test_save_then_try_load_preserves_surface_byte_for_byte(store):
     rid = uuid4()
-    # non-English fixture data: multilingual behavior under test — keep
     surface = "user сказал важное — please remember this 重要"
     node_payload = {
         str(rid): {
@@ -454,8 +445,6 @@ def test_v2_plaintext_lazy_migrates_to_v3(store):
         "max_degree": 1,
         "saved_at": "2026-04-29T00:00:00Z",
     }
-    # The cache version is the LAST key component whatever the key arity —
-    # mirror the loader's expected-legacy-key derivation exactly.
     legacy_data["key"][-1] = runtime_graph_cache.LEGACY_CACHE_VERSION_PLAINTEXT
     path.write_text(json.dumps(legacy_data), encoding="utf-8")
 
@@ -473,8 +462,6 @@ def test_v2_plaintext_lazy_migrates_to_v3(store):
         "post-migration on-disk bytes must not contain the legacy plaintext"
     )
 
-
-# --- coldness-aware rebuild gate -----------------------------------------
 
 @pytest.fixture(autouse=True)
 def _hermetic_home(monkeypatch, tmp_path):
@@ -577,8 +564,6 @@ def _structural_snapshot(store) -> tuple:
     rgc = runtime_graph_cache
     assignment, rich_club, _max_degree, src, _node_degrees = rgc.load_recall_structural(store)
     ntc = getattr(assignment, "node_to_community", {})
-    # Community UUIDs are minted per detection; compare the partition (grouping)
-    # plus the rich-club node set — the observable recall surface.
     groups: dict = {}
     for nid, cid in ntc.items():
         groups.setdefault(cid, set()).add(str(nid))
@@ -590,18 +575,15 @@ def test_reused_instance_recall_parity(tmp_path, _reset_rgc_state):
     rgc = runtime_graph_cache
     store = _thick_store(tmp_path)
 
-    # Reused-instance path: build through the persistent holder, snapshot recall.
     rgc._rebuild_and_save_rgc(store, force=True)
     reused_snapshot = _structural_snapshot(store)
 
-    # Fresh path: drop the persistent instance so the next rebuild allocates a
-    # new MemoryGraph, then snapshot recall over the same store + generation line.
     rgc._persistent_graph = None
     rgc._rebuild_and_save_rgc(store, force=True)
     fresh_snapshot = _structural_snapshot(store)
 
-    assert reused_snapshot[0] == fresh_snapshot[0]  # partition identical
-    assert reused_snapshot[1] == fresh_snapshot[1]  # rich-club identical
+    assert reused_snapshot[0] == fresh_snapshot[0]
+    assert reused_snapshot[1] == fresh_snapshot[1]
     assert reused_snapshot[2] in ("overlay", "normal")
 
 

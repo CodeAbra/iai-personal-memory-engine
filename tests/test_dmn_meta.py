@@ -142,9 +142,6 @@ def test_reflection_synthesize_returns_semantic_record(
     assert isinstance(prov.get("recalled_count"), int)
 
     assert len(synth.embedding) == store._embed_dim
-    # A REAL embedding is required: the promised "re-embed at next REM" never
-    # ran, and zero-vector records surface as 0.000-score junk on every
-    # degraded recall lane while occupying ANN slots.
     assert any(v != 0.0 for v in synth.embedding), (
         "synthesised record must carry a real embedding of its surface"
     )
@@ -152,15 +149,10 @@ def test_reflection_synthesize_returns_semantic_record(
 def test_meta_analyst_snapshot_counts_correct(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
 
-    # The event vocabulary the store actually writes: recall dispatches emit
-    # recall_dispatched; every insert passes the pattern-separation gate.
     for _ in range(4):
         write_event(store, "recall_dispatched", {"cue": "alice"})
     for _ in range(3):
         write_event(store, "pattern_separation_pass", {"text": "bob fact"})
-    # The one per-completed-cycle event the pipeline actually writes to the
-    # store events table (sleep_step_completed goes only to the
-    # lifecycle-log sink and never lands in query_events).
     for _ in range(2):
         write_event(
             store,
@@ -198,12 +190,12 @@ def test_meta_analyst_snapshot_counts_correct(tmp_path: Path) -> None:
     assert snap["breach_count"] == 1, (
         f"breach_count mismatch: expected 1, got {snap['breach_count']}"
     )
-    assert snap["erasure_count"] == 5, (
-        f"erasure_count mismatch: expected 5, got {snap['erasure_count']}"
+    assert "erasure_count" not in snap, (
+        f"stored erasure_agent_pass events must be ignored, got snapshot={snap}"
     )
 
-    assert snap["average_record_count_delta"] == -2.0, (
-        f"average_record_count_delta proxy mismatch: expected -2.0, "
+    assert snap["average_record_count_delta"] == 3.0, (
+        f"average_record_count_delta proxy mismatch: expected 3.0, "
         f"got {snap['average_record_count_delta']!r}"
     )
 
@@ -296,9 +288,6 @@ def test_dmn_reflection_step_runs_end_to_end(
 def test_dmn_empty_window_inserts_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A genuinely quiet window writes NOTHING: a real-embedded 'captured 0
-    turns' record is a valid ANN neighbor for vague cues — junk that can
-    actually surface on degraded recall."""
     monkeypatch.setenv("IAI_MCP_DMN_DRY_RUN", "false")
 
     store = _make_store(tmp_path)

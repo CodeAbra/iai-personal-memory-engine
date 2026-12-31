@@ -1,9 +1,3 @@
-"""Tracer proving stored `valence` reaches the rank-time multiplier via the
-DOMINANT graph-pool candidate path (`records_cache` built from
-`graph.get_payload(...)`), not only the store-fallback decode. Also covers
-the `raise_valence` writer: it persists, clamps, and honors its kill-switch
-so an unwritten store recalls byte-identically to today.
-"""
 from __future__ import annotations
 
 import dataclasses
@@ -34,9 +28,6 @@ from iai_mcp.retrieve import build_runtime_graph  # noqa: E402
 from iai_mcp.store import MemoryStore  # noqa: E402
 from iai_mcp.types import MemoryRecord  # noqa: E402
 
-# Byte-identity contract: the live critic step must stay frozen. A
-# committed accidental edit would pass a base-less `git diff`; a
-# content-hash fence does not.
 _RECONSOLIDATION_STEP_SHA256 = (
     "64eedfe0a0caa315eaf42d7c2f447690c9dcb8beaecbd8d17ca2fccd9db010ce"
 )
@@ -47,8 +38,6 @@ _RECONSOLIDATION_CRITIC_SHA256 = (
 _SEED = 0
 _TOP_K = 10
 
-# One home_renovation sentence -- not in the corpus's verbatim-topic set, so
-# a plain "concept" cue reaches it without a verbatim-quote wrapper.
 _TARGET_SURFACE = (
     "Alice's kitchen renovation contractor recommended quartz countertops "
     "over granite."
@@ -72,13 +61,6 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_graph_pool_payload_carries_stored_valence(tmp_path, monkeypatch, driver):
-    """A positive valence written directly to the records column is decoded
-    by the cold graph-build stream, carried into the persistent graph's node
-    payload, and resolves via `graph.get_payload(rid)` for a graph-pool
-    candidate -- proving the DOMINANT read path (not only the store
-    fallback) actually carries the value pipeline.py's rank multiplier
-    reads.
-    """
     _select_driver(driver, monkeypatch)
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / f"valence-graph-pool-{driver}"
@@ -152,10 +134,6 @@ def _hit_for(hits, record_id):
 
 
 def _rebuild_graph_after_write(store: MemoryStore):
-    """Mirrors the production write-then-recall sequence: a warm graph
-    bundle is never live-patched by a valence write, so the cache must be
-    explicitly invalidated and rebuilt for the new column value to reach a
-    fresh graph payload."""
     from iai_mcp import runtime_graph_cache
 
     runtime_graph_cache.invalidate(store)
@@ -210,10 +188,6 @@ def test_raise_valence_persists_moves_score_and_fires_xval(tmp_path, monkeypatch
 def test_raise_valence_live_patches_warm_graph_without_rebuild(
     tmp_path, monkeypatch, driver,
 ):
-    """Production propagation path: raise_valence must reach the graph
-    object already built by build_runtime_graph in place, via the
-    registered graph-sync hook, without an explicit
-    runtime_graph_cache.invalidate() + rebuild in between."""
     from iai_mcp import runtime_graph_cache
 
     store, graph, assignment, rich_club, embedder, records = _build_valence_store(
@@ -290,8 +264,6 @@ def test_raise_valence_write_off_kill_switch_leaves_recall_byte_identical(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_raise_valence_refuses_to_lower_existing_value(tmp_path, monkeypatch, driver):
-    """Monotone-raise guard: a call with a new_value at or below the current
-    stored valence must be a no-op, not a silent lower."""
     store, _graph, _assignment, _rich_club, _embedder, records = _build_valence_store(
         driver, tmp_path, monkeypatch,
     )
@@ -377,9 +349,6 @@ def _mark_labile(store: MemoryStore, record_id: uuid.UUID) -> None:
 def test_sleep_step_live_patches_warm_graph_without_rebuild(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str,
 ) -> None:
-    """Production caller path: the sleep step (the only real caller of
-    raise_valence) must live-patch an already-built graph object in place,
-    not just a direct store.raise_valence call driven by a test."""
     _select_driver(driver, monkeypatch)
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / f"valence-sleep-step-live-{driver}"
@@ -418,8 +387,6 @@ def test_sleep_step_live_patches_warm_graph_without_rebuild(
 def test_step_writes_only_the_valence_column(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str,
 ) -> None:
-    """Single-column-write fence: every other field, including
-    literal_surface, is byte-identical before and after the step runs."""
     store = _make_valence_facade_store(driver, tmp_path, monkeypatch)
     embed_dim = store._embed_dim
     rec = _make_valence_test_record(embed_dim, "alice single column record")

@@ -58,7 +58,7 @@ def _decode_spool_events(spool_path: Path) -> list[dict]:
 
     events = []
     lines = spool_path.read_text(encoding="utf-8").splitlines()
-    for raw in lines[1:]:  # first line is the header, never an event
+    for raw in lines[1:]:
         if not raw.strip():
             continue
         events.append(json.loads(_decode_spool_line(raw)))
@@ -147,7 +147,7 @@ def _build_direct_device_home_tree(
     *,
     account: str = "11111111-2222-4333-8444-555555555555",
     device: str = "66666666-7777-4888-9999-aaaaaaaaaaaa",
-    ditto: str = "local_c7954de1-alice",
+    ditto: str = "local_00000001-alice",
 ) -> Path:
     claude_dir = cowork_session_root / account / device / ditto / ".claude"
     claude_dir.mkdir(parents=True, exist_ok=True)
@@ -175,8 +175,6 @@ def test_transcript_roots_finds_shared_and_agent_home(tmp_path, monkeypatch):
 
 
 def test_transcript_roots_finds_direct_device_home(tmp_path, monkeypatch):
-    """Regression: Desktop's current layout writes .claude directly under
-    device_dir/<local_uuid>/, with no intermediate agent/ level."""
     import iai_mcp.cli._cowork as cowork_mod
     from iai_mcp.transcript_sweep import _transcript_roots
 
@@ -194,9 +192,6 @@ def test_transcript_roots_finds_direct_device_home(tmp_path, monkeypatch):
 
 
 def test_transcript_roots_finds_both_shapes_together(tmp_path, monkeypatch):
-    """Both the legacy agent/ layout and the current direct layout can
-    coexist under the same account/device on a real machine -- both must be
-    discovered together, with no duplicates and no double-capture risk."""
     import iai_mcp.cli._cowork as cowork_mod
     from iai_mcp.transcript_sweep import _transcript_roots
 
@@ -238,11 +233,11 @@ def test_transcript_roots_env_override_validated(tmp_path, monkeypatch):
         str(tmp_path / "a" / ".." / ".." / "etc"),
     ):
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", invalid_value)
-        roots = _transcript_roots()  # must not raise
+        roots = _transcript_roots()
         assert valid_dir.resolve() not in {r.resolve() for r in roots}
 
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    roots = _transcript_roots()  # unset must not raise
+    roots = _transcript_roots()
     assert isinstance(roots, list)
 
 
@@ -305,8 +300,6 @@ def test_resolver_reuses_platform_helper_no_duplicate_table():
 def test_transcript_sweep_run_refuses_against_home_matching_the_account(
     iai_home, monkeypatch, capsys,
 ):
-    """Pins: HOME resolving to the same path pwd.getpwuid reports refuses;
-    --allow-live-home and the scheduled-run env marker both bypass it."""
     import pwd
 
     import iai_mcp.transcript_sweep as mod
@@ -331,8 +324,6 @@ def test_transcript_sweep_run_refuses_against_home_matching_the_account(
 
 
 def test_transcript_sweep_run_never_refuses_a_tmp_home(iai_home, monkeypatch):
-    """Pins: an unfaked pwd lookup (real account home) never matches a
-    tmp-dir HOME, so a normal test run is never refused."""
     import iai_mcp.transcript_sweep as mod
     from iai_mcp.cli import main
 
@@ -413,9 +404,6 @@ def test_since_line_preserves_tool_trailer_boundary_across_resume(iai_home):
     pass1_path, pass1_pending, pass1_seen = _write_deferred_captures_impl(
         session_id, transcript_path, cwd=str(iai_home), max_turns=2,
     )
-    # Decode immediately: the auto-generated spool filename is keyed on
-    # session id + wall-clock second + pid, so a second same-session call
-    # within the same second would silently overwrite this exact path.
     pass1_events = _decode_spool_events(pass1_path)
 
     pass2_path, _pass2_pending, _pass2_seen = _write_deferred_captures_impl(
@@ -451,7 +439,7 @@ def test_should_sweep_waits_for_quiet_window_on_active_file(tmp_path):
 
     p = tmp_path / "active.jsonl"
     p.write_text("data", encoding="utf-8")
-    prior = _SweepState(mtime_ns=0, size=1, lines_swept=1)  # differs -> "changed"
+    prior = _SweepState(mtime_ns=0, size=1, lines_swept=1)
     assert _should_sweep(p, prior, now=time.time()) is False
 
 
@@ -480,10 +468,6 @@ def test_first_sweep_bound_caps_unseen_large_transcript(iai_home, monkeypatch):
 
 
 def test_torn_final_line_not_lost_on_first_sweep(iai_home, monkeypatch):
-    """A first-ever sweep (no quiet-window delay) that reads a transcript
-    while its final line is still mid-write must not count that line
-    toward the persisted high-water mark -- the writer finishes it and a
-    later pass must still capture it, exactly once."""
     import iai_mcp.transcript_sweep as mod
 
     monkeypatch.setattr(mod, "QUIET_WINDOW_SEC", 0)
@@ -513,32 +497,26 @@ def test_torn_final_line_not_lost_on_first_sweep(iai_home, monkeypatch):
 
     summary = mod.sweep_once(roots=[claude_root])
     assert summary["files_seen"] == 1
-    assert summary["lines_staged"] == 1  # the torn tail must not be counted
+    assert summary["lines_staged"] == 1
 
     state = mod._read_sweep_state(session_id)
     assert state is not None
-    assert state.lines_swept == 1  # high-water mark withheld past the torn line
+    assert state.lines_swept == 1
 
-    # The writer finishes the line.
     transcript_path.write_text(first_line + "\n" + second_line + "\n", encoding="utf-8")
 
     summary2 = mod.sweep_once(roots=[claude_root])
-    assert summary2["lines_staged"] == 1  # only the newly-completed turn
+    assert summary2["lines_staged"] == 1
 
     state2 = mod._read_sweep_state(session_id)
     assert state2 is not None
     assert state2.lines_swept == 2
 
-    # An unchanged file is a no-op: the completed turn was staged exactly
-    # once, never re-staged.
     summary3 = mod.sweep_once(roots=[claude_root])
     assert summary3["sessions_staged"] == 0
 
 
 def test_malformed_midfile_line_logged_and_skipped(iai_home, caplog):
-    """A genuinely malformed (not torn) line -- complete, newline-
-    terminated, but not valid JSON -- must be skipped with a logged
-    warning and never block later lines or get retried forever."""
     import logging
 
     from iai_mcp.capture import _write_deferred_captures_impl
@@ -562,15 +540,13 @@ def test_malformed_midfile_line_logged_and_skipped(iai_home, caplog):
             session_id, transcript_path, cwd=str(iai_home),
         )
 
-    assert seen == 3  # the malformed line still advances the count -- never re-attempted
+    assert seen == 3
     assert any("malformed" in r.message.lower() for r in caplog.records)
     events = _decode_spool_events(out_path)
     assert len(events) == 2
 
 
 def test_sweep_isolates_one_failing_transcript_others_still_swept(iai_home, monkeypatch):
-    """One transcript raising inside the per-file body must not abort the
-    pass -- every other transcript is still discovered and staged."""
     import iai_mcp.transcript_sweep as mod
 
     claude_root = iai_home / ".claude"
@@ -605,7 +581,7 @@ def test_sweep_isolates_one_failing_transcript_others_still_swept(iai_home, monk
     good_state = mod._read_sweep_state(good_id)
     assert good_state is not None
     bad_state = mod._read_sweep_state(bad_id)
-    assert bad_state is None  # the failing file never reached the state write
+    assert bad_state is None
 
 
 def test_orphan_sweep_state_reclaimed_when_transcript_removed(iai_home):
@@ -651,9 +627,6 @@ def test_write_sweep_state_concurrent_writers_same_session_do_not_race(iai_home,
     tmp_names_lock = threading.Lock()
 
     def barrier_replace(src, dst):
-        # Both writers must have finished their own tmp-file write before
-        # either is allowed to replace -- this forces the exact interleaving
-        # a real race requires, deterministically, instead of hoping for it.
         with tmp_names_lock:
             tmp_names.append(Path(src).name)
         barrier.wait(timeout=5)
@@ -670,7 +643,7 @@ def test_write_sweep_state_concurrent_writers_same_session_do_not_race(iai_home,
                 session_id,
                 mod._SweepState(mtime_ns=lines_swept, size=lines_swept, lines_swept=lines_swept),
             )
-        except BaseException as exc:  # noqa: BLE001 -- collected and asserted below
+        except BaseException as exc:  # noqa: BLE001
             with errors_lock:
                 errors.append(exc)
 
@@ -689,9 +662,6 @@ def test_write_sweep_state_concurrent_writers_same_session_do_not_race(iai_home,
     assert set(raw) == {"mtime_ns", "size", "lines_swept", "pending_tools"}
     assert raw["lines_swept"] in (1, 2)
 
-    # Regression guard: the stale-tmp GC in capture.py reaps orphans by
-    # matching `\.tmp\d*$` on the tmp basename. A tmp name that drifts from
-    # this shape (e.g. dots or hex letters) silently escapes that GC.
     assert len(tmp_names) == 2
     gc_pattern = re.compile(r"\.tmp\d*$")
     for name in tmp_names:

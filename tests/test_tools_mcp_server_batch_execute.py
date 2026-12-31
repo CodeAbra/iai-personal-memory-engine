@@ -1,11 +1,3 @@
-"""batch_execute tool end-to-end through the real resident executor daemon.
-
-Follows tests/test_tools_mcp_server_execute.py's shape: a real subprocess
-against a temp IAI_TOOLS_ROOT/socket, never a live ~/.iai-tools/. Skips (does
-not fail) only when iai_tools_execd truly cannot be found -- this test's
-whole purpose is exercising the real executor, never a stub.
-"""
-
 from __future__ import annotations
 
 import json
@@ -52,9 +44,6 @@ _TEST_IDLE_SECS = 1.0
 @pytest.fixture
 def exec_env(tmp_path: Path):
     root = tmp_path / "iai-tools-root"
-    # AF_UNIX's sun_path is capped at ~104 bytes on macOS -- pytest's own
-    # tmp_path nests several directories deep and overflows that, so the
-    # socket lives in its own short-path directory directly under /tmp.
     sock_dir = Path(tempfile.mkdtemp(prefix="iai-tools-mcp-", dir="/tmp"))
     sock_path = sock_dir / ".execd.sock"
     try:
@@ -185,21 +174,17 @@ def test_batch_execute_returns_results_in_input_order_bounded_and_failure_as_res
         results = structured["results"]
         assert len(results) == 4, results
         for element in results:
-            # exact key set -- also proves no auto-index field (indexed/refused/index_error) leaks in
             assert set(element.keys()) == {"run_id", "state", "stdout", "stderr"}, element
 
-        # input order, not completion order -- the sleepy command stays first
         assert "first" in results[0]["stdout"], results[0]
         assert "second" in results[1]["stdout"], results[1]
 
-        # bounded tail: non-empty but shorter than what the command emitted
         large_stdout = results[2]["stdout"]
         assert large_stdout, "expected non-empty bounded output"
         assert len(large_stdout) < emitted_bytes, (
             f"expected the tail to be bounded below {emitted_bytes} bytes, got {len(large_stdout)}"
         )
 
-        # a per-command failure surfaces as a result element, not an MCP error
         assert results[3]["state"] == "exited:1", results[3]
     finally:
         proc.terminate()

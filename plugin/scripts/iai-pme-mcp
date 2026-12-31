@@ -1,18 +1,12 @@
 #!/bin/sh
-# Launch the MCP server that ships inside the installed iai-pme package.
-#
-# The wrapper's location differs between a wheel install and an editable
-# checkout, so resolution is delegated to the package itself rather than
-# guessed here. IAI_MCP_PYTHON pins the interpreter when the package lives in a
-# venv that is not first on PATH.
 set -eu
 
+if [ -n "${PYTHONPATH:-}" ]; then
+    PYTHONPATH=$(printf '%s\n' "$PYTHONPATH" | LC_ALL=C tr ':' '\n' | LC_ALL=C sed -n '/^\//p' | paste -s -d: -)
+fi
+
 resolve_wrapper() {
-    # A script read from stdin runs with the working directory first on
-    # sys.path; drop it so a project folder cannot stand in for the package.
-    "$1" - <<'PY' 2>/dev/null || true
-import sys
-sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+    "$1" -P - <<'PY' 2>/dev/null || true
 try:
     from iai_mcp.cli._capture import _resolve_wrapper_path
     print(_resolve_wrapper_path())
@@ -31,8 +25,7 @@ for interpreter in "${IAI_MCP_PYTHON:-}" python3.12 python3.11 python3; do
         echo "iai-pme: node is required to run the MCP server (Node.js 18+)." >&2
         exit 1
     }
-    # shellcheck disable=SC2093 # the loop and the message below are the
-    # not-found path: exec only returns if node itself failed to start.
+    # shellcheck disable=SC2093
     exec node "${wrapper}"
 done
 

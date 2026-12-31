@@ -66,7 +66,7 @@ def test_daemon_down_first_call_returns_full_structural_gold(monkeypatch, tmp_pa
     ann_top_k = {r.id for r, _ in store.query_similar(cue_vec, k=K_CANDIDATES)}
     assert UUID(int=5) not in ann_top_k, (
         f"PRECONDITION FAILED: UUID(5) is a DIRECT ANN top-{K_CANDIDATES} hit — "
-        f"the 2-hop spread is not load-bearing; the gate would be hollow. "
+        f"the test does not exercise the 2-hop spread. "
         f"store size={store.active_records_count()}."
     )
 

@@ -1,18 +1,3 @@
-//! Regression: a leaf merge under a byte-full interior node must not cascade
-//! into an interior merge that overflows one page.
-//!
-//! Interior cells carry variable-length varint keys, so two interior siblings
-//! that look mergeable by count can exceed a page by bytes. The delete
-//! rebalance must judge interior occupancy by bytes (like the leaf path) and,
-//! when a merge cannot fit, redistribute instead of erroring with
-//! "interior page overflow while packing cells".
-//!
-//! The tree is hand-built at the page level: a root over two interior
-//! siblings, each packed to byte capacity with 9-byte-varint separators, each
-//! child a small leaf. Driving this through random inserts is unreliable —
-//! the failing shape needs full interior pages, which the fuzzer rarely holds
-//! at the moment of a delete cascade.
-
 use std::collections::HashSet;
 
 use lillibrain::btree::cursor::leaf_max_cells;
@@ -25,7 +10,6 @@ use lillibrain::check::page_census;
 use lillibrain::freelist::alloc_page;
 use lillibrain::pager::Pager;
 
-// Keys in this range encode as 9-byte varints, the widest interior cell.
 const KEY_BASE: i64 = 0x0100_0000_0000_0000;
 const KEY_STEP: i64 = 1_000;
 
@@ -35,8 +19,6 @@ struct Subtree {
     leaves: Vec<u32>,
 }
 
-/// Build an interior node packed to byte capacity: small two-cell leaves, one
-/// separator per leaf after the first, keys drawn from `counter`.
 fn build_full_interior(pager: &Pager, counter: &mut i64, first_leaf_cells: usize) -> Subtree {
     let mut leaves: Vec<u32> = Vec::new();
     let mut leaf_first_keys: Vec<i64> = Vec::new();
@@ -89,9 +71,6 @@ fn chain_leaves(pager: &Pager, all_leaves: &[u32]) {
 
 #[test]
 fn leaf_merge_under_byteful_interior_completes_without_overflow() {
-    // The production shape needs DEFAULT thresholds (no injected small cap):
-    // the count-based interior minimum then exceeds any real page's capacity,
-    // which is exactly the miscalibration under test.
     std::env::remove_var("LILLI_LEAF_MAX_CELLS");
     assert!(leaf_max_cells() >= 9999, "test requires default thresholds");
     if std::env::var("LILLI_FSYNC_MODE").is_err() {
@@ -104,8 +83,6 @@ fn leaf_merge_under_byteful_interior_completes_without_overflow() {
 
     let root = alloc_page(&pager).unwrap();
     let mut counter = KEY_BASE;
-    // First leaf of the left subtree holds ONE cell so a single-key delete
-    // empties it and forces a leaf merge with its right neighbour.
     let left = build_full_interior(&pager, &mut counter, 1);
     let right = build_full_interior(&pager, &mut counter, 2);
 
@@ -124,17 +101,12 @@ fn leaf_merge_under_byteful_interior_completes_without_overflow() {
         .len();
     assert!(left_keys_before > 200, "left interior must be byte-full");
 
-    // Empty the first leaf and rebalance it: leaf merge -> separator removal
-    // from the byte-full left interior. Before the byte-driven rules this
-    // cascaded into an interior merge that could not fit one page and the
-    // whole delete failed with an integrity error.
     let first_leaf = left.leaves[0];
     let empty = write_leaf_from_raw(&[], left.leaves[1]).unwrap();
     pager.write_page(first_leaf, &empty).unwrap();
     let path_stack = vec![(root, 0usize), (left.page_no, 0usize)];
     rebalance_leaf(&pager, path_stack, first_leaf).unwrap();
 
-    // The tree must stay structurally sound and page-conservative.
     let census_after = page_census(&pager, root).unwrap();
     let accounted: HashSet<u32> = census_after
         .tree_nodes
@@ -156,8 +128,6 @@ fn leaf_merge_under_byteful_interior_completes_without_overflow() {
          leaf moves to the freelist, nothing leaks, nothing appears)"
     );
 
-    // Both interior siblings must still be readable and jointly hold one
-    // separator less than before (the merged leaf's).
     let left_node = read_interior_node(&pager.read_page(left.page_no).unwrap()).unwrap();
     let right_node = read_interior_node(&pager.read_page(right.page_no).unwrap()).unwrap();
     assert_eq!(left_node.keys.len(), left_keys_before - 1);

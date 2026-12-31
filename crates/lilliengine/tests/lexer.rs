@@ -1,12 +1,5 @@
-//! Lexer parity tests: the Rust tokenizer must emit the same token stream the
-//! reference Python lexer produces for the supported subset.
-
 use lilliengine::lexer::{tokenize, Token};
 
-/// Reduce a token stream to comparable `(kind, rendered_value)` pairs, where the
-/// rendered value mirrors what the reference Python `Token.value` carries (raw
-/// source text for STRING/BLOB, the decimal text for numbers, the operator
-/// string for OP, etc.). Keeps the assertions terse and parity-focused.
 fn kinds(toks: &[Token]) -> Vec<&'static str> {
     toks.iter()
         .map(|t| match t {
@@ -31,13 +24,13 @@ fn select_star_from_where_placeholder() {
     assert_eq!(
         kinds(&toks),
         vec![
-            "KEYWORD", // SELECT
-            "PUNCT",   // *
-            "KEYWORD", // FROM
-            "IDENT",   // records
-            "KEYWORD", // WHERE
-            "IDENT",   // id
-            "OP",      // =
+            "KEYWORD",
+            "PUNCT",
+            "KEYWORD",
+            "IDENT",
+            "KEYWORD",
+            "IDENT",
+            "OP",
             "PLACEHOLDER",
             "EOF",
         ]
@@ -83,9 +76,6 @@ fn blob_literal_keeps_source_form() {
 
 #[test]
 fn string_literal_keeps_surrounding_quotes() {
-    // The reference lexer keeps the raw quoted form; the parser strips the
-    // outer quotes later. The single-quote regex is not doubled-quote aware,
-    // so 'it''s' splits into two STRING tokens exactly as the reference does.
     let toks = tokenize("'hello'").unwrap();
     match &toks[0] {
         Token::Str(raw) => assert_eq!(raw, "'hello'"),
@@ -137,7 +127,6 @@ fn operators_are_single_tokens_and_normalized() {
             _ => None,
         })
         .collect();
-    // == normalizes to =; every other comparison operator is carried verbatim.
     assert_eq!(ops, vec!["<=", ">=", "!=", "<>", "=", "<", ">"]);
 }
 

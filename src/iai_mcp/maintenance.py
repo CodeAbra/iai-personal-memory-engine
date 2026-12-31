@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import logging
-import multiprocessing
 import os
 import tempfile
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from typing import Any, Iterator
+
+from iai_mcp._spawn import spawn_context
 
 logger = logging.getLogger(__name__)
 
@@ -17,28 +18,11 @@ HIPPO_COMPACT_INTERVAL_SEC: float = float(
 
 _HIPPO_TABLES_TO_COMPACT: tuple[str, ...] = ("records", "edges", "events")
 
-# Page-cache budget held during the full-table maintenance scans (count/size).
-# The maintenance pass walks every table page through the engine's Python
-# pager; without a bound the cache would retain the whole working set resident
-# for the duration of the pass. A tight budget keeps the resident page set
-# small (~1 MB) during the scans, then the prior budget — the much larger
-# steady-state read budget — is restored so normal recall reads are unaffected.
-# 256 KiB / 8 KiB-per-page = 32 resident pages — small enough that the
-# maintenance pass's peak stays comfortably under the watchdog-relevant bound
-# while keeping enough hot pages to avoid pathological re-read thrashing.
 _MAINTENANCE_SCAN_CACHE_KIB: int = 256
 
 
 @contextmanager
 def _bounded_scan_cache(db: Any) -> Iterator[None]:
-    """Temporarily tighten the engine page-cache budget around a scan-heavy pass.
-
-    Applies only to the in-tree pager connection (which exposes ``_pager``);
-    on the native sqlite3 driver the page cache lives in C and is already
-    bounded by its own ``cache_size`` PRAGMA, so this is a no-op there. The
-    prior budget is captured and restored on exit so the connection's general
-    read budget is unchanged after the pass.
-    """
     conn = getattr(db, "_conn", None) if db is not None else None
     pager = getattr(conn, "_pager", None) if conn is not None else None
     if conn is None or pager is None:
@@ -49,7 +33,6 @@ def _bounded_scan_cache(db: Any) -> Iterator[None]:
         conn.execute(f"PRAGMA cache_size=-{_MAINTENANCE_SCAN_CACHE_KIB}")
         yield
     finally:
-        # Restore the exact prior bound (page count or unbounded).
         try:
             pager.set_max_cached_pages(prior)
         except Exception:
@@ -90,10 +73,6 @@ def _measure_table_size_bytes(store: Any, table_name: str) -> int:
         return 0
 
 
-#: The timeout is a hang-stop, not a pace-setter: a healthy child finishes in
-#: seconds, so generous headroom only changes how long a genuine hang takes
-#: to die — while a tight budget kills healthy rebuilds whenever the machine
-#: (not the corpus) is busy, which is exactly when consolidation runs.
 _HNSW_WORKER_TIMEOUT_S: float = float(
     os.environ.get("IAI_MCP_HNSW_WORKER_TIMEOUT_S", "300.0")
 )
@@ -104,30 +83,11 @@ _HNSW_WORKER_TIMEOUT_PER_1K_S: float = float(
 
 
 def _worker_entry_hnsw(conn) -> None:  # noqa: ANN001
-    """Picklable spawn target for the hnswlib rebuild worker."""
     from iai_mcp.hnsw_rebuild_worker import _worker_entry
     _worker_entry(conn)
 
 
 def _rebuild_hnsw_in_child(db: Any) -> int:
-    """Rebuild the hnswlib ANN index in a spawn-context child worker.
-
-    The full numpy embedding matrix and hnswlib in-process allocation live
-    in the child's address space.  The OS reclaims them on child exit, so
-    the calling daemon process (i.e. parent) never sees the RSS spike.
-
-    The child saves the rebuilt index to a temp path; the parent loads it
-    into `db._hnsw_standby` and atomically swaps under `db._hnsw_lock`,
-    matching the double-buffer invariant.
-
-    Returns the number of records indexed (from the child's report).
-
-    Raises RuntimeError on worker failure or timeout.
-
-    AES-key fence: embedding BLOBs are raw float32; the child opens its own
-    read-only SQLite connection using only the file path.  No HippoDB, no
-    crypto module, and no key material crosses the process boundary.
-    """
     from iai_mcp.hippo import (
         HNSW_INITIAL_CAPACITY,
         HNSW_EF_CONSTRUCTION,
@@ -141,7 +101,6 @@ def _rebuild_hnsw_in_child(db: Any) -> int:
         raise RuntimeError("db has no _hippo_dir; cannot locate SQLite file")
     db_path = str(hippo_dir / "brain.sqlite3")
 
-    # Count active records to scale the timeout and set HNSW capacity.
     try:
         with db._conn_lock:
             count_row = db._conn.execute(
@@ -159,19 +118,10 @@ def _rebuild_hnsw_in_child(db: Any) -> int:
         3600.0,
     )
 
-    # Write the rebuilt index to a sibling temp file so the atomic rename is
-    # on the same filesystem as the live index.
     tmp_fd, tmp_path = tempfile.mkstemp(
         dir=str(hippo_dir), suffix=".hnsw.child.tmp"
     )
     os.close(tmp_fd)
-    # Serialize with in-process rebuilds: the child's DB read -> parent swap is
-    # the same build->swap window _rebuild_lock protects (see HippoDB). The
-    # journal opened here replays writes committed during the child build into
-    # the swapped-in buffer so they are not lost at the swap. EVERY statement
-    # after the acquire — journal open included — runs inside the try whose
-    # finally releases the lock: a leaked _rebuild_lock hangs every future
-    # rebuild (drains + consolidation) until daemon restart.
     rebuild_lock = getattr(db, "_rebuild_lock", None)
     if rebuild_lock is not None:
         rebuild_lock.acquire()
@@ -181,7 +131,7 @@ def _rebuild_hnsw_in_child(db: Any) -> int:
             with db._hnsw_lock:
                 db._ann_journal = []
             journal_opened = True
-        ctx = multiprocessing.get_context("spawn")
+        ctx = spawn_context()
         parent_conn, child_conn = ctx.Pipe(duplex=True)
         process = ctx.Process(
             target=_worker_entry_hnsw,
@@ -229,9 +179,6 @@ def _rebuild_hnsw_in_child(db: Any) -> int:
 
         rebuilt_count: int = int((result_payload or {}).get("rebuilt_count", 0))
 
-        # Load the child-built index and prepare the fresh label map OFF the
-        # recall lock — the lock below holds only for O(journal) replay plus
-        # two reference swaps, never a corpus scan or file I/O.
         from iai_mcp.hippo import _vecindex
         new_index = _vecindex.Index(space="cosine", dim=db._embed_dim)
         new_index.load_index(tmp_path, max_elements=cap, allow_replace_deleted=True)
@@ -247,18 +194,11 @@ def _rebuild_hnsw_in_child(db: Any) -> int:
                 db._apply_ann_journal(new_index, journal, new_label_map)
             standby = getattr(db, "_hnsw_standby", None)
             if standby is None:
-                # Standby not yet allocated (first post-boot OPTIMIZE_HIPPO
-                # before _allocate_standby_index ran): publish directly.
                 db._hnsw = new_index
             else:
-                # Atomic buffer swap: new_index becomes the active index.
                 db._hnsw, db._hnsw_standby = new_index, db._hnsw
             db._label_map = new_label_map
 
-        # Rename the temp file over the authoritative index path (off-lock:
-        # file I/O has no business inside the recall-critical section).
-        # On failure, log and fall through — the index is already live in
-        # memory; the temp file is cleaned up below.
         hnsw_path = str(getattr(db, "_hnsw_path", None) or tmp_path)
         renamed = False
         try:
@@ -276,7 +216,6 @@ def _rebuild_hnsw_in_child(db: Any) -> int:
         return rebuilt_count
 
     except Exception:
-        # Clean up the temp file on any failure path before re-raising.
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -302,11 +241,6 @@ def optimize_hippo_storage(
 
     overall_t0 = time.monotonic()
 
-    # The maintenance pass walks every table page through the engine's pager
-    # (row counts, size measurement, the child-rebuild's active-record count).
-    # Hold a tight page-cache budget for the whole pass so the resident page set
-    # stays small instead of retaining the full corpus; the prior (larger) read
-    # budget is restored on exit so normal recall reads are unaffected.
     with _bounded_scan_cache(db):
         per_table_before: dict[str, tuple[int, int]] = {}
         for table_name in _HIPPO_TABLES_TO_COMPACT:
@@ -320,11 +254,6 @@ def optimize_hippo_storage(
             except Exception:
                 per_table_before[table_name] = (0, 0)
 
-        # Own the consolidation-intent flag for the checkpoint+VACUUM window:
-        # while it exists, client shared opens are refused
-        # (lock_protocol.acquire_client_shared_nb) and the watchdog cascade
-        # defers its heavy read. Set here, cleared in the finally below —
-        # a crash mid-window is healed by the daemon-boot stale-flag cleanup.
         _intent_lock_path = None
         if db is not None:
             hippo_dir = getattr(db, "_hippo_dir", None)
@@ -340,15 +269,6 @@ def optimize_hippo_storage(
         vacuum_elapsed: float = 0.0
         vacuum_skipped_foreground = False
         try:
-            # A stdlib VACUUM is monolithic and un-yieldable while it holds
-            # _conn_lock: a recall arriving mid-VACUUM fence-exhausts onto the
-            # writer lock and stalls behind it. Defer this cycle's VACUUM when
-            # a foreground read is IN FLIGHT right now (window_s=0.0 keeps
-            # only the in-flight branch of the beacon — a merely-recent read
-            # must not defer a night cycle or a user-forced optimize).
-            # On the lilli driver VACUUM compacts the meta DDL history (one
-            # bounded single-tree pass) and the checkpoint is milliseconds,
-            # so the window barely exists there.
             try:
                 from iai_mcp.concurrency import foreground_recent  # noqa: PLC0415
                 vacuum_skipped_foreground = foreground_recent(window_s=0.0)
@@ -424,82 +344,6 @@ def optimize_hippo_storage(
             report[table_name] = per_table
 
     return report
-
-
-# Rows dropped per DELETE batch during aged-tombstone compaction. A single
-# unbounded DELETE over the whole aged set drives one pager transaction that
-# rebalances every touched leaf page in sequence; bounding each transaction to
-# this many rows keeps any one commit's rebalance work small regardless of how
-# large the aged-tombstone set has grown.
-TOMBSTONE_DROP_BATCH_SIZE: int = int(
-    os.environ.get("IAI_MCP_TOMBSTONE_DROP_BATCH_SIZE", "100"),
-)
-
-
-def batched_tombstone_drop(
-    tbl: Any,
-    drop_where: str,
-    *,
-    batch_size: int = TOMBSTONE_DROP_BATCH_SIZE,
-    interrupt_check: "Any | None" = None,
-) -> int:
-    """Physically drop rows matching ``drop_where`` in bounded batches.
-
-    Selects up to ``batch_size`` ids matching the predicate, deletes exactly
-    those ids, then repeats until no matching row remains. Splitting one
-    unbounded ``DELETE ... WHERE <predicate>`` into many bounded
-    ``DELETE ... WHERE id IN (...)`` calls removes the identical row set --
-    only the transaction boundaries change, so which rows survive is
-    unaffected by the batch size.
-
-    ``interrupt_check`` (if given) is polled between batches; when it returns
-    True the loop stops early with a partial count rather than raising, so an
-    in-progress sleep cycle interrupt never leaves a half-finished drop in an
-    inconsistent state (each batch's own transaction always fully commits or
-    fully rolls back).
-
-    Fail-safe: a failure reading or deleting a batch stops the loop and
-    returns the count dropped so far rather than raising, so a compaction
-    hiccup never crashes its caller (the sleep cycle or a migrate finalize).
-    """
-    total_dropped = 0
-    while True:
-        if interrupt_check is not None:
-            try:
-                if interrupt_check():
-                    break
-            except Exception:  # noqa: BLE001 -- interrupt probe must not abort the drop
-                pass
-        try:
-            rows = (
-                tbl.search()
-                .select(["id"])
-                .where(drop_where)
-                .limit(batch_size)
-                .to_pandas()
-            )
-        except Exception as exc:  # noqa: BLE001 -- a read hiccup ends the pass, not the caller
-            logger.debug("batched_tombstone_drop select failed: %s", exc)
-            break
-        if rows is None or len(rows) == 0:
-            break
-        ids = [str(v) for v in rows["id"].tolist()]
-        id_list = ", ".join(f"'{i}'" for i in ids)
-        # Keep the original drop predicate in the WHERE clause (scoped by
-        # id to a bounded subset) rather than switching to an id-only
-        # filter -- the predicate is the correctness anchor (only
-        # aged-tombstoned rows are ever candidates for this delete), and
-        # the id clause is purely the batch-size bound.
-        batch_where = f"({drop_where}) AND id IN ({id_list})"
-        try:
-            tbl.delete(batch_where)
-        except Exception as exc:  # noqa: BLE001 -- a delete hiccup ends the pass, not the caller
-            logger.debug("batched_tombstone_drop delete failed: %s", exc)
-            break
-        total_dropped += len(ids)
-        if len(ids) < batch_size:
-            break
-    return total_dropped
 
 
 def optimize_lance_storage(store: Any, **kwargs: Any) -> "dict[str, dict[str, Any]]":

@@ -1,11 +1,3 @@
-"""Dispatch-method reachability sweep.
-
-Drives every method a real client (wrapper / CLI / deploy hook) can send,
-over the real ``SocketServer._handle -> core.dispatch`` wire, and asserts
-each reaches a handler. This file must NEVER import ``iai_mcp.core.dispatch``
-directly -- reachability is proven only by driving the socket wire.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -24,8 +16,6 @@ from _live_harness import (
 
 pytestmark = pytest.mark.live
 
-# Minimal but real params per method, so the sweep tests reachability rather
-# than tripping over -32602 param validation. Methods absent here get {}.
 _MINIMAL_PARAMS: "dict[str, dict]" = {
     "memory_recall": {"cue": "reachability probe cue"},
     "memory_reinforce": {"ids": []},

@@ -43,8 +43,6 @@ def step_dmn_reflection(
         )
         prov = (synth_record.provenance or [{}])[0]
         if prov.get("embed_failed"):
-            # A reflection that could not be embedded is junk in the ANN
-            # (cosine ~0 to every cue); skip the insert, next cycle retries.
             return True, {
                 "meta_analyst_emitted": meta_analyst_emitted,
                 "reflection_synthesized": False,
@@ -56,9 +54,6 @@ def step_dmn_reflection(
             and int(prov.get("recalled_count") or 0) == 0
         )
         if empty_window:
-            # A genuinely quiet window writes NOTHING: a real-embedded
-            # "captured 0 turns" record is a valid ANN neighbor for vague
-            # cues — junk that can actually surface on degraded recall.
             return True, {
                 "meta_analyst_emitted": meta_analyst_emitted,
                 "reflection_synthesized": False,
@@ -74,7 +69,7 @@ def step_dmn_reflection(
             "reflection_synthesized": reflection_synthesized,
             "dry_run_mode": bool(cfg.dry_run),
         }
-    except Exception as exc:  # noqa: BLE001 -- non-critical DMN pass
+    except Exception as exc:  # noqa: BLE001
         logger.warning("dmn_reflection step failed: %s", exc, exc_info=True)
         try:
             write_event(

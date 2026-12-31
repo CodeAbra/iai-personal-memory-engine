@@ -1,10 +1,3 @@
-//! Source guard: walks every `.rs` file under `src/exec/`, `src/bin/`, and
-//! `src/daemon/` and fails if any of them (other than this file) contains a
-//! non-ASCII byte or a dev-process metadata marker shaped like a
-//! phase/plan/task marker or a decision/requirement code. This file is the
-//! sanctioned exception -- a marker scanner necessarily carries the literal
-//! shapes it looks for as data, not as a description of ITS OWN content.
-
 use std::path::{Path, PathBuf};
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -20,9 +13,6 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Detects an uppercase-letter code immediately followed by `-<digits>`
-/// (the general shape of a decision/requirement code such as "EXEC-01" or
-/// "DEC-6") -- a pattern, not a fixed list tied to any one phase.
 fn find_hyphenated_code(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -52,9 +42,6 @@ fn find_hyphenated_code(text: &str) -> Option<&str> {
     None
 }
 
-/// Detects a planning word (the caller passes it, e.g. the Phase/Plan/Task/Wave
-/// family) immediately followed by an ASCII digit -- the numbered-marker shape
-/// the anti-slop guard rejects.
 fn find_numbered_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     let bytes = text.as_bytes();
     let wb = word.as_bytes();

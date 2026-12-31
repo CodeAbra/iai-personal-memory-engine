@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import json
@@ -8,7 +7,7 @@ import pytest
 
 iai_mcp_native = pytest.importorskip("iai_mcp_native")
 
-from iai_mcp_native import graph  # noqa: E402  (importorskip is above)
+from iai_mcp_native import graph  # noqa: E402
 
 
 FIXTURE_PATH = (

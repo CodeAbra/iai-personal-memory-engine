@@ -1,11 +1,3 @@
-"""Single source of truth for the live/socket-dispatch test harness.
-
-Consolidates the spawn/kill/socket-wait/HF-cache/passphrase helpers and the
-in-process JSON-RPC socket helpers that were previously scattered across
-sibling test files, plus the runtime sender-surface extractor consumed by the
-dispatch reachability sweep.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -26,7 +18,7 @@ from typing import Callable
 import psutil
 import pytest
 
-from _warm_recall_repro_support import (  # noqa: F401 -- re-exported
+from _isolated_daemon import (  # noqa: F401
     await_socket,
     raw_recall,
     spawn_isolated_daemon,
@@ -182,16 +174,6 @@ def spawn_live_daemon(
     cue: "str | None" = None,
     seed: "Callable[[object, list | None], None] | None" = None,
 ):
-    """Generator yielding a SimpleNamespace wrapping a real, isolated
-    ``iai_mcp.daemon`` subprocess plus ``iai()``/``recall_json()``/
-    ``wait_until()`` CLI drivers.
-
-    If ``seed`` is given it runs against a freshly opened ``MemoryStore`` at
-    the isolated store root BEFORE the daemon subprocess is spawned, as
-    ``seed(store, cue_vec)`` -- gold-fixture seeding (which records land in
-    the store) stays the caller's responsibility; this factory only owns the
-    process lifecycle.
-    """
     hf_cache = _hf_cache_root()
     weights_dir = hf_cache / "hub" / "models--BAAI--bge-small-en-v1.5"
     if not weights_dir.exists():
@@ -312,8 +294,6 @@ _METHOD_NAME_RE = r"[A-Za-z_][A-Za-z0-9_]*"
 
 
 def _extract_wrapper_ts_methods(wrapper_src: Path) -> "dict[str, set[str]]":
-    """Named anchor: first string arg of ``.call("m")`` and the TypeScript
-    generic form ``.call<T>("m", ...)``."""
     pattern = re.compile(
         r'\.call\s*(?:<[^>]*>)?\s*\(\s*"(' + _METHOD_NAME_RE + r')"'
     )
@@ -328,8 +308,6 @@ def _extract_wrapper_ts_methods(wrapper_src: Path) -> "dict[str, set[str]]":
 
 
 def _extract_python_send_methods(py_files: "list[Path]") -> "dict[str, set[str]]":
-    """Named anchor: first string-literal arg of ``_send_jsonrpc_request("m", ...)``
-    and ``_relay_rpc("m", ...)`` -- never a blind literal scan of the file."""
     pattern = re.compile(
         r'(?:_send_jsonrpc_request|_relay_rpc)\(\s*"(' + _METHOD_NAME_RE + r')"'
     )
@@ -344,9 +322,6 @@ def _extract_python_send_methods(py_files: "list[Path]") -> "dict[str, set[str]]
 
 
 def _extract_hook_envelope_methods(hooks_dir: Path) -> "dict[str, set[str]]":
-    """Named anchor: the ``"method"`` key of a raw JSON-RPC envelope literal
-    embedded in a deploy hook script (hooks send over a raw AF_UNIX socket,
-    not through the Python send helpers)."""
     pattern = re.compile(r'"method"\s*:\s*"(' + _METHOD_NAME_RE + r')"')
     out: "dict[str, set[str]]" = {}
     if not hooks_dir.exists():
@@ -360,10 +335,6 @@ def _extract_hook_envelope_methods(hooks_dir: Path) -> "dict[str, set[str]]":
 
 
 def derive_client_sent_methods_with_provenance() -> "dict[str, set[str]]":
-    """UNION of every real client-sent dispatch method, mapped to the
-    sender-surface label(s) it was found on -- derived at call time from the
-    wrapper, ``iai_cli.py``, ``cli/*`` and deploy-hook sources, minus
-    ``SocketServer.CONTROL_MSG_TYPES``. Never a frozen list."""
     wrapper_src = REPO / "mcp-wrapper" / "src"
     cli_dir = REPO / "src" / "iai_mcp" / "cli"
     py_files = [REPO / "src" / "iai_mcp" / "iai_cli.py"]
@@ -387,17 +358,12 @@ def derive_client_sent_methods_with_provenance() -> "dict[str, set[str]]":
 
 
 def derive_client_sent_methods() -> "set[str]":
-    """The client-sent dispatch method set, derived at call time. See
-    ``derive_client_sent_methods_with_provenance`` for the per-method sender
-    surface(s)."""
     return set(derive_client_sent_methods_with_provenance())
 
 
-# Dispatch method branches parsed out of core.dispatch with no real client
-# sender on any surface, awaiting removal by the dead-code cleanup.
 KNOWN_DEAD_DISPATCH_METHODS: "frozenset[str]" = frozenset({
-    "s5_propose",  # no client surface invokes S5 proposal review
-    "shield_check",  # no client surface calls the shield check directly
+    "s5_propose",
+    "shield_check",
 })
 
 
@@ -412,10 +378,6 @@ def _str_const(node: ast.AST) -> "str | None":
 
 
 def dispatch_method_branches(src_path: Path) -> "set[str]":
-    """AST-parse ``src_path`` (never imported) for every string literal
-    compared against a bare ``method`` name -- both ``method == "..."`` and
-    ``method in {"...", ...}`` / ``(...)`` / ``[...]`` forms. The ``==``
-    match is symmetric: ``method`` may sit on either side of the operator."""
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     methods: "set[str]" = set()
     for node in ast.walk(tree):

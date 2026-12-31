@@ -1,11 +1,3 @@
-"""`iai capture --directive` is the genuinely user-typed channel: the user
-runs the CLI themselves, so no assistant judgment is in the loop. The
-memory_capture RPC path is structurally incapable of minting a directive
-(see core.dispatch), so the flag routes straight to the direct-store write
-instead of round-tripping through the daemon -- daemon reachable or not.
-The no-flag path is unaffected and still goes through the daemon RPC.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -21,10 +13,6 @@ from iai_mcp.store import MemoryStore
 
 @pytest.fixture(autouse=True)
 def _simulate_tty(monkeypatch):
-    """Every --directive mint in this file exercises the write path itself,
-    not the isatty gate (covered separately in
-    test_directive_mint_isatty_gate.py) -- simulate an interactive terminal
-    so pytest's captured, non-tty stdin doesn't trip the gate here."""
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
 
 
@@ -47,12 +35,6 @@ def _args(text: str, *, directive: bool = False) -> argparse.Namespace:
 
 @pytest.fixture(autouse=True)
 def _redirect_directive_cache(tmp_path, monkeypatch):
-    """A directive capture refreshes the global directives cache
-    synchronously from inside capture_turn, at a module-level default path
-    bound once at import time from the real home directory -- a later HOME
-    monkeypatch cannot retarget an already-bound Path constant. Redirect the
-    writer itself so this file's --directive tests never touch the real
-    ~/.iai-mcp/.directives.cached.md."""
     import iai_mcp.directive_cache as _directive_cache_mod
 
     real_write = _directive_cache_mod.write_directives_cache
@@ -65,14 +47,8 @@ def _redirect_directive_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(_directive_cache_mod, "write_directives_cache", _redirected)
 
 
-# --- 1. --directive NEVER touches the daemon RPC; it writes direct -------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_directive_flag_bypasses_daemon_rpc_entirely(driver, tmp_path, monkeypatch, capsys):
-    """--directive must never call the memory_capture RPC -- the RPC path
-    cannot mint a directive, so the CLI writes straight to the store
-    instead, even when a daemon is reachable."""
     _select_driver(driver, monkeypatch)
     store_root = tmp_path / "store"
     store_root.mkdir()
@@ -126,10 +102,6 @@ def test_daemon_path_no_flag_directive_absent(driver, monkeypatch, capsys):
     assert "directive" not in captured["params"]
 
 
-# --- 2. Daemon genuinely absent (no RPC mock): --directive still writes --
-# ---    direct-store and works identically with no daemon running at all.
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_directive_flag_writes_direct_with_no_daemon_running(
     driver, tmp_path, monkeypatch, capsys
@@ -160,9 +132,6 @@ def test_directive_flag_writes_direct_with_no_daemon_running(
 def test_directive_flag_translates_capture_turn_failure_cleanly(
     driver, tmp_path, monkeypatch, capsys
 ):
-    """A capture_turn exception (e.g. embed failure) on the directive path
-    must exit 1 with a clean stderr line, never an unhandled traceback from
-    an unbound `result`."""
     _select_driver(driver, monkeypatch)
     store_root = tmp_path / "store"
     store_root.mkdir()

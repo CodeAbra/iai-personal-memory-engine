@@ -1,7 +1,3 @@
-"""Hermetic start_ipc_server / open_ipc_connection round-trip -- the socket
-proof CI must execute on every OS. POSIX drives the AF_UNIX branch;
-windows-latest drives the real TCP-loopback + token-handshake branch through
-the same public entry points (no internal auth plumbing touched directly)."""
 from __future__ import annotations
 
 import asyncio
@@ -12,8 +8,6 @@ from iai_mcp import _ipc
 
 
 def test_ipc_server_roundtrip_echoes_request(monkeypatch, short_socket):
-    # short_socket (tests/conftest.py) keeps the AF_UNIX path under the
-    # platform sun_path limit -- pytest's own tmp_path is too deep on macOS.
     sock_path = str(short_socket)
     monkeypatch.setenv("IAI_DAEMON_SOCKET_PATH", sock_path)
 
@@ -44,8 +38,6 @@ def test_ipc_server_roundtrip_echoes_request(monkeypatch, short_socket):
 
 
 def test_wrong_token_rejected_without_reaching_handler(monkeypatch, short_socket):
-    """Windows-only: a bad first-line token must close the connection before
-    the wrapped handler runs. POSIX has no token layer -- self-skips."""
     if not _ipc.IS_WINDOWS:
         pytest.skip("token auth gate is Windows-only")
 

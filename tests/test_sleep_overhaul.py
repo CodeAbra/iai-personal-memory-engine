@@ -93,7 +93,7 @@ def _make_store(tmp_path: Path) -> MemoryStore:
         read_consistency_interval=timedelta(seconds=0),
     )
 
-def test_r1_step_phase_mapping() -> None:
+def test_step_phase_mapping() -> None:
     assert SleepPhase.NREM is not None
     assert SleepPhase.REM is not None
     assert STEP_PHASE[SleepStep.SCHEMA_MINE] == SleepPhase.NREM
@@ -113,7 +113,7 @@ def test_r1_step_phase_mapping() -> None:
     }
     assert rem_steps == {
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -128,7 +128,7 @@ def test_r1_step_phase_mapping() -> None:
         SleepStep.PROC_MINE,
     }
 
-def test_r2_step_order_nrem_before_rem() -> None:
+def test_step_order_nrem_before_rem() -> None:
     order = SleepPipeline._STEP_ORDER
     assert len(order) == 21
     assert order[-1] == SleepStep.SALIENCE_AUTO_MIGRATION
@@ -151,7 +151,7 @@ def test_r2_step_order_nrem_before_rem() -> None:
         order.index(s)
         for s in (
             SleepStep.DREAM_DECAY,
-            SleepStep.ERASURE_AGENT,
+            SleepStep.RESERVED,
             SleepStep.CLUSTER_REPLAY,
             SleepStep.RECONSOLIDATION,
             SleepStep.USER_MODEL_UPDATE,
@@ -194,7 +194,7 @@ def test_r2_step_order_nrem_before_rem() -> None:
     assert order[-2] == SleepStep.TRANSCRIPT_SWEEP_BACKSTOP
     assert order[-1] == SleepStep.SALIENCE_AUTO_MIGRATION
 
-def test_r3_cluster_replay_batches_intra_cluster_edges(
+def test_cluster_replay_batches_intra_cluster_edges(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -257,7 +257,7 @@ def test_r3_cluster_replay_batches_intra_cluster_edges(
     assert body["max_pairs_per_cluster_applied"] == 0
     assert MAX_PAIRS_PER_CLUSTER == 100
 
-def test_r4_essential_variable_tracker_reports_floor_breaches_and_clears_below_min_scale() -> None:
+def test_essential_variable_tracker_reports_floor_breaches_and_clears_below_min_scale() -> None:
     class _Cfg:
         rich_club_ratio_floor = 0.05
         community_count_ceiling_ratio = 0.9
@@ -316,7 +316,7 @@ def test_r4_essential_variable_tracker_reports_floor_breaches_and_clears_below_m
     empty_result = tracker.check(empty)
     assert all(v is None for v in empty_result.values())
 
-def test_r5_crisis_recluster_conditional_on_crisis_mode(
+def test_crisis_recluster_conditional_on_crisis_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -386,11 +386,6 @@ def test_crisis_recluster_updates_are_batched_and_interruptible(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The heavy path never issues one update() statement per record or per
-    community: the drop phase nulls its members with a direct bound-parameter
-    IN-UPDATE per batch, and the reassignment moves rows through
-    update_many_by_id (distinct-per-row payloads under one commit per chunk).
-    Interrupt checks between batches keep the step deferrable."""
     monkeypatch.setenv("IAI_MCP_SLEEP_OVERHAUL_DRY_RUN", "false")
     monkeypatch.setenv("IAI_MCP_CRISIS_DROP_QUARTILE", "0.25")
 
@@ -441,22 +436,15 @@ def test_crisis_recluster_updates_are_batched_and_interruptible(
     done, payload = pipeline._step_crisis_recluster(interrupt_check=None)
     assert done is True
 
-    # The heavy path issues no per-record update() statement: the drop phase
-    # nulls members with a direct IN-UPDATE and the reassignment moves through
-    # chunked update_many_by_id calls.
     assert len(update_wheres) == 0, (
         f"per-statement update() is back in the heavy path: {update_wheres}"
     )
-    # The clear phase no longer routes NULL-clears through the id-point-lookup
-    # seam: every update_many_by_id call now belongs to the reassignment and
-    # assigns a real community id, never None.
     null_clears = [
         cid for call in many_call_cids for cid in call if cid is None
     ]
     assert not null_clears, (
         "clear phase must null members via a direct IN-UPDATE, not the seam"
     )
-    # The reassignment still rides update_many_by_id with many ids per call.
     assert many_call_cids, "reassignment must route through update_many_by_id"
     assert all(len(call) > 1 for call in many_call_cids), (
         f"bulk reassignment calls degenerated to single rows: "
@@ -464,8 +452,6 @@ def test_crisis_recluster_updates_are_batched_and_interruptible(
     )
     assert sum(len(call) for call in many_call_cids) >= n_records // 4
 
-    # A tripped interrupt inside the DROP phase defers: re-fragment the
-    # communities so the quartile is non-empty; check #2 is the clear batch.
     tbl = store.db.open_table(RECORDS_TABLE)
     rows = tbl._conn.execute("SELECT id FROM records").fetchall()
     tbl.update_many_by_id(
@@ -489,8 +475,6 @@ def test_crisis_recluster_updates_are_batched_and_interruptible(
         "an interrupt landing at the drop clear batch must defer the step"
     )
 
-    # And in the REASSIGNMENT loop: checks run start(1), drop clear(2),
-    # first reassignment chunk(3) — trip the third.
     state = default_state()
     state["crisis_mode"] = True
     save_state(state, lifecycle_path)
@@ -511,11 +495,6 @@ def test_crisis_recluster_clear_phase_nulls_dropped_members(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The clear phase nulls each dropped community's members with a direct
-    bound-parameter IN-UPDATE (not the id-point-lookup seam). With the
-    reassignment disabled, the nulls are observable: exactly the dropped
-    quartile's members end with community_id IS NULL, and update_many_by_id is
-    never called."""
     monkeypatch.setenv("IAI_MCP_SLEEP_OVERHAUL_DRY_RUN", "false")
     monkeypatch.setenv("IAI_MCP_CRISIS_DROP_QUARTILE", "0.25")
 
@@ -545,7 +524,6 @@ def test_crisis_recluster_clear_phase_nulls_dropped_members(
 
     null_before = _count_null()
 
-    # Disable the reassignment so the clear-phase nulls are not overwritten.
     import iai_mcp.runtime_graph_cache as _rgc
 
     def _no_reassign(*_a, **_k):
@@ -553,7 +531,6 @@ def test_crisis_recluster_clear_phase_nulls_dropped_members(
 
     monkeypatch.setattr(_rgc, "compute_assignment_in_child", _no_reassign)
 
-    # The clear phase must not touch the id-point-lookup seam.
     from iai_mcp.hippo import _table as _table_mod
 
     many_calls: list[int] = []
@@ -660,7 +637,6 @@ def test_update_many_by_id_validates_before_writing(
         tbl.update_many_by_id(
             [(str(rec.id), {"embedding": [0.0] * embed_dim})]
         )
-    # Prepare-time validation rejects the batch before any statement runs.
     with store.db._conn_lock:
         got = tbl._conn.execute(
             "SELECT COUNT(*) FROM records WHERE community_id = ?", (cid,)
@@ -684,7 +660,7 @@ def test_update_many_by_id_validates_before_writing(
         ("IAI_MCP_EV_DISARM_AFTER_N", "0"),
     ],
 )
-def test_r6_env_var_fail_loud_naming(
+def test_env_var_fail_loud_naming(
     monkeypatch: pytest.MonkeyPatch,
     var_name: str,
     bad_value: str,
@@ -696,16 +672,13 @@ def test_r6_env_var_fail_loud_naming(
         f"ValueError message {str(exc_info.value)!r} must contain {var_name!r}"
     )
 
-def test_r7_dry_run_no_mutation_all_three_paths(
+def test_dry_run_no_mutation_all_three_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_SLEEP_OVERHAUL_DRY_RUN", "true")
     monkeypatch.setenv("IAI_MCP_CLUSTER_WINDOW_SEC", "300")
     monkeypatch.setenv("IAI_MCP_CRISIS_DROP_QUARTILE", "0.25")
-    # This fixture only seeds 4 records; the tracker's default ev_min_nodes=100
-    # guard would otherwise report all-clear vacuously and the breach/dry-run
-    # event-path assertions below would pass on nothing.
     monkeypatch.setenv("IAI_MCP_EV_MIN_NODES", "1")
 
     store = _make_store(tmp_path)

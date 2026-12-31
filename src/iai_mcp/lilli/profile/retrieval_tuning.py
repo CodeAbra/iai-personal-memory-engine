@@ -1,7 +1,3 @@
-"""Retrieval rank weight tuning: aggregate-window bounded observe/apply plus
-its own encrypted `_hippo_meta` persistence, disjoint from the sealed
-`profile_state` blob (`persistence.py`).
-"""
 from __future__ import annotations
 
 import json
@@ -26,20 +22,12 @@ DEFAULT_W_COSINE: float = 1.0
 RETRIEVAL_WEIGHTS_META_KEY: str = "retrieval_weights_state"
 RETRIEVAL_WEIGHTS_META_ORPHAN_KEY: str = "retrieval_weights_state.orphan"
 RETRIEVAL_WEIGHTS_BLOB_VERSION: int = 1
-# Distinct AAD -- never PROFILE_BLOB_AAD -- so a swapped blob cannot misdecrypt
-# as the sealed knobs blob.
 RETRIEVAL_WEIGHTS_BLOB_AAD: bytes = b"retrieval_weights_state"
 
 _AGGREGATE_SAMPLE_SIZE: int = 1000
 
 
 def observe_retrieval_weight(window_rows: list[dict]) -> tuple[float, int, dict]:
-    """Aggregate a window of (retrieval_reinforced x retrieval_used) session
-    joins -- each row `{"hit_ids": [...], "reinforced_ids": [...]}` -- into
-    ONE mean use_rate. `n` counts only rows that carry a rate (non-empty
-    hit_ids) -- a min_samples gate downstream must not be satisfiable by
-    padding a window with signal-free rows.
-    """
     rates: list[float] = []
     total_hit_ids = 0
     total_reinforced_ids = 0
@@ -61,10 +49,6 @@ def observe_retrieval_weight(window_rows: list[dict]) -> tuple[float, int, dict]
 
 
 def apply_retrieval_weight(current: float, observed_use_rate: float, n: int) -> float:
-    """Aggregate the whole window into one bounded, narrow-clamped nightly
-    step -- never fold per event (that saturates W_COSINE toward MAX_WEIGHT
-    within ~80 events).
-    """
     if n < RETRIEVAL_MIN_SAMPLES:
         return max(PROD_W_COSINE_MIN, min(PROD_W_COSINE_MAX, current))
 

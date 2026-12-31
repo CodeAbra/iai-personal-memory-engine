@@ -1,14 +1,3 @@
-"""Differential fuzz: the same statement stream runs against lilliengine and
-stdlib sqlite3; result sets, and success/error outcomes must match within the
-supported dialect. A divergence is an engine bug — or must be pinned as a
-documented dialect decision, never left silent.
-
-Statement generation stays strictly inside the engine's grammar (SELECT /
-INSERT / UPDATE / DELETE, single-key ORDER BY, LIMIT, COUNT(*), IN lists,
-IS NULL, AND/OR); values flow through qmark parameters so both drivers see
-identical binding. IAI_FUZZ_EXAMPLES scales depth (default 50; raise for
-soak runs).
-"""
 from __future__ import annotations
 
 import os
@@ -27,7 +16,6 @@ DDL = "CREATE TABLE t (c0 INTEGER, c1 TEXT, c2 REAL)"
 
 _ints = st.one_of(st.none(), st.integers(min_value=-(2**62), max_value=2**62))
 _texts = st.one_of(st.none(), st.text(max_size=40))
-# Halves stay exactly representable in binary floats: equality is meaningful.
 _reals = st.one_of(st.none(), st.integers(-2000, 2000).map(lambda i: i / 2.0))
 _VALUE = {"c0": _ints, "c1": _texts, "c2": _reals}
 _CMP_OPS = ("=", "!=", "<", ">", "<=", ">=")
@@ -89,9 +77,6 @@ def _op(draw):
     sql = f"SELECT {cols} FROM t WHERE {w_sql}"
     ordered = False
     if order is not None:
-        # ORDER BY never qualifies — the parser rejects a dotted ORDER BY
-        # column (see test_select_dotted_order_by_currently_unsupported);
-        # qualifying here would be a generator bug, not coverage.
         sql += f" ORDER BY {order} {draw(st.sampled_from(['ASC', 'DESC']))}"
         ordered = True
     if limit is not None:
@@ -109,14 +94,14 @@ def _canon(rows) -> list[tuple]:
     return out
 
 
-_SORT_KEY = repr  # total order over mixed None/int/float/str tuples
+_SORT_KEY = repr
 
 
 def _run(conn, sql: str, params: list, is_select: bool):
     try:
         cur = conn.execute(sql, tuple(params))
         return ("ok", _canon(cur.fetchall()) if is_select else None)
-    except Exception as exc:  # noqa: BLE001 -- outcome class is the comparison unit
+    except Exception as exc:  # noqa: BLE001
         return ("err", type(exc).__name__)
 
 
@@ -156,9 +141,6 @@ def test_engine_matches_sqlite3_on_random_streams(ops):
             if got[0] == "ok" and is_select:
                 got_rows, want_rows = got[1], want[1]
                 if " ORDER BY " in sql:
-                    # A single non-unique key leaves peer order among ties
-                    # unspecified in both engines — do not tighten the row-set
-                    # compare below to element-wise or ties false-RED.
                     order_col = sql.split(" ORDER BY ", 1)[1].split()[0]
                     ki = COLS.index(order_col)
                     assert [r[ki] for r in got_rows] == [r[ki] for r in want_rows], (
@@ -184,11 +166,6 @@ def test_engine_matches_sqlite3_on_random_streams(ops):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
-# UPDATE SET right-hand-side expression evaluation — own DDL, own table, so a
-# divergence here is never affinity-coercion noise from the c0/c1/c2 schema.
-# ---------------------------------------------------------------------------
-
 _SET_RHS_DDL = (
     "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT, "
     "d INTEGER, ts TEXT)"
@@ -207,9 +184,6 @@ _u_ts = st.one_of(
 
 @st.composite
 def _set_rhs(draw):
-    # rowid is deliberately excluded — a rowid RHS on this id-PK-alias shape
-    # would assert against lilli's rowid on the by-design divergent alias
-    # shape; the rowid arm below uses its own non-PK DDL instead.
     kind = draw(
         st.sampled_from(
             (
@@ -242,7 +216,7 @@ def _set_rhs(draw):
         src = draw(st.sampled_from(_SET_RHS_INT_COLS))
         fallback = draw(st.sampled_from(_SET_RHS_INT_COLS))
         return f"{target} = COALESCE({src}, {fallback})", []
-    src = draw(st.sampled_from(_SET_RHS_INT_COLS))  # paren_col
+    src = draw(st.sampled_from(_SET_RHS_INT_COLS))
     return f"{target} = ({src})", []
 
 
@@ -286,7 +260,6 @@ def _u_op(draw):
 
 
 def _set_rhs_ops(rows, update_sql, update_params=()):
-    """Build a minimal (insert rows..., update, [select]) op stream for @example pins."""
     ops = [
         ("INSERT INTO u (id, a, b, c, d, ts) VALUES (?, ?, ?, ?, ?, ?)", list(row), False)
         for row in rows
@@ -362,13 +335,6 @@ def test_engine_matches_sqlite3_on_set_rhs_streams(ops):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
-# rowid RHS heal — a plain non-PK vec_label shape only. On an INTEGER PRIMARY
-# KEY alias shape lilli's vec_label high-water mark is independent of the raw
-# storage key by design; asserting stdlib parity there is a guaranteed
-# false-RED and must never be wired in.
-# ---------------------------------------------------------------------------
-
 _ROWID_DDL = "CREATE TABLE v (vec_label INTEGER, id TEXT NOT NULL UNIQUE)"
 _ROWID_SPELLINGS = ("rowid", "ROWID", "RowId")
 
@@ -432,17 +398,6 @@ def test_engine_matches_sqlite3_rowid_heal_on_damaged_shape(case):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
-# Filtered-COUNT(*) cache freshness after a non-indexed-column mutation. The
-# generator above never declares a secondary/partial index, so the
-# col-indexed cache-freshness path is otherwise unreachable. `where_sql` is
-# sampled from the fixed known-arming shape set (never drawn free-form) so
-# every example satisfies the ColIndex precondition by construction; a
-# free-form predicate would leave the cache unarmed on most draws and make
-# the arming assertion below meaningless.
-# ---------------------------------------------------------------------------
-
-
 def _records_ddl() -> tuple[str, list[str]]:
     from iai_mcp.hippo import _table
 
@@ -454,8 +409,6 @@ _RECORDS_INSERT_SQL = (
     " VALUES (?, ?, ?, ?, ?, ?)"
 )
 
-# 7 known-arming predicate shapes, single-sourced against
-# tests/test_lilliengine_count_cache_freshness.py by the drift guard below.
 _PREDICATE_SHAPES = {
     "single": "tombstoned_at IS NULL",
     "conjunction": "tombstoned_at IS NULL AND COALESCE(embedding_pending, 0) = 0",
@@ -525,9 +478,6 @@ def test_engine_matches_sqlite3_on_cache_freshness(case):
             if isinstance(conn, sqlite3.Connection):
                 conn.commit()
 
-        # Cache-engagement precondition: a repeat of the identical filtered
-        # COUNT must not re-scan, or the DDL/shape never armed the cache and
-        # every freshness assertion below would pass vacuously.
         eng.reset_full_scan_count()
         _records_count(eng, where_sql)
         first_scan_count = eng.full_scan_count()
@@ -578,9 +528,6 @@ def test_engine_matches_sqlite3_on_cache_freshness(case):
 
 
 def test_cache_freshness_predicate_shapes_match_count_cache_source():
-    """Drift guard: keeps the fuzzer's known-arming shape copy single-sourced
-    against tests/test_lilliengine_count_cache_freshness.py, so an upstream
-    change to the arming set cannot silently leave this arm vacuous."""
     from tests.test_lilliengine_count_cache_freshness import _PREDICATE_SHAPES as source_shapes
 
     assert _PREDICATE_SHAPES == source_shapes
@@ -588,12 +535,6 @@ def test_cache_freshness_predicate_shapes_match_count_cache_source():
 
 @pytest.mark.xfail(strict=True, reason="parser rejects a dotted ORDER BY column")
 def test_select_dotted_order_by_currently_unsupported(tmp_path):
-    """`ORDER BY t.c0` parses on stdlib but is a parse-time reject on lilli —
-    unlike WHERE and the select-list, ORDER BY has no dotted-column production.
-    An unresolved divergence, not an accepted design decision like the
-    wrong-qualifier case. strict-xfail so this trips loudly the moment the parser
-    gains the production.
-    """
     conn = engine.Connection.open(str(tmp_path / "t.lilli"), 0)
     try:
         conn.execute(DDL)
@@ -603,8 +544,6 @@ def test_select_dotted_order_by_currently_unsupported(tmp_path):
 
 
 def test_add_column_duplicate_rejects_on_both_drivers(tmp_path):
-    """A duplicate ALTER TABLE ADD COLUMN must fail with the same error class on
-    both drivers, never silently accept or diverge in outcome."""
     lilli = engine.Connection.open(str(tmp_path / "dup.lilli"), 0)
     ref = sqlite3.connect(str(tmp_path / "dup.sqlite3"))
     try:
@@ -625,10 +564,6 @@ def test_add_column_duplicate_rejects_on_both_drivers(tmp_path):
 
 
 def test_adjacent_giant_integers_do_not_collapse_in_where(tmp_path):
-    # Pinned fuzzer counterexample: past 2^53 adjacent i64s round to the same
-    # f64, and a comparison path that promotes integers to floats silently
-    # matches the WRONG row — sqlite3 leaves the row alone, the engine
-    # nulled it. Both statements must behave identically.
     conn = engine.Connection.open(str(tmp_path / "t.lilli"), 0)
     ref = sqlite3.connect(str(tmp_path / "t.sqlite3"))
     try:
@@ -650,11 +585,6 @@ def test_adjacent_giant_integers_do_not_collapse_in_where(tmp_path):
         ref.close()
 
 
-# PRAGMA index_list parity is out of scope for this generator: sqlite3
-# materializes sqlite_autoindex_* rows for UNIQUE column constraints that the
-# engine does not emit (see tests/test_engine_pragma_index_list.py). Do not
-# add a PRAGMA index_list arm here asserting full row-set parity.
-
 UNSUPPORTED = [
     "SELECT c0 FROM t JOIN u ON t.c0 = u.c0",
     "SELECT DISTINCT c0 FROM t",
@@ -670,9 +600,6 @@ def test_unsupported_constructs_reject_cleanly(sql, tmp_path):
     conn = engine.Connection.open(str(tmp_path / "t.lilli"), 0)
     try:
         conn.execute(DDL)
-        # A clean rejection (parse-time error), never a silent misexecution.
-        # The exact message varies by where the parser bails; erroring at all
-        # is the property under test.
         with pytest.raises(Exception):
             conn.execute(sql)
     finally:

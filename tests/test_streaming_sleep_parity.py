@@ -1,25 +1,3 @@
-"""Golden-snapshot parity gates for the three column-streaming sleep steps.
-
-These lock the EXACT output of CRISIS_RECLUSTER, RECONSOLIDATION, and
-CLUSTER_REPLAY beyond the count-only assertions the existing suites carry, so a
-rewrite that streams record columns (instead of materializing the full corpus)
-can be proven byte-identical:
-
-- CRISIS:          the community-partition shape after the cold re-cluster (not
-                   just communities_dropped==25).
-- RECONSOLIDATION: the exact set of record ids handed to the critic, and the
-                   records_scanned count over all labile rows (not just >=1).
-- CLUSTER_REPLAY:  the cluster-membership signature carried by the
-                   hebbian_cluster_replay edges (which records grouped into the
-                   same temporal window), plus the temporal_sequence edge set
-                   (currently empty — see note in the cluster_replay test).
-
-The fixtures use per-text deterministic embeddings so the snapshots reproduce
-across runs. Record ids are random per run, so the cluster-membership gate keys
-edges by each record's last_reviewed offset (which IS fixed by the fixture)
-rather than by raw id.
-"""
-
 from __future__ import annotations
 
 import math
@@ -73,7 +51,6 @@ def _make_record(
     last_reviewed: datetime | None = None,
     community_id: uuid.UUID | None = None,
 ) -> MemoryRecord:
-    # Deterministic per-text embedding so the snapshots reproduce exactly.
     rng = random.Random(hash(text))
     raw = [rng.gauss(0.0, 1.0) for _ in range(embed_dim)]
     mag = math.sqrt(sum(x * x for x in raw))
@@ -110,11 +87,6 @@ def _make_store(tmp_path: Path) -> MemoryStore:
 
 
 def _community_partition_shape(store: MemoryStore) -> list[int]:
-    """Sorted multiset of community sizes after a step runs.
-
-    Community ids are fresh uuids per run, but the partition SHAPE (how records
-    group into communities) is deterministic for a fixed (node, edge) set.
-    """
     tbl = store.db.open_table(RECORDS_TABLE)
     df = tbl.search().to_pandas()
     by_cid: Counter[str] = Counter()
@@ -129,13 +101,6 @@ def _edge_offset_signature(
     edge_type: str,
     rid_to_offset: dict[str, int],
 ) -> frozenset[frozenset[int]]:
-    """Undirected membership signature for one edge type, keyed by offset.
-
-    Pairs are made undirected (frozenset of the two endpoint offsets) so the
-    signature pins cluster MEMBERSHIP — which is window-determined and stable —
-    independent of intra-cluster ordering (which the pre-rewrite pandas sort
-    does not fix deterministically).
-    """
     edges = store.db.open_table(EDGES_TABLE).to_pandas()
     if edges.empty or "edge_type" not in edges.columns:
         return frozenset()
@@ -157,7 +122,6 @@ def test_crisis_recluster_community_partition_is_byte_stable(
     embed_dim = store._embed_dim
     tbl = store.db.open_table(RECORDS_TABLE)
 
-    # 100 records, each with a unique community_id (100 groups of size 1).
     for i in range(100):
         rec = _make_record(embed_dim=embed_dim, text=f"alice rec {i}")
         store.insert(rec)
@@ -176,10 +140,6 @@ def test_crisis_recluster_community_partition_is_byte_stable(
     assert done is True
     assert payload["communities_dropped"] == 25
 
-    # The cold re-cluster reassigns every record from scratch on the same
-    # (node, edge) set, so the partition shape is deterministic. With no
-    # inter-record edges among the 100 records, the re-cluster collapses them
-    # into a single community.
     shape = _community_partition_shape(store)
     assert sum(shape) == 100, "every record must keep a community_id"
     assert shape == GOLDEN_CRISIS_PARTITION_SHAPE, (
@@ -229,10 +189,8 @@ def test_reconsolidation_critic_pool_and_scan_count_are_byte_stable(
     done, payload = pipeline._step_reconsolidation(interrupt_check=None)
     assert done is True
 
-    # records_scanned counts every labile row.
     assert payload["records_scanned"] == 7
 
-    # The critic was handed exactly the labile rid-set (order-independent).
     assert len(captured_pools) == 1
     critic_rids = frozenset(str(rid) for rid, _surface in captured_pools[0])
     assert critic_rids == frozenset(expected_rids), (
@@ -283,10 +241,6 @@ def test_cluster_replay_membership_signature_is_byte_stable(
     assert done is True
     assert payload["clusters_replayed"] == 3
 
-    # The hebbian_cluster_replay edges encode cluster membership: every pair of
-    # records that fell into the same temporal window. This is the
-    # window-walk's observable output and is determined by the sort over
-    # last_reviewed — exactly what the streaming rewrite must reproduce.
     membership = _edge_offset_signature(
         store, "hebbian_cluster_replay", rid_to_offset,
     )
@@ -295,10 +249,6 @@ def test_cluster_replay_membership_signature_is_byte_stable(
         f"expected {sorted(sorted(p) for p in GOLDEN_CLUSTER_MEMBERSHIP)}"
     )
 
-    # The temporal_sequence trajectory edges are currently never written (the
-    # edge_type is not accepted by boost_edges; the call is swallowed). Pin the
-    # empty set so the rewrite reproduces it and any accidental re-enablement is
-    # caught. See deferred-items.md.
     trajectory = _edge_offset_signature(
         store, "temporal_sequence", rid_to_offset,
     )
@@ -308,15 +258,8 @@ def test_cluster_replay_membership_signature_is_byte_stable(
     assert payload["sequential_pairs"] == 0
 
 
-# --- Golden snapshots captured from the current (pre-rewrite) source ---------
-#
-# CRISIS: the 100-record fixture has no inter-record edges, so the cold
-# re-cluster collapses all records into one community.
 GOLDEN_CRISIS_PARTITION_SHAPE: list[int] = [100]
 
-# CLUSTER_REPLAY: undirected membership signature keyed by last_reviewed offset.
-# Cluster A {-30,-60,-90,-120} -> all 6 pairs; B {-430,-460,-490} -> 3 pairs;
-# C {-830,-860,-890} -> 3 pairs. Total 12, fully window-determined.
 GOLDEN_CLUSTER_MEMBERSHIP: frozenset[frozenset[int]] = frozenset(
     frozenset(pair)
     for pair in (

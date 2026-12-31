@@ -1,18 +1,6 @@
-//! Guard test: the storage engine carries no cryptographic surface.
-//!
-//! The engine stores opaque blobs and is deliberately blind to their meaning.
-//! All sealing happens above the storage seam in the host; no key, cipher, or
-//! transform lives in this crate. This test scans the crate source for any
-//! cryptographic identifier and fails on a single hit — mirroring the host's
-//! residual-grep release gate, so a sealing symbol can never silently land here.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Cryptographic tokens that must never appear in the crate source. The bare
-/// word "key" is intentionally excluded — it is a legitimate B-tree term
-/// (record keys, key ordering); only cryptographic compounds and primitives
-/// are forbidden.
 const FORBIDDEN: &[&str] = &[
     "aes",
     "gcm",
@@ -26,7 +14,6 @@ const FORBIDDEN: &[&str] = &[
     "keymaterial",
 ];
 
-/// Recursively collect every `.rs` file under `dir`.
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("source dir is readable") {
         let path = entry.expect("dir entry is readable").path();

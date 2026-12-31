@@ -1,13 +1,3 @@
-"""Real-route proof and coverage measurement for capture-time entity tagging.
-
-Two independent surfaces, never conflated: entity-tag coverage feeds the
-anchor field inside the AAAK index (the entity/anchor-overlap ranking term),
-while salience_level is a separate weighted-OR composite over directive,
-epistemic_status, and entity_tags. Per the shipped weights a lone entity-tag
-signal stays below the composite's notable threshold, so entity coverage on
-its own never raises salience_level -- these tests assert only the
-aaak/entity surface and never claim otherwise.
-"""
 from __future__ import annotations
 
 from collections import Counter
@@ -39,17 +29,8 @@ def store(tmp_path: Path) -> MemoryStore:
     return MemoryStore(path=tmp_path)
 
 
-# ---------------------------------------------------------------------------
-# Real-route proof
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_entity_bearing_turn_earns_entity_tags_and_anchor_field(driver, store, monkeypatch):
-    """A turn carrying a code-shaped token through the real capture route
-    must earn an entity: tag and a populated anchor (E:) field inside the
-    minted AAAK index -- proving the shipped extractor fires on the single
-    production choke point, not a bypassable side path."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.aaak import parse_aaak_index
 
@@ -75,9 +56,6 @@ def test_entity_bearing_turn_earns_entity_tags_and_anchor_field(driver, store, m
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_plain_prose_turn_earns_no_entity_tags(driver, store, monkeypatch):
-    """Plain declarative prose with no code-shaped token and no mid-sentence
-    proper noun legitimately earns no entity tag and an empty anchor field
-    -- precision over recall is the designed behavior, not a defect."""
     _select_driver(driver, monkeypatch)
     from iai_mcp.aaak import parse_aaak_index
 
@@ -96,11 +74,6 @@ def test_plain_prose_turn_earns_no_entity_tags(driver, store, monkeypatch):
     assert not parsed["entities"]
 
 
-# ---------------------------------------------------------------------------
-# Coverage-rate measurement (dry-run only, hermetic corpus)
-# ---------------------------------------------------------------------------
-
-
 def _emb(i: int) -> "list[float]":
     vec = [0.0] * EMBED_DIM
     vec[i % EMBED_DIM] = 1.0
@@ -109,9 +82,6 @@ def _emb(i: int) -> "list[float]":
 
 
 def _legacy_summary(i: int, text: str) -> MemoryRecord:
-    """A pre-existing semantic-tier summary minted before entity extraction
-    ran over it: no entity: tag, no anchor field -- the stale-row shape a
-    live corpus accumulates over time."""
     now = datetime.now(timezone.utc)
     return MemoryRecord(
         id=uuid4(),
@@ -139,9 +109,6 @@ def _legacy_summary(i: int, text: str) -> MemoryRecord:
     )
 
 
-# (entity-bearing, epistemic_status, text) for the ten conversational rows
-# minted through the real capture route -- five carry a code-shaped token,
-# five are plain declarative prose.
 _CONVERSATIONAL_ROWS = [
     (True, "fact", "alice confirmed the `nimbus-cluster` deploy finished clean"),
     (False, "fact", "alice confirmed the deploy finished without incident"),
@@ -157,11 +124,6 @@ _CONVERSATIONAL_ROWS = [
 
 
 def test_dry_run_measures_entity_and_aaak_coverage_rate_on_mixed_corpus(tmp_path, monkeypatch):
-    """Builds a self-contained live-shape corpus -- conversational turns
-    minted through the real capture route (mixed entity-bearing/plain-prose,
-    mixed epistemic_status) plus pre-existing semantic summaries minted
-    before entity extraction ran over them -- and measures coverage in
-    dry-run only. Never opens or mutates any store outside tmp_path."""
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     store = MemoryStore(path=tmp_path)
 
@@ -200,8 +162,6 @@ def test_dry_run_measures_entity_and_aaak_coverage_rate_on_mixed_corpus(tmp_path
     salience_distribution_current = summary["salience_distribution_current"]
 
     assert entity_tag_rate == pytest.approx(5 / 12)
-    # aaak_nonempty_rate is structural, not an entity-coverage signal: every real-route row
-    # gets a populated skeleton regardless of entities; only the 2 legacy-shaped rows are empty.
     assert aaak_nonempty_rate == pytest.approx(10 / 12)
     assert salience_distribution_current == {"unflagged": 10, "notable": 2, "critical": 0}
 

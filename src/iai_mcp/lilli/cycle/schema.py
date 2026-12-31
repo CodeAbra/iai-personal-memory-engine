@@ -53,10 +53,6 @@ def _tag_cooccurrence(records: Iterable) -> dict:
             except (ValueError, AttributeError):
                 continue
 
-        # idem: tags are per-record idempotency hashes and entity: tags
-        # are per-record name anchors — neither generalizes past its
-        # record, and up to 10 anchors per record would make this
-        # all-pairs dict quadratic in the anchor vocabulary.
         tags = [
             t for t in raw_tags
             if not t.startswith(("raw:", "domain:", "idem:", "entity:"))
@@ -79,11 +75,6 @@ def induce_schemas_tier0(store: MemoryStore) -> list[SchemaCandidate]:
         count = len(evidence)
         confidence = min(1.0, count / 10.0)
         pattern = f"tags:{'+'.join(sorted(pair))}"
-        # Confidence IS count/10 — re-checking both in one band anchors the
-        # gate to itself: the approval tier demanded confidence >= 0.65 of
-        # counts capped below 5 (max 0.4), so it could never fire, and counts
-        # between the bands dropped entirely. Auto keeps the double gate;
-        # everything else with enough co-occurrence goes to the human.
         if count >= AUTO_INDUCT_COOCCURRENCE and confidence >= AUTO_INDUCT_CONFIDENCE:
             status = "auto"
         elif count >= USER_APPROVAL_COOCCURRENCE:
@@ -104,9 +95,9 @@ def induce_schemas_tier0(store: MemoryStore) -> list[SchemaCandidate]:
 
 def induce_schemas_tier1(
     store: MemoryStore,
-    budget: BudgetLedger,  # noqa: ARG001 -- retained for callers, no longer debited
-    rate: RateLimitLedger,  # noqa: ARG001 -- retained for callers, no longer consulted
-    llm_enabled: bool = True,  # noqa: ARG001 -- retained for callers, ignored
+    budget: BudgetLedger,  # noqa: ARG001
+    rate: RateLimitLedger,  # noqa: ARG001
+    llm_enabled: bool = True,  # noqa: ARG001
 ) -> list[SchemaCandidate]:
     write_event(
         store,
@@ -146,13 +137,6 @@ def _majority_language(evidence_ids: list[UUID], store: MemoryStore) -> str:
 
 
 def build_pattern_keeper_map(store: MemoryStore) -> "dict[str, UUID]":
-    """One corpus scan resolving every semantic keeper's `pattern:*` tag.
-
-    A loop persisting MANY candidates must build this once and hand it to
-    each persist_schema call: the per-candidate fallback below walks the
-    whole corpus, and rescanning it per candidate starves every other store
-    consumer for the length of the induction run.
-    """
     keeper_map: "dict[str, UUID]" = {}
     try:
         for row in store.iter_record_columns(
@@ -240,8 +224,6 @@ def persist_schema(
             )
 
         try:
-            # Filtered COUNT, never to_pandas: materializing the whole edges
-            # table per persisted candidate starves the store for the run.
             keeper_str = str(existing_keeper_id)
             total_evidence = int(
                 store.db.open_table(EDGES_TABLE).count_rows(

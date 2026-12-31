@@ -1,9 +1,3 @@
-"""SQL lexer: single-pass tokenizer using re.Scanner.
-
-All functions are pure (no I/O, no module-level state beyond the compiled
-_SCANNER constant). The remainder check after _SCANNER.scan() is the only
-guard against re.Scanner silently stopping at an unrecognised character.
-"""
 from __future__ import annotations
 
 import re
@@ -11,14 +5,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 
 
-# ---------------------------------------------------------------------------
-# Token type enumeration
-# ---------------------------------------------------------------------------
-
-
 class TT(Enum):
-    """Token type for the SQL lexer."""
-
     KEYWORD = auto()
     IDENT = auto()
     INTEGER = auto()
@@ -32,22 +19,11 @@ class TT(Enum):
     EOF = auto()
 
 
-# ---------------------------------------------------------------------------
-# Token dataclass
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class Token:
-    """Single lexer token."""
-
     type: TT
     value: str
 
-
-# ---------------------------------------------------------------------------
-# Keyword set and scanner
-# ---------------------------------------------------------------------------
 
 _KEYWORDS: frozenset[str] = frozenset({
     "SELECT", "INSERT", "UPDATE", "DELETE", "FROM", "WHERE", "AND", "OR", "NOT",
@@ -60,8 +36,8 @@ _KEYWORDS: frozenset[str] = frozenset({
 })
 
 _SCANNER: re.Scanner = re.Scanner([  # type: ignore[attr-defined]
-    (r"--[^\n]*",               lambda s, t: None),           # comment — discard
-    (r"\s+",                    lambda s, t: None),           # whitespace — discard
+    (r"--[^\n]*",               lambda s, t: None),
+    (r"\s+",                    lambda s, t: None),
     (r"==|!=|<>|<=|>=|[=<>]",  lambda s, t: (TT.OP, "=" if t == "==" else t)),
     (r"\?",                     lambda s, t: (TT.PLACEHOLDER, t)),
     (r":[A-Za-z_][A-Za-z0-9_]*", lambda s, t: (TT.NAMED_PARAM, t)),
@@ -77,18 +53,7 @@ _SCANNER: re.Scanner = re.Scanner([  # type: ignore[attr-defined]
 ])
 
 
-# ---------------------------------------------------------------------------
-# Public tokenize function
-# ---------------------------------------------------------------------------
-
-
 def tokenize(sql: str) -> list[Token]:
-    """Tokenize a SQL string into a list of Token objects ending with EOF.
-
-    Discards whitespace and -- comments in a single pass. Raises SyntaxError
-    when any character in the input cannot be matched by the scanner patterns.
-    Always appends an EOF token as the final element.
-    """
     tokens_raw, remainder = _SCANNER.scan(sql)
     if remainder.strip():
         raise SyntaxError(f"unexpected token near: {remainder[:20]!r}")

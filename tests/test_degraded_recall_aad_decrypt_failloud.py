@@ -1,11 +1,3 @@
-"""Degraded recall (daemon-down rail): AAD parity + fail-loud on decrypt failure.
-
-The daemon-down degraded recall rail must derive the AES AAD identically to the
-write side (lowercased canonical id) so an encrypted literal_surface decrypts
-byte-exact. On a decrypt failure (corrupt/undecryptable ciphertext), the rail
-must SKIP the row — never return raw ciphertext as if it were user-facing
-content — decrypt failure is fail-loud, never silent ciphertext.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -69,7 +61,6 @@ def test_degraded_recall_decrypts_byte_exact(hermetic_store: Path):
     surface = "雪 degraded-rail verbatim 🧠 {\"k\": 1} byte-exact probe"
     _seed(hermetic_store, surface, seed=11)
 
-    # Confirm the row is encrypted at rest (AAD-bound to the lowercase id).
     db_path = hermetic_store / "hippo" / "brain.sqlite3"
     conn = open_store_raw(db_path)
     try:
@@ -89,7 +80,6 @@ def test_degraded_recall_decrypts_byte_exact(hermetic_store: Path):
         "degraded rail must decrypt the AAD-bound literal_surface byte-exact; "
         f"got {surfaces!r}"
     )
-    # Ciphertext must never leak through as the user-facing surface.
     assert not any(s.startswith("iai:enc:v1:") for s in surfaces), (
         "degraded rail returned raw ciphertext as a surface"
     )
@@ -103,8 +93,6 @@ def test_degraded_recall_skips_undecryptable_row_never_surfaces_ciphertext(
     good_surface = "good decryptable degraded probe row"
     _seed(hermetic_store, good_surface, seed=12)
 
-    # Read the at-rest ciphertext for the seeded row, then corrupt its payload
-    # so AEAD validation fails (InvalidTag) on the degraded read.
     db_path = hermetic_store / "hippo" / "brain.sqlite3"
     conn = open_store_raw(db_path)
     try:
@@ -112,8 +100,6 @@ def test_degraded_recall_skips_undecryptable_row_never_surfaces_ciphertext(
             "SELECT id, literal_surface FROM records LIMIT 1"
         ).fetchone()
         assert ct.startswith("iai:enc:v1:"), "row must be encrypted to corrupt it"
-        # Flip characters in the base64 body to break the AEAD tag while keeping
-        # the prefix intact, so is_encrypted() still routes it into decrypt.
         prefix = "iai:enc:v1:"
         body = ct[len(prefix):]
         corrupted_body = ("A" if body[0] != "A" else "B") + body[1:-1] + (
@@ -131,7 +117,6 @@ def test_degraded_recall_skips_undecryptable_row_never_surfaces_ciphertext(
     hits = degraded_semantic_recall(hermetic_store, cue="probe", limit=10)
     surfaces = [h.get("literal_surface", "") for h in hits]
 
-    # Fail-loud: the undecryptable row is skipped, NOT surfaced as ciphertext.
     assert corrupted not in surfaces, (
         "degraded rail surfaced corrupted ciphertext as content (must skip)"
     )

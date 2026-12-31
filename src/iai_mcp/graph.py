@@ -11,15 +11,6 @@ AUTO_CACHE_DEFAULT = "on"
 
 
 def _compact_embedding(embedding: "Iterable[float] | None") -> "np.ndarray | None":
-    """Node embeddings live as a contiguous float32 buffer, never a Python
-    list: a boxed list of 384 floats costs ~15 KB per node against ~1.6 KB
-    for the buffer, and a corpus-scale graph is built in BOTH the parent and
-    the community-detection child — the boxed form put the pair near a
-    gigabyte and drove the memory watchdog's kill during consolidation.
-
-    Returns None for an absent or empty embedding so callers can keep
-    treating "no embedding" as a single condition.
-    """
     if embedding is None:
         return None
     arr = np.asarray(embedding, dtype=np.float32)
@@ -27,8 +18,6 @@ def _compact_embedding(embedding: "Iterable[float] | None") -> "np.ndarray | Non
         arr = arr.reshape(-1)
     if arr.size == 0:
         return None
-    # Own the memory: the caller's buffer (a pipe frame, a decrypt buffer)
-    # may be reused or freed under us.
     return np.array(arr, dtype=np.float32, copy=True)
 
 
@@ -41,15 +30,7 @@ class MemoryGraph:
         self._centrality_cache: dict[UUID, float] | None = None
         self._dirty_since_centrality: bool = True
         self._centrality_resolved: bool = False
-        # Monotonic counter bumped by every embedding-affecting mutator. Keys
-        # _records_view_cache below so a content change invalidates it even
-        # when the id-sequence is unchanged.
         self._pool_content_version: int = 0
-        # (version, records_cache) cached per content version. The dict
-        # stored here is the pristine base and is NEVER handed out directly
-        # or mutated -- every caller reads it via a copy-on-serve dict()
-        # copy, since a recall's confidence-escalation widen writes into its
-        # working dict in place.
         self._records_view_cache: tuple[int, dict] | None = None
 
 
@@ -58,18 +39,6 @@ class MemoryGraph:
         nodes: Iterable[tuple[UUID, UUID | None, list[float], dict[str, Any]]],
         edges: Iterable[tuple[UUID, UUID, float, str]],
     ) -> None:
-        """Repopulate the adjacency structure in place from scratch.
-
-        The three core containers are cleared in place (their objects are kept
-        so freed value sub-dicts are returned to the existing heap arenas for
-        reuse) and refilled exclusively through the public mutators, so the end
-        state is identical to a fresh instance fed the same mutator sequence.
-
-        All derived/memoized state is invalidated FIRST so a reused instance can
-        never serve stale centrality, label order, or community results:
-        the centrality cache is dropped, the dirty flag is raised, and the lazily
-        built CSR label order is deleted.
-        """
         self._centrality_cache = None
         self._dirty_since_centrality = True
         self._centrality_resolved = False
@@ -119,8 +88,6 @@ class MemoryGraph:
         existing = self._node_payload.get(key, {})
         merged = dict(existing)
         for k, v in payload.items():
-            # Every entry point normalizes, so no writer can reintroduce the
-            # boxed-list form through the payload door.
             merged[k] = _compact_embedding(v) if k == "embedding" else v
         self._node_payload[key] = merged
         self._pool_content_version += 1
@@ -200,10 +167,6 @@ class MemoryGraph:
         return result
 
     TRANSFER_EDGE_TYPES: frozenset = frozenset({"entity_shared"})
-    """Edge types that carry activation transfer at rank. Entity anchors are
-    the designed associative bridge; letting the dense similarity/hebbian
-    mesh carry transfer floods rank with near-neighbours of the seeds and
-    displaces true evidence (measured on turn-granularity corpora)."""
 
     def two_hop_neighborhood(
         self, seeds: list[UUID], top_k: int = 5
@@ -215,12 +178,6 @@ class MemoryGraph:
     def two_hop_neighborhood_with_provenance(
         self, seeds: list[UUID], top_k: int = 5
     ) -> "dict[UUID, tuple[UUID, int, bool]]":
-        """Same traversal as two_hop_neighborhood, additionally mapping each
-        reached node to (originating seed, hop depth, transfer-carrying path).
-        A path carries transfer only when EVERY hop is a TRANSFER_EDGE_TYPES
-        edge. First discoverer in the deterministic sweep wins the
-        attribution — the reached SET must stay byte-identical to the plain
-        variant."""
         visited: set[str] = {str(s) for s in seeds}
         frontier: set[str] = {str(s) for s in seeds if str(s) in self._adj}
         origin: dict[str, str] = {str(s): str(s) for s in seeds}
@@ -229,10 +186,6 @@ class MemoryGraph:
 
         for hop in (1, 2):
             next_frontier: set[str] = set()
-            # Deterministic frontier order: which neighbours win the top_k cut and
-            # the visited race depends on processing order, so a hash-randomized
-            # set sweep makes the candidate set differ across processes. Recall
-            # reproducibility requires a stable order.
             for node in sorted(frontier):
                 if node not in self._adj:
                     continue
@@ -240,8 +193,6 @@ class MemoryGraph:
                     (n, float(attrs.get("weight", 1.0)), attrs)
                     for n, attrs in self._adj[node].items()
                 ]
-                # Weight descending, then node id ascending, so weight ties break
-                # reproducibly rather than by dict insertion order.
                 neighbours.sort(key=lambda x: (-x[1], x[0]))
                 for n, _, attrs in neighbours[:top_k]:
                     if n not in visited:
@@ -297,12 +248,8 @@ class MemoryGraph:
     def nodes(self) -> Iterator[UUID]:
         return self.iter_nodes()
 
-    # Edge types INFERRED at insert/consolidation rather than earned by
-    # use: they widen spread reach but must not manufacture ranking hubs.
-    # `contradicts` is excluded for a distinct reason: a node whose only
-    # edge is a contradiction must not gain rank from it -- that would
-    # surface a contradicted record as a normal hit instead of routing it
-    # through the anti-hit channel, polluting recall and starving anti-hits.
+    # Edge types INFERRED at insert/consolidation rather than earned by use: they widen
+    # spread reach but must not manufacture ranking hubs.
     RANKING_DEGREE_EXCLUDED: "frozenset[str]" = frozenset({
         "pattern_separation_seed",
         "entity_shared",
@@ -402,11 +349,7 @@ class MemoryGraph:
 
 
     def get_embedding(self, node_id: UUID | str) -> "np.ndarray | None":
-        """The node's embedding as a float32 buffer, or None when absent.
-
-        Callers must test for None (or length) — an array has no truth
-        value.
-        """
+        """Callers must test for None (or length) — an array has no truth value."""
         payload = self._node_payload.get(str(node_id))
         if not payload:
             return None

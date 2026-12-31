@@ -1,9 +1,3 @@
-"""Version-skew failsafe: plugin hooks may be NEWER than the installed
-package (the plugin half auto-refreshes; the pip half does not). Every hook
-must degrade to empty stdout + exit 0 against an older CLI that rejects a
-subcommand or flag it has never heard of — and the two heredoc-python hooks
-must stay importless so no package version can break them at all."""
-
 from __future__ import annotations
 
 import json
@@ -24,8 +18,6 @@ HOOKS_DIR = (
     / "src" / "iai_mcp" / "_deploy" / "hooks"
 )
 
-#: An old argparse CLI facing an unknown subcommand: usage on stderr,
-#: NOTHING useful on stdout, exit 2.
 OLD_CLI_STUB = (
     "#!/usr/bin/env bash\n"
     "echo 'usage: iai-mcp [-h] {capture,doctor} ...' >&2\n"
@@ -33,8 +25,6 @@ OLD_CLI_STUB = (
     "exit 2\n"
 )
 
-#: A hostile variant: garbage on stdout too. The hooks' rc-gate must still
-#: keep the session context clean.
 OLD_CLI_STDOUT_NOISE_STUB = (
     "#!/usr/bin/env bash\n"
     "echo 'DeprecationWarning: flag renamed'\n"
@@ -131,7 +121,6 @@ class TestSessionCaptureAgainstOlderCli:
         (home / ".iai-mcp" / ".cli-path").write_text(str(tmp_path / "gone"))
         proc = _run_hook(
             "iai-mcp-session-capture.sh", home, self._payload(tmp_path),
-            # PATH without any iai-mcp so resolution falls through every rung.
             extra_env={"PATH": "/usr/bin:/bin"},
         )
         assert proc.returncode == 0, proc.stderr
@@ -139,10 +128,6 @@ class TestSessionCaptureAgainstOlderCli:
 
 
 class TestHeredocHooksAreImportless:
-    """The per-turn hooks embed python that reads sidecar files directly.
-    Their skew immunity IS the absence of iai_mcp imports — an import would
-    couple every turn to whatever package version happens to be installed."""
-
     @pytest.mark.parametrize("hook", [
         "iai-mcp-per-turn-recall.sh",
         "iai-mcp-turn-capture.sh",
@@ -161,12 +146,6 @@ class TestHeredocHooksAreImportless:
 
 
 class TestOldDaemonToleratesImmediateEvent:
-    """The immediate-capture block re-keys role:user to promptId and stamps
-    source_uuid on the spool event. A daemon predating this change already
-    reads source_uuid via ev.get (never a required key), so draining an
-    event carrying it must not crash — the true skew is the key-scheme
-    change, shipped in lockstep with the hook, not this field."""
-
     def test_drain_reads_source_uuid_field_without_crashing(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")
@@ -182,9 +161,6 @@ class TestOldDaemonToleratesImmediateEvent:
         text = "an immediate stdin-captured prompt for the old-daemon tolerance probe"
         deferred_dir = tmp_path / ".iai-mcp" / ".deferred-captures"
         deferred_dir.mkdir(parents=True)
-        # The immediate-capture block writes to {session_id}.live.jsonl, the
-        # same active-spool shape the per-turn hook already uses — drained by
-        # drain_active_live_captures, not the rotated-file deferred drain.
         live = deferred_dir / f"{session_id}.live.jsonl"
         header = {
             "version": 1, "deferred_at": "2026-08-18T09:00:00.000Z",
@@ -205,7 +181,7 @@ class TestOldDaemonToleratesImmediateEvent:
         store = MemoryStore()
         try:
             counts = drain_active_live_captures(store, exclude_session_id="drainer-session")
-        except Exception as exc:  # noqa: BLE001 -- the assertion below is the real check
+        except Exception as exc:  # noqa: BLE001
             pytest.fail(f"drain must tolerate the source_uuid-bearing immediate event: {exc!r}")
 
         assert counts.get("events_inserted", 0) == 1, counts

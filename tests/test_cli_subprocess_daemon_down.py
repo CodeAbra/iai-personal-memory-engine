@@ -86,7 +86,7 @@ def test_subprocess_iai_last_daemon_down_returns_drained_store_turn(
         f"subprocess `iai last` failed (rc={result.returncode}):\n{result.stderr}"
     )
     assert drained_text in result.stdout, (
-        f"C3-H1: drained store turn not in `iai last` stdout;\n"
+        f"drained store turn not in `iai last` stdout;\n"
         f"stdout={result.stdout!r}\n"
         f"stderr={result.stderr!r}\n"
         "The live-layer fallback cannot produce this turn — must be store-backed."
@@ -112,8 +112,8 @@ def test_subprocess_iai_capture_daemon_down_writes_to_store(
 
     assert result.returncode == 0, (
         f"subprocess `iai capture` failed (rc={result.returncode}):\n{result.stderr}\n"
-        "C3-H1: capture must succeed (exit 0) even with daemon down; "
-        "the direct-write fallback is not yet wired."
+        "capture must succeed (exit 0) even with daemon down; "
+        "the direct-write fallback must take over."
     )
 
     from iai_mcp.store import MemoryStore
@@ -123,7 +123,7 @@ def test_subprocess_iai_capture_daemon_down_writes_to_store(
         records = store.all_records()
         surfaces = [r.literal_surface or "" for r in records]
         assert any(capture_text in s for s in surfaces), (
-            f"C3-H1: captured text not found in tmp Hippo store after subprocess capture;\n"
+            f"captured text not found in tmp Hippo store after subprocess capture;\n"
             f"surfaces={surfaces!r}"
         )
     finally:
@@ -153,7 +153,7 @@ def test_subprocess_iai_recall_daemon_down_returns_store_backed_degraded(
         f"subprocess `iai recall` failed (rc={result.returncode}):\n{result.stderr}"
     )
     assert drained_text in result.stdout, (
-        f"C3-H1: drained store turn not in `iai recall` stdout;\n"
+        f"drained store turn not in `iai recall` stdout;\n"
         f"stdout={result.stdout!r}\n"
         f"stderr={result.stderr!r}\n"
         "The bank-recall subprocess cannot produce this turn — must be store-backed."
@@ -184,8 +184,7 @@ def test_subprocess_iai_recall_daemon_down_returns_daemon_down_full(
     if not weights_dir.exists():
         pytest.skip(
             f"bge-small weight cache absent ({weights_dir}); the offline LIVE-gate "
-            "construct cannot run. The authoritative real-hibernated-daemon proof "
-            "is the human-live checkpoint (orchestrator), which this gate approximates."
+            "construct, which approximates a really hibernated daemon, cannot run."
         )
 
     store_root = tmp_path / "store"
@@ -216,8 +215,8 @@ def test_subprocess_iai_recall_daemon_down_returns_daemon_down_full(
         ann_top_k = {r.id for r, _ in store.query_similar(cue_vec, k=K_CANDIDATES)}
         assert UUID(int=5) not in ann_top_k, (
             f"PRECONDITION FAILED: the structural-only gold UUID(5) is a DIRECT ANN "
-            f"top-{K_CANDIDATES} hit — the 2-hop spread would not be load-bearing and "
-            f"the gate would be hollow. store size={store.active_records_count()}."
+            f"top-{K_CANDIDATES} hit — the test would pass without the "
+            f"2-hop spread. store size={store.active_records_count()}."
         )
     finally:
         store.close()
@@ -250,8 +249,8 @@ def test_subprocess_iai_recall_daemon_down_returns_daemon_down_full(
         f"({UUID_TWO_HOP_SURFACE!r}) is MISSING from the real-subprocess "
         "daemon-down recall. It is reachable ONLY via the 2-hop / rich-club "
         "spread (cosine ~0.02, outside ANN top-K), so its absence means the "
-        "construct did NOT feed the full structural pipeline — the "
-        f"daemon-down-full label would be hollow.\n_source={source!r}\n"
+        "construct did NOT feed the full structural pipeline."
+        f"\n_source={source!r}\n"
         f"gold surfaces present={sorted(s for s in surfaces if 'gold doc' in s)}\n"
         f"stderr={result.stderr!r}"
     )

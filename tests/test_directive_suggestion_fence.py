@@ -1,16 +1,3 @@
-"""Structural fence: the retired classify_is_directive can never again
-become a storage trigger, and the typed-marker recognizer's fail-closed
-opt-in is wired ONLY on the human-typed transcript-drain path, never on the
-assistant-invoked memory_capture RPC. Also fences the symmetric write
-guarantee: the isatty guard lexically dominates and bails before both the
-mint and CLI-remove mutations, no self-suppliable override flag exists in
-either guarded function, and every directive=False writer in the source
-tree is one of the three sanctioned retire paths.
-
-These are import-graph / call-site assertions, not behavioral ones -- a
-passing behavioral test can never mask a reachable auto-classify write path
-or a mis-wired opt-in.
-"""
 from __future__ import annotations
 
 import ast
@@ -23,9 +10,6 @@ _CORE_INIT_PY = _SRC_ROOT / "core" / "__init__.py"
 _DRAIN_WORKER_PY = _SRC_ROOT / "deferred_drain_worker.py"
 _IAI_CLI_PY = _SRC_ROOT / "iai_cli.py"
 
-# The only sanctioned writers of directive=False via Table.update -- a new,
-# ungated, model-reachable writer must widen this set explicitly, not slip
-# in silently.
 _ALLOWED_DIRECTIVE_FALSE_WRITERS = frozenset({
     "retrieve.py",
     "migrate/_directive_sweep.py",
@@ -45,9 +29,6 @@ def _parse(path: Path) -> ast.Module:
 
 
 def test_capture_module_never_imports_or_calls_the_retired_classifier() -> None:
-    """capture.py must have no reachable import of directive_classify /
-    classify_is_directive, and the only symbol it imports to auto-set
-    directive is is_directive_marker from directive_marker."""
     tree = _parse(_CAPTURE_PY)
 
     bad_imports: list[str] = []
@@ -121,13 +102,6 @@ def _keyword_value_node(call: ast.Call, keyword: str) -> "ast.expr | None":
 
 
 def _call_never_enables_marker(call: ast.Call) -> bool:
-    """True iff `call` either omits directive_marker_allowed, or passes it
-    as the literal constant False. ANY other expression -- a Name, a Call,
-    a BinOp, or a non-False constant such as True or 1 -- returns False,
-    because a computed expression could evaluate to True at runtime and the
-    fence must not be fooled by it. A `**kwargs`/`**opts` splat (ast
-    represents it as a keyword with `arg is None`) also returns False -- the
-    splat's contents are opaque to static analysis and could carry the flag."""
     if any(kw.arg is None for kw in call.keywords):
         return False
     value = _keyword_value_node(call, "directive_marker_allowed")
@@ -137,11 +111,6 @@ def _call_never_enables_marker(call: ast.Call) -> bool:
 
 
 def test_rpc_handler_never_enables_the_marker() -> None:
-    """The memory_capture RPC handler's capture_turn call must NOT pass
-    directive_marker_allowed at all, or must pass only the literal False --
-    the assistant-invoked path must never let the typed marker mint a
-    directive, via any expression (Name, Call, BinOp, or any non-False
-    constant), not just a literal True, and not via a `**kwargs` splat."""
     tree = _parse(_CORE_INIT_PY)
     calls = _capture_turn_calls(tree)
     assert calls, "core/__init__.py must call capture_turn for memory_capture"
@@ -161,12 +130,6 @@ def test_rpc_handler_never_enables_the_marker() -> None:
 
 
 def test_fence_rejects_computed_directive_marker_allowed_expression() -> None:
-    """Self-test of the fence logic itself: a literal
-    directive_marker_allowed=True is caught (the pre-existing behavior), and
-    so is a COMPUTED expression -- a bare Name, a function Call, a BinOp, and
-    a `**kwargs` splat -- none of which are the ast.Constant(False) the fence
-    requires. This proves the fence cannot be defeated by hiding True behind
-    an expression or smuggling it through a splat."""
     computed_sources = [
         "capture_turn(store, directive_marker_allowed=some_flag)",
         "capture_turn(store, directive_marker_allowed=compute_flag())",
@@ -195,13 +158,6 @@ def test_fence_rejects_computed_directive_marker_allowed_expression() -> None:
 
 
 def _call_never_forces_directive(call: ast.Call) -> bool:
-    """True iff `call` either omits `directive`, or passes it as the literal
-    constant `None` or `False`. ANY other expression -- a Name, a Call, a
-    BinOp/IfExp, or a non-False/non-None constant such as `True` or `1` --
-    returns False, because a computed expression (including one derived
-    from RPC params) could evaluate to True at runtime and the fence must
-    not be fooled by it. A `**kwargs`/`**opts` splat also returns False --
-    its contents are opaque to static analysis and could carry the flag."""
     if any(kw.arg is None for kw in call.keywords):
         return False
     value = _keyword_value_node(call, "directive")
@@ -213,10 +169,6 @@ def _call_never_forces_directive(call: ast.Call) -> bool:
 
 
 def test_rpc_handler_never_forces_a_directive() -> None:
-    """The memory_capture RPC handler's capture_turn call must not pass
-    `directive` as anything other than omitted or a literal `False`/`None`
-    -- an RPC caller must never be able to mint a directive by any
-    expression, including one derived from params.get('directive')."""
     tree = _parse(_CORE_INIT_PY)
     calls = _capture_turn_calls(tree)
     assert calls, "core/__init__.py must call capture_turn for memory_capture"
@@ -236,11 +188,6 @@ def test_rpc_handler_never_forces_a_directive() -> None:
 
 
 def test_directive_fence_rejects_computed_directive_expression() -> None:
-    """Self-test of the fence logic itself: a literal directive=True is
-    caught (the vulnerability this fence closes), and so is a COMPUTED
-    expression -- a bare Name, a function Call, a ternary, a BinOp, and a
-    `**kwargs` splat -- none of which are the ast.Constant(False/None) the
-    fence requires."""
     computed_sources = [
         "capture_turn(store, directive=some_flag)",
         "capture_turn(store, directive=compute_flag())",
@@ -270,9 +217,6 @@ def test_directive_fence_rejects_computed_directive_expression() -> None:
 
 
 def test_transcript_drain_worker_enables_the_marker() -> None:
-    """The ambient transcript-batch drain worker's capture_turn call must
-    pass directive_marker_allowed=True -- the drained role/text are a
-    verbatim record of the human's own turn."""
     tree = _parse(_DRAIN_WORKER_PY)
     calls = _capture_turn_calls(tree)
     assert calls, "deferred_drain_worker.py must call capture_turn"
@@ -283,16 +227,7 @@ def test_transcript_drain_worker_enables_the_marker() -> None:
     ), "deferred_drain_worker.py must enable directive_marker_allowed=True"
 
 
-# --- REMOVE-side fence: memory_capture has no directive param --------------
-
-
 def test_memory_capture_handler_exposes_no_directive_param() -> None:
-    """core/__init__.py's memory_capture RPC handler must never read a
-    "directive" param key or use a `directive=` keyword anywhere in the
-    file -- the assistant-facing RPC surface has no such param to smuggle
-    a value through. Distinct from test_rpc_handler_never_forces_a_directive
-    above, which checks the capture_turn call's keyword VALUE; this checks
-    that the param key itself is never referenced at all."""
     tree = _parse(_CORE_INIT_PY)
 
     bad_keywords = [
@@ -315,9 +250,6 @@ def test_memory_capture_handler_exposes_no_directive_param() -> None:
     )
 
 
-# --- isatty-dominance fence: mint and CLI-remove ----------------------------
-
-
 def _find_function(tree: ast.Module, name: str) -> "ast.FunctionDef | None":
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == name:
@@ -326,12 +258,6 @@ def _find_function(tree: ast.Module, name: str) -> "ast.FunctionDef | None":
 
 
 def _contains_isatty(expr: ast.expr) -> bool:
-    """True iff `expr` contains an Attribute node named "isatty" -- an
-    inline `.isatty()` call (or a bare attribute reference to it). A bare
-    Name (e.g. a variable that merely HOLDS a prior isatty() result) does
-    NOT count -- the fence only accepts a guard whose own test directly
-    names the check, not one that trusts an untraceable earlier
-    computation."""
     return any(
         isinstance(node, ast.Attribute) and node.attr == "isatty"
         for node in ast.walk(expr)
@@ -357,8 +283,6 @@ def _calls_named(scope: ast.AST, names: "set[str]") -> list[ast.Call]:
 
 
 def _first_bailing_isatty_if(scope: ast.AST) -> "ast.If | None":
-    """Earliest `ast.If` in `scope` whose test contains `.isatty()` and
-    whose body bails via Return/Raise, or None if no such guard exists."""
     isatty_ifs = [
         node for node in ast.walk(scope)
         if isinstance(node, ast.If) and _contains_isatty(node.test)
@@ -370,11 +294,6 @@ def _first_bailing_isatty_if(scope: ast.AST) -> "ast.If | None":
 
 
 def _isatty_dominates_and_bails(scope: ast.AST, mutating_names: "set[str]") -> bool:
-    """True iff a bailing isatty-guard `ast.If` (test contains `.isatty()`,
-    body contains Return/Raise) appears LEXICALLY BEFORE every call to a
-    name in `mutating_names` within `scope`. False when no mutating call or
-    no bailing guard is found at all -- callers must assert those exist
-    separately (an empty search space must never silently pass here)."""
     guard = _first_bailing_isatty_if(scope)
     if guard is None:
         return False
@@ -413,7 +332,6 @@ def test_cmd_directive_remove_isatty_guard_dominates_retire() -> None:
 
 
 def test_isatty_dominance_fence_rejects_guard_after_mutation() -> None:
-    """Self-test: a guard placed AFTER the mutating call must fail."""
     src = (
         "def cmd_x():\n"
         "    retire_directive(store, rid)\n"
@@ -426,9 +344,6 @@ def test_isatty_dominance_fence_rejects_guard_after_mutation() -> None:
 
 
 def test_isatty_dominance_fence_rejects_computed_isatty_expression() -> None:
-    """Self-test: testing a variable that merely HOLDS a prior isatty()
-    result (not an inline `.isatty()` call in the guard's own test) must
-    fail -- the fence cannot verify a dataflow indirection statically."""
     src = (
         "def cmd_x():\n"
         "    ok = sys.stdin.isatty()\n"
@@ -442,8 +357,6 @@ def test_isatty_dominance_fence_rejects_computed_isatty_expression() -> None:
 
 
 def test_isatty_dominance_fence_rejects_non_bailing_guard() -> None:
-    """Self-test: a guard whose body has no Return/Raise (a no-op branch)
-    must fail -- guard-and-bail, not guard-and-continue."""
     src = (
         "def cmd_x():\n"
         "    if not sys.stdin.isatty():\n"
@@ -456,8 +369,6 @@ def test_isatty_dominance_fence_rejects_non_bailing_guard() -> None:
 
 
 def test_isatty_dominance_fence_accepts_compliant_guard() -> None:
-    """Self-test: the compliant shape (inline isatty guard, bails, precedes
-    the mutating call) must pass."""
     src = (
         "def cmd_x():\n"
         "    if not sys.stdin.isatty():\n"
@@ -469,17 +380,7 @@ def test_isatty_dominance_fence_accepts_compliant_guard() -> None:
     assert _isatty_dominates_and_bails(func_node, {"retire_directive"})
 
 
-# --- no-bypass-flag fence: mint and CLI-remove ------------------------------
-
-
 def _guard_block_has_no_bypass_flag(if_node: ast.If) -> bool:
-    """True iff the isatty guard's own `ast.If` (test + body) contains no
-    os.environ.get/os.getenv call and no getattr(obj, <override-name>, ...)
-    call for a bypass-shaped name (yes/force/no_confirm/confirm) -- scoped
-    to the guard construct itself, not the whole function, so an unrelated
-    env-var read elsewhere in the same function (e.g. IAI_MCP_STORE) is not
-    mistaken for a bypass. A future edit cannot quietly reintroduce a
-    self-suppliable override inside the guard's own condition or body."""
     for node in ast.walk(if_node):
         if not isinstance(node, ast.Call):
             continue
@@ -564,13 +465,7 @@ def test_bypass_flag_fence_accepts_clean_block() -> None:
     func_node = _find_function(tree, "cmd_x")
     guard = _first_bailing_isatty_if(func_node)
     assert guard is not None
-    # The unrelated getattr(args, 'text', ...) sits OUTSIDE the guard's own
-    # If construct -- scoping to the guard proves it doesn't false-positive
-    # on legitimate arg reads elsewhere in the function.
     assert _guard_block_has_no_bypass_flag(guard)
-
-
-# --- shared retire seam: allowlist + positive routing -----------------------
 
 
 def _module_paths_with_directive_false_update() -> "set[str]":
@@ -604,9 +499,6 @@ def _module_paths_with_directive_false_update() -> "set[str]":
 
 
 def test_directive_false_writers_match_allowlist_exactly() -> None:
-    """No NEW, ungated, model-reachable `directive=False` writer may be
-    introduced -- every `Table.update(values={"directive": False})` call in
-    the source tree must be one of the three sanctioned retire paths."""
     found = _module_paths_with_directive_false_update()
     assert found == set(_ALLOWED_DIRECTIVE_FALSE_WRITERS), (
         f"unexpected writer(s): {found - _ALLOWED_DIRECTIVE_FALSE_WRITERS}; "

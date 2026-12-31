@@ -1,11 +1,3 @@
-"""Ambient co-firing tracer: extract -> spool -> drain -> retrieval_cofired.
-
-Proves the self-confirmation-trap escape end to end on a fixture transcript:
-a returned-but-unused hit never reaches used_ids, used_ids order reflects
-first-mention position in the assistant's own generated text (never rank),
-and the whole chain stays isolated from the episodic spool and from
-retrieval_reinforced -- on both storage drivers.
-"""
 from __future__ import annotations
 
 import json
@@ -81,9 +73,7 @@ def test_tracer_used_ids_first_mention_excludes_unused(tmp_path, monkeypatch, dr
     assert data["hit_ids"] == [HA_ID, HB_ID, HC_ID]
     assert data["used_ids"] == [HB_ID, HA_ID]
 
-    # Provenance: this path never emits the human-judgment kind.
     assert query_events(store, kind="retrieval_reinforced") == []
-    # Isolation: the co-fire spool never lands where the episodic drain looks.
     deferred_dir = capture.deferred_captures_dir()
     assert not deferred_dir.exists() or not any(deferred_dir.iterdir())
 
@@ -154,7 +144,6 @@ def test_parse_list_hits_skips_missing_or_empty_record_id():
     assert hit_ids == ["keep-a", "keep-b", "keep-c"]
     assert hit_surfaces == ["alpha surface text", "bravo surface text", "charlie surface text"]
 
-    # surviving pairing resolves against each hit's own surface, not a dropped one
     text = "Per bravo surface text, then alpha surface text -- charlie is not mentioned."
     used_ids = cofire.compute_used_ids(hit_ids, hit_surfaces, text)
     assert used_ids == ["keep-b", "keep-a"]

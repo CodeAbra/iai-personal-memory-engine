@@ -122,7 +122,7 @@ def test_pipeline_recall_does_not_block_on_merge_insert(tmp_path, monkeypatch):
     finally:
         store.disable_provenance_queue()
 
-def test_mem05_preserved_after_drain(tmp_path):
+def test_provenance_preserved_after_drain(tmp_path):
     from iai_mcp.core import dispatch
 
     store = MemoryStore(path=tmp_path)

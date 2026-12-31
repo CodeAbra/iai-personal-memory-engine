@@ -1,13 +1,3 @@
-"""Rust-path recall-read wiring: the tuned W_COSINE reaches the FORCED-Rust
-production scorer (`use_rust_scorer=True`), byte-identical to the frozen
-pre-change baseline when untuned, with the differential-gate perturb hook
-still taking precedence over a present tuned weight.
-
-Baseline data below is a committed constant derived from a fixed synthetic
-3-record corpus captured on a build from unmodified source before the
-`effective_w_cosine` FFI threading edit -- not a runtime read of a log path,
-so this test carries no dev-process path string.
-"""
 from __future__ import annotations
 
 import math
@@ -33,9 +23,6 @@ _DRIVER_PARAMS = [
 
 _ID_NAMESPACE = uuid5(NAMESPACE_URL, "iai-mcp:275-05b-rust-baseline-fixture")
 
-# Far-future timestamp: _age_penalty returns 0.0 whenever `now - created_at`
-# is negative, so the age term stays deterministically 0.0 regardless of
-# wall-clock drift between the baseline capture and any later test run.
 _FIXED_CREATED_AT = datetime(2100, 1, 1, tzinfo=timezone.utc)
 
 _REC_A_TEXT = "fixed corpus record alpha"
@@ -43,8 +30,6 @@ _REC_B_TEXT = "fixed corpus record beta"
 _REC_C_TEXT = "fixed corpus record gamma close to alpha"
 _CUE_TEXT = "byte identity fence probe cue"
 
-# Captured on a build from UNMODIFIED source, before the effective_w_cosine
-# threading edit -- the sole net against a rank-core regression.
 _BASELINE_SCORE_HEX = {
     _REC_A_TEXT: "0x1.0cccccccccccdp+0",
     _REC_B_TEXT: "0x1.999999999999ap-5",
@@ -120,13 +105,6 @@ def _setup_store(tmp_path, monkeypatch: pytest.MonkeyPatch, driver: str) -> Memo
 
 
 def _dispatch_forced_rust(monkeypatch: pytest.MonkeyPatch, store: MemoryStore) -> dict:
-    # The production dispatch boundary (core/__init__.py:1244..) always
-    # requests use_rust_scorer=True -- no env toggle needed here, unlike the
-    # non-Rust wiring test in plan 05a. The exact-cosine authority merge is
-    # an orthogonal recall feature (a separate exact-vector-index top-k that
-    # can unconditionally override a hit's served score once its matrix is
-    # warm) -- disabled here so this test isolates the rank-core FFI
-    # threading this plan concerns, not that feature's own behavior.
     monkeypatch.setenv("IAI_MCP_EXACT_AUTHORITY_OFF", "1")
     resp = core.dispatch(store, "memory_recall", {
         "cue": _CUE_TEXT, "session_id": "retrieval-weight-rust-path-test",
@@ -165,18 +143,11 @@ def test_tuned_weight_moves_forced_rust_score(tmp_path, monkeypatch, driver) -> 
         "a persisted clamp-edge W_COSINE must move the forced-Rust base_s -- "
         f"untuned={untuned_score!r} tuned={tuned_score!r}"
     )
-    # rec_a has cosine=1.0, so moving W_COSINE from the untuned default (1.0)
-    # to `tuned` must shift the served score by exactly (1.0 - tuned) * 1.0 --
-    # every other additive term (aaak/degree/age/stability-lift) is identical
-    # across both dispatches on the same unchanged corpus.
     assert tuned_score == pytest.approx(untuned_score - (1.0 - tuned), abs=1e-9), (
         f"forced-Rust score did not move by exactly the tuned weight delta: "
         f"untuned={untuned_score!r} tuned={tuned_score!r} expected_delta={1.0 - tuned!r}"
     )
 
-    # Pins the _reason_w_cosine coefficient in the Rust-path reason string --
-    # the observability surface plan 07 reads -- so a regression there is
-    # caught here, not first noticed downstream.
     tuned_reason = _hits_by_text(resp_tuned)[_REC_A_TEXT]["reason"]
     assert f"cos 1.000*{tuned:g}" in tuned_reason, (
         f"Rust-path reason string does not carry the tuned coefficient: {tuned_reason!r}"
@@ -187,7 +158,6 @@ def test_tuned_weight_moves_forced_rust_score(tmp_path, monkeypatch, driver) -> 
 def test_byte_identity_fence_untuned_env_unset(tmp_path, monkeypatch, driver) -> None:
     monkeypatch.delenv("IAI_MCP_RANK_PERTURB_W_COSINE", raising=False)
     store = _setup_store(tmp_path, monkeypatch, driver)
-    # No save_retrieval_weights_state call: the store carries no weight blob.
 
     resp = _dispatch_forced_rust(monkeypatch, store)
     by_text = _hits_by_text(resp)
@@ -213,9 +183,6 @@ def test_perturb_env_wins_over_present_tuned_weight(tmp_path, monkeypatch, drive
     resp = _dispatch_forced_rust(monkeypatch, store)
     score = _hits_by_text(resp)[_REC_A_TEXT]["score"]
 
-    # rec_a's cosine is 1.0, and the 0.05 stability lift is unconditional --
-    # perturb_value * 1.0 + 0.05 is the exact expected score iff the env
-    # override reached fused_score in place of the tuned weight.
     assert score == pytest.approx(perturb_value + 0.05, abs=1e-9), (
         f"IAI_MCP_RANK_PERTURB_W_COSINE must win over a present tuned weight: "
         f"env={perturb_value} tuned={PROD_W_COSINE_MIN} got_score={score!r}"

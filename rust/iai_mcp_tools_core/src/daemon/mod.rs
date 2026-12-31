@@ -1,10 +1,3 @@
-//! Resident executor daemon: lazy-started by the first client connect (the
-//! caller execs this binary on demand -- nothing runs it ahead of time),
-//! serves `tool_run`/`result_fetch` over its own Unix socket, and self-
-//! terminates after an idle window so nothing lingers unbounded. Kept
-//! deliberately simpler than the brain daemon: no FSM, no WAL-recoverable
-//! pipeline -- a crash just means the next call lazy-restarts a fresh one.
-
 pub mod batch;
 pub mod socket;
 
@@ -19,8 +12,6 @@ use parking_lot::Mutex;
 use crate::exec::state::RunState;
 use crate::exec::{self, BoundedResult, ExecError, SpawnSpec};
 
-/// Matches the brain daemon's `IDLE_SECS_DEFAULT` shape (seconds of no
-/// activity before self-shutdown); `IAI_TOOLS_IDLE_SECS` overrides it.
 pub const IDLE_SECS_DEFAULT: f64 = 1800.0;
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -31,16 +22,10 @@ pub fn idle_secs_from_env() -> f64 {
         .unwrap_or(IDLE_SECS_DEFAULT)
 }
 
-/// Run registry: state persisted here survives across separate client
-/// calls on the same daemon process -- one connection's `tool_run` result
-/// is visible to a later, independent connection's `result_fetch` lookup.
 pub struct Daemon {
     registry: Mutex<HashMap<String, RunState>>,
     last_activity: Mutex<Instant>,
     active_connections: AtomicUsize,
-    /// Windows-only auth secret, written once by the process that wins the
-    /// TCP bind (see `socket::start_tcp_transport`). Unix never sets this;
-    /// `verify_auth_token` fails closed while it is unset.
     auth_token: std::sync::OnceLock<String>,
 }
 
@@ -54,16 +39,10 @@ impl Daemon {
         })
     }
 
-    /// Populates the auth-token cell once, at daemon startup. Platform-
-    /// neutral -- not `#[cfg(windows)]` -- so `socket::start_tcp_transport`
-    /// and its native tests can call it on any target; the `OnceLock`
-    /// itself makes a second call a no-op rather than an error.
     pub fn set_auth_token(&self, token: String) {
         let _ = self.auth_token.set(token);
     }
 
-    /// Constant-time comparison against the stored token; false when the
-    /// cell is unset (the unix arm never sets it, so it fails closed).
     pub fn verify_auth_token(&self, candidate: &str) -> bool {
         match self.auth_token.get() {
             Some(expected) => socket::constant_time_eq(expected.as_bytes(), candidate.as_bytes()),
@@ -93,14 +72,6 @@ impl Daemon {
         self.registry.lock().get(run_id).copied()
     }
 
-    /// Transitions a still-`Running` entry to `Detached`. Ownership of the
-    /// underlying child was already with the daemon's worker thread (it was
-    /// spawned there, not on the caller's connection) -- this only records
-    /// that the requesting connection stopped watching. An entry already in
-    /// a terminal state is left untouched: the worker thread's own terminal
-    /// write and this call race on the same registry lock, so whichever
-    /// runs last simply wins, and a terminal write can never be downgraded
-    /// back to `Detached` by a late-arriving disconnect.
     pub fn mark_detached_if_running(&self, run_id: &str) {
         let mut registry = self.registry.lock();
         if registry.get(run_id) == Some(&RunState::Running) {
@@ -108,13 +79,6 @@ impl Daemon {
         }
     }
 
-    /// Spawns `spec` on a daemon-owned worker thread and returns as soon as
-    /// the child exists and its initial artifact meta is on disk -- never
-    /// blocks on exit. Takes an explicit `&Arc<Daemon>` (rather than `&self`)
-    /// because the worker thread outlives this call: it holds its own owning
-    /// reference to the registry it will later write the terminal state
-    /// into, so the run keeps making progress and stays recorded even if
-    /// every client connection that ever knew about it has since closed.
     pub fn spawn_background(
         daemon: &Arc<Daemon>,
         spec: SpawnSpec,
@@ -158,26 +122,14 @@ impl Daemon {
         let worker_run_id = run_id.clone();
         std::thread::spawn(move || {
             let state = exec::watcher::watch(&mut spawned.child, group, &watch_config)
-                // A watch-loop I/O error is vanishingly rare (waitpid
-                // failing outright) -- fail closed to `Killed` rather than
-                // leaving the registry stuck at `Running` forever with no
-                // process actually alive to reap.
                 .unwrap_or(RunState::Killed(exec::watcher::KILL_SIGNAL));
             worker_daemon.record_run(worker_run_id, state);
         });
 
-        // The run has just started -- serve its bounded tail exactly like
-        // any other fetch, immediately, without waiting for exit. A
-        // still-empty artifact at this instant is a correct, ordinary
-        // result, not a special case.
         let initial_tail = exec::fetch_result(&run_id)?;
         Ok((run_id, initial_tail))
     }
 
-    /// True only when nothing is connected AND the idle window has
-    /// elapsed since the last request/connection activity -- mirrors the
-    /// brain daemon's `(now - last_activity > idle_secs) AND connections
-    /// == 0` condition by shape.
     fn is_idle(&self, idle_secs: f64) -> bool {
         if self.active_connections.load(Ordering::SeqCst) != 0 {
             return false;
@@ -186,12 +138,6 @@ impl Daemon {
     }
 }
 
-/// Spawns a background thread that checks `Daemon::is_idle` on a fixed
-/// poll timer (never a per-request cancellable task) and calls `on_idle`
-/// exactly once, the first time the window elapses, then returns.
-/// Production callers pass a process-exit callback; tests inject a
-/// flag/channel so the real watcher loop runs without killing the test
-/// process.
 pub fn spawn_idle_watcher(
     daemon: Arc<Daemon>,
     idle_secs: f64,
@@ -206,25 +152,12 @@ pub fn spawn_idle_watcher(
     })
 }
 
-/// Unlinks `path` only if its directory-entry inode still matches
-/// `bound_inode`: another process may have rebound the same path, and
-/// removing the file would then take a live listener offline. The
-/// inode snapshot means a sibling rebind that already happened before
-/// this check is never removed. A residual stat/unlink race remains:
-/// a rebind landing inside the check-to-remove window can still be
-/// deleted -- accepted as negligible (microseconds vs. the idle-exit
-/// window this guard closes).
 fn unlink_if_still_ours(path: &Path, bound_inode: Option<u64>) {
     if bound_inode.is_some() && bound_inode == socket::socket_inode(path) {
         let _ = std::fs::remove_file(path);
     }
 }
 
-/// Binds the socket, spawns the idle watcher, and accepts connections
-/// until the process exits. Idle self-termination is the only exit path
-/// in this stage -- there is no explicit shutdown RPC. `socket::accept_loop`
-/// owns both the open-bookkeeping-before-spawn ordering and transient
-/// accept-error tolerance; see its own doc comment.
 pub fn run() -> std::io::Result<()> {
     let daemon = Daemon::new();
     let path = socket::resolve_socket_path()
@@ -236,7 +169,6 @@ pub fn run() -> std::io::Result<()> {
         let idle_secs = idle_secs_from_env();
         let idle_exit_base = path.clone();
         spawn_idle_watcher(Arc::clone(&daemon), idle_secs, move || {
-            // std::process::exit skips destructors -- cleanup must happen here, not in a Drop impl.
             socket::remove_transport_files(&idle_exit_base);
             std::process::exit(0)
         });
@@ -252,7 +184,6 @@ pub fn run() -> std::io::Result<()> {
         let idle_secs = idle_secs_from_env();
         let idle_exit_path = path.clone();
         spawn_idle_watcher(Arc::clone(&daemon), idle_secs, move || {
-            // std::process::exit skips destructors -- unlink must happen here, not in a Drop impl.
             unlink_if_still_ours(&idle_exit_path, bound_inode);
             std::process::exit(0)
         });
@@ -297,8 +228,6 @@ mod tests {
         let daemon = Daemon::new();
         daemon.record_run("run-1".into(), RunState::Exited(0));
         assert_eq!(daemon.lookup_run("run-1"), Some(RunState::Exited(0)));
-        // A second, independent lookup call sees the SAME entry -- proves
-        // the registry is not per-call/connection-scoped state.
         assert_eq!(daemon.lookup_run("run-1"), Some(RunState::Exited(0)));
         assert_eq!(daemon.lookup_run("unknown"), None);
     }
@@ -365,8 +294,6 @@ mod tests {
         daemon.mark_detached_if_running("never-seen");
 
         assert_eq!(daemon.lookup_run("still-running"), Some(RunState::Detached));
-        // A terminal state must never be downgraded back to `Detached` by a
-        // late-arriving disconnect notice.
         assert_eq!(daemon.lookup_run("already-done"), Some(RunState::Exited(0)));
         assert_eq!(daemon.lookup_run("never-seen"), None);
     }
@@ -390,11 +317,6 @@ mod tests {
         let _listener1 = socket::bind_listener(&path).unwrap();
         let bound_inode = socket::socket_inode(&path);
 
-        // Simulate a racing sibling daemon winning the bind race: bind at a
-        // different path, then atomically replace `path` -- guarantees a
-        // different inode, unlike calling bind_listener(&path) a second
-        // time (which can hand the just-freed inode straight back on some
-        // filesystems).
         let _listener2 = socket::bind_listener(&other_path).unwrap();
         std::fs::rename(&other_path, &path).unwrap();
 
@@ -441,9 +363,6 @@ mod tests {
             )
             .unwrap();
 
-            // The call returned already -- the registry must show the run
-            // as still in progress (or, in the rare case the polling below
-            // is slow to schedule, already past it), never absent.
             assert!(daemon.lookup_run(&run_id).is_some());
             assert!(initial_tail.stdout.is_empty(), "nothing written yet at spawn time");
 

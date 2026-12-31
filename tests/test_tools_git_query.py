@@ -1,12 +1,3 @@
-"""`git_query` shared body: bound-by-construction validation, the leading-
-dash injection guard, and the default-path secret-gate scrub, exercised
-through both `iai-tools`/`iai-mcp tools` CLI surfaces.
-
-Follows `tests/test_tools_exec_cli.py`'s naming/shape: real subprocesses
-against a temp `IAI_TOOLS_ROOT`/socket, never a live `~/.iai-tools/`, plus a
-hermetic scratch git repo created inside the test's own tmp dir.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -35,9 +26,6 @@ _TEST_IDLE_SECS = 2.0
 
 
 def _assert_daemon_exited(sock_path: Path, idle_secs: float = _TEST_IDLE_SECS, margin: float = 3.0) -> None:
-    """Confirms the daemon self-terminated after its idle window. Exactly
-    ONE connect attempt, after the sleep -- polling would reset the idle
-    clock (each probe connection is itself daemon activity)."""
     time.sleep(idle_secs + margin)
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -53,9 +41,6 @@ def _assert_daemon_exited(sock_path: Path, idle_secs: float = _TEST_IDLE_SECS, m
 @pytest.fixture
 def exec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "iai-tools-root"
-    # AF_UNIX's sun_path is capped at ~104 bytes on macOS -- pytest's own
-    # tmp_path nests several directories deep and overflows that, so the
-    # socket lives in its own short-path directory directly under /tmp.
     sock_dir = Path(tempfile.mkdtemp(prefix="iai-tools-git-", dir="/tmp"))
     sock_path = sock_dir / ".execd.sock"
     monkeypatch.setenv("IAI_TOOLS_ROOT", str(root))
@@ -114,9 +99,6 @@ def _log_ns(
     )
 
 
-# -- Task 1: log end-to-end, bound rejection, bound-crossing --------------
-
-
 def test_git_log_scoped_by_since_returns_bounded_output_not_truncated(
     exec_env: dict, scratch_repo: Path, capsys: pytest.CaptureFixture
 ) -> None:
@@ -143,10 +125,6 @@ def test_git_log_unqualified_is_rejected(capsys: pytest.CaptureFixture) -> None:
 
 
 def test_git_log_dual_surface_parity_rejects_unqualified_query(capsys: pytest.CaptureFixture) -> None:
-    """Both CLI surfaces reach the SAME shared-body rejection -- proves the
-    MCP execute(mode=...) dispatch path (which delegates identically)
-    inherits it too.
-    """
     from iai_mcp.cli._tools import cmd_tools_git_log
     from iai_mcp.tools.git_query import _BOUND_CLAUSE
     from iai_mcp.tools_cli import _cmd_git_log
@@ -169,9 +147,6 @@ def test_git_log_bound_crossing_returns_truncated_within_cap(
     repo = tmp_path / "big-repo"
     repo.mkdir()
     _init_scratch_repo(repo)
-    # A single commit message body over TAIL_BYTE_CAP (64 KiB) reliably
-    # crosses the tail-window cap in one call -- faster than many
-    # --allow-empty commits crossing the 2000-line cap.
     big_message = "oversized commit body\n" + ("B" * (70 * 1024))
     _commit_file(repo, "f.txt", "x\n", big_message)
 
@@ -202,9 +177,6 @@ def test_tools_cli_git_log_argparse_parses_flags() -> None:
 def test_git_log_dual_surface_parity_delegates_to_shared_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both `iai-tools git-log` and `iai-mcp tools git-log` delegate to the
-    SAME `iai_mcp.tools.git_query.cmd_git_log` -- proven by import identity,
-    so the two CLIs cannot drift."""
     from iai_mcp.cli import _tools as cli_tools
     from iai_mcp.tools import git_query as git_query_mod
     from iai_mcp import tools_cli
@@ -218,12 +190,7 @@ def test_git_log_dual_surface_parity_delegates_to_shared_body(
     assert calls == [ns, ns]
 
 
-# -- Task 2: argument-injection guard --------------------------------------
-
-
 def _leading_dash_revision() -> str:
-    # Fragment-assembled at runtime -- the test source never carries a
-    # verbatim flag-injection literal.
     return "-" + "-" + "upload-pack=/tmp/x"
 
 
@@ -278,13 +245,7 @@ def test_git_log_valid_revision_and_path_still_work(
     _assert_daemon_exited(exec_env["sock_path"])
 
 
-# -- Task 3: secret-gate scrub on the default response path ---------------
-
-
 def _credential_token() -> str:
-    # Fragment-assembled so the literal "ghp_"-prefixed shape never appears
-    # contiguous in this file's own source (would trip the pre-commit
-    # secret scan on the test file itself).
     prefix = "gh" + "p_"
     body = "".join(chr(ord("a") + (i % 26)) for i in range(24))
     return prefix + body
@@ -311,9 +272,6 @@ def test_git_log_scrubs_planted_credential_from_default_response(
     assert "add d.txt, legitimate content" in payload["stdout"]
 
     _assert_daemon_exited(exec_env["sock_path"])
-
-
-# -- git-blame and git-diff thin entry points ------------------------------
 
 
 def _blame_ns(
@@ -516,9 +474,6 @@ def test_tools_cli_git_diff_argparse_parses_flags() -> None:
 def test_git_blame_diff_dual_surface_parity_delegates_to_shared_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both `iai-tools`/`iai-mcp tools` blame/diff subcommands delegate to
-    the SAME shared-body functions -- proven by import identity, so the two
-    CLIs cannot drift."""
     from iai_mcp.cli import _tools as cli_tools
     from iai_mcp.tools import git_query as git_query_mod
     from iai_mcp import tools_cli
@@ -538,20 +493,10 @@ def test_git_blame_diff_dual_surface_parity_delegates_to_shared_body(
     assert diff_calls == [diff_ns, diff_ns]
 
 
-# -- bound-by-construction across all shapes, both entrypoints, and the
-# per-shape secret-gate scrub ------------------------------------------------
-
-
 @pytest.mark.parametrize("shape", ["log", "blame", "diff"])
 def test_unqualified_query_rejected_across_shapes_both_entrypoints(
     shape: str, capsys: pytest.CaptureFixture
 ) -> None:
-    """An unqualified query is rejected -- non-zero exit plus the shared-
-    body rejection's fixed common clause on stderr -- for all three shapes
-    (log/blame/diff), via BOTH CLI entrypoints (`tools_cli`, `cli/_tools`),
-    which both delegate to the one shared body. Proves the shared-body
-    rejection for the two CLI surfaces; the MCP-dispatch-path rejection is
-    proven separately by `mcp-wrapper/test/toolsIndexGitQuery.test.ts`."""
     from iai_mcp.cli import _tools as cli_tools
     from iai_mcp.tools.git_query import _BOUND_CLAUSE
     from iai_mcp import tools_cli
@@ -593,20 +538,12 @@ def test_git_blame_scrubs_planted_credential(
     _assert_daemon_exited(exec_env["sock_path"])
 
 
-# -- truncation-boundary secret redaction ----------------------------------
-
-
 def test_flatten_git_result_redacts_partial_secret_fragment_at_truncation_boundary() -> None:
-    """The byte-cap truncation can cut mid-line, mid-token. A secret-shape
-    pattern requires a minimum trailing length, so the surviving fragment
-    of a cut token is too short to match and would otherwise leak
-    unredacted. Only the secret-shaped tail fragment is replaced -- the
-    rest of the (truncated) line survives."""
     from iai_mcp.tools.git_query import _flatten_git_result
 
     token = _credential_token()
     filler = "F" * 50
-    raw_stdout = "legit line one\n" + filler + token[:15]  # no trailing newline: cut mid-line
+    raw_stdout = "legit line one\n" + filler + token[:15]
 
     result = {
         "run_id": "r1",
@@ -629,8 +566,6 @@ def test_flatten_git_result_redacts_partial_secret_fragment_at_truncation_bounda
 
 
 def test_flatten_git_result_keeps_complete_lines_when_truncation_lands_on_newline() -> None:
-    """A line-cap cut (as opposed to a byte-cap cut) always lands on a
-    newline -- nothing partial to drop, so no complete line is lost."""
     from iai_mcp.tools.git_query import _flatten_git_result
 
     result = {
@@ -650,20 +585,16 @@ def test_flatten_git_result_keeps_complete_lines_when_truncation_lands_on_newlin
 
 
 def test_flatten_git_result_preserves_single_huge_line_redacting_only_the_secret_tail() -> None:
-    """A truncated window that is one giant line (no `\\n` anywhere -- a
-    minified bundle, a lockfile, a generated single-line diff body) must
-    not be wiped entirely: the bulk of the line survives, and only a
-    trailing secret-shaped fragment is replaced."""
     from iai_mcp.tools.git_query import _flatten_git_result
 
     token = _credential_token()
-    body = "y" * 200_000  # no trigger words, no newlines -- pure filler
+    body = "y" * 200_000
     raw_stdout = (
         "diff --git a/bundle.min.js b/bundle.min.js\n"
         "index a1b2c3d..d4e5f6a 100644\n"
         "--- a/bundle.min.js\n"
         "+++ b/bundle.min.js\n"
-        "@@ -1 +1 @@\n" + body + token[:15]  # single unterminated line, no \n
+        "@@ -1 +1 @@\n" + body + token[:15]
     )
 
     result = {
@@ -686,12 +617,9 @@ def test_flatten_git_result_preserves_single_huge_line_redacting_only_the_secret
 
 
 def test_flatten_git_result_preserves_non_secret_tail_regardless_of_truncation_state() -> None:
-    """A legitimate final fragment that is not secret-shaped must survive
-    byte-for-byte, whether or not it was truncated and whether or not it
-    ends on a newline -- only a secret-shaped tail is ever redacted."""
     from iai_mcp.tools.git_query import _flatten_git_result
 
-    no_newline_tail = "legit line\n" + ("z" * 100)  # cut mid-line, not secret-shaped
+    no_newline_tail = "legit line\n" + ("z" * 100)
 
     truncated_result = {
         "run_id": "r3",
@@ -719,14 +647,9 @@ def test_flatten_git_result_preserves_non_secret_tail_regardless_of_truncation_s
 
 
 def test_flatten_git_result_redacts_secret_tail_when_process_was_killed_not_truncated() -> None:
-    """A process killed by the daemon's watcher mid-write can leave a
-    genuinely partial final line with `truncated=False` (the Rust
-    tail-window never elided anything -- the file on disk is just short).
-    The tail redaction is unconditional, so it still catches a
-    secret-shaped fragment even though `truncated` never fired."""
     from iai_mcp.tools.git_query import _flatten_git_result
 
-    raw_stdout = "ordinary output\n" + "sk_live_" + "abc123"  # short of the full-match minimum
+    raw_stdout = "ordinary output\n" + "sk_live_" + "abc123"
 
     result = {
         "run_id": "r5",
@@ -746,14 +669,6 @@ def test_flatten_git_result_redacts_secret_tail_when_process_was_killed_not_trun
 
 
 def _commit_calibrated_boundary_message(repo: Path, token: str, target_start: int) -> None:
-    """Adds (then amends) a single-commit message so that `token` begins at
-    exactly `target_start` bytes into this repo's raw `git log
-    --since=1970-01-01` stdout -- calibrated via a real, non-daemon `git`
-    invocation (byte-for-byte identical to what the daemon would run,
-    before the tail-window truncates it) so the final daemon-mediated call
-    lands the byte-cap cut inside the token, reproducing a live-observed
-    leak deterministically."""
-
     def raw_log_bytes() -> bytes:
         return subprocess.run(
             ["git", "-C", str(repo), "log", "--since=1970-01-01"],
@@ -788,10 +703,6 @@ def _commit_calibrated_boundary_message(repo: Path, token: str, target_start: in
 def test_git_log_scrubs_credential_straddling_truncation_boundary(
     exec_env: dict, tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
-    """Live reproduction of the reviewer's CR-01 scenario: a credential
-    token straddles the 64 KiB tail-window cap so only its first 15
-    characters survive truncation. Neither the full token nor that partial
-    prefix may appear in the response."""
     from iai_mcp.tools.git_query import cmd_git_log
 
     repo = tmp_path / "boundary-repo"

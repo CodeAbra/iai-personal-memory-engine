@@ -1,11 +1,3 @@
-"""Rank fusion: knowledge-aware boost + warm lexical lane in recall.
-
-Two levers, both bounded and killable: (1) knowledge-grade sources
-(semantic summaries, doc:* chunks) get a soft multiplier at final rank —
-a nudge past equal raw turns, never a filter; (2) a warm BM25 lane fuses
-into the rank and the seed set so a vocabulary-gap target can surface,
-while the recall path never pays the index rebuild.
-"""
 from __future__ import annotations
 
 import math
@@ -32,11 +24,6 @@ def _mix(i: int, j: int, cos_to_i: float) -> list[float]:
 
 
 class _MappedEmbedder:
-    """Deterministic embedder: exact vectors for registered surfaces, a far
-    orthogonal vector for anything else. The store re-embeds surfaces on
-    insert, so crafted cosines must come through the embedder, not the
-    record field."""
-
     def __init__(self, mapping: dict[str, list[float]]) -> None:
         self._mapping = dict(mapping)
 
@@ -98,8 +85,6 @@ def _dispatch(store: MemoryStore, cue: str, cue_vec: list[float]) -> dict:
 
 
 def test_semantic_summary_outranks_when_literal_preservation_relaxed(tmp_path, monkeypatch):
-    """The semantic-summary boost respects the literal_preservation knob:
-    it fires only when the profile relaxes past the strong default."""
     monkeypatch.setitem(core._profile_state, "literal_preservation", "medium")
     raw_text = "a raw conversational turn about deployment gates"
     knowledge_text = "the deployment gate requires a green suite"
@@ -121,8 +106,6 @@ def test_semantic_summary_outranks_when_literal_preservation_relaxed(tmp_path, m
 
 
 def test_semantic_boost_stands_down_under_strong_literal_preservation(tmp_path, monkeypatch):
-    """Under the strong default the raw original must keep outranking the
-    summary — literal_preservation IS the raw-vs-summary preference."""
     monkeypatch.setitem(core._profile_state, "literal_preservation", "strong")
     raw_text = "a raw conversational turn about deployment gates"
     knowledge_text = "the deployment gate requires a green suite"
@@ -179,9 +162,6 @@ def test_tier_boost_env_disables(tmp_path, monkeypatch):
 
 
 def test_semantic_lift_env_moves_score(tmp_path, monkeypatch):
-    """A semantic-tier record carrying a real salience mark gets a
-    different recall winner as IAI_MCP_SEMANTIC_LIFT moves, proven end to
-    end through pipeline's own env resolver, not a hardcoded param."""
     raw_text = "a raw conversational turn about deployment gates"
     knowledge_text = "the deployment gate requires a green suite"
     _install_embedder(monkeypatch, {
@@ -214,10 +194,6 @@ def test_semantic_lift_env_moves_score(tmp_path, monkeypatch):
 
 
 def test_semantic_lift_stacks_additively_with_relaxed_literal_preservation():
-    """A semantic-tier salient record with literal_preservation relaxed
-    hits both branches: the multiplier is tier_boost + semantic_lift, a
-    bounded deterministic sum, never a max() of the two -- a future change
-    to either constant must fail loudly here."""
     tier_boost = rank_boost.TIER_KNOWLEDGE_BOOST_DEFAULT
     semantic_lift = rank_boost.SEMANTIC_VALUE_LIFT_DEFAULT
     result = rank_boost.tier_multiplier(
@@ -232,10 +208,6 @@ def test_semantic_lift_stacks_additively_with_relaxed_literal_preservation():
 
 
 def test_semantic_lift_malformed_env_falls_back_to_default(monkeypatch):
-    """A non-numeric or non-finite IAI_MCP_SEMANTIC_LIFT resolves to the
-    shipped default, and a negative-but-finite value is clamped to zero --
-    the value that reaches the ranking formula is always finite and
-    non-negative."""
     monkeypatch.setenv("IAI_MCP_SEMANTIC_LIFT", "not-a-number")
     assert pipeline._semantic_lift() == rank_boost.SEMANTIC_VALUE_LIFT_DEFAULT
 
@@ -259,9 +231,6 @@ def test_semantic_lift_malformed_env_falls_back_to_default(monkeypatch):
 
 
 def _seed_vocab_gap_world(store: MemoryStore, monkeypatch):
-    """Five weakly-related fillers plus one vocabulary-gap target whose
-    embedding shares nothing with the cue but whose surface holds the rare
-    identifier."""
     filler_texts = [
         f"weakly related note number {i} about general status" for i in range(5)
     ]
@@ -304,9 +273,6 @@ def test_lex_fusion_kill_switch(tmp_path, monkeypatch):
 
 
 def test_recall_never_builds_the_lexical_index(tmp_path, monkeypatch):
-    """A cold index yields nothing on the recall path — no inline build, no
-    background thread, no store reads. Warmth comes from the scoped-search
-    surface / nightly warm-up plus the per-insert feed."""
     store = MemoryStore(path=tmp_path)
     _seed_vocab_gap_world(store, monkeypatch)
 
@@ -322,9 +288,6 @@ def test_recall_never_builds_the_lexical_index(tmp_path, monkeypatch):
 
 
 def test_insert_feed_keeps_warm_index_current(tmp_path, monkeypatch):
-    """The per-insert feed restamps the generation, so fusion survives
-    writes between full builds — including finding the freshly written
-    record itself."""
     monkeypatch.setenv("IAI_MCP_LEX_MIN_IDF", "0.5")
     store = MemoryStore(path=tmp_path)
     _seed_vocab_gap_world(store, monkeypatch)
@@ -354,10 +317,6 @@ def test_common_word_cue_gated_out_of_fusion(tmp_path, monkeypatch):
 
 
 def test_supplied_cue_embedding_drives_warm_path_rank(tmp_path, monkeypatch):
-    """The tool schema promises the cue is embedded server-side ONLY when
-    cue_embedding is absent. The cue text below is unknown to the embedder
-    (its fallback is orthogonal to every record), so the crafted margins can
-    reach the rank only through the supplied vector."""
     monkeypatch.setitem(core._profile_state, "literal_preservation", "medium")
     raw_text = "a raw conversational turn about deployment gates"
     knowledge_text = "the deployment gate requires a green suite"

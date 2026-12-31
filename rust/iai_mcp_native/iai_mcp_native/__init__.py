@@ -8,10 +8,8 @@ that both ``from iai_mcp_native import embed, graph`` and
 form.
 """
 
-from .iai_mcp_native import *  # noqa: F401,F403 — re-export native API surface
+from .iai_mcp_native import *  # noqa: F401,F403
 
-# Mirror the Maturin auto-generated wrapper: expose the native module's
-# docstring + __all__ at the package level when available.
 from . import iai_mcp_native as _native
 
 __doc__ = _native.__doc__ if _native.__doc__ else __doc__

@@ -7,7 +7,7 @@ Thanks for considering a contribution. This project is small and opinionated. Re
 iai-mcp is a local memory layer for MCP-over-stdio hosts. Contributions that fit the scope:
 
 - Bug fixes in capture, recall, consolidation, daemon lifecycle, or the MCP wrapper.
-- New bench harnesses, or improvements to existing ones.
+- New benchmarks, or improvements to existing ones.
 - Documentation fixes and clarifications.
 - Platform support. macOS, Linux, and Windows all run the daemon; fixes and
   coverage for any of them are welcome.
@@ -15,7 +15,7 @@ iai-mcp is a local memory layer for MCP-over-stdio hosts. Contributions that fit
 
 Contributions outside scope (will likely be declined):
 
-- Cloud sync, remote storage, or any network-exposed surface beyond the existing local UNIX socket.
+- Cloud sync, remote storage, or any network-exposed surface beyond the existing local socket (a loopback port on Windows).
 - Major architectural rewrites without prior discussion in an issue.
 - Replacing the three-tier memory model (episodic / semantic / procedural).
 - Telemetry of any kind.
@@ -33,8 +33,8 @@ pip install -e ".[dev]"
 ```
 
 The storage, vector, and graph engines are Rust; `pip install -e` builds them on
-a fresh checkout. After editing anything under `rust/`, rebuild explicitly —
-reinstalling can silently keep the previously built extension:
+a fresh checkout. After editing anything under `rust/` or `crates/`, rebuild
+explicitly: reinstalling can silently keep the previously built extension.
 
 ```bash
 python setup.py build_ext --inplace
@@ -55,7 +55,13 @@ cd ..
 pytest
 ```
 
-A handful of daemon and bridge tests are sensitive to test-pollution and may pass cleanly on a rerun. The harness retries up to twice automatically. If a test fails three times, it's a real failure.
+CI runs this subset with the native storage engine:
+
+```bash
+LILLI_STORAGE_DRIVER=lilli pytest -m "not perf and not slow and not live"
+```
+
+A few daemon tests depend on timing. If one fails, run it again on its own before looking for a cause.
 
 For changes to a specific area, the relevant test files:
 
@@ -68,24 +74,23 @@ For changes to a specific area, the relevant test files:
 ## Lint
 
 ```bash
-ruff check src/ tests/
-ruff format --check src/ tests/
+ruff check <the files you changed>
 ```
 
-PRs are expected to pass `ruff check` clean.
+A pull request should add no new findings to the files it changes.
 
 ## Benchmarks
 
-If your change touches retrieval, capture, or consolidation, include before/after numbers from the relevant bench in the PR description:
+If your change touches retrieval, capture, or consolidation, include before and after numbers from the relevant benchmark in the PR description:
 
 ```bash
-python -m bench.verbatim
+python -m bench.contradiction_longitudinal --scale honest --n-slices 0 1
+python -m bench.personal_fact_drift --scale honest
 python -m bench.neural_map
-python -m bench.tokens
-python -m bench.longmemeval_blind --split S --out /tmp/out.json
+python -m bench.longmemeval_blind
 ```
 
-Don't tune to the bench. The LongMemEval-S run is blind on purpose.
+[`BENCHMARKS.md`](BENCHMARKS.md) lists what each one measures. Do not tune to a benchmark: the LongMemEval-S run is blind on purpose.
 
 ## Commit style
 
@@ -110,10 +115,9 @@ Anything it prints does not belong in the commit. Amend it out.
 - Small PRs land faster than large ones.
 - Reference the issue your PR addresses.
 - Include test coverage for changed behaviour, or explain in the PR description why it isn't applicable.
-- For retrieval / capture / consolidation changes, include bench re-runs.
+- For retrieval, capture, or consolidation changes, include benchmark reruns.
 
 The PR template will prompt for the relevant items.
-
 
 ## Reporting issues that involve security
 

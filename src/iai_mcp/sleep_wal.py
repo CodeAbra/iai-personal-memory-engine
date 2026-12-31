@@ -12,7 +12,6 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 WAL_FILENAME = ".sleep-wal.jsonl"
-TOMBSTONE_TTL_DAYS = 7
 
 OperationType = Literal[
     "tombstone", "edge_prune", "consolidate_merge", "optimize_drop"
@@ -22,10 +21,6 @@ OperationType = Literal[
 def _wal_path() -> Path:
     store_dir = os.environ.get("IAI_MCP_STORE", os.path.expanduser("~/.iai-mcp"))
     return Path(store_dir) / WAL_FILENAME
-
-
-def is_dry_run() -> bool:
-    return os.environ.get("IAI_MCP_ERASURE_DRY_RUN", "").lower() in ("1", "true", "yes")
 
 
 class WALEntry:
@@ -70,7 +65,6 @@ class SleepWAL:
 
     def __init__(self, path: Path | None = None):
         self.path = path or _wal_path()
-        self._dry_run = is_dry_run()
 
     def begin(
         self,
@@ -80,8 +74,6 @@ class SleepWAL:
     ) -> WALEntry:
         entry = WALEntry(operation, target_ids, metadata)
         self._append(entry)
-        if self._dry_run:
-            logger.info("DRY-RUN: would %s %d targets", operation, len(target_ids))
         return entry
 
     def commit(self, entry: WALEntry) -> None:

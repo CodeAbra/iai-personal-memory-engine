@@ -25,14 +25,6 @@ DAEMON_PROCESS_TITLE_BASE = "iai lilli (iai_mcp.daemon)"
 
 
 def daemon_process_title(store_root: "str | Path") -> str:
-    """The exact process title a daemon serving `store_root` sets on itself.
-
-    Single source for both the daemon's setproctitle call and the stop
-    verb's orphan sweep — the sweep matches this string by EQUALITY, so
-    any drift between the two sides silently disables sweeping. The store
-    path is resolved so symlinked spellings of the same store compare
-    equal.
-    """
     return f"{DAEMON_PROCESS_TITLE_BASE} store={Path(store_root).resolve()}"
 
 
@@ -60,14 +52,6 @@ def _current_hostname() -> str:
 
 
 def pid_exists(pid: int) -> bool:
-    """Generic pid liveness, safe on every platform.
-
-    psutil-first: the POSIX ``os.kill(pid, 0)`` idiom raises ``OSError``
-    (WinError 87) for a HEALTHY pid on Windows, so a kill-0-only probe reads
-    live processes as dead — lock stealers, crash-quarantine misjudgments,
-    scanner crashes. The kill-0 fallback survives only for a stripped
-    environment and never declares death on an unreliable probe result.
-    """
     if pid <= 0:
         return False
     try:
@@ -77,7 +61,7 @@ def pid_exists(pid: int) -> bool:
     if psutil is not None:
         try:
             return bool(psutil.pid_exists(pid))
-        except Exception:  # noqa: BLE001 -- defensive against backend quirks
+        except Exception:  # noqa: BLE001
             return True
     try:
         os.kill(pid, 0)
@@ -100,10 +84,6 @@ def _is_pid_alive(pid: int) -> bool:
         psutil = None
 
     if psutil is None:
-        # POSIX-only probe: on Windows os.kill(pid, 0) raises OSError
-        # (WinError 87) for a HEALTHY pid — a healthy daemon would read as
-        # dead. psutil (a hard dependency) is the reliable path; this branch
-        # survives only for a stripped environment.
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -111,7 +91,6 @@ def _is_pid_alive(pid: int) -> bool:
         except PermissionError:
             return True
         except OSError:
-            # Unreliable probe result — never declare death on it.
             return True
         log.debug(
             "lifecycle_lock: psutil unavailable; falling back to "
@@ -123,7 +102,7 @@ def _is_pid_alive(pid: int) -> bool:
     try:
         if not psutil.pid_exists(pid):
             return False
-    except Exception:  # noqa: BLE001 -- defensive against psutil backend quirks
+    except Exception:  # noqa: BLE001
         log.debug(
             "lifecycle_lock: psutil.pid_exists(%d) raised; assuming live",
             pid,
@@ -136,7 +115,7 @@ def _is_pid_alive(pid: int) -> bool:
         cmdline = " ".join(proc.cmdline() or [])
     except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
         return False
-    except Exception:  # noqa: BLE001 -- defensive against psutil backend quirks
+    except Exception:  # noqa: BLE001
         log.debug(
             "lifecycle_lock: psutil.Process(%d).cmdline() raised "
             "unexpectedly; assuming live",
@@ -212,12 +191,6 @@ class LifecycleLock:
         )
 
     def acquire(self) -> None:
-        # Atomic claim: O_CREAT|O_EXCL means exactly ONE racer creates the
-        # file. The prior read->check->replace shape let two daemons both
-        # pass the liveness check and both install their payload — a
-        # double-writer on the same store. A stale lock (dead pid, corrupt
-        # payload) is unlinked and the claim retried; only one racer wins the
-        # recreate.
         payload: LockPayload = {
             "pid": os.getpid(),
             "hostname": _current_hostname(),
@@ -245,7 +218,6 @@ class LifecycleLock:
                             f"started_at={existing['started_at']}",
                             existing=existing,
                         )
-                # Stale or unreadable: clear it and retry the atomic claim.
                 try:
                     os.unlink(self._lock_path)
                 except FileNotFoundError:

@@ -44,9 +44,8 @@ class RepairAction:
     description: str
     destructive: bool
     execute: Callable[[], tuple[bool, str, int]]
-    # Eligible for the unattended `doctor --auto` reflex. The auto subset
-    # must never kill a process, never mutate the store, and never lose
-    # data — quarantine-renames and derived-file heals only.
+    # The auto subset must never kill a process, never mutate the store, and never lose data
+    # — quarantine-renames and derived-file heals only.
     auto_safe: bool = False
 
 
@@ -90,17 +89,6 @@ _HIPPO_READABLE_CHECK_NAME = "(f) hippo storage readable"
 
 
 def _check_f_via_socket() -> CheckResult:
-    """Prove Hippo is readable through the daemon socket.
-
-    ``session_started`` is already whitelisted for ``events_query`` — a
-    non-error reply carrying an ``events`` list (even empty) proves the
-    daemon executed a real ``query_events(store, ...)`` against the store.
-    Deliberately NOT ``_socket_status_probe``: the ``status`` reply is
-    assembled from the daemon's in-memory state and never reads the store,
-    so it would reproduce the same blind PASS in new clothes. Raises
-    ``_SocketUnavailable`` when the daemon cannot be reached at all, so the
-    caller falls back to a direct store open.
-    """
     from iai_mcp.cli import _send_jsonrpc_request
     from iai_mcp.doctor._lifecycle_checks import _SocketUnavailable
 
@@ -148,7 +136,7 @@ def check_f_hippo_readable() -> CheckResult:
             _root = str(
                 os.environ.get("IAI_MCP_STORE") or _store_mod.DEFAULT_STORAGE_PATH
             )
-        except Exception:  # noqa: BLE001 -- naming the path is best-effort
+        except Exception:  # noqa: BLE001
             _root = "the configured store root"
         return CheckResult(
             _HIPPO_READABLE_CHECK_NAME,
@@ -161,7 +149,7 @@ def check_f_hippo_readable() -> CheckResult:
         return _check_f_via_socket()
     except _SocketUnavailable:
         pass
-    except Exception as exc:  # noqa: BLE001 — a diagnostic must never crash the run
+    except Exception as exc:  # noqa: BLE001
         logger.debug("check_f: socket read failed: %s", exc)
         return CheckResult(
             _HIPPO_READABLE_CHECK_NAME,
@@ -175,9 +163,6 @@ def check_f_hippo_readable() -> CheckResult:
         from iai_mcp.hippo import AccessMode
         from iai_mcp.store import MemoryStore
 
-        # SHARED + read-only coexists with the daemon's steady-state SHARED
-        # lock; reaching a lock error here means something unexpected holds
-        # the store exclusively, not a "daemon holds it, normal" condition.
         _s = MemoryStore(access_mode=AccessMode.SHARED, read_only=True)
         return CheckResult(
             _HIPPO_READABLE_CHECK_NAME,
@@ -207,7 +192,7 @@ def check_f_hippo_readable() -> CheckResult:
             False,
             f"open failed: {type(e).__name__}: {e}",
         )
-    except Exception as e:  # noqa: BLE001 — surface any open failure
+    except Exception as e:  # noqa: BLE001
         logger.debug("check_f: hippo storage open failed: %s", e)
         return CheckResult(
             _HIPPO_READABLE_CHECK_NAME,
@@ -240,21 +225,9 @@ def _extract_binder_pids(lsof_output: str, target_socket: Path) -> set[int]:
 
 
 def _extract_binder_pids_ss(ss_output: str, target_socket: Path) -> set[int]:
-    # Linux: lsof requires root to introspect other processes' /proc/<pid>/fd/;
-    # `ss -lxp` reads the globally-readable /proc/net/unix and embeds the
-    # binder pid in a `users:(("...",pid=N,fd=K))` field on the matching path line.
-    #
-    # Scope: the `pid=` field is only populated for sockets owned by the invoking
-    # UID — `/proc/<pid>/fd/` is per-process-privileged. Cross-UID binders appear
-    # in `ss` output but without a `users:(...)` field, so they are silently
-    # skipped. This is acceptable: duplicate daemon processes always run under the
-    # same UID as the doctor invocation.
     pids: set[int] = set()
     target = str(target_socket)
     for line in ss_output.splitlines():
-        # `ss -lxp` columns: Netid State Recv-Q Send-Q LocalAddr:Port PeerAddr:Port Process
-        # The Unix socket path is a whitespace-delimited token; require an exact
-        # token match so /a/b.sock does not match /a/b.sock-old or /a/b.sock2.
         if target not in line.split():
             continue
         for m in re.finditer(r"pid=(\d+)", line):
@@ -353,10 +326,6 @@ def _apply_headless_downgrade(
 
 
 def check_plus_update_available(*, fetch: bool = True) -> CheckResult:
-    # Notify-only: never FAILs. Fetch respects the daily TTL and the env
-    # kill switch; offline keeps the last known answer silently. The
-    # unattended reflex passes fetch=False — a degraded-daemon heal must
-    # not wait on a PyPI lookup.
     from iai_mcp.version_check import (
         check_enabled,
         installed_version,
@@ -375,7 +344,7 @@ def check_plus_update_available(*, fetch: bool = True) -> CheckResult:
     if fetch:
         try:
             refresh_cache()
-        except Exception as e:  # noqa: BLE001 — probe failure is advisory
+        except Exception as e:  # noqa: BLE001
             logger.debug("check_plus: refresh failed: %s", e)
     pair = pending_update()
     if pair is not None:
@@ -521,13 +490,13 @@ def _respawn_daemon() -> tuple[bool, str, int]:
         spawn_env = os.environ.copy()
         spawn_env["IAI_DAEMON_RESPAWN_BY"] = "doctor"
         subprocess.Popen(
-            [sys.executable, "-m", "iai_mcp.daemon"],
+            [sys.executable, "-P", "-m", "iai_mcp.daemon"],
             env=spawn_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-    except Exception as e:  # noqa: BLE001 — spawn failure is a recovery error
+    except Exception as e:  # noqa: BLE001
         logger.debug("respawn daemon failed: %s", e)
         return (
             False,
@@ -574,8 +543,6 @@ def _kill_dup_binders() -> tuple[bool, str, int]:
         )
     binder_pids = _extract_binder_pids(result.stdout, socket_path)
     if not binder_pids and platform.system() == "Linux" and socket_path.exists():
-        # Non-root Linux cannot read other procs' /proc/<pid>/fd/ via lsof; fall back to
-        # `ss -lxp`, which reads the globally-readable /proc/net/unix.
         try:
             ss_result = subprocess.run(
                 ["ss", "-lxp"],
@@ -639,8 +606,8 @@ def _store_root() -> Path:
 
 
 def _quarantine_rename(path: Path) -> tuple[bool, str, int]:
-    # Never delete: rename aside with a timestamp so the file stays
-    # recoverable and the consumer regenerates a fresh one.
+    # Never delete: rename aside with a timestamp so the file stays recoverable and the
+    # consumer regenerates a fresh one.
     from datetime import datetime, timezone
 
     t0 = time.monotonic()
@@ -675,17 +642,10 @@ def _write_wake_signal() -> tuple[bool, str, int]:
     return True, f"wake.signal written at {path}", int((time.monotonic() - t0) * 1000)
 
 
-#: Cold boot binds the socket late (index load); give the parked-engine
-#: wake more headroom than the plain respawn probe.
 _PARKED_WAKE_BIND_TIMEOUT_SEC = 20.0
 
 
 def _wake_parked_engine() -> tuple[bool, str, int]:
-    # Signal first, then start: a daemon booted before the signal lands
-    # would restore the parked state and exit again. The start must be an
-    # EXPLICIT one (cmd_daemon_start = launchctl bootstrap+kickstart /
-    # systemctl start / spawn): a hibernation exit is exit 0, so launchd's
-    # KeepAlive leaves the job down and trusting it is a no-op.
     import argparse as _ap
 
     t0 = time.monotonic()
@@ -696,7 +656,7 @@ def _wake_parked_engine() -> tuple[bool, str, int]:
         from iai_mcp.cli._daemon import cmd_daemon_start
 
         rc = cmd_daemon_start(_ap.Namespace())
-    except Exception as e:  # noqa: BLE001 — start failure is a recovery error
+    except Exception as e:  # noqa: BLE001
         return (
             False,
             f"{msg_sig}; daemon start failed: {type(e).__name__}: {e}",
@@ -715,7 +675,6 @@ def _wake_parked_engine() -> tuple[bool, str, int]:
             duration_ms = int((time.monotonic() - t0) * 1000)
             return True, f"{msg_sig}; daemon up (socket bound)", duration_ms
         time.sleep(_RESPAWN_POLL_INTERVAL_SEC)
-    # A slow cold boot may still finish after this window — report honestly.
     return (
         False,
         f"{msg_sig}; start requested but socket not bound in "
@@ -756,17 +715,13 @@ def _reset_sleep_quarantine() -> tuple[bool, str, int]:
         from iai_mcp.lifecycle_state import lifecycle_state_path
         from iai_mcp.lilli.cycle.sleep_pipeline import SleepPipeline
 
-        # The quarantine reset path touches only the lifecycle state file
-        # and the event log — store=None is safe here. Paths MUST go through
-        # the env-honoring resolvers: the module constants are home-rooted
-        # and would clobber the production record under IAI_MCP_STORE.
         pipeline = SleepPipeline(
             store=None,
             lifecycle_state_path=lifecycle_state_path(),
             event_log=LifecycleEventLog(log_dir=_resolve_lifecycle_log_dir()),
         )
         pipeline.reset_quarantine()
-    except Exception as e:  # noqa: BLE001 — surface any reset failure
+    except Exception as e:  # noqa: BLE001
         return False, f"quarantine reset failed: {e}", int((time.monotonic() - t0) * 1000)
     return True, "sleep-cycle quarantine cleared", int((time.monotonic() - t0) * 1000)
 
@@ -775,7 +730,7 @@ def _run_own_cli(argv: list[str], timeout_sec: float) -> tuple[bool, str, int]:
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "iai_mcp.cli", *argv],
+            [sys.executable, "-P", "-m", "iai_mcp.cli", *argv],
             capture_output=True, text=True, timeout=timeout_sec, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -793,8 +748,6 @@ def _drain_permanent_failed() -> tuple[bool, str, int]:
 
 
 def _compact_hippo() -> tuple[bool, str, int]:
-    # Explicit --store-path: the maintenance verb's default is home-rooted
-    # and would target the wrong store under IAI_MCP_STORE.
     return _run_own_cli(
         [
             "maintenance", "compact-hippo", "--apply", "--yes",
@@ -830,8 +783,6 @@ def _plan_repair_actions(results: list[CheckResult]) -> list[RepairAction]:
                 ),
                 destructive=False,
                 execute=_sweep_capture_state_heal,
-                # Derived-file class: a swept offset re-walks an idempotent
-                # transcript, never loses store data.
                 auto_safe=True,
             )
         )
@@ -843,9 +794,6 @@ def _plan_repair_actions(results: list[CheckResult]) -> list[RepairAction]:
                 description="unlink stale ~/.iai-mcp/.daemon.sock",
                 destructive=True,
                 execute=_unlink_stale_socket,
-                # (b) alone fails on a 1s connect timeout — a daemon merely
-                # busy in consolidation. Unattended unlink is allowed only
-                # when the daemon process is provably gone too.
                 auto_safe="(a) daemon process alive" in fail_names,
             )
         )
@@ -871,9 +819,7 @@ def _plan_repair_actions(results: list[CheckResult]) -> list[RepairAction]:
         )
 
     if "(j) lifecycle current state" in fail_names:
-        # Parked-engine deadlock: persisted HIBERNATION/SLEEP with no live
-        # daemon. Signal-first wake, then start — respawn alone would boot
-        # back into the parked state on an engine without the demand wake.
+        # Parked-engine deadlock: persisted HIBERNATION/SLEEP with no live daemon.
         actions.append(
             RepairAction(
                 label="wake_parked_engine",
@@ -899,8 +845,6 @@ def _plan_repair_actions(results: list[CheckResult]) -> list[RepairAction]:
 
     _e = by_name.get("(e) daemon state file valid")
     if _e is not None and not _e.passed and _e.detail.startswith("unreadable"):
-        # Only the unreadable/corrupt case — a merely-unknown fsm_state may
-        # be a version skew a newer daemon still parses.
         actions.append(
             RepairAction(
                 label="quarantine_state_file",
@@ -997,8 +941,7 @@ def _prompt_action(action: RepairAction) -> bool:
     return response.strip().lower() == "y"
 
 
-#: Minimum spacing between unattended auto-heal runs. Damps heal loops: a
-#: fault the auto subset cannot fix must not be re-poked every session start.
+# Damps heal loops: a fault the auto subset cannot fix must not be re-poked every session start.
 DOCTOR_AUTO_COOLDOWN_SEC: float = 6 * 3600.0
 
 
@@ -1033,8 +976,6 @@ def _execute_action(action: RepairAction) -> tuple[bool, str, int]:
         from iai_mcp.store import MemoryStore
 
         if not _store_file_present():
-            # The audit trail is best-effort; minting a store to hold it
-            # is worse than skipping it.
             logger.debug(
                 "doctor heal audit skipped: no store yet (action=%s)",
                 action.label,
@@ -1052,28 +993,17 @@ def _execute_action(action: RepairAction) -> tuple[bool, str, int]:
                     "detail": msg,
                 },
             )
-    except Exception as e:  # noqa: BLE001 — audit is best-effort
+    except Exception as e:  # noqa: BLE001
         logger.debug("doctor audit event write failed: %s", e)
     return ok, msg, ms
 
 
 def cmd_doctor_auto() -> int:
-    """Unattended reflex: run only the auto-safe heal subset, no prompts.
-
-    Never kills a process, never mutates the store, never loses data —
-    quarantine-renames, signal writes, heartbeat cleanup, daemon starts.
-    """
     if _auto_recently_ran():
         print("doctor --auto: cooldown active, skipping.")
         return 0
-    # Stamp IMMEDIATELY after passing the cooldown: every branch below —
-    # heals, no-auto-heal-available, even all-green — must be damped, or a
-    # persistent unfixable fault re-runs the full diagnosis on every session
-    # start forever. This also shrinks the concurrent-session window.
     _stamp_auto_run()
 
-    # fetch_update=False: the heal reflex fires when the daemon is down,
-    # often together with a broken network — never wait on PyPI here.
     results = run_diagnosis(fetch_update=False)
     results = _apply_headless_downgrade(results, is_headless())
     actions = [a for a in _plan_repair_actions(results) if a.auto_safe]
@@ -1161,9 +1091,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 2
 
 
-# Check functions are split into two concern-grouped sub-modules and re-exported
-# here. The import runs after the spine above is defined, so the sub-modules can
-# import the stable spine helpers from this partially-initialized package.
 from iai_mcp.doctor._lifecycle_checks import (
     _socket_connect_probe,
     check_a_daemon_alive,

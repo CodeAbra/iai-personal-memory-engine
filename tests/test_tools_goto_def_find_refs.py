@@ -1,18 +1,3 @@
-"""End-to-end coverage for the find-references surface (the reverse of
-go-to-definition): the `references` `code_search` lane and its
-`iai-tools search-references` CLI counterpart, both rendering off the
-SAME `find_references` glue body. Also carries the two new lanes'
-shared honest-status regression coverage, the tool-count/schema
-non-regression lock, and this phase's own source-hygiene guard.
-
-`code_search`/`iai-tools` resolve their default store under
-`Path.home()`, bound at IMPORT time -- an in-process `store_root=`
-override cannot reach that path. Every test here runs the real CLI (or
-the built MCP server) as a subprocess with `HOME` pointed at a fresh
-temp directory, mirroring tests/test_tools_xref_reverse_query.py's and
-tests/test_tools_ast_lane.py's hermetic pattern.
-"""
-
 from __future__ import annotations
 
 import json
@@ -27,11 +12,6 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 WRAPPER = REPO / "mcp-wrapper"
-
-
-# --------------------------------------------------------------------------
-# CLI subprocess helpers (mirrors test_tools_ast_lane.py)
-# --------------------------------------------------------------------------
 
 
 def _cli_env(home_dir: Path) -> dict:
@@ -70,11 +50,6 @@ def _new_home_and_corpus(tmp_path: Path) -> "tuple[Path, Path]":
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     return home_dir, corpus
-
-
-# --------------------------------------------------------------------------
-# MCP server subprocess helpers (mirrors test_tools_ast_lane.py)
-# --------------------------------------------------------------------------
 
 
 def _wrapper_dist() -> Path:
@@ -186,11 +161,6 @@ def _terminate(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
-
-
-# --------------------------------------------------------------------------
-# resolved/unresolved rows, star-import, dynamic-import, end to end.
-# --------------------------------------------------------------------------
 
 
 def test_references_returns_resolved_and_unresolved_rows_end_to_end(tmp_path: Path) -> None:
@@ -388,11 +358,6 @@ def test_mcp_code_search_references_lane_requires_def_path(
         _terminate(proc)
 
 
-# --------------------------------------------------------------------------
-# the honest nothing-found status axis, shared by BOTH new lanes.
-# --------------------------------------------------------------------------
-
-
 def test_references_status_unsupported_language_for_a_non_python_def_path(tmp_path: Path) -> None:
     home_dir, corpus = _new_home_and_corpus(tmp_path)
     (corpus / "alpha.py").write_text("def zebracornrefsunsupported():\n    return 1\n")
@@ -451,8 +416,6 @@ def test_references_status_no_references_for_an_indexed_parsed_but_never_called_
 
 
 def test_goto_def_and_references_agree_on_the_nothing_found_vocabulary(tmp_path: Path) -> None:
-    # Both new lanes must report the EXACT SAME status string for each of the
-    # three honestly-scoped nothing-found cases, over the SAME fixtures.
     home_dir, corpus = _new_home_and_corpus(tmp_path)
     (corpus / "alpha.py").write_text("def zebracornsharedvocab():\n    return 1\n")
     rust_file = corpus / "other.rs"
@@ -518,13 +481,6 @@ def test_no_call_hierarchy_surface_in_mcp_schema(built_wrapper: Path, tmp_path: 
             assert forbidden not in combined, f"call-hierarchy surface leaked into the MCP schema: {forbidden!r}"
     finally:
         _terminate(proc)
-
-
-# --------------------------------------------------------------------------
-# non-regression lock -- tool count, existing lanes untouched, the two new
-# lanes' OWN response-shape guard (kept OUT of
-# test_tools_absence_contract.py's shared {hits, unknown} loop).
-# --------------------------------------------------------------------------
 
 
 EXPECTED_TOOL_NAMES = {
@@ -650,9 +606,6 @@ def test_references_lane_own_response_shape_guard(tmp_path: Path) -> None:
 
 
 def test_shared_absence_contract_stays_green_for_pre_existing_lanes() -> None:
-    # The shared _TEXT_LANES/_LANE_KEY_ALLOWLISTS loop in
-    # test_tools_absence_contract.py must never gain a key for either new
-    # lane -- both carry their OWN guard, entirely in this file.
     contract_module = REPO / "tests" / "test_tools_absence_contract.py"
     text = contract_module.read_text()
     assert '"goto-def"' not in text and "'goto-def'" not in text, (
@@ -662,16 +615,6 @@ def test_shared_absence_contract_stays_green_for_pre_existing_lanes() -> None:
         "the references lane must never be folded into the shared absence contract"
     )
 
-
-# --------------------------------------------------------------------------
-# Source hygiene: this phase's own touched production source (Plans 01+02)
-# must carry no planning-process identifier (phase/plan/task/wave/decision
-# code, internal doc ref, "Constitutional" framing) in any comment/string/
-# name. Native grep/rg/find are hard-blocked -- implemented with plain
-# Python string/regex matching instead. Filters out this guard's own
-# defining lines rather than gating a raw match count at zero, so the
-# pattern's own definition never self-trips the scan.
-# --------------------------------------------------------------------------
 
 _PLANNING_MARKER_RE = re.compile(
     r"\bCODE-\d+\b"
@@ -698,9 +641,6 @@ _TOUCHED_SOURCE_FILES = [
 
 
 def test_touched_source_carries_no_planning_process_identifiers() -> None:
-    # Scoped to the production surfaces this phase modified (Plans 01+02) --
-    # NOT this test module itself, whose own meta-commentary about the check
-    # necessarily names the very substrings the check looks for.
     offenders: list[str] = []
     for path in _TOUCHED_SOURCE_FILES:
         text = path.read_text()

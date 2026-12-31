@@ -1,15 +1,3 @@
-"""One store, one vector space: the embed-identity guard.
-
-Two 384d models produce mutually meaningless vectors, and the native backend
-honors environment model overrides the Python layer would otherwise never
-see. The store records the identity of the embedder whose vectors it holds;
-any embedder whose identity differs is refused, because mixing generations
-turns cosine into noise silently.
-
-The identity is written ONLY by a completed re-embed migration. It is never
-adopted on first use: an implicit adopt on a store whose vectors are already
-foreign would stamp a false attestation the guard could never see past.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -91,8 +79,6 @@ def test_unstamped_store_passes_and_is_never_written(tmp_path, monkeypatch):
     store = _fresh_store(tmp_path, monkeypatch)
     embedder_for_store(store)
     assert _meta_identity(store) is None
-    # A different-model runtime also passes while no stamp exists: legacy
-    # tolerance — protection begins at the first stamp, never before.
     monkeypatch.setenv("IAI_MCP_EMBED_MODEL_ID", "intfloat/multilingual-e5-small")
     embedder_for_store(store)
     assert _meta_identity(store) is None
@@ -149,11 +135,10 @@ def test_allow_mismatch_lets_migration_in_and_restamp_moves_identity(
     old = _meta_identity(store)
     monkeypatch.setenv("IAI_MCP_EMBED_MODEL_ID", "intfloat/multilingual-e5-small")
     embedder = embedder_for_store(store, allow_identity_mismatch=True)
-    # obtaining the embedder for a migration must not move the stamp
     assert _meta_identity(store) == old
     stamp_store_embed_identity(store, embedder)
     assert _meta_identity(store) == effective_model_identity(embedder)
-    embedder_for_store(store)  # the once-foreign identity is now the store's
+    embedder_for_store(store)
 
 
 def test_reembed_covers_all_tiers_and_stamps(tmp_path, monkeypatch):
@@ -192,9 +177,6 @@ def test_zero_write_run_still_rebuilds_index_and_clears_checkpoint(
     _insert_record(store, "episodic", "the only record")
     mig.migrate_reembed_from_text(store)
 
-    # Simulate the interrupted-after-final-window resume: cursor points past
-    # every row, so the walk writes nothing — the derived structures must
-    # still be rebuilt and the checkpoint must not survive.
     mig._save_resume_cursor(
         store, "ffffffff-ffff-ffff-ffff-ffffffffffff",
         {"reembedded": 1, "skipped": 0, "total": 1},

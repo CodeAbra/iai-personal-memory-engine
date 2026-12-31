@@ -217,11 +217,11 @@ def test_parity_matched_steps_store_state(tmp_path, monkeypatch):
     weights_b = sorted(float(r["weight"]) for r in edges_b_hebb)
 
     assert len(weights_a) == len(weights_b), (
-        f"L1 hebbian edge count: legacy={len(weights_a)}, canonical={len(weights_b)}"
+        f"hebbian edge count: legacy={len(weights_a)}, canonical={len(weights_b)}"
     )
     for i, (wa, wb) in enumerate(zip(weights_a, weights_b)):
         assert abs(wa - wb) < 1e-6, (
-            f"L1 hebbian weight mismatch at position {i}: legacy={wa}, canonical={wb}"
+            f"hebbian weight mismatch at position {i}: legacy={wa}, canonical={wb}"
         )
 
     sem_a = _get_records_by_tier(store_a, "semantic")
@@ -230,29 +230,29 @@ def test_parity_matched_steps_store_state(tmp_path, monkeypatch):
     cls_sum_a = [r for r in sem_a if "cls_summary" in (r.tags or [])]
     cls_sum_b = [r for r in sem_b if "cls_summary" in (r.tags or [])]
     assert len(cls_sum_a) == len(cls_sum_b), (
-        f"L2 cluster semantic record count: legacy={len(cls_sum_a)}, canonical={len(cls_sum_b)}"
+        f"cluster semantic record count: legacy={len(cls_sum_a)}, canonical={len(cls_sum_b)}"
     )
 
     cf_a = _get_edges(store_a, "consolidated_from")
     cf_b = _get_edges(store_b, "consolidated_from")
     assert len(cf_a) == len(cf_b), (
-        f"L3 consolidated_from edge count: legacy={len(cf_a)}, canonical={len(cf_b)}"
+        f"consolidated_from edge count: legacy={len(cf_a)}, canonical={len(cf_b)}"
     )
 
-    assert len(cls_sum_a) >= 1, "Expected at least one cluster summary to exercise L4"
+    assert len(cls_sum_a) >= 1, "Expected at least one cluster summary"
 
     si_a = _get_edges(store_a, "schema_instance_of")
     si_b = _get_edges(store_b, "schema_instance_of")
     assert len(si_a) >= 1, (
-        f"Seed does not exercise L6 — schema_instance_of edge count = 0 in store A. "
+        f"Seed does not exercise schema induction — schema_instance_of edge count = 0 in store A. "
         f"Adjust seed so the tag pair (topic-alpha, topic-beta) co-occurs on >=9 records "
         f"(auto threshold: count>=5 AND confidence=count/10>=0.85 -> need count>=9)."
     )
     assert len(si_b) >= 1, (
-        f"Seed does not exercise L6 — schema_instance_of edge count = 0 in store B."
+        f"Seed does not exercise schema induction — schema_instance_of edge count = 0 in store B."
     )
     assert len(si_a) == len(si_b), (
-        f"L6 schema_instance_of edge count: legacy={len(si_a)}, canonical={len(si_b)}"
+        f"schema_instance_of edge count: legacy={len(si_a)}, canonical={len(si_b)}"
     )
 
 
@@ -345,7 +345,7 @@ def test_full_pipeline_includes_cluster_summary_step(tmp_path, monkeypatch):
         SleepStep.KNOB_TUNE,
         SleepStep.OPTIMIZE_HIPPO,
         SleepStep.HIPPO_CLEANUP,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,

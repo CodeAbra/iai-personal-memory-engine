@@ -1,7 +1,3 @@
-"""Pure snapshot-builder behavior, plus proof that the follow-up query a
-snapshot emits is a real, runnable command against the shipped binary.
-"""
-
 from __future__ import annotations
 
 import json
@@ -54,22 +50,17 @@ def test_golden_one_section_per_non_empty_category_with_exact_follow_up_shape():
 
     assert "file: 2 event(s)" in snap
     assert "error: 1 event(s)" in snap
-    # No section for a category with zero events.
     assert "decision:" not in snap
     assert "task:" not in snap
 
     assert "iai_tools_session search --session sess-golden --category file" in snap
     assert "iai_tools_session search --session sess-golden --category error" in snap
 
-    # Underlying data is never dropped -- both file items are named.
     assert "src/one.py" in snap
     assert "src/two.py" in snap
 
 
 def test_build_snapshot_from_events_is_pure_with_no_store(tmp_path, monkeypatch):
-    """No `IAI_TOOLS_ROOT` is set and no file exists anywhere -- the pure
-    builder must still render correctly from the in-memory fixture alone.
-    """
     monkeypatch.delenv("IAI_TOOLS_ROOT", raising=False)
 
     from iai_mcp.tools import session

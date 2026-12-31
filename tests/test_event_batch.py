@@ -84,5 +84,5 @@ def test_bench_d_speed_still_green(tmp_path):
 
     min_p95 = best_of_n(_one_p95, n=3)
     assert min_p95 < D_SPEED_P95_MS, (
-        f"D-SPEED best-of-3 p95={min_p95:.1f}ms >= {D_SPEED_P95_MS}ms"
+        f"latency budget best-of-3 p95={min_p95:.1f}ms >= {D_SPEED_P95_MS}ms"
     )

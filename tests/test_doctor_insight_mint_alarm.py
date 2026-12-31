@@ -160,12 +160,6 @@ def test_query_failure_degrades_to_warn_not_fail(monkeypatch) -> None:
 
 
 def _write_event_at(store, kind: str, data: dict, ts: datetime) -> None:
-    """Insert an events row at an explicit timestamp.
-
-    Mirrors ``iai_mcp.events.write_event`` byte-for-byte except for the ``ts``
-    (that helper always stamps ``datetime.now()``, which cannot place a row
-    in a specific elapsed nightly bucket).
-    """
     import json
     from uuid import uuid4
 
@@ -191,21 +185,6 @@ def _write_event_at(store, kind: str, data: dict, ts: datetime) -> None:
 def test_alarm_evaluates_instead_of_deferring_while_daemon_holds_the_store(
     tmp_path, monkeypatch
 ) -> None:
-    """Reproduces the daemon-up steady state: a second process (here, a
-    second same-process handle simulating it) holds the store's SHARED lock
-    the way the live daemon does after boot (`downgrade_to_shared`). Before
-    the fix, the check's self-owned open (`MemoryStore()`, EXCLUSIVE by
-    default) collided with that hold and returned a blind
-    ``PASS | "deferred -- daemon holds the store (normal)"`` without reading
-    a single event. After the fix (SHARED + read-only self-open) the check
-    coexists with the held lock and evaluates the real, seeded FAIL
-    condition end-to-end -- no monkeypatch of query_events, no injected
-    store.
-
-    The socket route is deliberately pointed at a nonexistent path so this
-    test exercises the direct-open fallback specifically, independent of
-    whatever real daemon may or may not be running on the host machine.
-    """
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     monkeypatch.setenv("IAI_DAEMON_SOCKET_PATH", str(tmp_path / "no-such-daemon.sock"))
     from iai_mcp.hippo import AccessMode
@@ -222,8 +201,6 @@ def test_alarm_evaluates_instead_of_deferring_while_daemon_holds_the_store(
                 {"claude_call_used": False, "insight_skip_reason": "rate_limited"},
                 ts,
             )
-        # Steady WAKE state: the daemon downgrades from its boot-time
-        # EXCLUSIVE open to SHARED once startup completes.
         daemon_store.db.downgrade_to_shared()
         assert daemon_store.db._access_mode is AccessMode.SHARED
 
@@ -254,24 +231,7 @@ def test_detail_never_echoes_raw_insight_text_or_skip_reason(monkeypatch) -> Non
     assert secret_reason not in result.detail
 
 
-# --- Daemon-UP steady-state coverage: real socket, real dispatch ----------
-#
-# These reproduce the actual bug this plan fixes: while the daemon is up it
-# holds the store's OS lock, so a same-process direct open cannot read it.
-# A real `SocketServer` is run in a background thread against a real
-# `MemoryStore`, and the check talks to it over a real unix socket using
-# the real `events_query` -> `core.dispatch` route -- no mock of the
-# check's own decision helpers. `MemoryStore` is monkeypatched to raise so
-# a passing assertion can only mean the socket path served the answer, not
-# a silent fall-through to the direct-open path.
-
-
 def _short_socket_path(tag: str):
-    """A unix socket path short enough for sun_path (108 bytes on macOS).
-
-    pytest's own tmp_path is nested too deep for AF_UNIX; mirrors the
-    pattern already used by test_socket_server_dispatch.py.
-    """
     import os as _os
     import uuid as _uuid
     from pathlib import Path as _Path
@@ -410,10 +370,6 @@ def test_daemon_up_socket_reports_fresh_install_with_no_history(
 
 
 def _fake_socket_probe_then(windowed_result: dict):
-    """Real probe (history exists), then a stubbed windowed response.
-
-    Mirrors the wire shape `_send_jsonrpc_request` returns for `events_query`.
-    """
     calls: list[dict] = []
 
     def _fake_send(method, params, *, connect_timeout=1.0, read_timeout=5.0):
@@ -442,8 +398,6 @@ def _fake_socket_probe_then(windowed_result: dict):
 def test_socket_windowed_row_with_unparseable_ts_degrades_to_warn_not_pass(
     monkeypatch,
 ) -> None:
-    """A shape mismatch that drops every windowed row must never look like
-    an empty history and silently resolve to PASS."""
     fake_send = _fake_socket_probe_then(
         {
             "events": [
@@ -468,8 +422,6 @@ def test_socket_windowed_row_with_unparseable_ts_degrades_to_warn_not_pass(
 def test_socket_windowed_response_legitimately_empty_still_passes(
     monkeypatch,
 ) -> None:
-    """No drops, just genuinely no rows inside the window -- must stay PASS,
-    not be overcorrected into a WARN."""
     fake_send = _fake_socket_probe_then({"events": [], "count": 0})
     monkeypatch.setattr("iai_mcp.cli._send_jsonrpc_request", fake_send)
 
@@ -477,9 +429,6 @@ def test_socket_windowed_response_legitimately_empty_still_passes(
 
     assert result.status == "PASS"
     assert result.passed is True
-
-
-# --- Sleep-step failure surfaced on WARN/FAIL only -----------------------
 
 
 def _write_lifecycle_state_with_failure(path, last_error: str | None) -> None:
@@ -542,8 +491,6 @@ def test_fail_detail_carries_recorded_sleep_step_failure(monkeypatch, tmp_path) 
 def test_no_recorded_failure_detail_is_byte_identical_to_pre_change(
     monkeypatch, tmp_path
 ) -> None:
-    """No key, and no lifecycle-state file at all, produce the identical
-    detail string -- neither trailing separator nor empty clause."""
     events = [
         _ev(1, {"claude_call_used": False, "insight_skip_reason": "auth_failed"}),
         _ev(2, {"claude_call_used": False, "timed_out": True}),
@@ -572,7 +519,7 @@ def test_absent_lifecycle_state_file_degrades_silently(monkeypatch, tmp_path) ->
     ]
     _patch_events(monkeypatch, events)
 
-    result = check_bb_nightly_insight_mint(store=object(), now=_NOW)  # must not raise
+    result = check_bb_nightly_insight_mint(store=object(), now=_NOW)
 
     assert result.status == "FAIL"
     assert result.detail == "3 consecutive nights without a minted insight"
@@ -590,7 +537,7 @@ def test_malformed_lifecycle_state_file_degrades_silently(monkeypatch, tmp_path)
     ]
     _patch_events(monkeypatch, events)
 
-    result = check_bb_nightly_insight_mint(store=object(), now=_NOW)  # must not raise
+    result = check_bb_nightly_insight_mint(store=object(), now=_NOW)
 
     assert result.status == "FAIL"
     assert result.detail == "3 consecutive nights without a minted insight"
@@ -620,10 +567,6 @@ def test_pass_verdict_detail_unchanged_even_with_a_recorded_failure(
 def test_events_query_socket_route_redacts_main_insight_text(
     tmp_path, monkeypatch
 ) -> None:
-    """The `events_query` socket dispatch must strip `main_insight_text`
-    from the wire payload while pass/fail metadata survives -- this is the
-    security control the commit adds, exercised end-to-end over a real
-    socket and a real dispatch, not a mock of the redaction itself."""
     import json
 
     from iai_mcp.cli import _send_jsonrpc_request

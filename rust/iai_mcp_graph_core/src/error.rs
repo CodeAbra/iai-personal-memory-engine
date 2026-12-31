@@ -1,11 +1,3 @@
-//! Typed errors for the graph algorithm layer.
-//!
-//! Each variant maps to a deliberate Python exception via the
-//! `impl From<GraphError> for pyo3::PyErr` block — invalid-input cases
-//! become `ValueError`, missing-precondition cases become `RuntimeError`.
-//! Future algorithm waves extend the enum but keep the same translation
-//! contract so callers see consistent Python-side error types.
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]

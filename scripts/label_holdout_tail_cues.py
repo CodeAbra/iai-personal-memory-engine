@@ -1,26 +1,3 @@
-"""Time-held-out, episodic-tail-gold cue labelling.
-
-Sibling of ``label_real_thread_cues.py``: reuses its mining, auto-suggest,
-LOCAL-only fixture write, and repo-path-refusal machinery (never modified
-in place), extended with two filters the original lacks:
-
-1. Time-held-out draw -- candidate cue text is mined from natural,
-   already-existing episodic ``role:user`` records, excluding anything
-   that is itself a tail-gold candidate or a cluster summary, so a cue is
-   never engineered around the exact gap it is meant to test.
-2. Episodic-tail gold -- the confirmable gold set is restricted to
-   records that are members of an already-consolidated cluster, ranked
-   6th-or-later by recency within that cluster (the members a cluster's
-   own summary text never embeds, since the sleep pipeline only folds the
-   first 5 into ``summary_text``). Every member still gets a
-   ``consolidated_from`` edge to its summary regardless of rank, so the
-   tail set is reconstructed from those edges, not re-derived by
-   re-clustering.
-
-Each labelled cue records the gold record id AND that record's cluster's
-summary id, for a downstream cluster-stratified bootstrap. NEVER commits.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -45,16 +22,10 @@ _DEFAULT_TARGET_COUNT = 50
 _AUTO_SUGGEST_K = 20
 _SNIPPET_CHARS = 120
 
-#: A cluster summary embeds only its first-5 members by recency
-#: (``sleep.py``'s ``cluster_recs[:5]``) -- the tail begins at the next
-#: rank (zero-indexed position 5, recency rank 6).
 _TAIL_RANK_FLOOR = 5
 
 
 def cluster_tail_members(store) -> "dict[UUID, list]":
-    """Reconstruct real consolidated clusters from ``consolidated_from``
-    edges and return, per summary id, only the tail members (recency rank
-    6+) -- the exact records that summary's own text never embedded."""
     edges_df = store.db.open_table(EDGES_TABLE).to_pandas()
     semantic_ids: "set[UUID]" = set()
     for row in store.iter_record_columns(["id", "tier"], batch_size=2048):
@@ -72,17 +43,13 @@ def cluster_tail_members(store) -> "dict[UUID, list]":
         batch = store.get_batch(list(member_ids))
         cluster_recs = list(batch.values())
         if len(cluster_recs) <= _TAIL_RANK_FLOOR:
-            continue  # every member is within the summary's own first-5 -- no tail
+            continue
         cluster_recs.sort(key=lambda r: r.updated_at or r.created_at, reverse=True)
         tails[summary_id] = cluster_recs[_TAIL_RANK_FLOOR:]
     return tails
 
 
 def mine_holdout_cues(store, sample_n: int, excluded_ids: "set[UUID]") -> list:
-    """Episodic ``role:user`` cues, excluding any record that is itself a
-    tail-gold candidate -- a cue text drawn from the same record a
-    labeller might pick as gold would engineer the query around the exact
-    gap under test rather than holding it out."""
     all_role_user = [
         r for r in store.iter_records(where="tier = 'episodic'")
         if "role:user" in (r.tags or []) and r.id not in excluded_ids
@@ -226,11 +193,6 @@ def main() -> int:
                 for member in members
             }
             embedder = embedder_for_store(store)
-            # Oversample generously: the operator can raise --target-count
-            # past the original 30-50 floor to reach the verdict's
-            # eligible-and-missed power floor -- the real corpus carries
-            # many large consolidated clusters, ample headroom for a
-            # larger held-out set when the operator needs one.
             candidates = mine_holdout_cues(
                 store, sample_n=args.target_count * 3,
                 excluded_ids=set(tail_summary_by_id.keys()),

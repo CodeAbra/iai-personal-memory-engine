@@ -1,23 +1,3 @@
-"""Label-free recall drop-out differential gate for the tuned retrieval
-cosine weight (W_COSINE).
-
-The tuner genuinely moves W_COSINE, so this comparator can and sometimes
-will show drop-out for cues near a tie -- the pass condition is therefore a
-PRE-COMMITTED, MEASURED A/A noise floor, never "zero drop-out". Production
-steady-state under sustained one-sided feedback is the clamp EDGE (the
-tuner's delta does not decay toward an interior fixed point), so the armed
-leg below stresses both clamp edges, dispatched through the FORCED-Rust
-production scorer (use_rust_scorer=True) -- the only path production takes.
-
-Runs entirely on read-only-sourced copies (bench/recall_accuracy_real.
-open_eval_copy_store) -- the operator's live store is never opened for
-write. Diagnostics on failure/skip carry record ids and counts only, never
-cue text or stored content.
-
-If the clamp-edge leg exceeds floor+margin, NARROW THE PRODUCTION CLAMP
-BAND (retrieval_tuning.PROD_W_COSINE_MIN/MAX) and re-measure -- never widen
-the margin below. The band is exactly what this gate exists to test.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -44,51 +24,25 @@ _MIN_CUE_WORDS = 3
 _CUE_WORD_COUNT = 6
 _CUE_CAP = 100
 
-# Measured from independent A/A trials on the real corpus at cap=100 under
-# created_at ASC, id ASC ordering, no weight change at all -- see
-# test_floor_measurement's own PROVENANCE output (three reps: 0.001443,
-# 0.001451, 0.001443). AA_DROPOUT_FLOOR_MEASURED is derived from that
-# outcome -- never hand-set to True without a matching measured run.
 AA_DROPOUT_FLOOR: float = 0.0015
 DROPOUT_MARGIN: float = 0.05
 AA_DROPOUT_FLOOR_MEASURED: bool = True
 
-# Conservative fail-loud guard floor (not a tuned knee) below the live
-# deterministic effective-n (~693 at cap=100) -- refuses to trust a
-# degenerate or too-fresh sample rather than silently accepting one.
 EFFECTIVE_N_FLOOR: int = 300
 
 
 def test_dropout_margin_pinned() -> None:
-    """The 5% drop-out margin is the fixed safety contract: narrow the
-    production clamp band when needed, never widen this margin."""
     assert DROPOUT_MARGIN == 0.05
 
 
 def test_aa_dropout_floor_pinned_and_measured() -> None:
-    """AA_DROPOUT_FLOOR is a hard literal by design, sourced only from a
-    measured test_floor_measurement PROVENANCE run -- never hand-raised. A
-    legitimate re-measurement changes this pin only in the same reviewed
-    commit as a matching PROVENANCE run; do not delete this guard as stale."""
     assert AA_DROPOUT_FLOOR == 0.0015
     assert AA_DROPOUT_FLOOR_MEASURED is True
-
-
-# ---------------------------------------------------------------------------
-# Pure comparator (real-store-independent)
-# ---------------------------------------------------------------------------
 
 
 def _comparator(
     per_cue: "dict[str, dict[str, set[str]]]",
 ) -> "tuple[set[str], set[str], set[str]]":
-    """Regression rule: an id is a regression for a cue iff it is surfaced in
-    P1 AND A/A-stable (also surfaced in P2) AND absent in B. An id P1
-    surfaced but P2 did not is excused as harness noise (instability). A
-    reshuffle within the retrieved set is never a regression -- only
-    drop-out is. Returns (stable, regressions, instability), each a union
-    across every cue.
-    """
     stable_total: "set[str]" = set()
     regressions: "set[str]" = set()
     instability: "set[str]" = set()
@@ -123,11 +77,6 @@ def test_comparator_within_set_reshuffle_is_benign():
     assert instability == set()
 
 
-# ---------------------------------------------------------------------------
-# Shared real-store helpers
-# ---------------------------------------------------------------------------
-
-
 def _real_store_present() -> bool:
     from iai_mcp.hippo import _operator_home
 
@@ -135,18 +84,6 @@ def _real_store_present() -> bool:
 
 
 def _select_cue_candidates(store, cap: int) -> "list[tuple[str, str]]":
-    """(record_id, literal_surface) for live, unpinned, untrusted-merge
-    records -- label-free, no tag gating (this gate gauges the tuned
-    cosine weight across the whole corpus, not one lever's affected rows).
-
-    Ordered by creation time with id as a deterministic tiebreak: a new
-    capture sorts to the END of the stream, so the earliest-`cap` eligible
-    set a prior run selected cannot be displaced by later inserts. Ordering
-    by id alone reshuffles that set as random-UUID records land over time
-    -- exactly the run-to-run flake this ordering retires. A NULL or empty
-    created_at is never excluded from eligibility, only ordered by the
-    database's own NULL/empty-string ordering rules.
-    """
     with store.db._conn_lock:
         rows = store.db._conn.execute(
             "SELECT id FROM records"
@@ -181,7 +118,7 @@ def _select_cue_candidates(store, cap: int) -> "list[tuple[str, str]]":
         pytest.fail(
             f"cue selection starved: scanned {len(candidate_ids)} eligible "
             f"candidates (prefetch ceiling {cap * 25}) but only {len(out)} "
-            f"survived the minimum-word filter (need {cap}) -- genuine "
+            f"survived the minimum-word filter (need {cap}) -- real "
             "starvation, not a small store"
         )
     if len(out) < cap:
@@ -203,19 +140,11 @@ def _cue_texts_from_store(store, cap: int) -> "list[str]":
     return cues
 
 
-def _dispatch_b07(store, cue_text: str) -> "set[str]":
-    # _BASELINE_STRUCTURAL_WEIGHT=0.0 leaves _resolve_use_rust_scorer free to
-    # honor the production use_rust_scorer=True request -- a nonzero
-    # structural_weight forces the non-Rust reference branch, which would
-    # make this gate prove nothing about production.
+def _dispatch_baseline(store, cue_text: str) -> "set[str]":
     return set(_dispatch_real_cue(store, cue_text, _BASELINE_STRUCTURAL_WEIGHT))
 
 
-def _dispatch_b07_full(store, cue_text: str) -> dict:
-    """Same dispatch as `_dispatch_b07`, but returns the full response so
-    the Rust-path reason string is available for the coefficient sanity
-    check below (the id-only helper above is enough for drop-out counting).
-    """
+def _dispatch_baseline_full(store, cue_text: str) -> dict:
     from bench.recall_accuracy_real import _structural
     from iai_mcp import core as _core
 
@@ -226,11 +155,6 @@ def _dispatch_b07_full(store, cue_text: str) -> dict:
 
 
 def _first_weighted_reason(resp: dict) -> "str | None":
-    """First hit reason that carries the Rust-path cosine coefficient
-    (`cos {c:.3f}*{w:g} ...`) -- skips hits the exact-cosine authority merge
-    overrode (`reason == "exact-cosine"`, no coefficient), which is a
-    separate, unconditional-once-warm mechanism this gate does not disable
-    (production never disables it either)."""
     for h in resp.get("hits", []):
         reason = h.get("reason", "")
         if reason.startswith("cos "):
@@ -253,20 +177,12 @@ def _open_driver_copy(driver: str):
     return open_eval_copy_store(driver=driver)
 
 
-# ---------------------------------------------------------------------------
-# Measure the A/A drop-out noise floor, no weight change at all
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.realstore
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_floor_measurement(driver, monkeypatch):
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     monkeypatch.delenv("IAI_MCP_STORE", raising=False)
 
-    # This test never writes to a file path itself -- the PROVENANCE lines
-    # below are plain stdout; a caller captures them by redirecting the
-    # test run's own output.
     if not _real_store_present():
         print(f"PROVENANCE: skipped driver={driver} reason=no-real-store")
         pytest.skip("real store not found; this is a real-store control, not a fresh-clone CI gate")
@@ -289,18 +205,14 @@ def test_floor_measurement(driver, monkeypatch):
             print(f"PROVENANCE: skipped driver={driver} reason=no-cue-candidates")
             pytest.skip("no cue candidates found on this real-store copy")
 
-        # Three independent untuned (default weight) A legs -- no weight
-        # change at all -- reusing the exact same P1/P2/B comparator shape
-        # the armed leg below uses, so the floor measures pure rebuild
-        # jitter under the SAME machinery, not a different metric.
         _rebuild(store)
-        p1_by_cue = {cue: _dispatch_b07(store, cue) for cue in cues}
+        p1_by_cue = {cue: _dispatch_baseline(store, cue) for cue in cues}
 
         _rebuild(store)
-        p2_by_cue = {cue: _dispatch_b07(store, cue) for cue in cues}
+        p2_by_cue = {cue: _dispatch_baseline(store, cue) for cue in cues}
 
         _rebuild(store)
-        b_by_cue = {cue: _dispatch_b07(store, cue) for cue in cues}
+        b_by_cue = {cue: _dispatch_baseline(store, cue) for cue in cues}
 
         per_cue = {
             cue: {"p1": p1_by_cue[cue], "p2": p2_by_cue[cue], "b": b_by_cue[cue]}
@@ -325,11 +237,6 @@ def test_floor_measurement(driver, monkeypatch):
         assert 0.0 <= floor <= 1.0
     finally:
         cm.__exit__(None, None, None)
-
-
-# ---------------------------------------------------------------------------
-# Armed clamp-edge B leg over the forced-Rust dispatch
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.realstore
@@ -369,10 +276,10 @@ def test_clamp_edge_dropout_within_margin(driver, edge_name, edge_weight, monkey
             pytest.skip("no cue candidates found on this real-store copy")
 
         _rebuild(store)
-        a1_by_cue = {cue: _dispatch_b07(store, cue) for cue in cues}
+        a1_by_cue = {cue: _dispatch_baseline(store, cue) for cue in cues}
 
         _rebuild(store)
-        a2_by_cue = {cue: _dispatch_b07(store, cue) for cue in cues}
+        a2_by_cue = {cue: _dispatch_baseline(store, cue) for cue in cues}
 
         assert save_retrieval_weights_state(store, {"W_COSINE": edge_weight}), (
             f"failed to persist arm-point weight {edge_weight} on driver={driver} -- "
@@ -381,7 +288,7 @@ def test_clamp_edge_dropout_within_margin(driver, edge_name, edge_weight, monkey
         retrieval_weight_cache.invalidate(store)
         runtime_graph_cache.invalidate(store)
         _rebuild(store)
-        b_resp_by_cue = {cue: _dispatch_b07_full(store, cue) for cue in cues}
+        b_resp_by_cue = {cue: _dispatch_baseline_full(store, cue) for cue in cues}
         b_by_cue = {
             cue: {h["record_id"] for h in resp.get("hits", [])}
             for cue, resp in b_resp_by_cue.items()
@@ -408,12 +315,6 @@ def test_clamp_edge_dropout_within_margin(driver, edge_name, edge_weight, monkey
             f"stable={len(stable)} regressions={len(regressions)}"
         )
 
-        # Sanity: scan every cue's TUNED response for a hit the exact-cosine
-        # authority merge did not override, and confirm its printed
-        # coefficient equals the persisted clamp-edge value -- direct proof
-        # the weight reached the RUST base_s. Assert on FORCED-Rust output
-        # only -- never a Python-branch reason string (production never
-        # emits it) -- and never a bare {W_COSINE:g} (constant, uninformative).
         tuned_reason = None
         for resp in b_resp_by_cue.values():
             tuned_reason = _first_weighted_reason(resp)
@@ -431,11 +332,7 @@ def test_clamp_edge_dropout_within_margin(driver, edge_name, edge_weight, monkey
 
         margin_breached = dropout_rate > AA_DROPOUT_FLOOR + DROPOUT_MARGIN
 
-        # lilli is the native engine driver production recall runs on, so it
-        # alone binds the safety margin; stdlib is a legacy read path.
         if driver == "lilli":
-            # if the clamp-edge leg exceeds floor+margin, narrow the production
-            # clamp band and re-measure -- never widen the margin below.
             assert not margin_breached, (
                 f"clamp-edge ({edge_name}={edge_weight}) drop-out {dropout_rate:.4f} "
                 f"exceeds measured floor {AA_DROPOUT_FLOOR:.4f} + margin {DROPOUT_MARGIN:.4f} "
@@ -452,11 +349,6 @@ def test_clamp_edge_dropout_within_margin(driver, edge_name, edge_weight, monkey
             )
     finally:
         cm.__exit__(None, None, None)
-
-
-# ---------------------------------------------------------------------------
-# Non-vacuity: end-to-end planted drop, its OWN copy, its OWN P2 A/A leg
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.realstore
@@ -480,11 +372,6 @@ def test_end_to_end_tombstone_detected_as_regression(driver, monkeypatch):
         raise
 
     try:
-        # Try several candidates (not just the first): a single candidate's
-        # own cue may not be A/A-stable on this real-store copy, which would
-        # skip the control and leave the tuner's ONLY non-vacuity proof
-        # unproven rather than run. Build every candidate's P1/P2 in the
-        # SAME two rebuild passes and pick the first stable one.
         candidates = _select_cue_candidates(store, cap=8)
         if not candidates:
             pytest.skip("no cue candidates found for the planted-drop control on this real-store copy")
@@ -499,10 +386,10 @@ def test_end_to_end_tombstone_detected_as_regression(driver, monkeypatch):
             pytest.skip("no planted-drop candidate had enough real content to build a cue")
 
         _rebuild(store)
-        p1_by_target = {tid: _dispatch_b07(store, cue) for tid, cue in cue_by_target.items()}
+        p1_by_target = {tid: _dispatch_baseline(store, cue) for tid, cue in cue_by_target.items()}
 
         _rebuild(store)
-        p2_by_target = {tid: _dispatch_b07(store, cue) for tid, cue in cue_by_target.items()}
+        p2_by_target = {tid: _dispatch_baseline(store, cue) for tid, cue in cue_by_target.items()}
 
         stable_targets = [
             tid for tid in cue_by_target
@@ -520,7 +407,7 @@ def test_end_to_end_tombstone_detected_as_regression(driver, monkeypatch):
 
         store.delete(UUID(target_id))
         _rebuild(store)
-        b_ids = _dispatch_b07(store, cue_text)
+        b_ids = _dispatch_baseline(store, cue_text)
 
         per_cue = {"planted": {"p1": p1_ids, "p2": p2_ids, "b": b_ids}}
         _stable, regressions, _instability = _comparator(per_cue)
@@ -533,14 +420,6 @@ def test_end_to_end_tombstone_detected_as_regression(driver, monkeypatch):
         cm.__exit__(None, None, None)
 
 
-# ---------------------------------------------------------------------------
-# Temporal-invariance proof: created_at ordering vs. id ordering under churn
-# ---------------------------------------------------------------------------
-
-# Full column list for the `records` table, excluding the autoincrement
-# primary key `vec_label` -- mapping-style row access (`row["col"]`) is
-# proven across both drivers, but `.keys()` introspection is not, so the
-# clone columns are named explicitly rather than derived from a `SELECT *`.
 _RECORD_CLONE_COLUMNS: "tuple[str, ...]" = (
     "id", "tier", "literal_surface", "aaak_index", "embedding", "structure_hv",
     "community_id", "centrality", "detail_level", "pinned", "stability",
@@ -554,11 +433,6 @@ _RECORD_CLONE_COLUMNS: "tuple[str, ...]" = (
 
 
 def _insert_simulated_capture(store, new_id: str, new_created_at: str) -> None:
-    """Clone an existing eligible row under a new id and created_at --
-    simulates a fresh capture landing on the copy, never the source. Field
-    AES binds ciphertext to the record id, so this clone is never
-    decrypted under its new id; it exists only to exercise ordering.
-    """
     with store.db._conn_lock:
         conn = store.db._conn
         template = conn.execute(
@@ -594,8 +468,6 @@ def _eligible_count(store) -> int:
 
 
 def _sentinel_created_at_count(store) -> int:
-    """Among eligible rows, how many have a NULL or empty-string
-    created_at -- counted for evidence, never excluded from selection."""
     with store.db._conn_lock:
         row = store.db._conn.execute(
             "SELECT COUNT(*) FROM records"
@@ -632,13 +504,6 @@ def _id_ordered_prefix(store, cap: int) -> "list[str]":
 @pytest.mark.realstore
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_cue_set_temporal_invariance(driver, monkeypatch):
-    """The created_at-ordered cue-id list from the real selection path is
-    invariant under a simulated capture (a record inserted with created_at
-    past the current max), while the id-ordered prefix shifts -- the
-    churn fix, proven deterministically and embedder-free on a read-only
-    copy. Never decrypts the inserted row: it sorts past the prefetch
-    window and is never fetched by `get_batch`.
-    """
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     monkeypatch.delenv("IAI_MCP_STORE", raising=False)
 
@@ -709,24 +574,12 @@ def test_cue_set_temporal_invariance(driver, monkeypatch):
         cm.__exit__(None, None, None)
 
 
-# ---------------------------------------------------------------------------
-# Sensitivity proof: a deliberately-widened band still fails the gate
-# ---------------------------------------------------------------------------
-
-# Short ascending ladder, all well past the production clamp
-# (PROD_W_COSINE_MIN/MAX): the smallest rung that breaches floor+margin is
-# the one recorded as the proof; an absurdly large weight alone would not
-# demonstrate sensitivity near the actual mechanism.
 _WIDENED_BAND_LADDER: "tuple[float, ...]" = (2.0, 4.0, 8.0, 16.0)
 
 
 @pytest.mark.realstore
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_widened_band_still_fails(driver, monkeypatch):
-    """A W_COSINE pushed well past the production clamp must still exceed
-    AA_DROPOUT_FLOOR + DROPOUT_MARGIN -- the enlarged, deterministic
-    statistic stays sensitive to a genuinely bad band, not merely quieter.
-    """
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     monkeypatch.delenv("IAI_MCP_STORE", raising=False)
 
@@ -758,16 +611,11 @@ def test_widened_band_still_fails(driver, monkeypatch):
             pytest.skip("no cue candidates found on this real-store copy")
 
         _rebuild(store)
-        a1_by_cue = {cue: _dispatch_b07(store, cue) for cue in cues}
+        a1_by_cue = {cue: _dispatch_baseline(store, cue) for cue in cues}
 
         _rebuild(store)
-        a2_by_cue = {cue: _dispatch_b07(store, cue) for cue in cues}
+        a2_by_cue = {cue: _dispatch_baseline(store, cue) for cue in cues}
 
-        # Effective-n is gated ONCE from the unarmed A/A baseline, not per-rung:
-        # `stable` in _comparator is built from p1/p2 only (a1_by_cue/a2_by_cue,
-        # fixed before this loop) and never depends on the armed response `b`,
-        # so len(stable) is identical on every rung -- gating once is equivalent
-        # to gating per-rung and cheaper.
         baseline_stable: "set[str]" = set()
         for cue in cues:
             baseline_stable |= (a1_by_cue[cue] & a2_by_cue[cue])
@@ -779,10 +627,6 @@ def test_widened_band_still_fails(driver, monkeypatch):
                 "degenerate or too-fresh store"
             )
 
-        # Simulate a widened production clamp band for this test's process
-        # lifetime only -- retrieval_weight_cache.load() re-imports this
-        # constant on every uncached call, so raising it here is honored by
-        # the next post-invalidate() load without touching retrieval_tuning.py.
         monkeypatch.setattr(
             _retrieval_tuning, "PROD_W_COSINE_MAX", max(_WIDENED_BAND_LADDER) + 1.0
         )
@@ -798,7 +642,7 @@ def test_widened_band_still_fails(driver, monkeypatch):
             retrieval_weight_cache.invalidate(store)
             runtime_graph_cache.invalidate(store)
             _rebuild(store)
-            b_resp_by_cue = {cue: _dispatch_b07_full(store, cue) for cue in cues}
+            b_resp_by_cue = {cue: _dispatch_baseline_full(store, cue) for cue in cues}
             b_by_cue = {
                 cue: {h["record_id"] for h in resp.get("hits", [])}
                 for cue, resp in b_resp_by_cue.items()
@@ -811,13 +655,6 @@ def test_widened_band_still_fails(driver, monkeypatch):
             stable, regressions, _instability = _comparator(per_cue)
             dropout_rate = len(regressions) / max(1, len(stable))
 
-            # Sanity FIRST, unconditionally: the coefficient must reach the
-            # Rust base_s regardless of whether this rung breaches, so a
-            # rung where something clamps the weight upstream never looks
-            # identical to a rung that simply didn't breach. Log the
-            # PROVENANCE line BEFORE either assert -- a clamped rung must
-            # still leave a diagnostic trail, not a blackout on the first
-            # bare assertion failure.
             tuned_reason = None
             for resp in b_resp_by_cue.values():
                 tuned_reason = _first_weighted_reason(resp)

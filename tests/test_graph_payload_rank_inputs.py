@@ -1,16 +1,3 @@
-"""The PRODUCTION graph builder must deliver rank inputs to the scorer.
-
-A hand-written test payload can carry any field; what protects live
-recall is the real builder. Every graph lane — cold scan, cached replay,
-incremental delta, live sync hook — must put aaak_index, created_at and
-stability into the node payload, or the aaak and age terms score blanks
-for every record while the formula claims otherwise.
-
-Also pins the score-state transplant on the authority merge: a hit whose
-score was already stale-halved must carry that state onto the authority
-head, or a later stale pass halves the served number a second time while
-the reason still claims the first value.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -77,30 +64,19 @@ def test_production_builder_payloads_carry_rank_inputs(tmp_path):
 
 
 def test_build_runtime_graph_impl_has_no_redundant_payload_copy():
-    """Source-level guard, scoped to `_build_runtime_graph_impl`: it must not
-    reconstruct a parallel boxed node_payload dict -- `graph._node_payload`
-    (already populated by every `set_node_payload` call) is the only source
-    `save()` reads from. Scoped to this one function (not the whole module)
-    because `build_runtime_graph_incremental` has its own, out-of-scope,
-    delta-tracking local of the same name that this task does not touch."""
     import inspect
 
     from iai_mcp.retrieve import _build_runtime_graph_impl
 
     src = inspect.getsource(_build_runtime_graph_impl)
     assert "node_payload_for_cache" not in src, (
-        "node_payload_for_cache must be fully removed from "
-        "_build_runtime_graph_impl -- it is the redundant ~15KB/node "
-        "boxed-list copy this task exists to delete"
+        "node_payload_for_cache must not appear in "
+        "_build_runtime_graph_impl -- it is a redundant ~15KB/node "
+        "boxed-list copy"
     )
 
 
 def test_production_builder_persists_rank_fields_via_graph_node_payload(tmp_path):
-    """`save()` now receives `graph._node_payload` directly (no parallel
-    boxed copy). The persisted cache must carry every rank field and a real
-    (non-zero) centrality for an interior node on a graph where betweenness
-    is meaningful -- proving the single-copy path loses nothing the old
-    parallel dict carried."""
     from iai_mcp import runtime_graph_cache
     from iai_mcp.retrieve import _build_runtime_graph_impl
     from iai_mcp.store import flush_record_buffer

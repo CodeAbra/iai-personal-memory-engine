@@ -276,9 +276,6 @@ def test_knn_query_distance_clamped_on_negative(tmp_path: Path) -> None:
 
 
 class _CountingHnsw:
-    """Stub that records knn_query call count so tests can prove the
-    short-circuit path skipped the underlying hnswlib call."""
-
     def __init__(self, current_count: int) -> None:
         self._count = current_count
         self.knn_calls = 0
@@ -294,9 +291,6 @@ class _CountingHnsw:
 
 
 class _RaisingHnsw:
-    """Stub that simulates the rare label-map/index skew where hnswlib
-    raises RuntimeError despite our k clamp."""
-
     def __init__(self, current_count: int) -> None:
         self._count = current_count
 
@@ -311,9 +305,6 @@ class _RaisingHnsw:
 
 
 def test_ann_to_pandas_short_circuits_when_k_clamped_zero(tmp_path: Path) -> None:
-    """When the live hnswlib count is zero (boot transient: label_map has
-    entries but the index does not yet), _ann_to_pandas must short-circuit
-    to an empty DataFrame WITHOUT calling knn_query."""
     rng = np.random.default_rng(101)
     vec = _rng_unit_vec(rng)
     rid = str(uuid4())
@@ -338,9 +329,6 @@ def test_ann_to_pandas_short_circuits_when_k_clamped_zero(tmp_path: Path) -> Non
 
 
 def test_ann_to_pandas_returns_empty_on_runtime_error(tmp_path: Path) -> None:
-    """When hnswlib raises RuntimeError (the boot-transient skew the PR
-    hardens against), _ann_to_pandas must return an empty DataFrame
-    instead of bubbling the exception up to the pattern-separation gate."""
     rng = np.random.default_rng(102)
     vec = _rng_unit_vec(rng)
     rid = str(uuid4())
@@ -362,10 +350,6 @@ def test_ann_to_pandas_returns_empty_on_runtime_error(tmp_path: Path) -> None:
 
 
 def test_knn_query_degrades_k_instead_of_returning_empty(tmp_path: Path) -> None:
-    """A delete-churned index can be too fragmented to reach k neighbors
-    (hnswlib: "Cannot return the results in a contiguous 2D array") even with
-    ef >= k. The lane must degrade k and return what the graph CAN reach —
-    an empty return silently drops ANN from recall until the next rebuild."""
     rng = np.random.default_rng(7)
     db = HippoDB(str(tmp_path / "store"))
     tbl = db.open_table("records")

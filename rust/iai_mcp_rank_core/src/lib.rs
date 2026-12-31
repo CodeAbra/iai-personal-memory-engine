@@ -1,20 +1,3 @@
-//! iai_mcp_rank_core — resident rank-feature index.
-//!
-//! Holds the RAM-resident data a fused rank scan reads: vectors, graph
-//! adjacency, lexical postings, resident surface text, and scalar rank
-//! fields, keyed on `u128` record ids. `Inner` is struct-of-arrays: scalar
-//! columns parallel to a slot index, one text arena for surface/aaak_index,
-//! and CSR (compressed sparse row) tables for adjacency, tags, and lexical
-//! postings — O(~20) heap allocations per build instead of one allocation
-//! per record per field. Behind a generation-tagged double-buffer so a
-//! rebuild never blocks a concurrent reader. Ships as a workspace rlib
-//! re-exported by the `iai_mcp_native` wrapper as the `rank` sub-module.
-//!
-//! `fused_score` is the resident scorer: the corpus-side subset of the
-//! fused rank formula, computed over a per-call candidate scope. Candidate
-//! SELECTION (community gate, seeds, 2-hop spread, escalation widen) stays
-//! caller-orchestrated; only its output index arrays cross into this call.
-
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -29,16 +12,10 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-/// BM25 constants ported from `store/_lexical_index.py` — any drift here
-/// silently changes BM25 fusion once a scorer consumes these postings.
 pub const BM25_K1: f64 = 1.2;
 pub const BM25_B: f64 = 0.75;
 pub const MAX_QUERY_TOKENS: usize = 8;
 
-/// `[A-Za-z_][A-Za-z0-9_]{1,}|[0-9]{3,}` — Rust's `regex` crate has no
-/// lookaround, so both this and `camel_split` below are hand-rolled ASCII
-/// scans, not a regex port. Non-ASCII bytes never start or continue a
-/// token here, matching the Python pattern's explicit ranges.
 fn find_raw_tokens(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -79,9 +56,6 @@ fn find_raw_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// `(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])` applied to the
-/// original-cased raw token — split before an upper following a
-/// lower/digit, and before the last upper of an acronym run.
 fn camel_split(raw: &str) -> Vec<String> {
     let chars: Vec<char> = raw.chars().collect();
     let n = chars.len();
@@ -108,11 +82,6 @@ fn camel_split(raw: &str) -> Vec<String> {
     parts
 }
 
-/// Whole-identifier plus snake/camel parts, lowercased — ported from
-/// `store/_lexical_index.py:tokenize` byte-for-byte in emission order:
-/// the lowercased whole token always; snake parts only when more than one
-/// survives the length filter; camel parts only when more than one
-/// survives, filtered by length before lowering.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in find_raw_tokens(text) {
@@ -136,21 +105,16 @@ pub fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
-/// Days since 1970-01-01 for a proleptic-Gregorian civil date (Howard
-/// Hinnant's `days_from_civil`), used only by `parse_created_at`.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let mp = (m as i64 + 9) % 12; // [0, 11]
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
 }
 
-/// Parses one `datetime.isoformat()` shape the adapter emits — offset-aware
-/// `+HH:MM`/`-HH:MM`/`Z`, with or without a fractional-second suffix — into
-/// epoch seconds. `None` on any deviation from that shape.
 fn parse_iso8601(s: &str) -> Option<i64> {
     let bytes = s.as_bytes();
     if bytes.len() < 19 {
@@ -221,10 +185,6 @@ fn parse_iso8601(s: &str) -> Option<i64> {
     Some(days * 86400 + hour * 3600 + minute * 60 + second - offset_secs)
 }
 
-/// The `created_at` ingest-boundary conversion: empty input is the
-/// documented "unknown" default (epoch 0); a non-empty string that fails to
-/// parse is `i64::MIN`, never silently collapsed into the empty-string 0 —
-/// no scorer currently reads the age term from this column.
 fn parse_created_at(s: &str) -> i64 {
     if s.is_empty() {
         return 0;
@@ -236,8 +196,6 @@ fn intern16(pool: &mut Vec<String>, lookup: &mut HashMap<String, u16>, s: &str) 
     if let Some(&id) = lookup.get(s) {
         return id;
     }
-    // Closed vocabulary (tier names, edge types): id fits u16. A pool past
-    // u16::MAX would wrap and collide two distinct strings onto one id.
     debug_assert!(pool.len() < u16::MAX as usize, "intern16 pool overflow: id would truncate");
     let id = pool.len() as u16;
     pool.push(s.to_string());
@@ -292,9 +250,6 @@ impl From<RankIndexError> for PyErr {
     }
 }
 
-/// Refuses an append that would push the arena past the `u32` span-offset
-/// limit -- a pure length check, callable from a test with synthetic sizes
-/// without allocating a multi-gigabyte `Vec`.
 fn check_arena_capacity(current_len: usize, additional: usize) -> Result<(), RankIndexError> {
     let new_len = current_len + additional;
     if new_len > u32::MAX as usize {
@@ -305,10 +260,6 @@ fn check_arena_capacity(current_len: usize, additional: usize) -> Result<(), Ran
     Ok(())
 }
 
-/// Appends `bytes` to the arena and returns its `(offset, len)` span,
-/// guarded by `check_arena_capacity` -- the single arena-growing entry
-/// point, used by both bulk ingest and the incremental apply path so the
-/// overflow fence can never be bypassed by a second, unchecked append site.
 fn append_arena(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<(u32, u32), RankIndexError> {
     check_arena_capacity(arena.len(), bytes.len())?;
     let off = arena.len() as u32;
@@ -316,12 +267,6 @@ fn append_arena(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<(u32, u32), RankInd
     Ok((off, bytes.len() as u32))
 }
 
-/// One-way 32-bit feature-id for a token -- no stored mapping from this id
-/// back to token text exists anywhere in the resident index (irreversible
-/// by construction, mirrors `content_hash128`'s fixed-key/in-process-only
-/// discipline with a distinct key so the two hashes never coincide).
-/// Deterministic within/across processes of the same build, so index-time
-/// and query-time hashing of the same token always agree.
 fn token_feature_id(token: &str) -> u32 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -331,10 +276,6 @@ fn token_feature_id(token: &str) -> u32 {
     h.finish() as u32
 }
 
-/// Term-frequency map for one document's surface text, keyed by
-/// `token_feature_id` -- never a literal token string. The per-touched-id
-/// unit of work the incremental apply path pays, never re-tokenizing any
-/// other resident document.
 fn token_freq_map(surface: &str) -> HashMap<u32, u32> {
     let mut freq: HashMap<u32, u32> = HashMap::new();
     for t in tokenize(surface) {
@@ -343,15 +284,6 @@ fn token_freq_map(surface: &str) -> HashMap<u32, u32> {
     freq
 }
 
-/// Content-identity hash for the scalar-upsert same-surface skip: a
-/// composite of two `DefaultHasher` runs over different prefixed inputs
-/// (same fixed SipHash key, not independent seeds), no new crate
-/// dependency. Not a search key and never persisted -- only ever
-/// compared against a hash computed in the same process, so
-/// `DefaultHasher`'s build-specific (not cross-Rust-version-stable) output
-/// is safe here. A single 64-bit hasher is NOT an acceptable substitute:
-/// a collision here silently staleifies a slot's `token_freqs`/postings, a
-/// permanent correctness bug, not a self-correcting cost.
 fn content_hash128(s: &str) -> u128 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -365,22 +297,10 @@ fn content_hash128(s: &str) -> u128 {
     (u128::from(h1.finish()) << 64) | u128::from(h2.finish())
 }
 
-/// Packs three consecutive Unicode scalar values into one `u64` -- exact
-/// and reversible (Unicode scalars are < 0x110000, well under 2^21 per
-/// slot), never a hash. Call-scoped only: the >=128-bit irreversible-hash
-/// bar (D-268-1) binds structures that outlive a single recall call; this
-/// value is built and discarded within one `trigram_t11_flags` call and
-/// never stored, so an exact/reversible encoding carries no residency risk
-/// and gives byte-identical Jaccard with zero collision probability
-/// (stronger than a hash bound).
 fn pack_trigram(a: u32, b: u32, c: u32) -> u64 {
     ((a as u64) << 42) | ((b as u64) << 21) | (c as u64)
 }
 
-/// Sorted, deduplicated trigram-feature set for one already-lowercased
-/// string -- mirrors Python's `{s[i:i+3] for i in range(len(s) - 2)}`
-/// exactly (code-point windows, not byte windows). Empty for `len < 3`,
-/// matching `_trigram_jaccard`'s own short-circuit.
 fn trigram_features(s: &str) -> Vec<u64> {
     let cps: Vec<u32> = s.chars().map(|c| c as u32).collect();
     if cps.len() < 3 {
@@ -394,9 +314,6 @@ fn trigram_features(s: &str) -> Vec<u64> {
     features
 }
 
-/// Jaccard over two sorted, deduplicated trigram-feature sets via a merge
-/// scan -- mirrors `_trigram_jaccard`'s `len(set_a & set_b) / len(set_a |
-/// set_b)`, `0.0` when either side is empty or the union is empty.
 fn trigram_jaccard_exact(a: &[u64], b: &[u64]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
@@ -423,13 +340,8 @@ fn trigram_jaccard_exact(a: &[u64], b: &[u64]) -> f64 {
     }
 }
 
-/// Batch T11 (trigram-jaccard > 0.3) flags for a candidate pool slice --
-/// the reducible soft_gate cost `_t11_t12_flags` used to pay per-candidate
-/// in pure Python (rebuilding two string-substring sets per call). Callers
-/// must pass already-lowercased inputs (the same `.lower()` Python already
-/// applied) so casing behavior stays exactly Python's, not Rust's Unicode
-/// casing table. Released-GIL: string extraction happens before the
-/// detach, the O(candidates) merge-scan work after.
+/// Callers must pass already-lowercased inputs (the same `.lower()` Python applies) so casing
+/// behavior stays exactly Python's, not Rust's Unicode casing table.
 #[pyfunction]
 pub fn trigram_t11_flags(
     py: Python<'_>,
@@ -446,8 +358,6 @@ pub fn trigram_t11_flags(
 }
 
 struct PostingsCsr {
-    /// feature_id (`token_feature_id`) -> compact CSR index -- never a
-    /// token string.
     token_lookup: HashMap<u32, u32>,
     post_offsets: Vec<u32>,
     post_doc_slots: Vec<u32>,
@@ -455,23 +365,13 @@ struct PostingsCsr {
     doc_len: Vec<u32>,
     n_docs: u32,
     avg_len: f64,
-    /// Exact sum of `doc_len` -- carried alongside the rounded/floored
-    /// `avg_len` so the incremental apply path can adjust it exactly
-    /// (integer arithmetic) rather than re-deriving it from `avg_len`.
     total_len: u64,
 }
 
-/// Rebuilds the whole postings CSR by aggregating the per-slot
-/// `token_freqs` maps -- already tokenized at the transient-surface
-/// touchpoints (`from_columns`, `upsert_scalar`), so this never re-reads
-/// or re-tokenizes any resident raw surface bytes. The token pool and CSR
-/// value/offset arrays are re-derived here, never from a stored token
-/// list, so this is the single postings builder used both at bulk ingest
-/// and at every write-triggered rebuild.
 fn rebuild_postings_csr(n: usize, token_freqs: &[HashMap<u32, u32>]) -> PostingsCsr {
     let mut token_lookup: HashMap<u32, u32> = HashMap::new();
     let mut token_doc_count: Vec<u32> = Vec::new();
-    let mut raw_postings: Vec<(u32, u32, u32)> = Vec::new(); // (compact_index, slot, tf)
+    let mut raw_postings: Vec<(u32, u32, u32)> = Vec::new();
     let mut doc_len = Vec::with_capacity(n);
     let mut total_len: u64 = 0;
 
@@ -534,10 +434,6 @@ fn rebuild_postings_csr(n: usize, token_freqs: &[HashMap<u32, u32>]) -> Postings
     }
 }
 
-/// Rebuilds the adjacency CSR in `ids` slot order from an id-keyed working
-/// map — the single adjacency builder used both at bulk ingest (the map is
-/// the raw `edges` param) and at fold time (the map is every current id's
-/// resolved adjacency, see `Inner::fold`).
 fn rebuild_adjacency_csr(
     ids: &[u128],
     working: &HashMap<u128, Vec<(u128, f32, String)>>,
@@ -567,8 +463,6 @@ fn rebuild_adjacency_csr(
     (edge_type_pool, adj_neighbors, adj_weights, adj_type_ids, adj_offsets)
 }
 
-/// Rebuilds the tags CSR in `ids` slot order from an id-keyed working map —
-/// mirrors `rebuild_adjacency_csr`.
 fn rebuild_tags_csr(
     ids: &[u128],
     working: &HashMap<u128, Vec<String>>,
@@ -594,29 +488,11 @@ fn rebuild_tags_csr(
     (tag_pool, tag_ids, tag_offsets)
 }
 
-/// Per-id adjacency/tags/postings deltas for ids touched (upserted or
-/// deleted) since the last full CSR rebuild (`Inner::fold`). Read
-/// accessors resolve an id through this map FIRST, falling back to the
-/// committed CSR (via `committed_id_to_slot`) only for an id the overlay
-/// carries no verdict for. Bounded by touched-id count, never corpus
-/// size; reset to empty by `fold`. Reuses the bounded id-keyed
-/// replace-in-place overlay pattern already established in this codebase
-/// (`store/_recency_buffer.py`), not a new data-structure shape.
 #[derive(Clone, Debug, Default)]
 struct Overlay {
-    /// Present key = this id's CURRENT adjacency, replacing (never
-    /// appending to) whatever the committed CSR holds for this id. The key
-    /// set of this map IS the "touched, still-resident" set — every other
-    /// overlay accessor treats membership here as the touched marker.
     adjacency: HashMap<u128, Vec<(u128, f32, String)>>,
     tags: HashMap<u128, Vec<String>>,
-    /// `token_feature_id` -> term-frequency for a touched id's CURRENT
-    /// surface text -- never a token string. A touched id's doc length is
-    /// the sum of this map's values.
     postings: HashMap<u128, HashMap<u32, u32>>,
-    /// Ids removed since the last fold — a committed-CSR row for one of
-    /// these ids must be excluded everywhere a lookup could otherwise
-    /// resolve it via `committed_id_to_slot`.
     tombstones: HashSet<u128>,
 }
 
@@ -625,8 +501,6 @@ impl Overlay {
         self.adjacency.is_empty() && self.tombstones.is_empty()
     }
 
-    /// Distinct ids the overlay carries a verdict for (touched + deleted)
-    /// — the read-cost bound this whole design exists to keep small.
     fn touched_len(&self) -> usize {
         let mut ids: HashSet<u128> = self.adjacency.keys().copied().collect();
         ids.extend(self.tombstones.iter().copied());
@@ -652,11 +526,6 @@ impl Overlay {
         self.adjacency.insert(id, edges);
         self.tags.insert(id, tags);
         self.postings.insert(id, postings);
-        // `is_touched`/`touched_len`/`is_empty` all treat `adjacency`'s key
-        // set as the authoritative "touched" set -- if a future edit ever
-        // let these three maps' key sets diverge, is_empty() could report
-        // empty (and fold() would silently skip real work) while tags or
-        // postings still carried a stranded delta.
         debug_assert!(
             self.adjacency.contains_key(&id) && self.tags.contains_key(&id) && self.postings.contains_key(&id),
             "record_upsert must insert into adjacency/tags/postings in lockstep for id {id}"
@@ -682,108 +551,52 @@ impl Overlay {
     }
 }
 
-/// The resident rank-feature struct: struct-of-arrays, slot-indexed (slot =
-/// position in `ids`). Immutable once published: mutation only happens by
-/// building a new `Inner` and swapping the published pointer — see
-/// `DoubleBuffer`. No `structure_hv` column exists: the naive layout's slot
-/// had no producer anywhere in the type system and is dropped, not carried
-/// forward as a stub.
-///
-/// `text_arena` holds ONLY `aaak_index` bytes -- the owner-locked
-/// zero-new-plaintext invariant forbids a whole-corpus resident raw
-/// literal-surface copy; `aaak_index` is the accepted keyword class (parsed
-/// entity/doc-tag anchors, not a sentence). A candidate's literal surface
-/// is scored via Python-computed T11/T12 flags (`FusedScoreParams`), never
-/// read here.
-///
-/// Two column families live here under different freshness contracts. The
-/// SCALAR/VECTOR/text columns (`ids`, `id_to_slot`, `vectors`, `stability`,
-/// `centrality`, `salience_level`, `created_at`, `tier`, `pending`,
-/// `text_arena`, `aaak_span`, `token_freqs`, `surface_hash`) are always
-/// CURRENT — every `feed()` op is applied to them immediately on the next
-/// `snapshot()`. The
-/// CSR columns (`adj_*`, `tag_*`, `token_*`, `post_*`, `doc_len`, `n_docs`,
-/// `avg_len`, `total_len`) are COMMITTED — valid only against
-/// `committed_ids`/`committed_id_to_slot`, which can lag `ids`/`id_to_slot`
-/// between folds. A committed array must never be indexed by a current
-/// slot; resolve an id's live CSR-derived value through `overlay` first,
-/// falling back to `committed_id_to_slot` — see `resolved_adjacency` et al.
+/// A committed array must never be indexed by a current slot; resolve an id's live CSR-derived
+/// value through `overlay` first, falling back to `committed_id_to_slot` — see
+/// `resolved_adjacency` et al.
 #[derive(Clone, Debug)]
 pub struct Inner {
     dim: usize,
     generation: u64,
     ids: Vec<u128>,
     id_to_slot: HashMap<u128, u32>,
-    vectors: Vec<f32>, // n * dim, contiguous
+    vectors: Vec<f32>,
     stability: Vec<f32>,
     centrality: Vec<f32>,
     salience_level: Vec<u8>,
-    created_at: Vec<i64>, // epoch seconds
+    created_at: Vec<i64>,
     tier_pool: Vec<String>,
     tier: Vec<u16>,
-    /// `valence` mirrors `centrality`/`stability` (plain scalar), read by
-    /// `fused_score`'s multiplier. `language` is interned like `tier`, not
-    /// yet read by any consumer.
     valence: Vec<f32>,
     language_pool: Vec<String>,
     language: Vec<u16>,
-    /// `embedding_pending` membership. Fed by the Python adapter's bulk
-    /// pending-row scan (`_build`) and by `feed`'s `pending` kwarg on an
-    /// incremental upsert -- always current, never overlay-resolved (same
-    /// freshness class as the other scalar columns). A `true` row must
-    /// still participate in postings/BM25 (nothing in the postings build
-    /// consults this flag); callers doing vector/cosine work over the
-    /// resident matrix must filter it out themselves.
     pending: Vec<bool>,
     text_arena: Vec<u8>,
     aaak_span: Vec<(u32, u32)>,
-    /// Per-slot token-frequency map for the CURRENT surface, keyed by
-    /// `token_feature_id` -- never a literal token string (the
-    /// zero-new-plaintext lock extended to tokens: no readable word is
-    /// resident here). The postings rebuild source
-    /// (`rebuild_postings_csr`), replacing a resident raw surface arena.
-    /// Populated once at every scalar/text touchpoint (`from_columns`,
-    /// `upsert_scalar`), never re-derived from stored raw bytes.
     token_freqs: Vec<HashMap<u32, u32>>,
-    /// Per-slot content-identity hash of the last-seen surface -- the
-    /// scalar-upsert same-surface skip compares against this instead of an
-    /// arena byte-slice (`content_hash128`). Not a search key, not
-    /// persisted -- only ever compared within the same process.
     surface_hash: Vec<u128>,
     tag_pool: Vec<String>,
     tag_ids: Vec<u32>,
     tag_offsets: Vec<u32>,
     edge_type_pool: Vec<String>,
-    adj_neighbors: Vec<u128>, // u128: a neighbor may be non-resident
+    adj_neighbors: Vec<u128>,
     adj_weights: Vec<f32>,
     adj_type_ids: Vec<u16>,
-    adj_offsets: Vec<u32>, // slot -> range, len = n + 1
-    /// feature_id (`token_feature_id`) -> compact CSR index -- never a
-    /// token string.
+    adj_offsets: Vec<u32>,
     token_lookup: HashMap<u32, u32>,
-    post_doc_slots: Vec<u32>, // doc SLOT per posting, not id
+    post_doc_slots: Vec<u32>,
     post_tfs: Vec<u32>,
-    post_offsets: Vec<u32>, // token id -> range, len = ntokens + 1
+    post_offsets: Vec<u32>,
     doc_len: Vec<u32>,
     n_docs: u32,
     avg_len: f64,
-    /// Exact sum of `doc_len` as of the last fold — see `PostingsCsr::total_len`.
     total_len: u64,
-    /// Id order the COMMITTED CSR columns above are indexed by — distinct
-    /// from `ids` once `feed()`/incremental apply has touched the buffer
-    /// since the last fold.
     committed_ids: Vec<u128>,
     committed_id_to_slot: HashMap<u128, u32>,
     overlay: Overlay,
 }
 
 impl Inner {
-    /// Builds a fresh `Inner` straight from the parallel columns handed in
-    /// by the PyO3 boundary — no per-record wrapper struct is constructed;
-    /// every resident array is pre-sized exactly from a counting pass before
-    /// being filled once. `pub` so the crate's own benches can build
-    /// production-shaped fixtures without a Python/GIL round trip; no
-    /// PyO3 binding exposes this constructor.
     #[allow(clippy::too_many_arguments)]
     pub fn from_columns(
         dim: usize,
@@ -818,10 +631,6 @@ impl Inner {
             }
         }
 
-        // Text arena, pre-sized exactly from the aaak_index byte lengths —
-        // one allocation for every aaak string, not one alloc per string.
-        // No surface bytes go here (zero-new-plaintext lock): the token
-        // representation below is the only surface-derived resident.
         let arena_bytes: usize = aaak_index.iter().map(|s| s.len()).sum::<usize>();
         let mut text_arena = Vec::with_capacity(arena_bytes);
         let mut aaak_span = Vec::with_capacity(n);
@@ -900,11 +709,6 @@ impl Inner {
         })
     }
 
-    /// Insert-or-overwrite the identity/vector/scalar/text columns for
-    /// `id`. Adjacency and tags are untouched here — their CSR offset
-    /// tables cover every slot at once, so a single record's edge/tag-count
-    /// change can only be applied by a full CSR rebuild (see
-    /// `rebuild_adjacency_csr`/`rebuild_tags_csr`), never in place.
     #[allow(clippy::too_many_arguments)]
     fn upsert_scalar(
         &mut self,
@@ -937,12 +741,6 @@ impl Inner {
         match self.id_to_slot.get(&id).copied() {
             Some(slot) => {
                 let slot = slot as usize;
-                // A scalar-only update (e.g. a salience raise) carries the
-                // SAME surface/aaak content as what is already resident —
-                // skip the token-representation recompute / arena append
-                // entirely rather than redoing work on every touch.
-                // Surface and aaak are compared and updated independently:
-                // one can be unchanged while the other changed.
                 let same_surface = self.surface_hash[slot] == surface_hash;
                 if !same_surface {
                     self.token_freqs[slot] = surface_token_freqs.clone();
@@ -972,8 +770,6 @@ impl Inner {
                 self.aaak_span[slot] = a_span;
             }
             None => {
-                // A new id has no existing hash/span to compare against —
-                // always applies.
                 let a_span = append_arena(&mut self.text_arena, aaak_index.as_bytes())?;
                 let slot = self.ids.len() as u32;
                 self.vectors.extend_from_slice(vector);
@@ -995,10 +791,6 @@ impl Inner {
         Ok(())
     }
 
-    /// Removes `id` and compacts its slot with a swap-remove across every
-    /// parallel column, keeping the columns dense. Errs on an unknown id —
-    /// callers that need "delete if present" swallow that error explicitly
-    /// (see `DoubleBuffer::snapshot`).
     fn delete_scalar(&mut self, id: u128) -> Result<(), RankIndexError> {
         let slot = self
             .id_to_slot
@@ -1045,10 +837,6 @@ impl Inner {
         Ok(())
     }
 
-    /// Committed adjacency for `id`, resolved through
-    /// `committed_id_to_slot` — NEVER a current slot index, which can
-    /// disagree with committed slot order once a delete has swap-removed a
-    /// different id into this id's old position.
     fn committed_adjacency(&self, id: u128) -> Vec<(u128, f32, String)> {
         match self.committed_id_to_slot.get(&id) {
             Some(&slot) => {
@@ -1087,10 +875,6 @@ impl Inner {
         }
     }
 
-    /// Current adjacency for `id`: the overlay's verdict if `id` was
-    /// touched (upserted or deleted) since the last fold, else the
-    /// committed CSR. O(1) map lookup plus the touched edge count — never
-    /// a corpus-wide scan.
     fn resolved_adjacency(&self, id: u128) -> Vec<(u128, f32, String)> {
         if let Some(edges) = self.overlay.adjacency.get(&id) {
             return edges.clone();
@@ -1127,9 +911,6 @@ impl Inner {
         }
     }
 
-    /// Current document length for `id` — the sum of the overlay's
-    /// token-frequency map for a touched id, else the committed value. 0
-    /// for a tombstoned or never-resident id.
     fn resolved_doc_len(&self, id: u128) -> u32 {
         if let Some(freq) = self.overlay.postings.get(&id) {
             return freq.values().sum();
@@ -1140,26 +921,15 @@ impl Inner {
         self.committed_doc_len(id)
     }
 
-    /// Current resident document count — always `ids.len()`, never the
-    /// committed `n_docs` field (which can lag between folds).
     pub fn current_n_docs(&self) -> u32 {
         self.ids.len() as u32
     }
 
-    /// Current average document length across every CURRENTLY resident id.
-    /// Starts from the committed `total_len` and adjusts it by every id the
-    /// overlay carries a verdict for: a touched id's committed contribution
-    /// is subtracted once and its live contribution added back (0 for a
-    /// tombstoned id). O(overlay size), never O(corpus).
     pub fn current_avg_len(&self) -> f64 {
         let mut total: i64 = self.total_len as i64;
         let mut adjusted: HashSet<u128> = self.overlay.adjacency.keys().copied().collect();
         adjusted.extend(self.overlay.tombstones.iter().copied());
         for id in adjusted {
-            // `resolved_doc_len` already resolves to 0 for a tombstoned
-            // id, and `committed_doc_len` already resolves to 0 for an id
-            // that never had a committed row (a new id) -- both no-op
-            // correctly for either case without a separate branch.
             total -= self.committed_doc_len(id) as i64;
             total += self.resolved_doc_len(id) as i64;
         }
@@ -1171,11 +941,6 @@ impl Inner {
         }
     }
 
-    /// Current `(id, tf)` postings for one token: committed postings for
-    /// ids the overlay has NOT touched, merged with any overlay-touched id
-    /// whose current token set contains this token. Owned (not a borrowed
-    /// slice) because the merge cannot be a view into either source alone.
-    /// O(committed postings for this token + overlay size).
     fn resolved_postings_for_token(&self, token: &str) -> Vec<(u128, u32)> {
         let feature_id = token_feature_id(token);
         let mut out = Vec::new();
@@ -1185,8 +950,6 @@ impl Inner {
             for i in start..end {
                 let id = self.committed_ids[self.post_doc_slots[i] as usize];
                 if self.overlay.is_touched(id) || self.overlay.is_tombstoned(id) {
-                    // This id's current state is resolved from the overlay
-                    // branch below instead — the committed row is stale.
                     continue;
                 }
                 out.push((id, self.post_tfs[i]));
@@ -1200,12 +963,6 @@ impl Inner {
         out
     }
 
-    /// Applies one queued write to the CURRENT scalar/vector/text columns
-    /// (`upsert_scalar`/`delete_scalar`, already cheap — O(1) plus this
-    /// one document's own byte length) and records the adjacency/tags/
-    /// postings delta in `overlay`. Never touches the committed CSR — this
-    /// is the entire read-path apply cost: O(1) columns plus O(this doc's
-    /// token count), never O(corpus).
     fn apply_incremental(
         &mut self,
         op: PendingOp,
@@ -1250,9 +1007,6 @@ impl Inner {
                 self.overlay.record_upsert(id, edges, tags, postings);
             }
             PendingOp::Delete { id } => {
-                // A replayed delete for an id already absent (deleted
-                // twice before a fold, or never resident) is a benign
-                // no-op, not a failure of the apply.
                 let _ = self.delete_scalar(id);
                 self.overlay.record_delete(id);
             }
@@ -1260,12 +1014,6 @@ impl Inner {
         Ok(())
     }
 
-    /// Rebuilds `text_arena`/`aaak_span` from the CURRENT live slot set —
-    /// reclaims every orphaned aaak byte an in-place update left behind
-    /// (see `upsert_scalar`'s tail-append). `token_freqs`/`surface_hash`
-    /// need no reclamation: they are per-slot scalars, already kept in
-    /// current slot order by `upsert_scalar`/`delete_scalar`, never an
-    /// accumulated arena log.
     fn compact_arena(&mut self) {
         let mut new_arena = Vec::with_capacity(self.text_arena.len());
         let mut new_aaak_span = Vec::with_capacity(self.ids.len());
@@ -1279,11 +1027,8 @@ impl Inner {
         self.aaak_span = new_aaak_span;
     }
 
-    /// Off-critical-path full rebuild: folds every overlay-touched id's
-    /// adjacency/tags/postings back into the committed CSR, reclaims
-    /// orphaned arena bytes, and resets the overlay to empty. Must never be
-    /// reachable from the recall read path — `DoubleBuffer::snapshot`'s
-    /// stale branch never calls this; only `DoubleBuffer::fold` does.
+    /// Must never be reachable from the recall read path — `DoubleBuffer::snapshot`'s stale
+    /// branch never calls this; only `DoubleBuffer::fold` does.
     fn fold(&mut self) {
         self.compact_arena();
 
@@ -1345,10 +1090,6 @@ impl Inner {
         self.generation
     }
 
-    /// Read-only column accessors for the disposable scan-cost bench
-    /// (`benches/scan_cost.rs`) only — Rust-visibility `pub`, no PyO3
-    /// binding, no scoring formula. Mirrors `from_columns`'s widening
-    /// rationale: a bench crate can only reach public items.
     pub fn vector_row(&self, slot: usize) -> &[f32] {
         let start = slot * self.dim;
         &self.vectors[start..start + self.dim]
@@ -1380,10 +1121,6 @@ impl Inner {
         self.token_lookup.get(&token_feature_id(token)).copied()
     }
 
-    /// Total resident byte footprint of the per-slot token-frequency maps,
-    /// fixed-width per entry regardless of the original token's length --
-    /// the mechanical proxy for the zero-new-plaintext lock on TOKEN
-    /// storage (mirrors `resident_text_arena_len`'s role for `aaak_index`).
     pub fn resident_token_footprint_bytes(&self) -> usize {
         self.token_freqs
             .iter()
@@ -1418,8 +1155,6 @@ impl Inner {
     }
 }
 
-/// An incremental write queued between rebuilds. `feed` only ever appends
-/// here — the published buffer is never mutated in place.
 #[derive(Clone)]
 pub enum PendingOp {
     Upsert {
@@ -1443,23 +1178,10 @@ pub enum PendingOp {
     },
 }
 
-/// Generation-tagged active/standby buffer. `feed` enqueues into `pending`
-/// lock-free relative to readers; `snapshot` on a matching generation is a
-/// pure read (`Arc` clone, no lock beyond `active`'s). A stale target holds
-/// `rebuild` for its whole drain -> clone -> rebuild -> commit body -- two
-/// stale-path rebuilds racing on the same base must never both drain
-/// `pending` against it, or the loser's drained op is gone for good.
-/// Readers never take `rebuild`; they only clone the `Arc` under `active`'s
-/// lock, held solely for that O(1) pointer read/store.
 pub struct DoubleBuffer {
     dim: usize,
     active: Mutex<Arc<Inner>>,
     pending: Mutex<VecDeque<PendingOp>>,
-    // Serializes the stale-path drain -> clone -> rebuild -> commit body.
-    // Two rebuilds racing on the same stale base (different target
-    // generations) must never both drain `pending` against it -- the
-    // loser's drained op would be gone for good. Readers (the matching-
-    // generation fast path) never take this lock.
     rebuild: Mutex<()>,
 }
 
@@ -1473,8 +1195,6 @@ impl DoubleBuffer {
         }
     }
 
-    /// Enqueues an incremental write; never touches the published buffer.
-    /// The only lock taken is `pending`'s, held for the push.
     pub fn feed(&self, op: PendingOp) -> Result<(), RankIndexError> {
         if let PendingOp::Upsert { vector, .. } = &op {
             if vector.len() != self.dim {
@@ -1488,18 +1208,6 @@ impl DoubleBuffer {
         Ok(())
     }
 
-    /// A matching generation is a pure read: the published `Arc` is
-    /// cloned (O(1)) and returned without consulting `pending`. A stale
-    /// target clones the published `Inner` and applies the queued ops to
-    /// the clone INCREMENTALLY (`Inner::apply_incremental` — scalar/vector
-    /// columns updated in place, adjacency/tags/postings deltas recorded
-    /// in the overlay), never a wholesale CSR rebuild; the clone is then
-    /// committed with one O(1) pointer store under `active`'s lock. A
-    /// regression (target below what's already published) is refused —
-    /// the generation this struct reports must be monotonic, mirroring
-    /// `graph._pool_content_version` itself never decreasing. The
-    /// committed CSR only advances via `fold`, never here — this method
-    /// must stay off the ~160-270ms wholesale-rebuild cost class entirely.
     pub fn snapshot(&self, generation: u64) -> Result<Arc<Inner>, RankIndexError> {
         let current = self.active.lock().clone();
         if current.generation == generation {
@@ -1512,12 +1220,8 @@ impl DoubleBuffer {
             });
         }
 
-        // Serializes the whole drain-apply-commit body against any other
-        // stale-path apply; readers above never reach this line.
         let _rebuild_guard = self.rebuild.lock();
 
-        // The published buffer may have advanced while this thread waited
-        // for the rebuild lock -- re-read and re-check before draining.
         let current = self.active.lock().clone();
         if current.generation == generation {
             return Ok(current);
@@ -1552,22 +1256,12 @@ impl DoubleBuffer {
         self.active.lock().clone()
     }
 
-    /// Distinct ids the currently published buffer's overlay carries a
-    /// verdict for — a caller uses this to decide when `fold` is worth
-    /// triggering (an idle tick, sleep-pipeline step, or size threshold),
-    /// never to decide anything on the recall read path.
     pub fn overlay_len(&self) -> usize {
         self.active.lock().overlay.touched_len()
     }
 
-    /// Off-critical-path full rebuild: folds every overlay-touched id's
-    /// adjacency/tags/postings back into the committed CSR, reclaims
-    /// orphaned arena bytes, and resets the overlay to empty. Takes the
-    /// same `rebuild` mutex `snapshot`'s stale branch does, so the two
-    /// never race each other. A caller MUST keep this off the recall
-    /// critical path — it pays the same wholesale-rebuild cost class
-    /// `snapshot` no longer does. A no-op (returns the published buffer
-    /// unchanged) when the overlay is already empty.
+    /// A caller MUST keep this off the recall critical path — it pays the wholesale-rebuild
+    /// cost class `snapshot` does not.
     pub fn fold(&self) -> Arc<Inner> {
         let _rebuild_guard = self.rebuild.lock();
         let current = self.active.lock().clone();
@@ -1583,20 +1277,10 @@ impl DoubleBuffer {
     }
 }
 
-// Fused rank scorer -- the corpus-resident subset of the fused rank
-// formula, computed over a per-call candidate scope. Constants below are
-// frozen against `pipeline.py`; any drift here silently changes ranking.
 pub const W_COSINE: f64 = 1.0;
 pub const W_AAAK: f64 = 0.3;
 pub const W_AGE: f64 = 0.05;
 
-/// Differential-gate non-vacuity hook: `IAI_MCP_RANK_PERTURB_W_COSINE`
-/// overrides the cosine weight for one process's `fused_score` calls, proving
-/// a real Rust scoring regression turns the differential RED. Precedence:
-/// the env var (if set and parseable) wins over `fallback`, which callers
-/// pass as `params.effective_w_cosine` -- the tuned weight, or `W_COSINE`
-/// when untuned. Read once per `fused_score` call, never inside the
-/// per-slot scan loop.
 fn perturb_w_cosine(fallback: f64) -> f64 {
     std::env::var("IAI_MCP_RANK_PERTURB_W_COSINE")
         .ok()
@@ -1614,9 +1298,6 @@ fn popcount_xor(a: &[u8], b: &[u8]) -> u32 {
     a.iter().zip(b.iter()).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 
-/// `1.0 - popcount(a XOR b) / STRUCTURE_HV_DIM` — ported from
-/// `lilli/ops/hebbian.py::structural_similarity`; `0.0` on any length
-/// mismatch or empty input, matching the Python guard.
 fn structural_similarity(a: &[u8], b: &[u8]) -> f64 {
     if a.is_empty() || b.is_empty() || a.len() != b.len() {
         return 0.0;
@@ -1624,7 +1305,6 @@ fn structural_similarity(a: &[u8], b: &[u8]) -> f64 {
     1.0 - (popcount_xor(a, b) as f64 / STRUCTURE_HV_DIM as f64)
 }
 
-/// Fractional Hamming distance — ported from `lilli/core/similarity.py::hamming`.
 fn hamming_frac(a: &[u8], b: &[u8]) -> f64 {
     if a.len() != b.len() {
         return 1.0;
@@ -1635,9 +1315,6 @@ fn hamming_frac(a: &[u8], b: &[u8]) -> f64 {
     popcount_xor(a, b) as f64 / (a.len() * 8) as f64
 }
 
-/// Nearest codebook entry by Hamming distance, first-wins tie-break —
-/// ported from `lilli/ops/cleanup.py::cleanup` (Python's `min()` keeps the
-/// first minimal element under a strict `<` comparison).
 fn cleanup_nearest<'a>(noisy: &[u8], codebook: &[&'a [u8]]) -> &'a [u8] {
     let mut best_dist = f64::INFINITY;
     let mut best = codebook[0];
@@ -1651,8 +1328,6 @@ fn cleanup_nearest<'a>(noisy: &[u8], codebook: &[&'a [u8]]) -> &'a [u8] {
     best
 }
 
-/// Snap `noisy` to its nearest codebook entry only within the rejection
-/// threshold — ported from `lilli/ops/cleanup.py::_cleanup_if_confident`.
 fn cleanup_if_confident(noisy: &[u8], codebook: &[&[u8]]) -> Vec<u8> {
     if codebook.is_empty() {
         return noisy.to_vec();
@@ -1665,8 +1340,6 @@ fn cleanup_if_confident(noisy: &[u8], codebook: &[&[u8]]) -> Vec<u8> {
     }
 }
 
-/// Cue-normalized token set — ported from `pipeline.py::_aaak_overlap`'s
-/// cue-side extraction; computed once per call, not per candidate.
 fn aaak_cue_tokens(cue_text: &str) -> HashSet<String> {
     let lowered = cue_text.to_lowercase().replace('/', " ");
     lowered
@@ -1682,10 +1355,6 @@ fn aaak_cue_tokens(cue_text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Entity/doc-tag anchor set from an `aaak_index` string — ported from
-/// `aaak.py::parse_aaak_index` + `pipeline.py::_aaak_overlap`'s
-/// meaningful-token extraction (only the `E:`/`T:doc:` segments feed
-/// anchors; wing/room segments never do).
 fn aaak_meaningful_tokens(aaak_index: &str) -> HashSet<String> {
     let mut meaningful = HashSet::new();
     for seg in aaak_index.split('/') {
@@ -1719,8 +1388,6 @@ fn aaak_meaningful_tokens(aaak_index: &str) -> HashSet<String> {
     meaningful
 }
 
-/// Cue-normalized containment match — ported from `pipeline.py::_aaak_overlap`.
-/// `cue_tokens` is precomputed once per call, not re-derived per candidate.
 fn aaak_overlap(cue_tokens: &HashSet<String>, aaak_index: &str) -> f64 {
     if aaak_index.is_empty() || cue_tokens.is_empty() {
         return 0.0;
@@ -1756,9 +1423,6 @@ fn aaak_overlap(cue_tokens: &HashSet<String>, aaak_index: &str) -> f64 {
     matched as f64 / cue_tokens.len() as f64
 }
 
-/// Ported from `pipeline.py::_age_penalty`; `now` is a required, frozen
-/// caller input — never a wall-clock fallback, so two calls in a
-/// differential comparison stay deterministic.
 fn age_penalty(created_at: i64, now: i64) -> f64 {
     let days = now.saturating_sub(created_at) as f64 / 86400.0;
     if days < 0.0 {
@@ -1767,9 +1431,6 @@ fn age_penalty(created_at: i64, now: i64) -> f64 {
     (days / AGE_HALF_LIFE_DAYS).min(1.0)
 }
 
-/// Ported from `pipeline.py::_flat_cosine_damp`: proportional ramp, `1.0`
-/// at or above `threshold`, `0.0` at a fully flat head; `1.0` unconditionally
-/// when `threshold <= 0.0`.
 fn flat_cosine_damp(head_spread: f64, threshold: f64) -> f64 {
     if threshold <= 0.0 {
         return 1.0;
@@ -1777,10 +1438,6 @@ fn flat_cosine_damp(head_spread: f64, threshold: f64) -> f64 {
     (head_spread / threshold).clamp(0.0, 1.0)
 }
 
-/// Deduplicated (order-preserving), length-capped query tokens — ported
-/// from `store/_lexical_index.py::query`'s `dict.fromkeys(tokenize(text))
-/// [:MAX_QUERY_TOKENS]`, reusing this crate's already-parity-proven
-/// `tokenize`.
 fn cue_query_tokens(cue: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1795,10 +1452,6 @@ fn cue_query_tokens(cue: &str) -> Vec<String> {
     out
 }
 
-/// Highest IDF among the cue's in-corpus tokens — ported from
-/// `LexicalIndex.max_idf`, reading resident postings via the overlay-aware
-/// `resolved_postings_for_token` so a post-write call never scores a
-/// stale document frequency.
 fn max_idf_for_cue(inner: &Inner, cue: &str) -> f64 {
     let tokens = cue_query_tokens(cue);
     let n_docs = inner.current_n_docs() as f64;
@@ -1821,11 +1474,6 @@ fn bm25_score(tf: f64, df: f64, length: f64, n_docs: f64, avg_len: f64) -> f64 {
     idf * tf * (BM25_K1 + 1.0) / denom
 }
 
-/// Cue rank map (`id -> 0-indexed BM25 rank`) computed INTERNALLY from the
-/// resident postings — no `LexicalIndex`/precomputed side-input. Ported
-/// from `LexicalIndex.query`: AND-of-tokens with a soft fallback (a token
-/// intersection that would go empty is skipped, not applied), BM25-scored,
-/// sorted by `(-score, id)`, truncated to `LEX_FUSION_K`.
 fn compute_lex_rank(inner: &Inner, cue: &str) -> HashMap<u128, usize> {
     let tokens = cue_query_tokens(cue);
     if tokens.is_empty() {
@@ -1866,11 +1514,6 @@ fn compute_lex_rank(inner: &Inner, cue: &str) -> HashMap<u128, usize> {
     scored.into_iter().enumerate().map(|(rank, (id, _))| (id, rank)).collect()
 }
 
-/// Current per-id degree, filtered to non-excluded edge types — the
-/// byte-identity trap this exists to avoid: `degree_map()`/`resolved_degree`
-/// counts ALL edges with no type filter, while today's degree term
-/// excludes similarity/entity-anchor edges. Never call `resolved_degree`
-/// for the fused score; this is the only degree accessor it uses.
 fn degree_excluding(inner: &Inner, id: u128, excluded_edge_types: &HashSet<String>) -> u32 {
     inner
         .resolved_adjacency(id)
@@ -1886,9 +1529,9 @@ fn check_score_len(field: &'static str, got: usize, expected: usize) -> Result<(
     Ok(())
 }
 
-/// One candidate's two-hop spread provenance: the seed it was reached
-/// from, hop distance, and whether the path carries transfer (entity
-/// anchors only — the similarity/hebbian mesh must not carry it).
+/// One candidate's two-hop spread provenance: the seed it was reached from, hop distance, and
+/// whether the path carries transfer (entity anchors only — the similarity/hebbian mesh must
+/// not carry it).
 #[derive(Clone, Copy, Debug)]
 pub struct SpreadEntry {
     pub seed_id: u128,
@@ -1896,36 +1539,20 @@ pub struct SpreadEntry {
     pub transfer_carrying: bool,
 }
 
-/// Per-call inputs to `fused_score`. Candidate SELECTION (community gate,
-/// seeds, 2-hop spread, escalation widen) stays caller-orchestrated; the
-/// four index arrays here are already that selection's OUTPUT, in pool
-/// position space (`pool_ids[i]` is the id at pool position `i`).
 pub struct FusedScoreParams<'a> {
     pub pool_ids: &'a [u128],
-    /// Per-call ANN cosine, parallel to `pool_ids`.
     pub cosine: &'a [f64],
-    /// Per-candidate structure HV (plaintext, already resident in the
-    /// caller's rank-tier candidate view) — not an `Inner` column, so this
-    /// crosses as a per-call side-input, parallel to `pool_ids`.
     pub structure_hv: &'a [Option<Vec<u8>>],
     pub cosine_top_indices: &'a [u32],
     pub spread_indices: &'a [u32],
     pub rich_indices: &'a [u32],
     pub lex_indices: &'a [u32],
-    /// T11 (trigram-jaccard>0.3, x2.0) and T12 (whole-cue substring, x3.0),
-    /// parallel to `pool_ids` -- computed Python-side from the candidate
-    /// pool's own hydrated surfaces (never a resident surface read here).
     pub t11_flags: &'a [bool],
     pub t12_flags: &'a [bool],
     pub verbatim_filter: bool,
     pub cue: &'a str,
     pub now: i64,
-    /// Pre-damp, lp-scaled, verbatim-zeroed value; the flat-cosine damp is
-    /// applied internally.
     pub effective_w_degree: f64,
-    /// The tuned cosine weight (or `W_COSINE` when untuned); `perturb_w_cosine`
-    /// reads this as its fallback, so an env-unset process scores against the
-    /// tuned value rather than always the module default.
     pub effective_w_cosine: f64,
     pub excluded_edge_types: &'a HashSet<String>,
     pub spread_provenance: &'a HashMap<u128, SpreadEntry>,
@@ -1934,7 +1561,6 @@ pub struct FusedScoreParams<'a> {
     pub community_id_by_member: &'a HashMap<u128, u128>,
     pub community_scores: &'a HashMap<u128, f64>,
     pub max_community_score: f64,
-    /// Pre-damp value; the flat-cosine damp is applied internally.
     pub mode_bias: f64,
     pub cos_spread_min: f64,
     pub structural_weight: f64,
@@ -1946,42 +1572,16 @@ pub struct FusedScoreParams<'a> {
     pub k_margin: usize,
 }
 
-/// One over-fetched winner: `partial_score` sums only the corpus-resident
-/// terms — the raw fields below are already-resident values the caller
-/// applies per-call-state adjustments to (profile gain, tier/salience
-/// gates, the temporal match boost, the historical-verbatim rewrite)
-/// without a second fetch.
-///
-/// `pre_gain_base` and `term_multiplier` let a caller correctly reinsert a
-/// per-call multiplicative gain at the SAME point today's Python formula
-/// applies it (before the stability lift, inside the trigram/FTS
-/// multiplier chain), without a second scoring pass:
-/// `partial_score == (pre_gain_base + stability_lift) * term_multiplier + lex_add`.
-/// Applying a gain `g` to `partial_score` directly would scale the
-/// stability/lex terms too, which today's formula never does; the correct
-/// reconstruction is
-/// `partial_score + pre_gain_base * term_multiplier * (g - 1.0)`
-/// (algebraically equivalent to recomputing with `pre_gain_base * g` in
-/// place of `pre_gain_base`, without needing the stability/lex terms
-/// separately).
 #[derive(Clone, Debug)]
 pub struct WinnerRow {
     pub id: u128,
     pub partial_score: f64,
-    /// The cosine/aaak/degree/age/spread/community/structural sum, BEFORE
-    /// the stability lift and the trigram/FTS/lex terms — the exact value
-    /// a per-call multiplicative gain multiplies against today.
     pub pre_gain_base: f64,
-    /// Accumulated trigram (`2.0`) * FTS (`3.0`) multiplier, `1.0` if
-    /// neither fired.
     pub term_multiplier: f64,
     pub created_at: i64,
     pub salience_level: u8,
     pub tier: String,
     pub tags: Vec<String>,
-    /// Raw Bucket-A per-term values, exposed so a caller can reconstruct
-    /// the served-hit diagnostic breakdown for the bounded winner set
-    /// without a second scoring pass over the candidate pool.
     pub cosine: f64,
     pub aaak: f64,
     pub deg_norm: f64,
@@ -1991,10 +1591,6 @@ pub struct WinnerRow {
     pub structural_score: f64,
 }
 
-/// Replaces the two per-call Python set builds this call boundary retires:
-/// `expected` is the candidate scope size after the union and (if any)
-/// verbatim filter; `resident` is how many of those pool positions
-/// resolved to an actually-resident id in this `Inner`.
 #[derive(Clone, Copy, Debug)]
 pub struct CoverageInvariant {
     pub expected: u32,
@@ -2006,25 +1602,9 @@ pub struct CoverageInvariant {
 pub struct FusedScoreResult {
     pub winners: Vec<WinnerRow>,
     pub coverage: CoverageInvariant,
-    /// `1.0` unless the candidate head's cosine spread fell below
-    /// `cos_spread_min`, in which case this is the ramp factor already
-    /// folded into the degree/community terms above — a caller applying
-    /// the same damp to a later tier/salience boost step reads it from
-    /// here rather than re-deriving it.
     pub flat_cosine_damp: f64,
 }
 
-/// Fused score over today's exact candidate-set construction: the
-/// four-way ascending-pool-position union, the verbatim episodic filter,
-/// the cleanup-attractor shortlist, the flat-cosine damp, and each frozen
-/// corpus-resident term (cosine, aaak overlap, edge-type-excluded degree,
-/// age, spread activation, community contribution, structural blend,
-/// stability lift, valence, trigram/FTS/BM25 boosts) — reading corpus-resident
-/// features through the overlay-aware accessors so a post-write call
-/// scores current, not stale, data. Returns the `k + k_margin` winners
-/// ordered by `(-partial_score, id)` (ascending id breaks a tie; proven
-/// equal to the `str(UUID(int=id))` string tie-break by
-/// `tie_break_matches_uuid_string_order` in `tests/fused_score.rs`).
 pub fn fused_score(inner: &Inner, params: &FusedScoreParams<'_>) -> Result<FusedScoreResult, RankIndexError> {
     let n_pool = params.pool_ids.len();
     check_score_len("cosine", params.cosine.len(), n_pool)?;
@@ -2061,10 +1641,6 @@ pub fn fused_score(inner: &Inner, params: &FusedScoreParams<'_>) -> Result<Fused
         reachable.retain(|&pos| {
             let id = params.pool_ids[pos as usize];
             match inner.id_to_slot.get(&id) {
-                // `getattr(rec, "tier", "episodic")`'s default fires when
-                // the attribute is genuinely absent; an empty resident tier
-                // string (an unset upstream field) must be treated the
-                // same way, not as a non-episodic tier.
                 Some(&slot) => {
                     let t = inner.tier_pool[inner.tier[slot as usize] as usize].as_str();
                     t.is_empty() || t == "episodic"
@@ -2185,8 +1761,6 @@ pub fn fused_score(inner: &Inner, params: &FusedScoreParams<'_>) -> Result<Fused
             }
             s = (1.0 - params.structural_weight) * base_s + params.structural_weight * structural_score;
         }
-        // The exact value a later per-call multiplicative gain must
-        // multiply against, matching today's insertion point.
         let pre_gain_base = s;
 
         let raw_stability = inner.stability[slot] as f64;
@@ -2249,7 +1823,6 @@ pub fn fused_score(inner: &Inner, params: &FusedScoreParams<'_>) -> Result<Fused
     })
 }
 
-/// Resident wrapper the PyO3 class holds.
 #[pyclass(module = "iai_mcp_native.rank")]
 pub struct RankIndex {
     buf: DoubleBuffer,
@@ -2322,8 +1895,6 @@ impl RankIndex {
 
         let vectors_flat = flatten_vectors(&vectors, dim, n)?;
         let edge_map: HashMap<u128, Vec<(u128, f32, String)>> = edges.into_iter().collect();
-        // Ingest-boundary parse: the PyO3 string param stays stable,
-        // only the resident column changes shape.
         let created_at_epoch: Vec<i64> = created_at.iter().map(|s| parse_created_at(s)).collect();
 
         let inner = Inner::from_columns(
@@ -2361,8 +1932,6 @@ impl RankIndex {
         self.buf.current().generation()
     }
 
-    /// Whole embedding matrix + id order for the currently held buffer.
-    /// Bulk-only: no per-record accessor exists on this surface.
     fn vectors<'py>(&self, py: Python<'py>) -> PyResult<(Vec<u128>, Bound<'py, PyAny>)> {
         let inner = self.buf.current();
         let n = inner.len();
@@ -2371,9 +1940,6 @@ impl RankIndex {
         Ok((inner.ids.clone(), mat.into_pyarray(py).into_any()))
     }
 
-    /// Whole degree map (neighbor count per id), overlay-resolved so a
-    /// touched id's count reflects its post-write edge list, not the
-    /// committed CSR's stale one — bulk, never per-candidate.
     fn degree_map<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let inner = self.buf.current();
         let out = PyDict::new(py);
@@ -2383,11 +1949,6 @@ impl RankIndex {
         Ok(out)
     }
 
-    /// Whole per-edge-type neighbor-count map (`{id: {edge_type: count}}`),
-    /// overlay-resolved — bulk, never per-candidate. The ranking-degree
-    /// edge-type exclusion stays Python-side: the caller sums the counts
-    /// for the types it wants, over this one call's result, never a second
-    /// per-node accessor.
     fn adjacency_by_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let inner = self.buf.current();
         let out = PyDict::new(py);
@@ -2406,9 +1967,6 @@ impl RankIndex {
         Ok(out)
     }
 
-    /// Whole salience-level rank map (`SALIENCE_LEVEL_RANK` u8 per id) for
-    /// the currently held buffer — bulk, never per-candidate. Lets a caller
-    /// verify the resident mirror of this one field without a scoring pass.
     fn salience_levels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let inner = self.buf.current();
         let out = PyDict::new(py);
@@ -2418,11 +1976,6 @@ impl RankIndex {
         Ok(out)
     }
 
-    /// Whole `embedding_pending` membership map (`id -> bool`) for the
-    /// currently held buffer -- bulk, never per-candidate. A cosine
-    /// consumer filters this map to exclude pending rows; a lexical/BM25
-    /// consumer ignores it (postings already include pending rows by
-    /// construction).
     fn pending<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let inner = self.buf.current();
         let out = PyDict::new(py);
@@ -2432,9 +1985,6 @@ impl RankIndex {
         Ok(out)
     }
 
-    /// Incremental write queued between rebuilds. `op` is `"upsert"` or
-    /// `"delete"`; upsert requires `vector` and `surface`, the remaining
-    /// fields default when omitted. Released-GIL hot path.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (op, id, vector=None, edges=None, surface=None, aaak_index=None,
                          created_at=None, stability=None, tier=None, tags=None,
@@ -2493,11 +2043,6 @@ impl RankIndex {
         Ok(())
     }
 
-    /// Compares `generation` against the published buffer: a match returns
-    /// bulk views with the GIL released for the read; a stale value
-    /// rebuilds into a private standby off-lock, swaps in one O(1) pointer
-    /// store, then serves. `tokens` selects which postings buckets are
-    /// returned — never a per-record accessor.
     fn snapshot<'py>(
         &self,
         py: Python<'py>,
@@ -2536,11 +2081,6 @@ impl RankIndex {
         ))
     }
 
-    /// Off-critical-path full rebuild: folds every overlay-touched id's
-    /// adjacency/tags/postings back into the committed CSR and reclaims
-    /// orphaned arena bytes. The caller is responsible for keeping this off
-    /// the recall critical path (an idle tick, sleep-pipeline step, or an
-    /// `overlay_len()` threshold) — never a per-recall call.
     fn fold(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             self.buf.fold();
@@ -2548,45 +2088,18 @@ impl RankIndex {
         Ok(())
     }
 
-    /// Count of ids the overlay currently carries a verdict for (touched
-    /// since the last fold) — the signal a caller polls to decide when
-    /// `fold()` is worth triggering.
     fn overlay_len(&self) -> usize {
         self.buf.overlay_len()
     }
 
-    /// Total resident `text_arena` byte length -- `text_arena` holds ONLY
-    /// `aaak_index` bytes (the zero-new-plaintext lock), so this is
-    /// exactly the sum of every resident aaak string's UTF-8 byte length.
-    /// No production code path reads this; it exists so the lock is
-    /// mechanically verifiable from Python, since no surface-reading
-    /// accessor exists to check against instead.
     fn resident_text_arena_len(&self) -> usize {
         self.buf.current().text_arena.len()
     }
 
-    /// Total resident byte footprint of the per-slot token-frequency maps
-    /// -- fixed-width per entry regardless of the original token's length,
-    /// the mechanical proxy for the zero-new-plaintext lock extended to
-    /// TOKEN storage.
     fn resident_token_footprint_bytes(&self) -> usize {
         self.buf.current().resident_token_footprint_bytes()
     }
 
-    /// Runs `fused_score` over the currently held buffer for one recall
-    /// call. `pool_ids` is the caller's already-selected per-call candidate
-    /// pool (pool-position order); the four index arrays are positions into
-    /// that pool and cross as zero-copy numpy buffers — width narrowing
-    /// (`i64` -> `u32`, bounds-checked) and widening (`f32` -> `f64`)
-    /// happen here, never on the Python side, so a caller allocates no
-    /// per-candidate container to cross this boundary. `structure_hv` is
-    /// not accepted from Python: the structural-blend term (T7) has no
-    /// production knob writer (`structural_weight` is always `0.0` on the
-    /// live path), so a length-matched all-`None` array is synthesized
-    /// here — a caller that sets `structural_weight` above `0.0` gets the
-    /// term computed against an always-absent vector, never a silently
-    /// wrong nonzero one, since the multiply-by-zero default keeps the
-    /// term's contribution at zero regardless.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     #[pyo3(signature = (
         pool_ids, cosine, cosine_top_indices, spread_indices, rich_indices,
@@ -2757,9 +2270,6 @@ pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
 
-    /// Test-only fixture row — NOT the production ingest path (which never
-    /// builds a per-record wrapper struct); this exists solely to make
-    /// small hand-written `Inner::from_columns` calls readable in tests.
     struct TestRow {
         id: u128,
         vector: Vec<f32>,
@@ -2872,8 +2382,6 @@ mod tests {
 
     #[test]
     fn created_at_parses_adapter_isoformat_shapes_to_epoch_i64() {
-        // Cross-checked against Python's
-        // datetime.fromisoformat(...).timestamp() for 2026-08-25T12:34:56 UTC.
         const EXPECTED: i64 = 1_787_661_296;
         assert_eq!(parse_created_at("2026-08-25T12:34:56.123456+00:00"), EXPECTED);
         assert_eq!(parse_created_at("2026-08-25T12:34:56+00:00"), EXPECTED);
@@ -2886,7 +2394,7 @@ mod tests {
         let unparseable = parse_created_at("not-a-timestamp");
         assert_ne!(
             unparseable, 0,
-            "a genuinely unparseable string must not be silently indistinguishable from empty"
+            "an unparseable string must not be silently indistinguishable from empty"
         );
         assert_eq!(unparseable, i64::MIN);
     }
@@ -2925,10 +2433,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, RankIndexError::DuplicateId(1)));
     }
-
-    // structure_hv_slot_present_but_unfed: deleted -- the columnar layout
-    // carries no structure_hv column (dropped, no columnar equivalent; see
-    // Inner's doc comment).
 
     #[test]
     fn salience_level_is_stored_as_u8_rank() {
@@ -2972,8 +2476,6 @@ mod tests {
             "two distinct language strings must intern to two distinct ids"
         );
 
-        // Incremental path: `feed` must thread the same two columns through
-        // the read-path apply, not just the bulk constructor.
         let buf = DoubleBuffer::new(inner);
         buf.feed(PendingOp::Upsert {
             id: 3,
@@ -3129,8 +2631,6 @@ mod tests {
         assert_eq!(snap.generation(), 2);
         assert!(snap.ids().contains(&3));
 
-        // A second call at the same (now current) generation is a pure
-        // read: no further pending was queued, so the length is stable.
         let snap2 = buf.snapshot(2).expect("re-read at current generation");
         assert_eq!(snap2.len(), 3);
     }
@@ -3223,9 +2723,6 @@ mod tests {
 
     #[test]
     fn incremental_upsert_clears_pending_flag_on_existing_id_reupsert() {
-        // The real production transition: a record starts pending (no
-        // embedding yet), then its embedding lands and the write-time hook
-        // re-upserts the SAME id with pending=false.
         let initial = build_inner(2, 1, vec![{
             let mut r = row(1, vec![0.0, 0.0], "quirkalpha pending doc");
             r.pending = true;
@@ -3271,8 +2768,6 @@ mod tests {
             vec![pending_row, row(2, vec![0.0, 1.0], "beta")],
         )
         .expect("bulk ingest should succeed");
-        // Deleting id 2 forces id 1's slot to move via swap-remove (id 1 is
-        // not the last slot before the delete).
         inner.delete_scalar(2).expect("delete must succeed");
         let slot1 = *inner.id_to_slot.get(&1).unwrap() as usize;
         assert!(
@@ -3328,11 +2823,6 @@ mod tests {
         v
     }
 
-    // -----------------------------------------------------------------
-    // Incremental apply -- equivalence oracle + the critical
-    // current-not-stale correctness proof.
-    // -----------------------------------------------------------------
-
     #[test]
     fn incremental_apply_matches_full_rebuild_for_touched_and_untouched_ids() {
         let initial = build_inner(
@@ -3368,7 +2858,6 @@ mod tests {
         .expect("initial bulk ingest must succeed");
         let buf = DoubleBuffer::new(initial);
 
-        // (a) upsert of an EXISTING id with a changed token count.
         buf.feed(upsert_op_full(
             2,
             "beta record_two now has many more distinct words present",
@@ -3376,12 +2865,9 @@ mod tests {
             vec!["tag2b", "tag2c"],
         ))
         .unwrap();
-        // (b) upsert of a brand-new id.
         buf.feed(upsert_op_full(6, "epsilon record_six new_token", vec![(1, 0.3, "hebbian")], vec!["tag6"]))
             .unwrap();
-        // (c) delete -- exercises the swap-remove slot shift.
         buf.feed(PendingOp::Delete { id: 3 }).unwrap();
-        // (d) re-add of the just-deleted id -- exercises tombstone clearing.
         buf.feed(upsert_op_full(
             3,
             "gamma record_three reborn distinct_content",
@@ -3392,8 +2878,6 @@ mod tests {
 
         let next = buf.snapshot(2).expect("stale generation must apply incrementally");
 
-        // Structural proof this stayed incremental: the committed CSR's
-        // own id ordering is untouched by an apply (only `fold` changes it).
         assert_eq!(
             next.committed_ids,
             vec![1u128, 2, 3, 4],
@@ -3503,10 +2987,6 @@ mod tests {
         .expect("initial bulk ingest must succeed");
         let buf = DoubleBuffer::new(initial);
 
-        // A real post-write delta: id 1's edge list is REPLACED, not
-        // merely re-asserted -- a fixture that fed back the same edges
-        // would not distinguish a correct overlay-consulting read from a
-        // stale committed-CSR read.
         buf.feed(upsert_op_full(1, "alpha", vec![(3, 0.9, "entity_shared")], vec![]))
             .unwrap();
         let snap = buf.snapshot(2).expect("stale generation must apply incrementally");
@@ -3548,11 +3028,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // Arena bounding (byte-identical skip, independent surface/aaak
-    // comparison, u32 overflow guard, fold reclamation).
-    // -----------------------------------------------------------------
-
     #[test]
     fn arena_skips_append_on_byte_identical_surface_and_aaak_update() {
         let initial = build_inner(2, 1, vec![row(1, vec![1.0, 0.0], "stable surface text")])
@@ -3560,8 +3035,6 @@ mod tests {
         let buf = DoubleBuffer::new(initial);
         let arena_len_before = buf.snapshot(1).unwrap().text_arena.len();
 
-        // Scalar-only update: identical surface AND aaak, only salience
-        // (a scalar field, not exercised here) would differ in production.
         buf.feed(upsert_op_full(1, "stable surface text", vec![], vec![])).unwrap();
         let snap = buf.snapshot(2).expect("stale generation must apply incrementally");
         assert_eq!(
@@ -3601,10 +3074,6 @@ mod tests {
 
     #[test]
     fn arena_fold_reclaims_orphaned_bytes_after_touch() {
-        // Surface bytes never enter the arena at all (the zero-new-
-        // plaintext lock) -- aaak_index is the only remaining arena-
-        // resident, orphan-on-touch class, so it is what this proof must
-        // exercise now.
         let mut initial_rows = vec![row(1, vec![1.0, 0.0], "surface never touches the arena")];
         initial_rows[0].aaak_index = "a very long original aaak_index indeed";
         let initial = build_inner(2, 1, initial_rows).expect("initial bulk ingest must succeed");
@@ -3623,15 +3092,6 @@ mod tests {
         assert_eq!(folded.committed_ids, folded.ids, "fold must re-anchor committed_ids to the live id set");
     }
 
-    // -----------------------------------------------------------------
-    // Content-hash-gated token_freqs skip -- the resident-surface removal's
-    // replacement for the old arena byte-compare (`upsert_scalar`, private,
-    // called directly so the test can inject a caller-supplied token map
-    // that DISAGREES with the surface string -- a wrong map landing on the
-    // slot proves the skip did not fire; the skip firing is exactly what
-    // must be observable here.)
-    // -----------------------------------------------------------------
-
     #[test]
     fn same_surface_hash_skips_token_freqs_recompute() {
         let mut inner = build_inner(2, 1, vec![row(1, vec![1.0, 0.0], "original surface text")])
@@ -3639,10 +3099,6 @@ mod tests {
         let slot = *inner.id_to_slot.get(&1).unwrap() as usize;
         assert_eq!(inner.token_freqs[slot], token_freq_map("original surface text"));
 
-        // Same surface text (same content hash) but a deliberately WRONG
-        // token map: if the hash-gated skip is broken and always
-        // overwrites, this wrong map lands in token_freqs; if the skip
-        // correctly fires, the stored map is untouched.
         let mut wrong_freqs: HashMap<u32, u32> = HashMap::new();
         wrong_freqs.insert(token_feature_id("bogus_token_that_must_never_appear"), 999);
         let mut tier_lookup: HashMap<String, u16> = HashMap::new();
@@ -3680,7 +3136,7 @@ mod tests {
 
         assert_eq!(
             inner.token_freqs[slot], new_freqs,
-            "a genuinely changed surface must apply the new token representation, not skip it"
+            "a changed surface must apply the new token representation, not skip it"
         );
     }
 
@@ -3693,10 +3149,6 @@ mod tests {
 
     #[test]
     fn weak_truncated_hash_collides_but_the_production_hash_does_not_on_the_same_pair() {
-        // Proves the collision-detection methodology is sound, not lucky: a
-        // hash width this narrow WILL collide on some engineered pair
-        // within a small search, so "no collision observed" at the
-        // production >=128-bit width is a real property of the width.
         let weak = |s: &str| (content_hash128(s) & 0xFF) as u8;
         let mut seen: HashMap<u8, String> = HashMap::new();
         let mut pair: Option<(String, String)> = None;
@@ -3730,13 +3182,6 @@ mod tests {
 
     #[test]
     fn narrow_truncated_token_feature_collides_but_the_shipped_width_does_not_on_the_same_pair() {
-        // Mirrors `weak_truncated_hash_collides_but_the_production_hash_does_not_
-        // on_the_same_pair`'s methodology for the token feature-id: an 8-bit
-        // bucket WILL collide on some engineered pair within a small search
-        // (proving the search finds real collisions), while the shipped
-        // 32-bit feature id does not collide on that same pair -- proves the
-        // shipped width keeps the collision rate at the standard level for
-        // feature hashing, not zero by luck.
         let narrow = |s: &str| (token_feature_id(s) & 0xFF) as u8;
         let mut seen: HashMap<u8, String> = HashMap::new();
         let mut pair: Option<(String, String)> = None;
@@ -3765,9 +3210,6 @@ mod tests {
 
     #[test]
     fn trigram_features_matches_python_windowing_semantics() {
-        // "abcd" -> {"abc", "bcd"}, packed and sorted -- checked against
-        // pack_trigram directly rather than a string re-derivation, since
-        // pack_trigram IS the encoding under test.
         let feats = trigram_features("abcd");
         let mut expected = vec![
             pack_trigram('a' as u32, 'b' as u32, 'c' as u32),
@@ -3786,10 +3228,6 @@ mod tests {
 
     #[test]
     fn pack_trigram_is_injective_over_the_full_unicode_scalar_range() {
-        // Unicode scalar values are < 0x110000 (< 2^21), so three 21-bit
-        // slots never overlap -- proven here at the boundary rather than
-        // assumed, since an off-by-one shift width would silently merge
-        // adjacent code points.
         let max_scalar = 0x10FFFFu32;
         assert!(max_scalar < (1u32 << 21));
         let a = pack_trigram(max_scalar, 0, 0);
@@ -3802,25 +3240,21 @@ mod tests {
 
     #[test]
     fn trigram_jaccard_exact_matches_reference_set_arithmetic() {
-        // "night" vs "nacht": {nig,igh,ght} vs {nac,ach,cht} -> no overlap.
         let a = trigram_features("night");
         let b = trigram_features("nacht");
         assert_eq!(trigram_jaccard_exact(&a, &b), 0.0);
 
-        // Identical strings -> Jaccard 1.0.
         let c = trigram_features("the quick brown fox");
         assert_eq!(trigram_jaccard_exact(&c, &c), 1.0);
 
-        // Partial overlap, checked against hand-counted set arithmetic.
-        let d = trigram_features("abcdef"); // abc,bcd,cde,def
-        let e = trigram_features("abcxyz"); // abc,bcx,cxy,xyz
-        // intersection = {abc} = 1, union = 4 + 4 - 1 = 7
+        let d = trigram_features("abcdef");
+        let e = trigram_features("abcxyz");
         assert!((trigram_jaccard_exact(&d, &e) - (1.0 / 7.0)).abs() < 1e-12);
     }
 
     #[test]
     fn trigram_jaccard_exact_zero_when_either_side_empty() {
-        let a = trigram_features("ab"); // < 3 chars -> empty
+        let a = trigram_features("ab");
         let b = trigram_features("abcdef");
         assert_eq!(trigram_jaccard_exact(&a, &b), 0.0);
         assert_eq!(trigram_jaccard_exact(&a, &a), 0.0);
@@ -3828,9 +3262,6 @@ mod tests {
 
     #[test]
     fn delete_then_upsert_new_id_keeps_token_freqs_and_surface_hash_slot_aligned() {
-        // token_freqs/surface_hash are swap-removed in lockstep with every
-        // other scalar column on delete -- a missed pair here would desync
-        // silently (wrong-slot postings), not panic.
         let mut inner = build_inner(
             2, 1,
             vec![
@@ -3865,16 +3296,8 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // Footprint gate: without this test, unbounded arena growth can
-    // ship undetected.
-    // -----------------------------------------------------------------
-
     #[test]
     fn footprint_repeated_identical_upsert_does_not_grow_arena() {
-        // Surface bytes never enter the arena; aaak_index is the only
-        // remaining arena-resident, append-on-touch class the byte-
-        // identical skip still guards.
         let mut initial_rows = vec![row(1, vec![1.0, 0.0], "hot id stable content")];
         initial_rows[0].aaak_index = "stable aaak";
         let initial = build_inner(2, 1, initial_rows).expect("initial bulk ingest must succeed");
@@ -3900,11 +3323,6 @@ mod tests {
             .expect("initial bulk ingest must succeed");
         let buf = DoubleBuffer::new(initial);
 
-        // The real daemon pattern: reconsolidation rewrites the same hot
-        // id's aaak_index on every touch -- each cycle's value differs from
-        // the last, so the byte-identical skip never fires and the arena
-        // grows touch-over-touch until a fold reclaims it. Surface changes
-        // alongside it (the real touch shape) but never enters the arena.
         let mut gen = 2u64;
         let final_aaak = "hot id v199 final distinct aaak_index";
         for i in 0..200 {
@@ -3926,8 +3344,6 @@ mod tests {
         );
 
         let folded = buf.fold();
-        // One resident id -- live content is exactly the final aaak_index's
-        // bytes (surface never contributes arena bytes).
         let live_bytes: usize = final_aaak.len();
         assert!(
             (folded.text_arena.len() as usize) <= live_bytes * 4,

@@ -1,12 +1,3 @@
-"""Contract: `retrieve.recall` never serves a tier=procedural record's
-literal_surface, in any cue mode -- not only under mode="verbatim".
-
-`retrieve.recall` is a second, independent recall implementation from
-`core._passes_mode_filter` (which excludes procedural unconditionally). It
-backs several fallback dispatch sites and `_first_turn_recall_hook`, which
-hardcodes mode="concept" and fires on every session's first cue-bearing
-recall -- the most-reachable leak path of the two.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -113,9 +104,6 @@ def test_retrieve_recall_excludes_procedural_in_concept_mode(store):
 
 
 def test_first_turn_recall_hook_excludes_procedural(store):
-    """The most-reachable live path: `_first_turn_recall_hook` hardcodes
-    mode="concept" and calls the real `retrieve.recall` on every session's
-    first cue-bearing recall -- no degraded state needed to trigger it."""
     from iai_mcp import core as _core
 
     cue_vec = _seeded_vec(43)

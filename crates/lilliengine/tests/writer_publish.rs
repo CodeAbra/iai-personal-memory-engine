@@ -1,10 +1,3 @@
-//! Writer-maintained read models: an insert-only writer must build (once)
-//! and publish its col/id index pair + committed row count at commit, and a
-//! refreshing reader must adopt them — never pay a per-query whole-table
-//! scan. Without the ensure-build, a writer that only inserts has nothing
-//! to publish and every reader refresh after every commit degrades every
-//! indexed read (and bare COUNT) to a leaf-chain walk.
-
 use lillibrain::Value;
 use lilliengine::conn::Connection;
 use tempfile::tempdir;
@@ -59,11 +52,8 @@ fn insert_only_writer_publishes_on_commit_and_reader_adopts() {
         "an insert-only writer starts with no built index"
     );
 
-    // A reader open records adoption demand for the col-indexed table.
     let mut reader = Connection::open_read_only(path, 0).unwrap();
 
-    // The commit epilogue must ensure-build and publish even though the
-    // writer never ran an indexed read of its own.
     insert_committed(&mut writer, 1);
     assert!(
         writer.col_index_ready("records"),
@@ -74,8 +64,6 @@ fn insert_only_writer_publishes_on_commit_and_reader_adopts() {
         "commit with reader demand must ensure-build the writer's id index"
     );
 
-    // The refreshing reader adopts the published pair — ready BEFORE any
-    // query runs on it.
     reader.refresh_read_view().unwrap();
     assert!(
         reader.col_index_ready("records"),
@@ -86,7 +74,6 @@ fn insert_only_writer_publishes_on_commit_and_reader_adopts() {
         "refreshed reader must adopt the writer-published id index"
     );
 
-    // The adopted read model is correct.
     let mut cur = reader
         .execute(
             "SELECT body FROM records WHERE id IN (?)",
@@ -161,9 +148,6 @@ fn non_indexed_update_keeps_reader_indexes() {
     assert!(reader.col_index_ready("records"));
     assert!(reader.id_index_ready("records"));
 
-    // Reinforcement shape: UPDATE touching only non-indexed columns. The
-    // write-generation must not move — the reader's refresh keeps its
-    // adopted indexes instead of dropping and re-adopting per write.
     writer.execute("BEGIN", vec![]).unwrap();
     writer
         .execute(
@@ -184,8 +168,6 @@ fn non_indexed_update_keeps_reader_indexes() {
         reader.id_index_ready("records"),
         "a non-indexed-column UPDATE must not invalidate reader id indexes"
     );
-    // The refreshed reader still sees the new payload (pager fence, not
-    // generation, governs data freshness).
     let mut cur = reader
         .execute(
             "SELECT body FROM records WHERE id IN (?)",
@@ -198,8 +180,6 @@ fn non_indexed_update_keeps_reader_indexes() {
         Some(&Value::Text("reinforced".to_string()))
     );
 
-    // An INDEXED-column UPDATE must still fence: generation moves, the
-    // reader drops and re-adopts the republished pair.
     writer.execute("BEGIN", vec![]).unwrap();
     writer
         .execute(
@@ -247,14 +227,11 @@ fn filtered_count_serves_cached_after_first_walk() {
         "repeated filtered COUNT at an unchanged generation must serve cached"
     );
 
-    // A committed write moves the generation: the cache self-fences and the
-    // recount reflects the new row.
     insert_committed(&mut writer, 7);
     let mut cur = writer.execute(sql, vec![]).unwrap();
     let third = cur.fetchall();
     assert_eq!(third[0].get_index(0), Some(&Value::Int(41)));
 
-    // A parameterized filtered COUNT must bypass the cache entirely.
     let mut cur = writer
         .execute(
             "SELECT COUNT(*) FROM records WHERE tier = ?",

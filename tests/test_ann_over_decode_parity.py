@@ -1,15 +1,3 @@
-"""Byte-identical served-set parity for the ``query_similar`` trim-before-decode
-optimization.
-
-The fast-decode branch used to decode every fetched row (up to
-``k * over_fetch_factor``) before trimming to ``k`` — decoding roughly 3x more
-rows than are ever served. This file pins the replacement: decode stops the
-instant ``k`` valid rows are collected (trim-before-decode), with an underfill
-top-up that keeps scanning into the remaining fetched rows whenever a locally
-filtered row (tombstoned/pending) would otherwise leave the served set short
-of ``k``. The served candidate set (ids, order, scores) must stay
-byte-identical to the pre-change eager-decode behavior.
-"""
 from __future__ import annotations
 
 import sys
@@ -75,9 +63,6 @@ def _nudge(base: list[float], seed: int, strength: float = 0.05) -> list[float]:
 
 
 def _build_corpus(store: MemoryStore, n: int, seed_base: int, tombstone_n: int = 0) -> dict:
-    """Corpus with n live records plus tombstone_n near-cue records that get
-    soft-tombstoned after insert -- exercises the real SQL post-filter
-    alongside the trim-before-decode change."""
     base_vec = _unit_vec(seed_base)
     for i in range(n):
         vec = _nudge(base_vec, seed_base + i + 1, strength=0.01 + 0.01 * i)
@@ -106,13 +91,6 @@ def _tombstone(store: MemoryStore, record_id: UUID) -> None:
         )
         store.db._conn.commit()
     store.invalidate_exact_index()
-
-
-# ---------------------------------------------------------------------------
-# Test 1 -- byte-identical served set: trim-before-decode fast path vs the
-# untouched eager DataFrame path, both drivers, both decode tiers, multiple
-# corpus sizes (with and without real tombstones mixed into the raw top-k).
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -146,17 +124,7 @@ def test_trim_before_decode_byte_identical_to_eager_pandas_path(
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 2 -- high-local-tombstone-density fixture: synthetic row_dicts where
-# the raw first-k window is entirely locally-invalid, proving the underfill
-# top-up scans deeper and still refills to k valid served rows.
-# ---------------------------------------------------------------------------
-
-
 def _synthetic_row_dicts(k: int, n_tombstoned_at_front: int, n_valid_after: int) -> list[dict]:
-    """row_dicts already sorted ascending by distance (matching the real
-    to_row_dicts contract): the first n_tombstoned_at_front rows are locally
-    tombstoned, followed by n_valid_after genuinely valid rows."""
     rows: list[dict] = []
     idx = 0
     for _ in range(n_tombstoned_at_front):
@@ -221,16 +189,7 @@ def test_underfill_topup_refills_to_k_under_high_tombstone_density(
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 3 -- non-vacuity control: a naive decode-first-k-then-filter (no
-# top-up) implementation applied to the SAME fixture must underfill/differ,
-# proving the fixture actually exercises the top-up path.
-# ---------------------------------------------------------------------------
-
-
 def _naive_trim_without_topup(rows: list[dict], k: int) -> set[UUID]:
-    """Mirrors the pre-fix behavior on this row shape: decode only the first
-    k rows, filter for validity within that window, never scan further."""
     out: set[UUID] = set()
     for row in rows[:k]:
         if row["tombstoned_at"] is not None:
@@ -266,16 +225,6 @@ def test_underfill_topup_fixture_is_non_vacuous(tmp_path, monkeypatch):
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 4 -- type pin: the trim loop's tombstoned_at/embedding_pending recheck
-# assumes specific Python types for a live (non-tombstoned, non-pending) row
-# on both drivers. If a driver ever returns a truthy-but-not-caught type
-# (e.g. the string "0", or "" instead of None), the recheck would silently
-# drop a valid row -- pin the real types so that regression is caught here,
-# not as a served-set mismatch.
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_live_row_dict_tombstone_pending_field_types(tmp_path, monkeypatch, driver):
     _set_driver(monkeypatch, driver)
@@ -308,14 +257,6 @@ def test_live_row_dict_tombstone_pending_field_types(tmp_path, monkeypatch, driv
         )
     finally:
         store.close()
-
-
-# ---------------------------------------------------------------------------
-# Test 5 -- decode-call-count: the fast-decode branch must call the row
-# decoder exactly len(served) times, strictly less than rows_fetched when
-# the corpus exceeds k -- the direct proof that decode volume, not just the
-# served set, shrank.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)

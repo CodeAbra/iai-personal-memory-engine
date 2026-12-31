@@ -111,7 +111,6 @@ def test_get_batch_embedding_decoded(store):
     )
 
 def test_get_batch_returns_all_present_ids(store):
-    """get_batch returns a record for every present id and skips absent ids."""
     records = [_make_rec(seed=100 + i) for i in range(10)]
     for r in records:
         store.insert(r)
@@ -126,11 +125,6 @@ def test_get_batch_returns_all_present_ids(store):
     assert unknown not in result2, "Unknown id must not appear in get_batch result"
 
 def test_get_batch_indexed_lookup(store):
-    """get_batch resolves the whole id set through chunked `id IN (...)`
-    statements on ONE borrowed reader connection — the engine serves `id IN`
-    through the same id-index probes as a per-id equality, so this is the
-    indexed fast path with a handful of round trips instead of one statement
-    per id.  The result is still correct for a single present id."""
     import inspect
     src = inspect.getsource(store.get_batch)
     assert "id IN (" in src, (
@@ -210,8 +204,6 @@ def test_recent_pending_markers_role_not_starved(store):
 
 @pytest.fixture
 def legacy_store(tmp_path, monkeypatch):
-    """A store opened against the legacy driver explicitly, for the query-planner
-    assertion below (EXPLAIN QUERY PLAN has no native-engine analog)."""
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path / "store"))
@@ -220,11 +212,6 @@ def legacy_store(tmp_path, monkeypatch):
     yield s
 
 def test_recent_pending_markers_explain_search_using_index(legacy_store):
-    """Asserts the SQLite query planner chose idx_records_pending via EXPLAIN
-    QUERY PLAN; the native engine has no cost-based planner or EXPLAIN
-    surface, so this test runs against the legacy driver explicitly. The
-    actual pending-marker query correctness is proven on both drivers by the
-    sibling tests in this file."""
     store = legacy_store
     for i in range(5):
         store.insert(_make_rec(seed=800 + i))
@@ -288,7 +275,7 @@ def test_recent_pending_markers_large_pending_backlog_bounded(store):
     from iai_mcp.store import MemoryStore
     pending_sql = MemoryStore._PENDING_READ_SQL
     assert "LIMIT ?" in pending_sql, (
-        f"_PENDING_READ_SQL must contain 'LIMIT ?' for CC2-H4 bounding: {pending_sql!r}"
+        f"_PENDING_READ_SQL must contain 'LIMIT ?' to stay bounded: {pending_sql!r}"
     )
 
     n = 10

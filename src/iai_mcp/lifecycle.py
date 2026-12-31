@@ -77,8 +77,6 @@ def compute_transition(
         if event is LifecycleEvent.SLEEP_CYCLE_DONE and payload.get("still_idle"):
             return LifecycleState.HIBERNATION
         if event is LifecycleEvent.WAKE_SIGNAL:
-            # Morning wake: the consolidation window closed (or a boot
-            # restored SLEEP out of hours) — sleep yields to the day.
             return LifecycleState.WAKE
         return None
 
@@ -123,7 +121,7 @@ class LifecycleStateMachine:
         lock_path: Path | None = None,
         shadow_run: bool = False,
         *,
-        coordinator: "S2Coordinator | None" = None,  # noqa: F821 — forward ref
+        coordinator: "S2Coordinator | None" = None,  # noqa: F821
     ) -> None:
         self._state_path = state_path if state_path is not None else LIFECYCLE_STATE_PATH
         self._event_log = event_log if event_log is not None else LifecycleEventLog()

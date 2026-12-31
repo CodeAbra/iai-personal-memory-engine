@@ -1,6 +1,3 @@
-"""Bounded capture-queue drain: an arbitrary pending backlog must never own
-the boot path, and bounded passes must converge to a fully drained queue."""
-
 from __future__ import annotations
 
 import time
@@ -81,7 +78,6 @@ def test_daemon_bound_helpers_honor_env(monkeypatch) -> None:
     assert _capture_drain_max_records() == 50
     assert _capture_drain_budget_sec() == 2.5
 
-    # Non-positive disables the bound (unbounded pass) rather than freezing it.
     monkeypatch.setenv("IAI_MCP_CAPTURE_DRAIN_MAX_RECORDS", "0")
     monkeypatch.setenv("IAI_MCP_CAPTURE_DRAIN_BUDGET_SEC", "-1")
     assert _capture_drain_max_records() is None

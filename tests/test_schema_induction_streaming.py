@@ -123,7 +123,7 @@ def test_induce_schemas_tier0_zero_decrypt_calls(
         f"calls; got {decrypt_spy.call_count} call(s)"
     )
 
-def test_induce_schemas_tier0_byte_identical_to_pre_d26_implementation(
+def test_induce_schemas_tier0_byte_identical_to_reference_implementation(
     store: MemoryStore,
 ) -> None:
     auto_recs: list[MemoryRecord] = []

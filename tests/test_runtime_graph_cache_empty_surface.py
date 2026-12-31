@@ -99,7 +99,7 @@ def test_decrypt_failure_skips_cache_write(store, tmp_path):
     assert str(r_a.id) in payload, "clean record must be cached"
     assert str(r_b.id) not in payload, (
         "poisoned record (decrypt-fail) must NOT be in the cache — "
-        "an empty surface there is the V2-03 poisoning bug"
+        "an empty surface there is the poisoning bug"
     )
 
 def test_pipeline_falls_back_to_store_on_empty_surface(store, tmp_path):
@@ -181,11 +181,11 @@ def test_runtime_graph_cache_drops_poisoned_entries_on_load(
     assert payload is not None
     assert str(good_id) in payload, "well-formed entry must survive rehydrate"
     assert str(bad_id) not in payload, (
-        "poisoned (surface='') entry must be dropped — that is V2-03 fix"
+        "poisoned (surface='') entry must be dropped"
     )
 
     captured = capsys.readouterr()
     assert "runtime_graph_cache_drop_poisoned_entry" in captured.err, (
-        "drop must emit a structured stderr event for OPS-12 observability; "
+        "drop must emit a structured stderr event for observability; "
         f"saw stderr={captured.err!r}"
     )

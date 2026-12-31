@@ -67,7 +67,7 @@ def flush_deferred_provenance(store: MemoryStore) -> int:
     if pairs:
         try:
             store.append_provenance_batch(pairs, records_cache=None)
-        except Exception as exc:  # noqa: BLE001 -- flush must never crash daemon sleep step
+        except Exception as exc:  # noqa: BLE001
             log.warning("flush_deferred_provenance_failed", extra={"err": str(exc)[:120]})
             return 0
 

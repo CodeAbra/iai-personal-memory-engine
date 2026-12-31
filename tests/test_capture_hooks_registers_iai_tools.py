@@ -1,7 +1,3 @@
-"""A single `iai-mcp capture-hooks install --target codex --with-tools` run
-wires the iai-tools MCP server into both the Codex config.toml and the
-Claude Code host config, and `uninstall --target codex` reverses both.
-"""
 from __future__ import annotations
 
 import argparse
@@ -34,9 +30,6 @@ def temp_hosts(tmp_path, monkeypatch):
     monkeypatch.setenv("IAI_MCP_TOOLS_WRAPPER_PATH", str(tools_wrapper))
     monkeypatch.setattr("iai_mcp.cli._capture._iai_tools_preflight", lambda: [])
 
-    # Simulate a machine that already ran `capture-hooks install --target
-    # claude` for the memory server, so the codex-targeted run below can
-    # prove it leaves that pre-existing registration untouched.
     (claude_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"iai-mcp": {"command": "node", "args": [str(wrapper)]}}}),
         encoding="utf-8",
@@ -111,8 +104,5 @@ class TestInstallExitCodeReflectsToolsRegistration:
         capsys.readouterr()
         status_rc = cmd_capture_hooks_status(_args("codex"))
 
-        # A scripted install that checks $? must see the same failure state
-        # `status` reports for the identical broken ~/.claude.json --
-        # install must not silently skip the iai-tools registration at rc 0.
         assert install_rc != 0
         assert status_rc != 0

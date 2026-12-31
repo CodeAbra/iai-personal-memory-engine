@@ -1,6 +1,3 @@
-"""Internal-prompt/template-pollution records and operator-listed leak
-records must be tombstonable: journaled, snapshotted, reversible, blind to
-ordinary conversation, and never touch a real record's literal_surface."""
 from __future__ import annotations
 
 import json
@@ -37,12 +34,6 @@ def _capture(store, text, sid, directive=False):
 
 
 def _seed_pollution_record(store, text, sid, *, embed_index, never_merge=False) -> UUID:
-    """Plants a pollution-prefixed row directly via store.insert(), bypassing
-    capture_turn(): capture_turn()'s own noise guard now refuses this exact
-    prefix (_NOISE_PATTERNS matches it), but these rows model the diagnosed
-    historical burst that landed BEFORE that guard existed. A distinct
-    one-hot embedding per row keeps store.insert()'s own pattern-separation
-    gate from folding these near-identical texts into a single survivor."""
     dim = store._embed_dim
     embedding = [0.0] * dim
     embedding[embed_index % dim] = 1.0
@@ -89,9 +80,6 @@ def _live_flag(store, rid) -> int:
 
 
 def _seed_corpus(store, tmp_path):
-    """Plants: N=2 predicate-matching pollution rows, 2 explicit-id leak
-    rows (ordinary text, targeted only by id), 2 ordinary conversational
-    rows, and 1 pinned row that coincidentally matches the predicate."""
     pollution_ids = [
         _seed_pollution_record(
             store, _POLLUTION_TEXT + " variant one", "s-pollution-1", embed_index=0,
@@ -139,7 +127,6 @@ def test_dry_run_flags_predicate_and_explicit_ids_only(tmp_path):
     assert dry["missing_explicit_ids"] == []
     assert dry["errors"] == []
 
-    # Ordinary conversational rows and the pinned row must never be touched.
     for rid in ordinary_ids + [pinned_id]:
         assert _tombstoned_at(store, rid) is None
 
@@ -162,9 +149,6 @@ def test_missing_explicit_id_reported_not_silently_dropped(tmp_path):
 
 
 def test_pinned_explicit_id_reported_as_protected_not_missing(tmp_path):
-    """A leak id that IS in the store but pinned (never_merge/never_decay)
-    must never read as "missing" -- that reads as a typo'd id and hides a
-    live, un-purged leak record from the operator."""
     from iai_mcp.migrate._template_pollution import sweep_template_pollution
     from iai_mcp.store._buffers import flush_record_buffer
 
@@ -189,9 +173,6 @@ def test_pinned_explicit_id_reported_as_protected_not_missing(tmp_path):
 
 
 def test_already_tombstoned_explicit_id_reported_not_missing(tmp_path):
-    """A second sweep re-listing an id this tool already tombstoned must
-    report it as already-tombstoned, not missing -- an idempotent re-run
-    must never make a real leak record look purely absent."""
     from iai_mcp.migrate._template_pollution import sweep_template_pollution
     from iai_mcp.store._buffers import flush_record_buffer
 
@@ -251,10 +232,8 @@ def test_apply_tombstones_targets_spares_ordinary_and_pinned(tmp_path):
     for rid in ordinary_ids + [pinned_id]:
         assert _tombstoned_at(store, rid) is None, f"{rid} must survive"
 
-    # literal_surface of a surviving real record is byte-identical.
     assert store.get(ordinary_ids[0]).literal_surface == ordinary_surface_before
 
-    # Never-DELETE discipline: the row still exists in the table at all.
     with store.db._conn_lock:
         row = store.db._conn.execute(
             "SELECT id FROM records WHERE id = ?", (str(pollution_ids[0]),)
@@ -276,15 +255,15 @@ def test_apply_sweeps_orphan_edges_both_columns(tmp_path):
     now_iso = "2026-01-01T00:00:00+00:00"
     tbl = store.db.open_table(EDGES_TABLE)
     tbl.merge_insert(["src", "dst", "edge_type"]).when_matched_update_all().execute([
-        {  # pollution record is the SRC endpoint
+        {
             "src": str(pollution_ids[0]), "dst": str(ordinary_ids[0]),
             "edge_type": "hebbian", "weight": 0.5, "updated_at": now_iso,
         },
-        {  # explicit-id leak record is the DST endpoint
+        {
             "src": str(ordinary_ids[1]), "dst": str(explicit_ids[0]),
             "edge_type": "hebbian", "weight": 0.5, "updated_at": now_iso,
         },
-        {  # a live-live edge that must survive
+        {
             "src": str(ordinary_ids[0]), "dst": str(ordinary_ids[1]),
             "edge_type": "hebbian", "weight": 0.5, "updated_at": now_iso,
         },
@@ -325,9 +304,6 @@ def test_post_apply_query_never_returns_tombstoned_pollution(tmp_path):
 
 
 def test_apply_never_touches_literal_surface_of_tombstoned_row(tmp_path):
-    """The tombstone write sets only tombstoned_at/live -- the row's own
-    literal_surface ciphertext/plaintext must be provably unchanged (a
-    UPDATE that also rewrote the surface would break verbatim write-once)."""
     from iai_mcp.migrate._template_pollution import sweep_template_pollution
     from iai_mcp.store._buffers import flush_record_buffer
 
@@ -372,10 +348,6 @@ def test_apply_is_reversible_from_snapshot(tmp_path):
 
 
 def test_post_tombstone_maintenance_failure_preserves_rollback_pointers(tmp_path, monkeypatch):
-    """A failure in the post-tombstone maintenance calls (orphan sweep,
-    index rebuild) must not lose the operator's own rollback pointers --
-    the snapshot/journal are already durable on disk and must still be
-    reported, not swallowed by an unhandled exception."""
     from iai_mcp.migrate._template_pollution import sweep_template_pollution
     from iai_mcp.store._buffers import flush_record_buffer
     from iai_mcp.lilli.cycle.sleep_pipeline import _compact

@@ -1,7 +1,3 @@
-"""Structural proof that the procedural chunk minter never reads another
-record's literal_surface. Payload is ids/roles/hashes only -- an AST walk,
-not a text grep, so line numbers and surrounding prose can drift freely."""
-
 from __future__ import annotations
 
 import ast
@@ -32,8 +28,6 @@ def test_persist_proc_chunk_never_reads_literal_surface_off_another_record():
     tree = ast.parse(source, filename=str(_CHUNK_MODULE))
     func = _find_function(tree, _MINT_FN_NAME)
 
-    # ast.keyword (MemoryRecord(literal_surface=label)) is the permitted
-    # own-field SET -- it is not an ast.Attribute node and is never flagged.
     hits = _literal_surface_reads(func)
     assert hits == [], (
         f"persist_proc_chunk must never READ another record's "
@@ -43,8 +37,6 @@ def test_persist_proc_chunk_never_reads_literal_surface_off_another_record():
 
 
 def test_chunk_module_never_reads_literal_surface_outside_own_field_set():
-    # Repo-wide-for-this-module sweep: catches a future helper the mint
-    # function delegates to, not just the one named FunctionDef.
     source = _CHUNK_MODULE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(_CHUNK_MODULE))
     hits = _literal_surface_reads(tree)
@@ -69,5 +61,5 @@ def test_guard_fires_on_decoy():
     assert hits != [], (
         "the guard must fire on a decoy persist_proc_chunk that reads "
         "src_rec.literal_surface off another record -- an empty hit list "
-        "here means the scan has no teeth"
+        "here means the scan catches nothing"
     )

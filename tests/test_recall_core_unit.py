@@ -414,8 +414,7 @@ def test_recall_core_verbatim_filter_at_post_stage4_location(
     )
     assert recs[0].id not in post, (
         "verbatim filter must REMOVE semantic record between Stage 4 "
-        "(union) and Stage 5 (rank); the canonical pipeline.py:831 "
-        "location is preserved"
+        "(union) and Stage 5 (rank)"
     )
 
 def test_recall_core_profile_modulation_applied(tmp_path):
@@ -574,7 +573,7 @@ def test_warm_recall_does_not_call_build_runtime_graph(tmp_path, monkeypatch):
     resp = recall_for_response(
         store=store, graph=graph, assignment=assignment,
         rich_club=[], embedder=embedder,
-        cue="rec0", session_id="s-cc-d-1",
+        cue="rec0", session_id="s-warm-1",
     )
     assert resp is not None, "recall_for_response must return a response"
 
@@ -610,7 +609,7 @@ def test_warm_recall_does_not_call_detect_communities_or_rich_club_nodes(
     resp = recall_for_response(
         store=store, graph=graph, assignment=assignment,
         rich_club=[], embedder=embedder,
-        cue="rec0", session_id="s-cc-d-2",
+        cue="rec0", session_id="s-warm-2",
     )
     assert resp is not None
 
@@ -665,7 +664,7 @@ def test_bounded_2hop_spread_reaches_two_hops(tmp_path, monkeypatch):
         candidate_recs.update(store.get_batch(hop2_new_ids))
 
     assert rec_hop2.id in candidate_recs, (
-        "CC-C: a record two hops from the ANN seed must be in the bounded "
+        "a record two hops from the ANN seed must be in the bounded "
         "pool after the 2-hop incident_edges expansion (top_k=5 each hop)."
     )
     assert rec_hop1.id in candidate_recs
@@ -685,7 +684,7 @@ def test_load_recall_structural_case2_returns_nonempty(tmp_path, monkeypatch):
 
     result = rgc.load_last_good_structural(store)
     assert result is not None, (
-        "CC2-H3 case-2: load_last_good_structural must return last-good "
+        "load_last_good_structural must return last-good "
         "assignment on a count-only drift (NOT empty bias)."
     )
     lga, lgrc = result
@@ -698,7 +697,7 @@ def test_load_recall_structural_case3_labelled(tmp_path, monkeypatch):
     store = _make_store_hermetic(tmp_path, monkeypatch)
     a, rc, max_deg, src, _node_degrees = rgc.load_recall_structural(store)
     assert src == "cold_degrade", (
-        "CC2-H3 case-3: a truly-cold store must return structural_source "
+        "a truly-cold store must return structural_source "
         "'cold_degrade', not a silent empty bias."
     )
     assert len(a.node_to_community) == 0
@@ -777,7 +776,7 @@ def test_find_anti_hits_does_not_call_edges_to_pandas(tmp_path, monkeypatch):
     result = _find_anti_hits(hits, store, graph, k=3)
     assert isinstance(result, list)
 
-def test_stage14_profile_modulates_chunked_not_large_batch(tmp_path, monkeypatch):
+def test_profile_modulates_chunked_not_large_batch(tmp_path, monkeypatch):
     store = _make_store_hermetic(tmp_path, monkeypatch)
 
     n = 10
@@ -809,28 +808,23 @@ def test_stage14_profile_modulates_chunked_not_large_batch(tmp_path, monkeypatch
     resp = recall_for_response(
         store=store, graph=graph, assignment=assignment,
         rich_club=[], embedder=embedder,
-        cue="rec0", session_id="s-cc-e-1",
+        cue="rec0", session_id="s-boost-1",
         profile_state=profile_state,
     )
 
     assert resp is not None
     assert len(call_sizes) > 0, (
-        "CC-E: profile_modulates boost_edges must have been called at least "
+        "profile_modulates boost_edges must have been called at least "
         "once when interest_boost>0 and records carry gains."
     )
     for chunk_size in call_sizes:
         assert chunk_size <= 4, (
-            f"CC-E: a Stage-14 boost_edges call had {chunk_size} pairs "
+            f"a boost_edges call had {chunk_size} pairs "
             f"(> _BOOST_SMALL_BATCH=4). This triggers the large-batch "
             f"edges.to_pandas() scan on the recall hot path."
         )
 
 def test_boost_edges_small_batch_constant_pinned():
-    """Anchor for the hardcoded `<= 4` above: pipeline.py, boost_edges, and
-    the sync fallback in store/_store.py all read one shared constant. This
-    assertion is what catches a future drift in that constant -- the test
-    above only re-asserts the literal, so it would silently pass a drift if
-    nothing else pinned the constant's value."""
     from iai_mcp.store._store import BOOST_EDGES_SMALL_BATCH
     assert BOOST_EDGES_SMALL_BATCH == 4
 

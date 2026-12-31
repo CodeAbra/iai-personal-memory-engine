@@ -102,10 +102,6 @@ class TestUnknownCandidatesNeverFail:
     def test_none_candidates_and_processed_yield_pass_never_fail(
         self, lifecycle_log_dir: Path,
     ) -> None:
-        # A hypothetical future promise that has not been wired to real int
-        # counts yet -- identity_audit itself now always writes real ints
-        # (see TestIdentityAuditWiredReality), so this exercises the
-        # classifier's generic unreadable-row tolerance, not identity_audit.
         log = LifecycleEventLog(log_dir=lifecycle_log_dir)
         for offset in range(_BACKGROUND_LIVENESS_ALARM_ROWS):
             _seed_promise_row(
@@ -160,9 +156,6 @@ class TestErrorRowExcludedFromCounter:
         self, lifecycle_log_dir: Path,
     ) -> None:
         log = LifecycleEventLog(log_dir=lifecycle_log_dir)
-        # An error row carries stale liveness values that WOULD look like a
-        # no-op if wrongly counted; excluding it correctly leaves only 2
-        # usable rows in a 3-row window -- not enough to alarm.
         _seed_promise_row(
             log, "warm_bm25_nightly",
             day_offset=3, candidates=7, processed=0, error="rebuild crashed",
@@ -221,8 +214,6 @@ class TestMalformedRowDoesNotCrashTheRun:
         self, lifecycle_log_dir: Path,
     ) -> None:
         log = LifecycleEventLog(log_dir=lifecycle_log_dir)
-        # A corrupted or hand-edited row could carry a non-int value; the
-        # ordering comparisons in the classifier must not raise on it.
         _seed_promise_row(
             log, "capture_batch",
             day_offset=0, candidates="5", processed=0,  # type: ignore[arg-type]

@@ -65,7 +65,6 @@ def test_install_deploys_and_wires_tools_index_hook(fake_home):
     cmd = matching[0]["hooks"][0]["command"]
     assert re.search(r"bash .*iai-tools-session-index\.sh", cmd), cmd
 
-    # session-recall still coexists in the same array
     ss_entries = data.get("hooks", {}).get("SessionStart", [])
     assert any(
         "iai-mcp-session-recall.sh" in (h.get("command") or "")
@@ -89,9 +88,6 @@ def test_install_backs_up_and_warns_on_malformed_settings_json(fake_home, capsys
     assert len(backups) == 1, backups
     assert backups[0].read_text(encoding="utf-8") == "{not valid json"
 
-    # Install still proceeds and produces a valid, fully-wired settings.json
-    # rather than aborting -- the malformed original is preserved in the
-    # backup, not silently lost.
     data = json.loads(settings.read_text(encoding="utf-8"))
     matching = _tools_index_entries(data)
     assert len(matching) == 1, data
@@ -113,9 +109,6 @@ def test_reinstall_is_idempotent_single_entry(fake_home):
 def test_uninstall_removes_tools_index_entry_and_file_preserves_foreign_entry(fake_home):
     from iai_mcp import cli as cli_mod
 
-    # Hand-seed a foreign SessionStart entry (command shaped like another
-    # tool's hook) BEFORE install -- this installer must never touch an
-    # entry it does not own.
     settings = _settings_path(fake_home)
     foreign_cmd = "node /Users/alice/.bun/install/global/node_modules/other-tool/hooks/sessionstart.mjs"
     settings.write_text(json.dumps({
@@ -140,7 +133,6 @@ def test_uninstall_removes_tools_index_entry_and_file_preserves_foreign_entry(fa
     ss_entries = data.get("hooks", {}).get("SessionStart", [])
     assert not _tools_index_entries(data), ss_entries
 
-    # The foreign, non-owned entry survives by positive match.
     assert any(
         foreign_cmd in (h.get("command") or "")
         for e in ss_entries for h in (e.get("hooks") or [])
@@ -164,9 +156,6 @@ def test_status_rc_reflects_broken_tools_index_deploy(fake_home):
     rc_install = cli_mod.cmd_capture_hooks_install(argparse.Namespace(with_tools=True))
     assert rc_install == 0
 
-    # Simulate a broken deploy: the packaged template exists (this build
-    # ships it) but the installed copy is gone -- the overall verdict must
-    # surface this instead of reporting ACTIVE.
     dst = fake_home / ".claude" / "hooks" / "iai-tools-session-index.sh"
     dst.unlink()
 
@@ -180,9 +169,6 @@ def test_status_stays_active_when_tools_index_template_unshipped(fake_home, monk
 
     cli_mod.cmd_capture_hooks_install(argparse.Namespace(with_tools=True))
 
-    # Soft, coexisting rollout: a machine whose packaged template is absent
-    # (not yet shipped this build) must not flip to INACTIVE just because
-    # the tools-index hook was never installed there.
     dst = fake_home / ".claude" / "hooks" / "iai-tools-session-index.sh"
     dst.unlink()
 
@@ -199,8 +185,6 @@ def test_status_stays_active_when_tools_index_template_unshipped(fake_home, monk
     assert rc_status == 0
 
 
-# --- Hook script fail-safe contract -----------------------------------
-
 pytestmark_skip_win = pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX shell hook")
 
 
@@ -215,8 +199,6 @@ def _run_index_hook(home: Path, project_dir: Path, *, extra_env: dict[str, str] 
                      timeout: float = 10.0):
     env = os.environ.copy()
     env["HOME"] = str(home)
-    # Scrub PATH so `command -v iai-tools` cannot resolve the real venv
-    # binary -- the fail-safe path must be exercised, not the happy path.
     env["PATH"] = "/usr/bin:/bin"
     env.pop("IAI_MCP_TOOLS_INDEX_CLI", None)
     if extra_env:
@@ -302,9 +284,6 @@ def test_hook_steals_stale_lock_and_proceeds(tmp_path):
     watermark_dir.mkdir(parents=True)
     lock_dir = watermark_dir / f"{_project_path_hash(project_dir)}.lock"
     lock_dir.mkdir()
-    # Staleness now reads the lock DIRECTORY's own mtime, not a stamp file
-    # inside it -- backdate the directory itself past 2x the default 20s
-    # hook_timeout to simulate a presumed-dead holder.
     old = time.time() - 100
     os.utime(lock_dir, (old, old))
 
@@ -328,12 +307,6 @@ def test_hook_steals_stale_lock_with_foreign_owner_stamp(tmp_path):
     _make_stub_cli(stub_dir, f"#!/usr/bin/env bash\necho hit >> {counter}\nexit 0\n")
     (home / ".iai-mcp" / ".tools-cli-path").write_text(str(stub_dir / "iai-tools"))
 
-    # A dead holder that got far enough to stamp its own nonce before dying
-    # must still be stolen: the steal decision reads only the lock
-    # directory's own mtime, never the owner file's content, so a stale
-    # lock carrying a foreign nonce is a distinct shape from an ownerless
-    # one and must not be treated as still-live just because a stamp
-    # exists.
     watermark_dir = home / ".iai-mcp" / "tools" / ".watermarks"
     watermark_dir.mkdir(parents=True)
     lock_dir = watermark_dir / f"{_project_path_hash(project_dir)}.lock"
@@ -347,10 +320,6 @@ def test_hook_steals_stale_lock_with_foreign_owner_stamp(tmp_path):
     assert counter.read_text().count("hit") == 1, (
         "a stale lock with a foreign owner stamp wedged indexing instead of being stolen"
     )
-    # The winning holder's own release trap fires on exit and removes the
-    # directory (its nonce matches what it wrote), confirming the steal
-    # produced a real, exclusively-owned lock rather than a false-positive
-    # match against the dead holder's leftover nonce.
     assert not lock_dir.exists(), "stolen lock was not released by its new holder"
 
 
@@ -369,9 +338,6 @@ def test_hook_does_not_steal_fresh_lock_before_stamp_written(tmp_path):
     _make_stub_cli(stub_dir, f"#!/usr/bin/env bash\necho hit >> {counter}\nexit 0\n")
     (home / ".iai-mcp" / ".tools-cli-path").write_text(str(stub_dir / "iai-tools"))
 
-    # A brand-new lock dir with no owner file yet -- the exact shape a
-    # live, just-mkdir'd holder has for the brief window before it writes
-    # its own nonce. Must be treated as held, never stolen.
     watermark_dir = home / ".iai-mcp" / "tools" / ".watermarks"
     watermark_dir.mkdir(parents=True)
     lock_dir = watermark_dir / f"{_project_path_hash(project_dir)}.lock"
@@ -384,8 +350,6 @@ def test_hook_does_not_steal_fresh_lock_before_stamp_written(tmp_path):
 
 
 def _stale_lock_race_hit_count(tmp_path: Path) -> int:
-    """Race 5 processes for one stale lock and return how many won (ran the
-    stub CLI). A correct atomic-rename steal always yields exactly 1."""
     home = tmp_path / "home"
     home.mkdir()
     (home / ".iai-mcp").mkdir()
@@ -403,14 +367,9 @@ def _stale_lock_race_hit_count(tmp_path: Path) -> int:
     watermark_dir.mkdir(parents=True)
     lock_dir = watermark_dir / f"{_project_path_hash(project_dir)}.lock"
     lock_dir.mkdir()
-    # Comfortably past the default 40s stale threshold (2x the 20s hook
-    # timeout) so a scheduling delay under load never puts the staleness
-    # verdict itself in question -- only the steal race is under test.
     old = time.time() - 3600
     os.utime(lock_dir, (old, old))
 
-    # No stdin JSON needed -- `cwd` set via subprocess `cwd=`, and the hook
-    # falls back to $PWD when its stdin JSON has no `cwd` key.
     env = {**os.environ, "HOME": str(home), "PATH": "/usr/bin:/bin"}
     procs = [
         subprocess.Popen(
@@ -432,12 +391,6 @@ def _stale_lock_race_hit_count(tmp_path: Path) -> int:
 
 @pytestmark_skip_win
 def test_hook_concurrent_steal_of_stale_lock_has_exactly_one_winner(tmp_path):
-    """5 processes race an atomic-rename steal of one stale lock; exactly
-    one must win. Under heavy CPU/IO contention (e.g. inside the full
-    sequential gate) scheduler delays can occasionally widen enough to
-    perturb this specific run's outcome without indicating a real steal
-    defect -- retried in a fresh sandbox per attempt rather than weakening
-    what a single, uncontended attempt asserts (still exactly one winner)."""
     attempts = 3
     observed: list[int] = []
     for attempt in range(attempts):
@@ -481,15 +434,11 @@ def test_freshness_signature_hashes_dirty_content_not_count(tmp_path):
     _make_stub_cli(stub_dir, f"#!/usr/bin/env bash\necho hit >> {counter}\nexit 0\n")
     (home / ".iai-mcp" / ".tools-cli-path").write_text(str(stub_dir / "iai-tools"))
 
-    # Dirty state A: modify a.txt only (dirty count = 1).
     (project_dir / "a.txt").write_text("one-changed\n")
     proc1 = _run_index_hook(home, project_dir)
     assert proc1.returncode == 0, proc1.stderr
     assert counter.read_text().count("hit") == 1
 
-    # Revert a.txt, dirty b.txt instead -- same dirty count (1), different
-    # porcelain content. A count-only signature would alias these and
-    # falsely skip the second run.
     subprocess.run(["git", "checkout", "--", "a.txt"], cwd=project_dir, check=True)
     (project_dir / "b.txt").write_text("two-changed\n")
 
@@ -549,9 +498,6 @@ def test_freshness_gate_non_git_detects_same_size_same_minute_content_change(tmp
     assert proc1.returncode == 0, proc1.stderr
     assert counter.read_text().count("hit") == 1
 
-    # Same byte size, well within the same calendar minute -- a
-    # metadata-only signature (size + minute-granularity mtime) would alias
-    # this to "unchanged" and skip the re-index.
     (project_dir / "file.txt").write_text("bbbbbbbbbb")
 
     proc2 = _run_index_hook(home, project_dir)
@@ -600,15 +546,9 @@ def test_freshness_gate_backs_off_after_timeout(tmp_path):
     )
 
 
-# --- unit coverage for _resolve_iai_tools_cli_path / _write_tools_cli_path_cache ---
-
-
 def test_resolve_ignores_cwd_relative_sibling_for_falsy_sys_executable(monkeypatch, tmp_path):
     from iai_mcp.cli import _capture as capture_mod
 
-    # Bait planted directly in cwd: a guard that only checked `Path(exe)`
-    # without the `if exe:` short-circuit would compute Path("").parent ==
-    # Path(".") and pick this up as a false-positive sibling match.
     bait = tmp_path / "iai-tools"
     bait.write_text("#!/usr/bin/env bash\nexit 0\n")
     bait.chmod(bait.stat().st_mode | stat.S_IXUSR)
@@ -623,8 +563,6 @@ def test_resolve_ignores_cwd_relative_sibling_for_falsy_sys_executable(monkeypat
 def test_resolve_ignores_cwd_relative_sibling_for_relative_sys_executable(monkeypatch, tmp_path):
     from iai_mcp.cli import _capture as capture_mod
 
-    # Bait at the exact relative sibling path a guard missing the
-    # `is_absolute()` check would derive from "bin/python3".
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     bait = bin_dir / "iai-tools"
@@ -661,7 +599,7 @@ def test_write_cache_survives_resolve_exception(fake_home, monkeypatch, capsys):
 
     monkeypatch.setattr(capture_mod, "_resolve_iai_tools_cli_path", _raise)
 
-    capture_mod._write_tools_cli_path_cache()  # must not raise
+    capture_mod._write_tools_cli_path_cache()
 
     out = capsys.readouterr().out
     assert "boom" in out
@@ -684,9 +622,6 @@ def test_install_swallows_cache_write_exception_and_continues(fake_home, monkeyp
     out = capsys.readouterr().out
     assert "iai-tools CLI path cache step failed" in out
 
-    # Downstream work after the failing cache step (hook deploy already
-    # happens before it; the SessionStart wiring happens after) must still
-    # complete -- proves the outer try/except does not abort install.
     data = json.loads(_settings_path(fake_home).read_text())
     assert len(_tools_index_entries(data)) == 1, data
 

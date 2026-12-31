@@ -1,9 +1,3 @@
-"""Stop-hook contract: both silent-failure sites (CLI not found, and
-capture-turn-deferred nonzero/timeout) must write a durable marker line
-using only POSIX shell primitives -- no dependency on the CLI itself,
-since the CLI-not-found site is exactly the case where it is unreachable --
-and the hook must still exit 0 in every case (the response must never be
-blocked by a capture failure)."""
 from __future__ import annotations
 
 import json
@@ -51,10 +45,6 @@ def _make_transcript(home: Path, session_id: str) -> Path:
     return transcript
 
 
-# A minimal PATH with no chance of resolving a REAL iai-mcp install already
-# on the host (e.g. ~/.local/bin) -- the CLI-not-found tests need the
-# resolution to genuinely fail, not accidentally find the developer's own
-# install via inherited PATH.
 _NO_CLI_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
 
@@ -120,9 +110,6 @@ def test_cli_not_found_writes_marker_and_hook_still_exits_0(tmp_path):
     sid = "SESSION-FAIL-NO-CLI"
     transcript = _make_transcript(home, sid)
 
-    # No shim installed anywhere on PATH, no cache, no baked-in candidate
-    # exists under this fake $HOME -- iai_cli resolution must fail entirely
-    # (the pure-shell, no-CLI-dependency property under test).
     result = _run_hook(home, sid, transcript, path_override=_NO_CLI_PATH)
 
     assert result.returncode == 0, result.stderr
@@ -142,7 +129,7 @@ def test_cached_cli_path_pointing_at_missing_file_writes_marker(tmp_path):
 
     cli_cache = home / ".iai-mcp" / ".cli-path"
     cli_cache.parent.mkdir(parents=True, exist_ok=True)
-    cli_cache.write_text(str(home / "bin" / "iai-mcp"))  # never created
+    cli_cache.write_text(str(home / "bin" / "iai-mcp"))
 
     result = _run_hook(home, sid, transcript, path_override=_NO_CLI_PATH)
 
@@ -183,9 +170,6 @@ def test_multiple_failures_append_multiple_marker_lines(tmp_path):
 
 
 def test_session_id_with_quote_does_not_break_marker_json(tmp_path):
-    """A crafted session_id containing a JSON-breaking character must not
-    corrupt the marker line -- it must be substituted with a safe
-    placeholder instead of interpolated verbatim."""
     home = tmp_path
     sid = 'evil"session\\injected'
     shim_log = home / "shim.log"
@@ -202,8 +186,6 @@ def test_session_id_with_quote_does_not_break_marker_json(tmp_path):
 
 
 def test_marker_file_growth_is_capped(tmp_path):
-    """The marker file must not grow without bound -- once it exceeds the
-    configured cap, the oldest lines are dropped."""
     home = tmp_path
     sid = "SESSION-FAIL-CAP"
     shim_log = home / "shim.log"
@@ -212,8 +194,6 @@ def test_marker_file_growth_is_capped(tmp_path):
 
     marker = home / MARKER_REL
     marker.parent.mkdir(parents=True, exist_ok=True)
-    # Pre-seed the marker past the cap so a single append must trigger a
-    # truncation, without running the hook thousands of times.
     with marker.open("w", encoding="utf-8") as fh:
         for i in range(2005):
             fh.write(
@@ -228,5 +208,4 @@ def test_marker_file_growth_is_capped(tmp_path):
 
     lines = _read_marker_lines(home)
     assert len(lines) <= 2000, len(lines)
-    # The newest entry (this run's) must survive the truncation.
     assert lines[-1]["session_id"] == sid

@@ -52,11 +52,6 @@ asyncio.run(main())
 
 @pytest.fixture
 def stub_daemon_socket(tmp_path: Path, short_socket: Path):
-    """Spawn a minimal real AF_UNIX JSON-RPC server that answers
-    memory_recall with one deterministic hit. Fully hermetic, no
-    embedder/daemon-FSM involvement -- targets only the CLI-level wire
-    protocol cmd_recall depends on.
-    """
     marker = f"stub daemon hit {id(tmp_path)}"
     proc = subprocess.Popen(
         [sys.executable, "-c", _STUB_DAEMON_SRC, str(short_socket), marker],
@@ -246,9 +241,6 @@ def test_recall_respects_limit_arg(monkeypatch):
 def test_recall_contacts_daemon_while_lifecycle_state_is_sleep(
     monkeypatch, tmp_path, stub_daemon_socket
 ):
-    """A daemon deep in SLEEP (lifecycle_state.json stale well past any
-    margin) must still be contacted for recall -- lifecycle state must never
-    pre-empt the socket call."""
     from iai_mcp import iai_cli
     from iai_mcp.lifecycle_state import LifecycleState, save_state
 

@@ -1,14 +1,3 @@
-"""Degenerate pools must not produce confident orderings, ever.
-
-Two scenarios pinned:
-
-  * a FULLY degenerate pool (every signal flat) serves near-equal scores
-    in an order that is stable across runs, flagged flat_cosine — never a
-    confident winner picked by noise;
-  * a replay of the incident scenario: a corpus clustered on one topic,
-    a cue from another. The ranking must flag the flat head and refuse
-    to let connectivity pick confident winners.
-"""
 from __future__ import annotations
 
 import numpy as np
@@ -42,8 +31,6 @@ def test_fully_degenerate_pool_serves_no_confident_winner(tmp_path, monkeypatch)
     )
     assert any(h.get("kind") == "flat_cosine" for h in result.hints)
 
-    # The same pool served twice must come back in the same order — noise
-    # must not pick different winners on different calls.
     result_b = _recall(store, graph, recs, assignment, CUE_VEC, "degenerate cue", "s-b")
     order_b = [str(h.record_id) for h in result_b.scored_hits]
     assert order_a == order_b, "degenerate ordering must be stable across calls"
@@ -67,7 +54,7 @@ def test_out_of_corpus_cue_replay(tmp_path, monkeypatch):
         cue_vec[1] = 1.0
         result = _recall(
             store, graph, recs, assignment, cue_vec.tolist(),
-            "how much should i charge for hosting", f"s-replay-{dirname}",
+            "how much water does the fern need", f"s-replay-{dirname}",
         )
         hits = {h.record_id: h.score for h in result.scored_hits}
         others = [s for rid, s in hits.items() if rid != hub.id]

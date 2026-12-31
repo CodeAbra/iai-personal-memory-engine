@@ -1,9 +1,3 @@
-"""Boot-time visibility: the daemon names the resolved store format once.
-
-A diagnostic, not a precondition -- the helper never aborts boot even when
-the store object it receives is malformed.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -66,7 +60,7 @@ def test_log_store_format_missing_attribute_is_swallowed(
         pass
 
     with caplog.at_level(logging.INFO, logger="iai_mcp.daemon"):
-        _log_store_format(_Stub())  # must not raise
+        _log_store_format(_Stub())
 
     records = [r for r in caplog.records if r.name == "iai_mcp.daemon"]
     assert records == []

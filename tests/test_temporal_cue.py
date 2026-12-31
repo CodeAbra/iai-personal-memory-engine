@@ -1,8 +1,3 @@
-"""Temporal binding at rank: explicit date mentions in the cue earn
-matching-day records a bounded boost; a cue with no date mention leaves
-recall byte-identical. Precision over recall in the parser — ambiguous
-English month words must not fire.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -92,10 +87,6 @@ class TestRankTerm:
                 updated_at=created, tags=[], language="en",
             )
 
-        # Relative to `now`, not hardcoded absolute dates: both must stay
-        # under AGE_HALF_LIFE_DAYS (30) or the age penalty saturates at its
-        # 1.0 cap for both records and the age term carries no signal at
-        # all, regardless of which record is actually newer.
         now = datetime.now(timezone.utc)
         store = MemoryStore(path=tmp_path / "lancedb")
         on_day = make(
@@ -166,5 +157,4 @@ class TestRankTerm:
             session_id="bench", k_hits=5,
         )
         ranks = {h.record_id: i for i, h in enumerate(resp.hits)}
-        # Identical cosine; the newer record wins on the age penalty alone.
         assert ranks[on_day.id] < ranks[off_day.id]

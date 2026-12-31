@@ -82,7 +82,7 @@ def test_concurrent_encode_byte_identical_to_serial() -> None:
                     v = emb.embed(cue)
                     with lock:
                         concurrent[cue] = v
-        except BaseException as exc:  # noqa: BLE001 -- surface to the assertion
+        except BaseException as exc:  # noqa: BLE001
             with lock:
                 errors.append(exc)
 

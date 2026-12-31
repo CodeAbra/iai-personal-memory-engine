@@ -1,12 +1,3 @@
-"""`remove directive: <id>` -- the symmetric transcript-drain marker.
-
-`parse_directive_remove_marker` is pure-lexical (mirrors `is_directive_marker`).
-Firing lives in `deferred_drain_worker.py`, the sole `directive_marker_allowed=True`
-site: it retires through the SAME shared seam (`directive_ops.retire_directive`)
-that the `iai directive remove` CLI uses, fires only on a genuinely-new (`status == "inserted"`)
-`role == "user"` drained turn, and is idempotent for free because a re-drained
-duplicate dedups before this branch runs again.
-"""
 from __future__ import annotations
 
 import json
@@ -41,10 +32,6 @@ def store(tmp_path: Path) -> MemoryStore:
 def _write_backlog_file(
     path: Path, session_id: str, events: list[dict],
 ) -> None:
-    """Reproduce the verified live capture-file schema: header line 0 (four
-    keys, no ts/source_uuid), event lines with the six production keys.
-    Plain JSON, no encryption -- `_decode_spool_line` passes it through.
-    """
     path.parent.mkdir(parents=True, exist_ok=True)
     header = {
         "cwd": "/tmp/work",
@@ -73,9 +60,6 @@ def _is_live(store: MemoryStore, rid: UUID) -> bool:
     return rid in {r.id for r in store.iter_records(where="directive = 1 AND tombstoned_at IS NULL")}
 
 
-# --- parse_directive_remove_marker: pure-lexical unit cases -----------------
-
-
 def test_parse_anchored_prefix_returns_token():
     assert parse_directive_remove_marker("remove directive: aabbccdd") == "aabbccdd"
     assert parse_directive_remove_marker("Remove Directive:   aabbccdd") == "aabbccdd"
@@ -96,9 +80,6 @@ def test_parse_rejects_empty_non_str_whitespace():
 def test_parse_rejects_prefix_with_no_token():
     assert parse_directive_remove_marker("remove directive:") is None
     assert parse_directive_remove_marker("remove directive:   ") is None
-
-
-# --- drain path: genuine role=user turn retires the directive ---------------
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
@@ -125,7 +106,6 @@ def test_drain_retires_directive_on_genuine_user_turn(driver, store, monkeypatch
     assert tally["inserted"] == 1
     assert not _is_live(store, rid)
 
-    # The drained turn record itself is stored as a normal non-directive record.
     from iai_mcp.store import flush_record_buffer
     flush_record_buffer(store)
     turn_recs = [
@@ -159,9 +139,6 @@ def test_drain_idempotent_second_drain_does_not_reinsert_or_reretire(
     assert first["inserted"] == 1
     assert not _is_live(store, rid)
 
-    # _drain_files unlinks the file after draining -- re-create an identical
-    # spool (same session_id/source_uuid/ts/text) to actually exercise the
-    # dedup branch on the second pass, not a vacuous "nothing to drain" call.
     backlog2 = tmp_path / "backlog" / "remove2.jsonl"
     _write_backlog_file(backlog2, "sess-remove-idem", [event])
     second = _drain_files(store, [str(backlog2)])
@@ -191,18 +168,12 @@ def test_assistant_role_never_retires(driver, store, monkeypatch, tmp_path):
     )
 
     tally = _drain_files(store, [str(backlog)])
-    # The assistant turn was genuinely inserted (not skipped for an
-    # unrelated reason such as dedup or too-short) -- proving the role
-    # guard, not an accidental skip, is what kept the directive live.
     assert tally["inserted"] == 1
     assert _is_live(store, rid)
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_rpc_style_capture_turn_call_never_retires(driver, store, monkeypatch):
-    """capture_turn on its own (the memory_capture RPC shape,
-    directive_marker_allowed=False) never fires REMOVE -- the logic lives
-    entirely in deferred_drain_worker.py, never in capture_turn."""
     _select_driver(driver, monkeypatch)
     rid = _mint(store)
     short_id = rid.hex[:8]

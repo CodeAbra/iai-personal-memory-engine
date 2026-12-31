@@ -111,7 +111,7 @@ iai-mcp capture-hooks install --target codex
 | 会话结束 | 剩余的转录内容被转存以待摄取；挂钩失败不会阻塞宿主 |
 | 会话开始 | 一段有界的记忆前缀作为宿主上下文暴露；空存储或引擎不可用时输出为空 |
 | 后续轮次 | 支持的宿主会收到一小份前瞻（foresight）或增量包，附带年龄与修订标记 |
-| 空闲时 | 捕获内容被嵌入、去重、加密、插入、聚类、巩固、强化并衰减 |
+| 空闲时 | 捕获内容被嵌入、去重、加密、插入、聚类、巩固并强化；弱边会衰减，记忆不会被删除 |
 
 后台进程在 CLI 中称为 `daemon`。当它处于休眠或临时不可用时，MCP 包装器和 `iai` 仍能直接读取本地存储。
 
@@ -131,7 +131,7 @@ iai-mcp capture-hooks install --target codex
 
 本地、无需大模型的召回路径结合了语义相似度、图证据、时近性、时间有效性和词法证据。`memory_recall` 同时返回 `hits` 和 `anti_hits`；`memory_contradict` 会关闭旧记录的有效区间、创建新记录并把二者链接起来。
 
-空闲时，引擎会把相关情景分组、归纳语义记忆、强化有用路径、衰减未复核的弱边。一个默认开启的 REM 步骤可能通过用户已有的 Claude 订阅调用一次 `claude -p`，上限不超过每日配额的 1%；设置 `IAI_MCP_REM_DISABLED=1` 可关闭。无需 Anthropic API 密钥。
+空闲时，引擎会把相关情景分组、归纳语义记忆、强化有用路径、衰减未复核的弱边。一个默认开启的 REM 步骤每晚最多通过用户已有的 Claude 订阅发起一次简短的 `claude -p` 调用；设置 `IAI_MCP_REM_DISABLED=1` 可关闭。无需 Anthropic API 密钥。
 
 ### 自研核心组件
 
@@ -150,31 +150,31 @@ iai-mcp capture-hooks install --target codex
 iai brain
 ```
 
-本地仪表盘可搜索存储、展示图邻域与矛盾、置顶或淡出记忆、摄取文件、控制后台引擎，并根据你自己的存储报告 token 用量估计。
+本地仪表盘可搜索存储、展示图邻域与矛盾、置顶或隐藏记忆、摄取文件、控制后台引擎，并根据你自己的存储报告 token 用量估计。
 
 ```text
 iai recall · temporal-recall · search · ask · capture · teach · upload
 iai watch · brain · status · last
 ```
 
-`iai upload` 接受文档、Office 文件、电子书、源代码、配置文件和目录。完整格式与运维命令列在 [`docs/REFERENCE.md`](docs/REFERENCE.md)。
+`iai upload` 接受文档、Office 文件、电子书、源代码和配置文件；`iai teach` 还可以接受整个目录。完整格式与运维命令列在 [`docs/REFERENCE.md`](docs/REFERENCE.md)。
 
 ---
 
 ## 基准测试
 
-每个测试脚手架都随 `bench/` 一同发布；方法学与复现命令见 [`BENCHMARKS.md`](BENCHMARKS.md)。
+在 3.3.1 版本上使用默认嵌入模型测得。所有基准测试都随 `bench/` 一同发布；每项结果的方法、命令与局限见 [`BENCHMARKS.md`](BENCHMARKS.md)。
 
-| 基准 | 结果 |
-|---|---:|
-| 矛盾后 Rescue@10 | **1.000** |
-| 历史逐字命中@10 | **1.000** |
-| LongMemEval-S R@5（产品嵌入器） | **0.962** |
-| LongMemEval-S R@10（产品嵌入器） | **0.978** |
+| 基准 | iai-memory | 平面余弦 |
+|---|---:|---:|
+| 纠正之后仍能找到当前事实，Rescue@10 | **1.000** | 1.000 |
+| 仍能找到被取代的原始措辞，历史逐字命中@10 | **1.000** | 0.713 |
+| 经过 30 个无关会话后的个人事实，recall@10 | **1.000** | – |
+| LongMemEval-S，500 个问题，R@5 / R@10 | **0.962 / 0.978** | 0.962 / 0.978 |
 
-历史逐字检索的平面余弦（flat-cosine）基线约为 0.71。使用相同的 `all-MiniLM-L6-v2` 嵌入器时，iai-memory 与 mempalace v3.3.6 的 R@5 均为 `0.966`、R@10 均为 `0.978`；不宣称胜出。
+“平面余弦”（flat cosine）指在相同向量上的普通最近邻搜索。LongMemEval-S 是一次性检索测试，我们不宣称在其上胜过其他系统。
 
-在作者自己的存储上，自动注入的一份记忆包平均约 350 tokens，而它所替代的一次智能体搜索往返约 2,850 tokens：在该实测负载上约便宜 88%。这不适用于显式的 `memory_recall`，后者的默认响应预算为 1,500 tokens。
+在作者自己的存储上，自动注入的一份记忆包平均约 350 tokens，而它所替代的一次智能体搜索约 2,850 tokens：在该负载上约便宜 88%。这不适用于显式的 `memory_recall`，后者的默认响应预算为 1,500 tokens。
 
 ---
 
@@ -212,7 +212,7 @@ claim_check
 
 ## 隐私与限制
 
-- 记录以 AES-256-GCM 静态加密。存储与密钥位于 `~/.iai-mcp/`；请一起备份。其中有两类文件是明文：每轮捕获的暂存队列（在引擎下一次处理将其加密之前），以及钩子注入记忆时读取的缓存。[插件 README](plugin/README.md#privacy) 列出了它们。
+- 存储中记录的正文以 AES-256-GCM 静态加密。存储与密钥位于 `~/.iai-mcp/`；请一起备份。存储旁边的工作文件是明文，可能包含你对话的片段；[插件 README](plugin/README.md#privacy) 列出了主要的几类。
 - macOS 与 Linux 使用 Unix 套接字。Windows 使用带每用户令牌的临时回环端口。
 - 没有 iai-memory 账号、遥测管线、托管仪表盘或跨机同步。
 - iai-memory 只在三处联网，每处都可关闭：夜间 REM 的 `claude -p` 步骤（默认开启，`IAI_MCP_REM_DISABLED=1`）、每日一次 PyPI 版本检查（`IAI_MCP_VERSION_CHECK=0`），以及首次使用时从 Hugging Face 下载嵌入模型（`IAI_MCP_EMBED_OFFLINE=1`）。
@@ -227,7 +227,7 @@ claim_check
 健康检查与更新：
 
 ```bash
-iai-mcp doctor          # 38 项检查
+iai-mcp doctor          # 完整健康检查
 iai-mcp daemon status
 iai-mcp self-update
 ```
@@ -249,7 +249,7 @@ iai-mcp self-update
 ## 文档
 
 - [`docs/REFERENCE.md`](docs/REFERENCE.md) —— 技术与运维参考
-- [`BENCHMARKS.md`](BENCHMARKS.md) —— 方法学与复现命令
+- [`BENCHMARKS.md`](BENCHMARKS.md) —— 结果、方法与命令
 - [`docs/EMBEDDERS.md`](docs/EMBEDDERS.md) —— 提供器、语言与迁移
 - [`CHANGELOG.md`](CHANGELOG.md) —— 发布历史
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) —— 开发与测试设置

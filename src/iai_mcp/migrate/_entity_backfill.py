@@ -1,14 +1,3 @@
-"""Backfill entity anchors onto records captured before anchor extraction.
-
-Every record minted without ``entity:`` tags gets them derived from its
-literal surface, and its AAAK index regenerated so the E: field carries
-the anchors; a record already tagged but with an empty index gets the
-index refreshed alone. ``refresh=True`` recomputes anchors for the whole
-corpus instead — removing anchors the current extractor no longer emits
-(stopwords, machine tokens) and adding the ones it now does. Journaled:
-dry-run reports, ``apply=True`` writes and records every applied change
-(added tags, removed tags, old index) to a journal under the store root.
-"""
 from __future__ import annotations
 
 import json
@@ -55,8 +44,6 @@ def backfill_entity_anchors(
                     already_anchored += 1
                     continue
                 if existing:
-                    # Tagged elsewhere but the index never carried the
-                    # anchors: refresh the index alone, no new tags.
                     to_anchor.append((UUID(rid_s), [], []))
                     continue
             rec = store.get(UUID(rid_s))
@@ -69,7 +56,7 @@ def backfill_entity_anchors(
                 to_anchor.append((rec.id, add, remove))
             elif refresh and existing:
                 already_anchored += 1
-        except Exception as exc:  # noqa: BLE001 -- one bad record must not abort the sweep
+        except Exception as exc:  # noqa: BLE001
             errors.append(f"{rid_s}: scan: {type(exc).__name__}: {exc}")
 
     written = 0
@@ -81,8 +68,8 @@ def backfill_entity_anchors(
         journal_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(journal_dir, 0o700)
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        # "x" mode: a second run in the same second must never truncate
-        # the first run's journal.
+        # "x" mode: a second run in the same second must never truncate the first run's
+        # journal.
         for suffix in ("", "-2", "-3", "-4", "-5"):
             journal = journal_dir / f"entity-backfill-{ts}{suffix}.jsonl"
             try:
@@ -107,9 +94,6 @@ def backfill_entity_anchors(
                     tags_added = bool(add) and store.add_tags(rid, add)
                     if tags_added or tags_removed:
                         written += 1
-                        # Mirror the tag mutations locally — a second full
-                        # get() would decrypt the record again just to
-                        # re-read tags this loop already knows.
                         kept = [
                             t for t in rec.tags
                             if not (tags_removed and t in remove)
@@ -124,8 +108,9 @@ def backfill_entity_anchors(
                     if index_set:
                         aaak_refreshed += 1
                     if tags_added or tags_removed or index_set:
-                        # Journal only what actually landed: an undo replay
-                        # must never strip tags this run did not add.
+                        # Journal only what actually landed: an undo
+                        # replay must never strip tags this run did not
+                        # add.
                         jf.write(json.dumps({
                             "record_id": str(rid),
                             "added_tags": add if tags_added else [],
@@ -133,15 +118,11 @@ def backfill_entity_anchors(
                             "old_aaak_index": old_index,
                         }, ensure_ascii=False) + "\n")
                         jf.flush()
-                except Exception as exc:  # noqa: BLE001 -- one bad record must not abort the sweep
+                except Exception as exc:  # noqa: BLE001
                     errors.append(f"{rid}: apply: {type(exc).__name__}: {exc}")
 
     cache_invalidated = False
     if apply and (written or aaak_refreshed):
-        # The runtime-graph cache key covers record/edge counts only, and
-        # this sweep changes neither — a daemon rebooting onto the cached
-        # graph would serve pre-backfill payloads without the anchors.
-        # Dropping the cache forces a rebuild from the store.
         from iai_mcp.runtime_graph_cache import CACHE_FILENAME
 
         root = Path(store_path) if store_path else Path.home() / ".iai-mcp"

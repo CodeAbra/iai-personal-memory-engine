@@ -1,12 +1,3 @@
-"""``doctor`` store-format check: (gg) store format.
-
-Reads the backing file's 16-byte header only and never constructs a store --
-the very operation the legacy format's read-only-open defect orphans the
-write-ahead-log sidecars under. Covers the three file states (absent,
-native, legacy), the zero-open proof, and the cross-surface consistency of
-the advisory's quoted command sequence against the real argument parser.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -95,9 +86,6 @@ def test_legacy_format_is_advisory_with_format_defect_and_sequence(
 def test_zero_open_across_all_three_file_states(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Patch both the store class constructor and the raw-open helper to
-    raise, then run the check against absent, native and legacy files --
-    it must return a result for every one, never propagate."""
     from iai_mcp.doctor import check_gg_store_format
     from iai_mcp.hippo import HippoDB
 
@@ -117,26 +105,20 @@ def test_zero_open_across_all_three_file_states(
         "iai_mcp.doctor._resolve_hippo_db_path", lambda: db_path
     )
 
-    # (1) absent file
     assert not db_path.exists()
     r_absent = check_gg_store_format()
     assert r_absent.status == "PASS"
 
-    # (2) native file
     _write_header(db_path, _lilli_magic())
     r_native = check_gg_store_format()
     assert r_native.status == "PASS"
 
-    # (3) legacy file
     _write_header(db_path, _sqlite_magic())
     r_legacy = check_gg_store_format()
     assert r_legacy.status == "WARN"
 
 
 def test_check_function_body_has_no_store_or_connection_reference() -> None:
-    """The function's own source contains no reference to the store class,
-    the raw-open helper, or any connection object -- its only file access
-    is the header read inside the driver resolver."""
     import inspect
 
     from iai_mcp.doctor._storage_checks import check_gg_store_format
@@ -173,9 +155,6 @@ def test_no_repair_action_registered_for_store_format_check() -> None:
 def test_advisory_command_sequence_parses_through_the_real_parser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Extract the quoted preview and apply invocations out of the advisory
-    detail and parse both through the real argument parser -- proves the
-    instructions match the command that actually exists."""
     from iai_mcp.doctor import check_gg_store_format
     from iai_mcp.cli import _build_parser
 
@@ -200,7 +179,6 @@ def test_advisory_command_sequence_parses_through_the_real_parser(
     assert "--yes" in apply_line
 
     def _argv(line: str) -> list[str]:
-        # strip the leading "iai-mcp " program name
         return line.split()[1:]
 
     parser = _build_parser()

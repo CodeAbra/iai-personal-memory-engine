@@ -1,16 +1,3 @@
-"""The engine's plain-INSERT UNIQUE/PK enforcement backs its uniqueness probe
-with one conflict index per INSERT that records no key-set identity, so it can
-enforce at most one key-set. This locks the schema-level precondition against
-the LIVE table DDLs (the source of truth in `hippo/_table.py`, not a mirror):
-every table presents at most one enforceable (non-auto-injected) key-set. Add a
-second column-level UNIQUE / PRIMARY KEY to any table and this turns RED -- the
-signal to generalize the conflict cache before the engine can enforce it.
-
-Table-level ``UNIQUE(...)`` is intentionally excluded: the engine tracks only
-column-level uniqueness (its enforcement is column-level), so a table-level
-UNIQUE is not an enforceable key-set on that path and cannot break the
-single-conflict-index assumption.
-"""
 from __future__ import annotations
 
 import re
@@ -23,8 +10,6 @@ _TABLE_NAME_RE = re.compile(
 
 
 def _discover_table_ddls() -> dict[str, str]:
-    """Every live CREATE TABLE DDL constant, keyed by table name, discovered
-    dynamically so a newly added table is covered automatically."""
     out: dict[str, str] = {}
     for name in dir(table_mod):
         if not name.startswith("_DDL_") or name.endswith("_INDEXES"):
@@ -38,8 +23,6 @@ def _discover_table_ddls() -> dict[str, str]:
 
 
 def _split_top_level(body: str) -> list[str]:
-    """Split a CREATE TABLE body on commas that are not inside parentheses, so
-    a composite ``PRIMARY KEY (a, b, c)`` stays one item."""
     items: list[str] = []
     depth = 0
     cur: list[str] = []
@@ -62,10 +45,6 @@ def _split_top_level(body: str) -> list[str]:
 
 
 def _enforceable_keyset_count(ddl: str) -> int:
-    """Count the key-sets the engine's plain-INSERT path would enforce: each
-    column-level UNIQUE, plus the PRIMARY KEY, excluding a lone AUTOINCREMENT
-    ``vec_label`` PK (injected fresh per row, never collides) and any table-level
-    ``UNIQUE(...)`` (not tracked by the column-level enforcement path)."""
     open_paren = ddl.index("(")
     close_paren = ddl.rindex(")")
     body = ddl[open_paren + 1 : close_paren]
@@ -74,18 +53,17 @@ def _enforceable_keyset_count(ddl: str) -> int:
     for item in _split_top_level(body):
         upper = item.upper()
         if upper.startswith("PRIMARY KEY"):
-            count += 1  # table-level (possibly composite) PK
+            count += 1
             continue
         if upper.startswith("UNIQUE"):
-            continue  # table-level UNIQUE: not column-level, not enforced here
-        # A column definition: "<name> <type> <constraints...>".
+            continue
         name = item.split()[0]
         tokens = upper.split()
         is_pk = "PRIMARY" in tokens and "KEY" in tokens
         is_unique = "UNIQUE" in tokens
         if is_pk:
             if name.lower() == "vec_label" and "AUTOINCREMENT" in upper:
-                continue  # the injected rowid alias can never collide
+                continue
             count += 1
         elif is_unique:
             count += 1
@@ -93,9 +71,6 @@ def _enforceable_keyset_count(ddl: str) -> int:
 
 
 def test_discovery_covers_every_registered_table() -> None:
-    # Guard against silent coverage loss: every table the module registers in
-    # `_TABLE_SQL` must have a discoverable DDL, so a renamed/off-convention
-    # constant turns this RED instead of quietly narrowing the invariant check.
     discovered = set(_discover_table_ddls())
     registered = set(table_mod._TABLE_SQL)
     missing = registered - discovered
@@ -116,17 +91,13 @@ def test_every_live_table_presents_at_most_one_enforceable_keyset() -> None:
 
 
 def test_counter_detects_a_second_enforceable_keyset() -> None:
-    # Positive control: a PRIMARY KEY plus a separate column-level UNIQUE is two
-    # enforceable key-sets, so the assertion above is not vacuously green.
     ddl = "CREATE TABLE two ( a INTEGER PRIMARY KEY , b TEXT UNIQUE )"
     assert _enforceable_keyset_count(ddl) == 2
-    # A lone AUTOINCREMENT vec_label PK plus one UNIQUE stays at one.
     records_shaped = (
         "CREATE TABLE r ( vec_label INTEGER PRIMARY KEY AUTOINCREMENT , "
         "id TEXT NOT NULL UNIQUE )"
     )
     assert _enforceable_keyset_count(records_shaped) == 1
-    # A table-level UNIQUE is not counted (column-level enforcement only).
     tag_shaped = (
         "CREATE TABLE t ( record_id TEXT NOT NULL , tag TEXT NOT NULL , "
         "UNIQUE(record_id, tag) )"

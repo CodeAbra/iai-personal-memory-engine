@@ -1,11 +1,3 @@
-//! `tool_batch_run`: runs a list of commands under one of two concurrency
-//! semantics. Concurrency 1 shares ONE timeout budget across the whole
-//! list -- the first command to exhaust it cascades a `Skipped` outcome
-//! onto every command still waiting, none of which are ever spawned.
-//! Concurrency 2-8 gives each command its OWN timeout and runs up to that
-//! many at once, but always assembles the output back into INPUT order,
-//! regardless of which command actually finished first.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,19 +9,12 @@ use crate::exec::{self, BoundedResult, ExecError, SpawnSpec};
 
 use super::socket::{bounded_result_to_json, ERR_INVALID_PARAMS};
 
-/// One batch element's outcome. Distinct from `RunState`: `Skipped` and
-/// `Failed` only ever happen at the batch-coordination layer above a single
-/// run, never inside `watcher::watch` itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchState {
     Exited(i32),
     Killed(i32),
     TimedOut,
-    /// Never spawned at all -- the shared budget was already exhausted by
-    /// an earlier command in the same concurrency-1 batch.
     Skipped,
-    /// The command could not even be spawned (e.g. the artifact store
-    /// could not be prepared); carries the error text for the caller.
     Failed(String),
 }
 
@@ -54,21 +39,12 @@ fn to_batch_state(state: RunState) -> BatchState {
         RunState::Exited(code) => BatchState::Exited(code),
         RunState::Killed(sig) => BatchState::Killed(sig),
         RunState::TimedOut => BatchState::TimedOut,
-        // `watcher::watch` only ever returns a terminal outcome -- `Running`
-        // and `Detached` are daemon-registry-only states for background
-        // runs, unreachable from this synchronous wait-to-completion path.
-        // Represented defensively rather than panicking.
         RunState::Running | RunState::Detached => {
             BatchState::Failed("unexpected non-terminal state from a synchronous wait".to_string())
         }
     }
 }
 
-/// Spawns `spec`, waits up to `timeout` (with the watcher's default grace
-/// window before escalating to SIGKILL), and returns its id, terminal
-/// state, and initial bounded output -- the single-command building block
-/// both concurrency modes below run per command, just with a different
-/// `timeout` value each supplies.
 fn run_one_with_timeout(
     spec: SpawnSpec,
     timeout: Duration,
@@ -117,11 +93,6 @@ fn run_one_with_timeout(
     Ok((run_id, run_state, result))
 }
 
-/// Concurrency 1: one shared budget across the whole list, run strictly in
-/// sequence. Once a command times out, every command still waiting is
-/// marked `Skipped` and never spawned (cascading skip) -- the point is a
-/// single time-boxed pass over the list, not N independent time-boxed
-/// commands.
 pub fn run_batch_concurrency_1(commands: Vec<SpawnSpec>, total_budget: Duration) -> Vec<BatchElement> {
     let mut results = Vec::with_capacity(commands.len());
     let start = Instant::now();
@@ -173,12 +144,6 @@ pub fn run_batch_concurrency_1(commands: Vec<SpawnSpec>, total_budget: Duration)
     results
 }
 
-/// Concurrency 2-8: up to `concurrency` commands run at once, each with its
-/// OWN `per_command_timeout` -- a slow command times out without affecting
-/// its siblings. Each worker claims the next unclaimed input index from a
-/// shared counter and writes its result into that exact index of a
-/// pre-sized results vector, so the final collected order always matches
-/// INPUT order regardless of which command actually finished first.
 pub fn run_batch_concurrency_n(
     commands: Vec<SpawnSpec>,
     concurrency: usize,
@@ -236,9 +201,6 @@ fn batch_element_to_json(el: BatchElement) -> Value {
     })
 }
 
-/// Wire entry point: parses `commands`/`concurrency`/`timeout_ms`, picks the
-/// concurrency-1-vs-2-8 code path, and returns a JSON array aligned 1:1
-/// with the input command list.
 pub fn dispatch_tool_batch_run(params: &Value) -> Result<Value, (i32, String)> {
     let commands_val = params
         .get("commands")
@@ -384,8 +346,6 @@ mod tests {
     #[test]
     fn concurrency_n_preserves_input_order_regardless_of_completion_order() {
         with_tools_root(|| {
-            // Command 0 is deliberately the SLOWEST, so 1 and 2 finish
-            // first -- the assembled output must still read 0, 1, 2.
             let results = run_batch_concurrency_n(
                 vec![
                     spec("sh", &["-c", "sleep 0.2; echo first"]),

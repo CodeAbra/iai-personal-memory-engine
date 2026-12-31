@@ -131,9 +131,6 @@ def test_paused_skip_persists_to_disk(tick_env, monkeypatch):
 
     store, state_path, tmp_path = tick_env
 
-    # scheduler_paused reaches disk when it is SET (the pause handler owns
-    # that key); the tick's own persist must record the skip without
-    # erasing it.
     save_state({"fsm_state": "WAKE", "scheduler_paused": True})
     state = {
         "fsm_state": "WAKE",

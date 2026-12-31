@@ -39,7 +39,7 @@ _SURPRISE_KINDS: frozenset[str] = frozenset({
 def _gather_patterns(store) -> tuple[list[str], list[UUID]]:
     try:
         schemas = induce_schemas_tier0(store) or []
-    except Exception:  # noqa: BLE001 -- pattern extraction must never crash insight
+    except Exception:  # noqa: BLE001
         schemas = []
 
     def _conf(s: Any) -> float:
@@ -88,7 +88,7 @@ def _gather_surprise(store) -> tuple[str, list[UUID]]:
             hour=0, minute=0, second=0, microsecond=0,
         )
         candidates = query_events(store, since=since, limit=1000) or []
-    except Exception:  # noqa: BLE001 -- event query must never crash insight
+    except Exception:  # noqa: BLE001
         candidates = []
 
     for event in candidates:
@@ -116,8 +116,6 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
 
     now = datetime.now(timezone.utc)
     tracker = None
-    # Credential check and token budget are Anthropic machinery — they
-    # gate the claude subscription only, never another vendor's CLI.
     if provider == "claude":
         creds = verify_credentials_subscription()
         if not creds.get("ok"):
@@ -133,7 +131,7 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
 
         try:
             tz = load_user_tz()
-        except Exception:  # noqa: BLE001 -- tz lookup never crashes the call path
+        except Exception:  # noqa: BLE001
             tz = timezone.utc
 
         tracker.reset_if_new_day(now, tz)
@@ -147,9 +145,6 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
     patterns, pattern_sources = _gather_patterns(store)
     surprise, surprise_sources = _gather_surprise(store)
 
-    # LLM output may only enter the store with a provenance ledger: verified
-    # consolidated_from edges to the records the prompt was built from. No
-    # verifiable sources -> nothing to ground an insight in -> no mint.
     source_ids: list[UUID] = []
     seen: set = set()
     for sid in [*pattern_sources, *surprise_sources]:
@@ -160,7 +155,7 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
         try:
             found = await asyncio.to_thread(store.get_batch, source_ids)
             source_ids = [sid for sid in source_ids if sid in found]
-        except Exception:  # noqa: BLE001 -- verification failure means no ledger
+        except Exception:  # noqa: BLE001
             source_ids = []
     if not source_ids:
         return {"ok": False, "reason": "no_evidence_sources", "text": None}
@@ -190,15 +185,12 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
     if not insight_text:
         return {"ok": False, "reason": "empty_insight", "text": None}
 
-    # A real embedding, never zeros: a zero-embedded insight is semantically
-    # unfindable (cosine ~0 to every cue) yet occupies an ANN slot. An
-    # insight that cannot be embedded is not stored.
     try:
         from iai_mcp.embed import embedder_for_store
         insight_embedding = list(
             await asyncio.to_thread(embedder_for_store(store).embed, insight_text)
         )
-    except Exception as exc:  # noqa: BLE001 -- skip beats junk
+    except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
             "reason": f"insight_embed_failed: {type(exc).__name__}",
@@ -231,13 +223,11 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
     )
     try:
         object.__setattr__(record, "tag", "overnight_insight")
-    except Exception:  # noqa: BLE001 -- attribute attach is best-effort
+    except Exception:  # noqa: BLE001
         pass
 
     def _insert_with_ledger() -> None:
         store.insert(record)
-        # insert may dedup-fold into an existing record, rewriting record.id
-        # to the survivor — edges must bind to the id that lives in the table.
         pairs = [(record.id, sid) for sid in source_ids if sid != record.id]
         if pairs:
             store.boost_edges(pairs, edge_type="consolidated_from", delta=1.0)
@@ -246,7 +236,7 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
 
     try:
         await asyncio.to_thread(_insert_with_ledger)
-    except Exception as exc:  # noqa: BLE001 -- store errors must not crash daemon
+    except Exception as exc:  # noqa: BLE001
         try:
             write_event(
                 store,
@@ -254,7 +244,7 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
                 {"error": str(exc)[:500]},
                 severity="warning",
             )
-        except Exception:  # noqa: BLE001 -- event write failure is non-fatal
+        except Exception:  # noqa: BLE001
             pass
         return {
             "ok": False,
@@ -275,7 +265,7 @@ async def generate_overnight_insight(store, session_id: str) -> dict:
                 "sources": len(source_ids),
             },
         )
-    except Exception:  # noqa: BLE001 -- event emission failure is non-fatal
+    except Exception:  # noqa: BLE001
         pass
 
     return {

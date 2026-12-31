@@ -65,17 +65,6 @@ def _redirected_constants() -> dict[str, object]:
 
 
 def _home_derived_defaults() -> list[tuple[str, object]]:
-    """Function default-argument VALUES, not module constants.
-
-    A default like ``def f(path: Path = SOME_HOME_CONSTANT)`` is bound once,
-    at function-definition time (import time) -- before any fixture runs.
-    ``monkeypatch.setattr(module, "SOME_HOME_CONSTANT", tmp)`` rebinds the
-    module global but never touches the already-captured default, so a call
-    site that omits the argument silently keeps writing to the operator's
-    real home. ``_redirected_constants`` above is structurally blind to this:
-    it only ever reads the module attribute, which the fixture patches
-    successfully -- the leak is in the function's ``__defaults__``.
-    """
     modules = (
         iai_mcp.backup, iai_mcp.capture_queue, iai_mcp.cli, iai_mcp.concurrency,
         iai_mcp.crypto, iai_mcp.daemon, iai_mcp.daemon_state, iai_mcp.directive_cache,

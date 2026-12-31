@@ -1,4 +1,3 @@
-"""Daemon-down recall helpers: recency SQL + read-only ANN fallback."""
 from __future__ import annotations
 
 import logging
@@ -16,13 +15,6 @@ logger = logging.getLogger(__name__)
 
 
 def _aad_for_id(row_id: str) -> bytes:
-    """Derive the AES AAD for a stored id, identical to the write side.
-
-    The write path lowercases the canonical UUID before encoding as ASCII
-    (store `_uuid_literal(id).encode("ascii")`, engine `uuid_str.lower()
-    .encode("ascii")`). The degraded read rail MUST mirror that normalization
-    or a non-lowercased id would fail to decrypt.
-    """
     return row_id.lower().encode("ascii")
 
 
@@ -32,16 +24,10 @@ def _decrypt_degraded_surface(
     crypto_key: bytes,
     decrypt_field,
 ) -> "str | None":
-    """Decrypt a degraded-rail literal_surface, fail-loud on failure.
-
-    Returns the plaintext on success, or None when decryption fails — in which
-    case the caller MUST skip the row. A decrypt failure NEVER surfaces raw
-    ciphertext as user-facing content — decrypt failure is fail-loud, never
-    silent ciphertext-as-content.
-    """
+    """Returns the plaintext on success, or None when decryption fails — in which case the caller MUST skip the row."""
     try:
         return decrypt_field(surface, crypto_key, _aad_for_id(row_id))
-    except Exception as exc:  # noqa: BLE001 — undecryptable: skip, never surface ciphertext
+    except Exception as exc:  # noqa: BLE001
         logger.warning(
             "degraded_recall_decrypt_failed",
             extra={"id": row_id, "err": f"{type(exc).__name__}: {exc}"[:160]},
@@ -50,7 +36,6 @@ def _decrypt_degraded_surface(
 
 
 def _parse_ts(value: str) -> datetime:
-    """Parse a UTC timestamp string (T-form or space-form) to an aware datetime."""
     dt = datetime.fromisoformat(str(value).replace("Z", "+00:00").replace(" ", "T"))
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
@@ -164,7 +149,7 @@ def direct_recency_rows_from_store(
                 cursor = db._conn.execute(_DIRECT_RECENCY_SQL)
             rows = cursor.fetchall()
         return [dict(r) for r in rows]
-    except Exception:  # noqa: BLE001 — fall through to no-flock fallback
+    except Exception:  # noqa: BLE001
         pass
     finally:
         if db is not None:
@@ -186,7 +171,7 @@ def load_hnsw_readonly(store_root: "str | Path", embed_dim: int) -> "_vecindex.I
         idx.set_ef(200)
         idx.set_num_threads(1)
         return idx
-    except Exception:  # noqa: BLE001 — corrupt or incompatible index
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -205,7 +190,7 @@ def _ann_lookup_client(
         cue_np = np.array(cue_vec, dtype=np.float32).reshape(1, -1)
         labels_arr, _ = idx.knn_query(cue_np, k=k_actual)
         return [int(lbl) for lbl in labels_arr[0]]
-    except Exception:  # noqa: BLE001 — index incompatible or corrupted
+    except Exception:  # noqa: BLE001
         return []
 
 
@@ -246,7 +231,7 @@ def degraded_semantic_recall(
     try:
         from iai_mcp.crypto import CryptoKey as _CryptoKey
         _crypto_key = _CryptoKey(store_root=root).get_or_create()
-    except Exception:  # noqa: BLE001 — no key available: leave ciphertext as-is
+    except Exception:  # noqa: BLE001
         pass
 
     try:
@@ -269,8 +254,6 @@ def degraded_semantic_recall(
                     row_id, surface, _crypto_key, _decrypt_field
                 )
                 if decrypted is None:
-                    # Fail-loud: skip the undecryptable row rather than return
-                    # raw ciphertext as if it were content.
                     continue
                 surface = decrypted
         results.append({
@@ -293,12 +276,6 @@ def degraded_temporal_recall(
     *,
     session_id: "str | None" = None,
 ) -> "list[dict]":
-    """Time-bounded daemon-down recall.
-
-    cue is accepted for API parity; v1 returns time-bounded recency rows without
-    cue ranking on the direct rail. as_of MUST be a canonical UTC ISO string
-    (caller normalizes upstream). Returns dicts tagged _source: 'direct-store'.
-    """
     from iai_mcp.hippo import AccessMode, HippoDB
     root = Path(store_root)
 
@@ -346,7 +323,7 @@ def degraded_temporal_recall(
     try:
         from iai_mcp.crypto import CryptoKey as _CryptoKey
         _crypto_key = _CryptoKey(store_root=root).get_or_create()
-    except Exception:  # noqa: BLE001 — no key available: leave ciphertext as-is
+    except Exception:  # noqa: BLE001
         pass
 
     try:
@@ -369,8 +346,6 @@ def degraded_temporal_recall(
                     row_id, surface, _crypto_key, _decrypt_field
                 )
                 if decrypted is None:
-                    # Fail-loud: skip the undecryptable row rather than return
-                    # raw ciphertext as if it were content.
                     continue
                 surface = decrypted
         results.append({

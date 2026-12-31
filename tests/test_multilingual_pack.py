@@ -1,11 +1,3 @@
-"""The multilingual opt-in: registry, config resolution, identity, lang verb.
-
-The pack switches the whole store to one new vector generation — every
-seam here exists to make a half-switched state impossible: the model is
-chosen by the store config (never the service environment), the identity
-stamp distinguishes pooling and prefixes, and the CLI refuses languages
-outside the benchmarked set.
-"""
 from __future__ import annotations
 
 import json
@@ -57,7 +49,6 @@ def test_config_selects_model(tmp_path, monkeypatch) -> None:
     _write_config(tmp_path, MULTILINGUAL_MODEL_KEY)
     assert _configured_model_key() == MULTILINGUAL_MODEL_KEY
     assert _resolve_model_key() == MULTILINGUAL_MODEL_KEY
-    # An explicit key always wins over config.
     assert _resolve_model_key(DEFAULT_MODEL_KEY) == DEFAULT_MODEL_KEY
 
 
@@ -119,8 +110,6 @@ def test_lang_verb_roundtrip(tmp_path, monkeypatch, capsys) -> None:
     out = capsys.readouterr().out
     assert MULTILINGUAL_MODEL_KEY in out
     assert "re-embedded" in out
-    # The runbook must name the one migration flag that honors the config;
-    # the from-text flag resolves its own embedder and must never appear.
     assert "--reembed-to-configured-provider" in out
     assert "--reembed-from-text" not in out
     cfg = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
@@ -224,8 +213,6 @@ def test_identity_env_override_only_applies_to_default_model(monkeypatch) -> Non
     monkeypatch.setenv("IAI_MCP_EMBED_MODEL_ID", "intfloat/multilingual-e5-large")
     monkeypatch.delenv("IAI_MCP_EMBED_REVISION", raising=False)
     monkeypatch.delenv("IAI_MCP_EMBED_TEXT_PREFIX", raising=False)
-    # A spec-loaded model ignores the env at load time — the stamp must too,
-    # or it attests to a model the vectors did not come from.
     e5_ident = effective_model_identity(_StubEmbedder(
         model_name="intfloat/multilingual-e5-small",
         model_key="multilingual-e5-small",
@@ -233,8 +220,6 @@ def test_identity_env_override_only_applies_to_default_model(monkeypatch) -> Non
     ))
     assert "multilingual-e5-large" not in e5_ident
     assert e5_ident.startswith("intfloat/multilingual-e5-small@pinned")
-    # The argless default arm DOES honor the env in the native loader, so
-    # its stamp keeps reporting the override truthfully.
     bge_ident = effective_model_identity(_StubEmbedder(model_key=_default_key))
     assert bge_ident.startswith("intfloat/multilingual-e5-large@main")
 
@@ -252,8 +237,6 @@ def test_migrate_reembed_flags_are_mutually_exclusive(capsys) -> None:
 
 
 def test_cue_sites_stay_on_embed_query() -> None:
-    """Reverting any converted cue site to plain .embed() would silently
-    drop the e5 query prefix; pin the exact call shapes."""
     import inspect
 
     from iai_mcp import concurrency, curiosity, foresight
@@ -309,8 +292,6 @@ def _run_recall_cmd(monkeypatch, capsys, daemon_resp, warm_raises=None):
 def test_cli_surfaces_daemon_embedder_refusal(monkeypatch, capsys) -> None:
     from iai_mcp.errors import ERR_EMBEDDER_REFUSAL
 
-    # The typed wire code alone must trigger the refusal exit — no
-    # message prose required.
     rc, out = _run_recall_cmd(monkeypatch, capsys, {
         "error": {
             "code": ERR_EMBEDDER_REFUSAL,
@@ -325,8 +306,6 @@ def test_cli_surfaces_daemon_embedder_refusal(monkeypatch, capsys) -> None:
 def test_cli_daemon_refusal_hint_fallback(monkeypatch, capsys) -> None:
     from iai_mcp.embed import REEMBED_RUNBOOK_HINT
 
-    # A daemon predating the wire code still reaches the refusal exit
-    # through the message hint.
     rc, out = _run_recall_cmd(monkeypatch, capsys, {
         "error": {"message": f"boom; {REEMBED_RUNBOOK_HINT} now"}
     })
@@ -355,9 +334,6 @@ def test_cli_surfaces_direct_store_embedder_refusal(
 def test_crisis_tier_surfaces_embedder_refusal_through_dispatch(
     tmp_path, monkeypatch
 ) -> None:
-    """The refusal must escape the FULL dispatch under crisis_mode — a
-    helper-level pin once passed while the dispatch guard swallowed the
-    raise one frame up."""
     import traceback
 
     import iai_mcp.embed as embed_mod
@@ -365,17 +341,12 @@ def test_crisis_tier_surfaces_embedder_refusal_through_dispatch(
     from iai_mcp.embed import EmbedderConfigError
     from iai_mcp.store import MemoryStore
 
-    # EMPTY store: the warm path would answer without ever touching the
-    # embedder, so only the crisis tier can raise — a seeded store would
-    # let the warm path raise the same type and mask a reverted hoist.
     store = MemoryStore(path=tmp_path)
 
     def _refuse(store, **kwargs):
         raise EmbedderConfigError("vector space mismatch")
 
     monkeypatch.setattr(embed_mod, "embedder_for_store", _refuse)
-    # A plain dict, not the production 1s-TTL cache — an expiring entry
-    # would flake this test toward a false pass through the warm path.
     monkeypatch.setattr(
         core, "_CRISIS_STATE_CACHE", {"crisis": {"crisis_mode": True}}
     )
@@ -449,9 +420,6 @@ def test_identity_mismatch_message_carries_hint(tmp_path) -> None:
 def test_cli_bank_fallback_survives_unimportable_embed(
     tmp_path, monkeypatch, capsys
 ) -> None:
-    """Refusal detection is best-effort: with the embed stack unimportable
-    (numpy-less host), the recall CLI must still reach bank-fallback
-    instead of dying on the hoisted import."""
     import argparse
 
     import iai_mcp.cli as cli_mod
@@ -511,10 +479,6 @@ def test_unknown_config_model_is_a_selection_refusal(
 def test_sleep_branch_surfaces_refusal_through_dispatch(
     tmp_path, monkeypatch
 ) -> None:
-    """Under SLEEP the refusal must escape from the SLEEP branch's own
-    bounded embedder probe — with the dispatch folded back into the
-    detection guard it would be swallowed and re-raised later by the warm
-    path's separate bounded acquire instead."""
     import traceback
     from datetime import datetime, timezone
     from uuid import uuid4
@@ -564,8 +528,6 @@ def test_sleep_branch_surfaces_refusal_through_dispatch(
 def test_sleep_branch_degrades_on_non_refusal_failure(
     tmp_path, monkeypatch
 ) -> None:
-    """The fail-safe half of the sleep guard split: a genuine tier failure
-    (not a refusal) must still degrade to the warm path, never raise."""
     from datetime import datetime, timezone
     from uuid import uuid4
 
@@ -606,8 +568,6 @@ def test_sleep_branch_degrades_on_non_refusal_failure(
 
 
 def test_socket_classifies_refusal_under_wire_code(tmp_path, monkeypatch) -> None:
-    """Deleting the socket-side classification must fail THIS test — the
-    whole typed contract pivots on it."""
     import asyncio
 
     from test_socket_server_dispatch import _send_jsonrpc, _with_socket_server
@@ -623,9 +583,6 @@ def test_socket_classifies_refusal_under_wire_code(tmp_path, monkeypatch) -> Non
         raise EmbedderConfigError("vector space mismatch")
 
     monkeypatch.setattr(core, "dispatch", _refuse)
-    # AF_UNIX paths are length-limited; tmp_path exceeds it on macOS. The
-    # short dir gets per-run entropy and a teardown so /tmp never accretes
-    # predictable world-adoptable directories.
     import os as _os
     import shutil as _shutil
     from pathlib import Path as _P
@@ -647,8 +604,6 @@ def test_socket_classifies_refusal_under_wire_code(tmp_path, monkeypatch) -> Non
 
 
 def test_wire_code_constant_matches_across_languages() -> None:
-    """The TypeScript wrapper carries the wire code as a literal — drifting
-    it from the Python constant silently breaks the whole contract."""
     from pathlib import Path
 
     from iai_mcp.errors import ERR_EMBEDDER_REFUSAL
@@ -668,11 +623,6 @@ def test_wire_code_constant_matches_across_languages() -> None:
         assert re.search(
             rf"(?<![\d.]){ERR_EMBEDDER_REFUSAL}(?![\d.])", bundle_text
         ), "shipped bundle is stale: rebuild with npm run bundle"
-        # Value presence alone cannot see LOGIC drift — a bundle can keep
-        # the declaration while missing every gate. esbuild preserves
-        # identifiers, so each source reference to the constant must
-        # survive into the bundle, and the child-exit parse must too.
-        # Comment mentions are stripped by esbuild — count code lines only.
         src_refs = sum(
             line.count("ERR_EMBEDDER_REFUSAL")
             for line in tools_src.splitlines()
@@ -690,8 +640,6 @@ def test_wire_code_constant_matches_across_languages() -> None:
 
 
 def test_ann_rail_refusal_reaches_caller(tmp_path, monkeypatch) -> None:
-    """The ANN-only rail's identity guard must RAISE to the caller — a
-    swallow-to-[] would relabel a refusal as recency junk with rc 0."""
     from types import SimpleNamespace
 
     import iai_mcp.hippo as hippo_mod
@@ -705,8 +653,6 @@ def test_ann_rail_refusal_reaches_caller(tmp_path, monkeypatch) -> None:
     stamp_store_embed_identity(
         store, SimpleNamespace(model_name="foreign-model", DIM=384, model_key="f")
     )
-    # The rail opens its own SHARED handle; the writer's EXCLUSIVE lock
-    # must be released first (daemon-down means no other holder).
     store.close()
     runtime = SimpleNamespace(model_name="runtime-model", DIM=384, model_key="r")
 
@@ -723,8 +669,6 @@ def test_ann_rail_refusal_reaches_caller(tmp_path, monkeypatch) -> None:
 def test_ann_rail_guard_fault_serves_nothing_confident(
     tmp_path, monkeypatch
 ) -> None:
-    """A guard FAULT (not refusal) on the ANN-only rail must not serve
-    score-1.0 direct-store rows: the rail cannot verify the vector space."""
     from types import SimpleNamespace
 
     import numpy as np
@@ -767,11 +711,6 @@ def test_ann_rail_guard_fault_serves_nothing_confident(
 
 
 def test_dimless_embedder_identity_contract(tmp_path, monkeypatch) -> None:
-    """An embedder without DIM cannot have its identity computed. On an
-    UNSTAMPED store there is nothing to verify — pass (duck-typed test
-    embedders are legitimate). On a STAMPED store a skip would fail OPEN
-    and serve cross-generation rows confidently — it must REFUSE, unless
-    the caller sanctioned the mismatch."""
     from types import SimpleNamespace
 
     from iai_mcp.embed import (
@@ -798,8 +737,6 @@ def test_dimless_embedder_identity_contract(tmp_path, monkeypatch) -> None:
     assert REEMBED_RUNBOOK_HINT in str(exc.value)
     _enforce_store_embed_identity(stamped, dimless, allow_mismatch=True)
 
-    # The sanctioned override must not dead-end at stamp time with an
-    # untyped crash — stamping refuses the unverifiable embedder loudly.
     with pytest.raises(EmbedderConfigError, match="cannot stamp") as stamp_exc:
         stamp_store_embed_identity(stamped, dimless)
     assert REEMBED_RUNBOOK_HINT in str(stamp_exc.value)
@@ -809,11 +746,6 @@ def test_dimless_embedder_identity_contract(tmp_path, monkeypatch) -> None:
 
 
 def test_migration_stamp_refusal_is_not_swallowed(tmp_path, monkeypatch) -> None:
-    """Both re-embed migrations wrap the stamp in a fault-tolerant except;
-    a TYPED stamp refusal must escape it — swallowing would report success
-    over a stale stamp that now attests falsely. The dim carrier must also
-    clear its checkpoint before raising: the swap is complete, and a resume
-    must not re-stage a finished migration."""
     from types import SimpleNamespace
 
     import iai_mcp.embed as _embed_mod
@@ -841,8 +773,6 @@ def test_migration_stamp_refusal_is_not_swallowed(tmp_path, monkeypatch) -> None
 
     dim_store = MemoryStore(str(tmp_path / "dim-store"))
     try:
-        # A seeded row makes the staging loop write a real checkpoint —
-        # on an empty store the checkpoint assertion below is vacuous.
         import numpy as np
 
         from test_store import _make

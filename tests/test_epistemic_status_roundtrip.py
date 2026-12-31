@@ -1,10 +1,3 @@
-"""Round-trip proof for MemoryRecord.epistemic_status through store.insert()/get().
-
-Guards against the dead-column class of bug: a schema column that reconciles
-cleanly but is never wired into _to_row/_from_row, leaving the field
-permanently unreadable regardless of what was written.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone

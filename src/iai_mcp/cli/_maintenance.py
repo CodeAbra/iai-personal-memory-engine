@@ -1,5 +1,3 @@
-"""Maintenance, schema, lifecycle, and drain commands for the iai-mcp CLI."""
-
 from __future__ import annotations
 
 import argparse
@@ -271,7 +269,7 @@ def cmd_maintenance_compact_hippo(args: argparse.Namespace) -> int:
     if not yes:
         prompt = (
             "About to compact Hippo storage via wal_checkpoint + VACUUM + "
-            "hnswlib rebuild. Daemon must be stopped. Type 'y' to proceed: "
+            "vector index rebuild. Daemon must be stopped. Type 'y' to proceed: "
         )
         try:
             response = input(prompt)
@@ -635,9 +633,6 @@ def cmd_deferred_drain(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # Permanently-failed capture files are NOT drained here; the operator should
-    # also run `iai-mcp drain-permanent-failed` to recover those. This keeps the
-    # backlog drain additive.
     print(
         "note: .permanent-failed-* capture files are not drained by this "
         "command — run `iai-mcp drain-permanent-failed` to recover them",
@@ -1104,7 +1099,7 @@ def cmd_salience_backfill(args: argparse.Namespace) -> int:
         else:
             try:
                 mark_migration_done(store)
-            except Exception as exc:  # noqa: BLE001 -- marker write failure must not crash the CLI
+            except Exception as exc:  # noqa: BLE001
                 print(
                     f"warning: could not record migration-done marker: {exc}",
                     file=_cli.sys.stderr,

@@ -1,15 +1,3 @@
-"""Unattributed session ids never join across the retrieval-feedback pair.
-
-memory_recall and memory_reinforce record DIFFERENT literals when the caller
-supplies no session id ("unknown" and "-"). Both are unattributed, and the
-nightly pairing helper refuses to join on either: an unattributable row is
-dropped, never cross-paired with another session's recall.
-
-The two producer literals are pinned here on purpose. bench/proc_corpus_census.py
-partitions its counted population on "-", so moving recall onto that literal
-would silently change what that census counts.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -66,8 +54,6 @@ def test_pairing_drops_every_unattributed_literal() -> None:
 
 
 def test_unattributed_rows_cannot_cross_pair_across_sessions() -> None:
-    """Two unrelated callers that both omitted session_id land in the same
-    bucket; the helper must abstain rather than pair them."""
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
     used_rows = [
         _row(t0, "unknown", {"hit_ids": ["alice-hit"]}),
@@ -154,8 +140,6 @@ def test_default_session_ids_stay_per_producer_and_never_join(
     used_sids = {row.get("session_id") for row in used}
     reinforced_sids = {row.get("session_id") for row in reinforced}
 
-    # Producer literals are pinned: moving recall onto "-" would silently change
-    # what bench/proc_corpus_census.py counts.
     assert used_sids == {"unknown"}, used_sids
     assert reinforced_sids == {"-"}, reinforced_sids
     assert not any(is_attributed_session(sid) for sid in used_sids | reinforced_sids)

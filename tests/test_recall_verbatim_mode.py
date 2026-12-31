@@ -310,7 +310,7 @@ def test_verbatim_mode_five_cue_variance_window_position_1_to_3(tmp_path):
         )
 
     assert len(positions) == 5
-    print(f"R5 variance positions across 5 cues: {positions}")
+    print(f"variance positions across 5 cues: {positions}")
 
 def test_verbatim_mode_position_1_strict_on_diagnostic_cue(tmp_path):
     from iai_mcp.pipeline import recall_for_response
@@ -376,12 +376,6 @@ def test_concept_mode_default_preserves_locked_baseline(tmp_path):
     )
 
 def test_verbatim_mode_excludes_procedural_chunk_from_hits(tmp_path):
-    """Pins pipeline.py's episodic_ids narrowing (built when mode=="verbatim",
-    applied to reachable_indices before ranking): a tier="procedural" chunk is
-    structurally excluded from verbatim hits regardless of tags or cosine.
-    The mutant that turns this RED: removing/disabling the episodic_ids
-    narrowing at pipeline.py's reachable_indices filter step.
-    """
     from iai_mcp.pipeline import recall_for_response
     from iai_mcp.retrieve import build_runtime_graph
 
@@ -449,7 +443,7 @@ def test_dispatch_verbatim_5_cue_variance_window(tmp_path, monkeypatch):
         )
 
     assert len(positions) == 5
-    print(f"R5 dispatch variance positions across 5 cues: {positions}")
+    print(f"dispatch variance positions across 5 cues: {positions}")
 
 def test_dispatch_verbatim_position_1_strict_diagnostic_cue(tmp_path, monkeypatch):
     from iai_mcp import core

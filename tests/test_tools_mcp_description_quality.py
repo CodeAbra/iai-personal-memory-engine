@@ -1,11 +1,3 @@
-"""Description-quality and token-budget floor for the iai-tools MCP server.
-
-Mirrors tests/test_mcp_tools_description_quality.py and
-tests/test_tool_description_budget.py, applied to
-mcp-wrapper/src/tools-index.ts's tool descriptions instead of the
-memory server's fifteen.
-"""
-
 from __future__ import annotations
 
 import re
@@ -14,10 +6,6 @@ from pathlib import Path
 TOOLS_TS = Path(__file__).resolve().parent.parent / "mcp-wrapper" / "src" / "tools-index.ts"
 
 EXPECTED_TOOL_COUNT = 7
-# PER_TOOL_TOKEN_CEILING is the next multiple of 5 above the largest measured
-# top-level description; TOTAL_TOKEN_BUDGET is the next multiple of 10 above
-# the measured sum across all top-level descriptions. Recompute both from
-# _extract_top_level_descriptions() + _tok() when a description changes.
 TOTAL_TOKEN_BUDGET = 240
 PER_TOOL_TOKEN_CEILING = 55
 

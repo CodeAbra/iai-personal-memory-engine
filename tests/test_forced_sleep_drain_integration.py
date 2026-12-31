@@ -53,9 +53,6 @@ def _write_live_file(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_forced_sleep_edge_drains_live_spool_into_records(driver, iai_home, monkeypatch):
-    """A forced WAKE->SLEEP collapse (force_rem / user_sleep_request
-    dispatching FORCE_SLEEP twice in one lifecycle tick) must drain a live
-    spool turn into records, on both storage drivers."""
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401

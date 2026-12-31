@@ -1,16 +1,3 @@
-"""Regression tests: recall-path reads must not block on a held _conn_lock.
-
-Reproduces the root cause: ``HippoTable.count_rows()`` and
-``HippoQuery.to_pandas()``'s non-ANN branch acquire ``HippoDB._conn_lock``
-directly instead of routing through ``HippoDB.ro_conn()`` — the same RLock
-``optimize_hippo_storage``'s VACUUM step holds for its full wall-clock
-duration. These tests simulate that hold with a background thread and prove
-the recall-path calls either complete promptly (post-fix, GREEN) or block for
-the full hold duration (pre-fix, RED).
-
-Every store here lives under ``tmp_path`` — never a real or prod store.
-"""
-
 from __future__ import annotations
 
 import os
@@ -56,7 +43,6 @@ def _make_store(tmp_path: Path) -> MemoryStore:
 
 
 def _insert_record_direct(store: MemoryStore, seed: int) -> str:
-    """Insert one record directly via SQL under the writer conn; return its id."""
     db = store.db
     rid = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -82,9 +68,6 @@ def _insert_record_direct(store: MemoryStore, seed: int) -> str:
 
 
 def _hold_conn_lock_for(store: MemoryStore, seconds: float) -> threading.Thread:
-    """Spawn + start a background thread that holds ``_conn_lock`` for ``seconds``,
-    simulating VACUUM's hold duration. Returns the started thread (caller joins).
-    """
     ready = threading.Event()
 
     def _holder() -> None:
@@ -99,17 +82,12 @@ def _hold_conn_lock_for(store: MemoryStore, seconds: float) -> threading.Thread:
 
 
 def _run_with_timeout(fn, timeout: float):
-    """Run ``fn`` in a worker thread; return (completed_in_time, result_or_None,
-    exc_or_None). Does not kill the worker thread on timeout (Python threads
-    cannot be forcibly killed) -- it is left to finish in the background as a
-    daemon thread, which is fine for a short-lived test process.
-    """
     result: dict = {}
 
     def _runner() -> None:
         try:
             result["value"] = fn()
-        except Exception as exc:  # noqa: BLE001 -- captured for assertion
+        except Exception as exc:  # noqa: BLE001
             result["error"] = exc
 
     t = threading.Thread(target=_runner, daemon=True)
@@ -117,11 +95,6 @@ def _run_with_timeout(fn, timeout: float):
     t.join(timeout=timeout)
     completed = not t.is_alive()
     return completed, result.get("value"), result.get("error")
-
-
-# ---------------------------------------------------------------------------
-# Test 1: count_rows() must not block during a held _conn_lock (VACUUM sim)
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -149,11 +122,6 @@ def test_count_rows_does_not_block_during_vacuum_hold(tmp_path: Path) -> None:
     assert value == 20
 
 
-# ---------------------------------------------------------------------------
-# Test 2: HippoQuery.to_pandas() non-ANN branch must not block either
-# ---------------------------------------------------------------------------
-
-
 @_lilli_only
 def test_query_to_pandas_non_ann_does_not_block_during_vacuum_hold(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
@@ -177,11 +145,6 @@ def test_query_to_pandas_non_ann_does_not_block_during_vacuum_hold(tmp_path: Pat
         f"it is blocking on the writer lock instead of routing through ro_conn()"
     )
     assert value is not None and len(value) == 20
-
-
-# ---------------------------------------------------------------------------
-# Test 3: same bug class on the edges table (used by anti-edge diagnostics)
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -208,15 +171,10 @@ def test_edges_count_rows_does_not_block_during_vacuum_hold(tmp_path: Path) -> N
     assert value == 0
 
 
-# ---------------------------------------------------------------------------
-# Test 4: stdlib baseline -- documents the pre-existing, separate stdlib gap
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.xfail(
     reason="stdlib ro_conn() fallback yields the shared writer conn under "
     "_conn_lock -- count_rows() is expected to block during a held lock on "
-    "stdlib today; tracked separately from the lilli fix in this phase",
+    "stdlib",
     strict=False,
 )
 def test_stdlib_count_rows_blocks_during_vacuum_hold_baseline(
@@ -245,11 +203,6 @@ def test_stdlib_count_rows_blocks_during_vacuum_hold_baseline(
         f"writer connection under _conn_lock"
     )
     assert value == 20
-
-
-# ---------------------------------------------------------------------------
-# Test 5: count_rows() currently bypasses ro_conn() entirely (unit-level)
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only

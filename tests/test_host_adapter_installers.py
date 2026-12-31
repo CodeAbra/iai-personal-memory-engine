@@ -161,7 +161,6 @@ class TestHermesInstaller:
         original = "model: something\nhooks:\n  pre_tool_call:\n    - command: theirs\n"
         (_home / "config.yaml").write_text(original)
         assert install_hermes_hooks() == 1
-        # The safety rule: an unmergeable config is never rewritten.
         assert (_home / "config.yaml").read_text() == original
 
     def test_install_preserves_foreign_top_level_keys(self, _home: Path) -> None:
@@ -186,8 +185,6 @@ class TestHermesInstaller:
 
     def test_refusal_catches_spaced_hooks_key(self, _home: Path) -> None:
         _home.mkdir(parents=True)
-        # `hooks :` (space before colon) is the same YAML key — appending a
-        # second hooks mapping would corrupt the file.
         original = "hooks :\n  pre_tool_call:\n    - command: theirs\n"
         (_home / "config.yaml").write_text(original)
         assert install_hermes_hooks() == 1
@@ -200,7 +197,6 @@ class TestHermesInstaller:
             i for i, line in enumerate(lines)
             if "iai-mcp-hermes-recall.sh" in line
         )
-        # Host timeout 30 > wrapper subprocess 25 > core CLI 10.
         assert "timeout: 30" in lines[idx + 1]
 
 

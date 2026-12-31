@@ -288,8 +288,7 @@ def test_partition_nmi_vs_ground_truth(variant: dict[str, Any]) -> None:
         f"{variant['name']} NMI={nmi:.4f} < threshold={threshold}. "
         f"detected={n_detected_comms} communities, "
         f"ground_truth={n_ground_comms} communities. "
-        f"For Karate, see 21-03/21-05 Known Gap; raise threshold when "
-        f"super-level pairwise merge follow-up plan lands."
+        f"For Karate the ground truth is not CPM-Q-optimal."
     )
 
 

@@ -567,39 +567,14 @@ def test_recall_index_rebuild_step_position():
         f"RECALL_INDEX_REBUILD (index={idx_rebuild}) must be AFTER "
         f"CLUSTER_SUMMARY (index={idx_cluster}) in _STEP_ORDER"
     )
-    # The rebuild must follow every RECORD-mutating step: the vector index
-    # must contain the summaries minted this cycle. A trailing step may only
-    # touch edges (never the vector index), feed the vector index
-    # INCREMENTALLY per row (needing no full rebuild), or write metadata that
-    # neither the vector index nor the graph reads; new steps append at the
-    # tail so WAL-recovery positions stay frozen.
     may_trail = {
         SleepStep.ENTITY_LINK,
         SleepStep.CURIOSITY_MINE,
         SleepStep.EMBEDDING_INTEGRITY,
         SleepStep.COMMUNITY_NAMING,
-        # Tail-appended -- the WAL-recovery contract admits no earlier
-        # slot. A single-column write; the vector index never reads valence,
-        # and the write fires the graph-sync hook (live warm-bundle patch +
-        # dirty-counter bump), so it needs no rebuild to reach rank time.
         SleepStep.RECONSOLIDATION_VALENCE,
-        # Tail-appended -- mints tier='procedural' records, but that tier is
-        # excluded unconditionally from recall serving in every mode
-        # (core._passes_mode_filter, retrieve.recall), so vector-index
-        # staleness for these rows never reaches rank time regardless of
-        # rebuild order.
         SleepStep.PROC_MINE,
-        # Tail-appended -- the WAL-recovery contract admits no earlier slot.
-        # Drains ordinary episodic records through the same insert path
-        # every awake capture uses, which feeds the live ANN buffer
-        # incrementally per row (hippo._table add_items), so these rows
-        # reach rank time without waiting on the next full rebuild.
         SleepStep.TRANSCRIPT_SWEEP_BACKSTOP,
-        # Tail-appended -- metadata-only column write (salience_level), no
-        # embedding/vector-index participation. Unlike its neighbours, a
-        # promoted mark is NOT served this cycle: it reaches rank on the
-        # NEXT daemon boot (accepted one-cycle lag), not via incremental
-        # feed of the vector index rebuilt above.
         SleepStep.SALIENCE_AUTO_MIGRATION,
     }
     trailing = set(step_order[idx_rebuild + 1:])
@@ -639,16 +614,12 @@ def test_recall_index_rebuild_step_stamps_fresh_generation(tmp_path, monkeypatch
 
 
 def test_recall_index_rebuild_prewarms_read_model(tmp_path, monkeypatch):
-    """The rebuild step pays the post-rewrite decode/build itself, so the
-    first recall after a cycle is a pure memo hit instead of a cold decode +
-    full-corpus graph stream + cold exact-authority lane."""
     from iai_mcp.lilli.cycle.sleep_pipeline import SleepPipeline
 
     store = _make_store(tmp_path)
     store.insert(_make(text="User prewarm record one", vec=_norm_vec(21)))
     store.insert(_make(text="User prewarm record two", vec=_norm_vec(22)))
 
-    # Force-cold everything the step must leave warm.
     store._decoded_structural_memo = None
     store._decoded_degrees_memo = None
     store._warm_graph_bundle = None
@@ -685,8 +656,6 @@ def test_recall_index_rebuild_prewarms_read_model(tmp_path, monkeypatch):
 
 
 def test_recall_index_rebuild_prewarm_yields_to_foreground(tmp_path, monkeypatch):
-    """Prewarm is pure acceleration: with a live read waiting, every phase
-    must skip rather than hold the interpreter."""
     from iai_mcp.lilli.cycle.sleep_pipeline import SleepPipeline
 
     store = _make_store(tmp_path)
@@ -697,8 +666,6 @@ def test_recall_index_rebuild_prewarm_yields_to_foreground(tmp_path, monkeypatch
     store._exact_index.invalidate()
 
     pipeline = SleepPipeline(store)
-    # Interrupt fires only for chunk_idx > 0 style checks inside prewarm; the
-    # step-entry check (chunk 0) must still let the rebuild itself run.
     calls = {"n": 0}
 
     def _foreground_after_step_entry() -> bool:

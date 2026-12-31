@@ -7,11 +7,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCAN_ROOTS = ("src",)
 
-# Only a field literally named "tier"/"hv_tier" bound to its paired literal is
-# an offense. ast.Compare (dispatch arms), Set/List/tuple elements (enum
-# literals), dict keys whose value is not the paired literal, bare string
-# Constants (e.g. SQL fragments), and `for x in (...)` loop targets are NOT
-# scanned -- they are not a record-tier assignment.
 TIER_FIELDS = {"tier", "hv_tier"}
 PAIRED_LITERAL = {"hv_tier": "sparse_vsa", "tier": "procedural"}
 
@@ -40,8 +35,6 @@ def _is_paired_literal(field: str, value: ast.expr) -> bool:
 
 
 def _sanctioned_fn_ranges(tree: ast.Module) -> list[tuple[int, int]]:
-    # Only a direct module-level def is sanctioned scope -- a same-named
-    # nested closure or class method must still trip the guard.
     return [
         (node.lineno, node.end_lineno)
         for node in tree.body
@@ -57,8 +50,6 @@ def _in_sanctioned_scope(lineno: int, ranges: list[tuple[int, int]]) -> bool:
 def _find_offenses(source: str, rel_path: str) -> list[str]:
     offenses: list[str] = []
     tree = ast.parse(source, filename=rel_path)
-    # hv_tier is never allow-listed; only tier, and only inside
-    # persist_proc_chunk at the locked path.
     sanctioned_ranges = (
         _sanctioned_fn_ranges(tree) if rel_path == SANCTIONED_CHUNK_MODULE else []
     )
@@ -91,7 +82,6 @@ def _find_offenses(source: str, rel_path: str) -> list[str]:
 
 
 def test_no_sparse_vsa_producer():
-    # src/ never assigns the procedural store tier to a real record.
     offenses: list[str] = []
     for root_name in SCAN_ROOTS:
         root = REPO_ROOT / root_name

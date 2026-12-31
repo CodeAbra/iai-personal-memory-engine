@@ -1,15 +1,3 @@
-"""Structural byte-identity guard for the render-only cls_summary lever:
-a full session-start render must never touch a cls_summary record's stored
-literal_surface or embedding — the load-bearing proof that retrieval
-(which reads only those two columns) cannot regress from this lever, by
-construction rather than by statistical differential.
-
-Drives the REAL build_runtime_graph / community-detection / centrality path
-on a small in-process store so a cls_summary record genuinely reaches
-rich_club membership as a star hub (maximal betweenness via its
-consolidated_from edges to its members) — never a hand-injected
-rich_club_ids list, which would make the guard vacuous.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone

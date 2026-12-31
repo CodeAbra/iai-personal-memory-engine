@@ -1,10 +1,3 @@
-//! Symbol-lane orchestration: an on-disk manifest (own magic, own store
-//! subdir) plus one immutable LSYMIDX1 segment per batch, published through
-//! a `SegmentSetBuffer` instance -- the same generic double-buffer type the
-//! whole-file lane uses, a second instance, never shared state. Triggers
-//! `symbol_compaction` after publishing, the same way `index.rs` fires the
-//! whole-file lane's compaction.
-
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
@@ -25,20 +18,10 @@ const MANIFEST_MAGIC_V1: &[u8; 8] = b"LSYMMNF1";
 const MANIFEST_MAGIC_V2: &[u8; 8] = b"LSYMMNF2";
 const MANIFEST_FILE: &str = "manifest.lsman";
 
-/// Tier bases: chosen so the smallest exact-name tier score (Unknown, no
-/// path boost) is orders of magnitude above the largest realistic b=0
-/// sub-token BM25 sum -- a strict rank separation, never a multiplicative
-/// nudge a high-tf sub-token hit could climb past.
 const TIER1_DEF_BASE: f64 = 2_000_000.0;
 const TIER1_UNKNOWN_BASE: f64 = 1_000_000.0;
-/// Additive path/filename overlap boost, applied within and across tiers --
-/// far smaller than the gap between tiers/kinds above, so it can only
-/// break ties, never cross a tier or kind boundary.
 const PATH_BOOST: f64 = 1.0;
 
-/// True when any query token appears (as a `tokenize()` token) in `path`
-/// -- covers both directory segments and the basename, since `tokenize`
-/// runs over the whole path string.
 fn path_matches_any_query_token(path: &str, query_fids: &[u32]) -> bool {
     tokenize(path)
         .iter()
@@ -59,18 +42,11 @@ fn manifest_path(store_root: &Path) -> PathBuf {
     store_root.join(MANIFEST_FILE)
 }
 
-// Test-only per-thread call counter -- same thread-local single-load
-// proof technique as `index::LOAD_MANIFEST_CALLS`.
 #[cfg(test)]
 thread_local! {
     pub(crate) static LOAD_MANIFEST_CALLS: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
-/// Loads the on-disk symbol manifest -- segment handles, generation, and
-/// the resident term-stats table. Metadata I/O only; never opens a
-/// `symbol-*.lsidx` file. Version-aware: an old-magic (v1) manifest parses
-/// with an empty file-index and empty tombstones (safe degrade, no forced
-/// rebuild); a new-magic (v2) manifest additionally carries both sections.
 pub(crate) fn load_manifest(store_root: &Path) -> Result<SegmentSet, SymbolIndexError> {
     #[cfg(test)]
     LOAD_MANIFEST_CALLS.with(|c| c.set(c.get() + 1));
@@ -161,8 +137,6 @@ pub(crate) fn load_manifest(store_root: &Path) -> Result<SegmentSet, SymbolIndex
         let file_index_count =
             u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        // Lower bound only (path_len u16 + segment_id u32 + file_id u32 +
-        // content_hash u64 = 18 fixed bytes; path bytes are variable).
         need(off, file_index_count.saturating_mul(18))?;
         for _ in 0..file_index_count {
             need(off, 2)?;
@@ -214,10 +188,6 @@ pub(crate) fn load_manifest(store_root: &Path) -> Result<SegmentSet, SymbolIndex
     })
 }
 
-/// Returns `(file_index.len(), generation)` for the symbol manifest under
-/// `store_root`, read off a SINGLE `load_manifest` binding -- same
-/// torn-read hazard as the whole-file lane's own readback, avoided the
-/// same way.
 pub fn manifest_stats(store_root: &Path) -> Result<(u64, u64), SymbolIndexError> {
     let set = load_manifest(store_root)?;
     Ok((set.file_index.len() as u64, set.generation))
@@ -245,8 +215,6 @@ fn save_manifest(store_root: &Path, set: &SegmentSet) -> Result<(), SymbolIndexE
     payload.extend_from_slice(&set.term_stats.n_docs.to_le_bytes());
     payload.extend_from_slice(&set.term_stats.total_len.to_le_bytes());
 
-    // v2 sections -- sorted so a manifest re-saved from an unchanged
-    // logical state is byte-stable, same discipline as the df table above.
     let mut file_index_entries: Vec<(&String, &(u32, u32, u64))> = set.file_index.iter().collect();
     file_index_entries.sort_by(|a, b| a.0.cmp(b.0));
     payload.extend_from_slice(&(file_index_entries.len() as u32).to_le_bytes());
@@ -285,9 +253,6 @@ fn segment_file_name(id: u32) -> String {
     format!("symbol-{id}.lsidx")
 }
 
-/// Indexes exactly the given paths as ONE new immutable symbol segment and
-/// publishes it -- never opens, reads, or re-scans any file already
-/// covered by a prior symbol segment.
 pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), SymbolIndexError> {
     if paths.is_empty() {
         return Ok(());
@@ -298,8 +263,6 @@ pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), SymbolIn
 
     let (segment, tombstones) = SymbolSegment::build_incremental(paths, &current.file_index)?;
     if segment.files.is_empty() && tombstones.is_empty() {
-        // Every path in this batch is already current -- no new segment,
-        // no tombstone, manifest stays byte-identical -- a genuine no-op.
         return Ok(());
     }
 
@@ -323,11 +286,6 @@ pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), SymbolIn
 
     if symbol_compaction::should_compact(published.segments.len()) {
         let prior_segments = published.segments.clone();
-        // The append above is already durable in the manifest -- a
-        // compaction failure (e.g. one unloadable source segment) must
-        // degrade to "compaction skipped this round", never fail the
-        // append that already succeeded. Otherwise a single bad segment
-        // wedges every future append past the threshold permanently.
         match symbol_compaction::compact(store_root, &published) {
             Ok((merged_handle, source_ids, reconciled_stats, rebuilt_file_index)) => {
                 buf.compact_reconciled(&source_ids, merged_handle, reconciled_stats, rebuilt_file_index);
@@ -347,35 +305,11 @@ pub fn append_batch(store_root: &Path, paths: &[PathBuf]) -> Result<(), SymbolIn
     Ok(())
 }
 
-/// Tokenizes `query` and ranks candidate files in three strict tiers, per
-/// query token (never a whole-query exact match -- prose-wrapped queries
-/// resolve on whichever single token is an identifier):
-///
-/// 1. Exact-name short-circuit: a WHOLE, non-decomposed query token (via
-///    `tokenize_whole` -- one raw identifier run as it appears, e.g.
-///    "watch_scan_once" or "iai_mcp_store", never a snake/camel sub-part
-///    split out of it) that equals a symbol's whole lowercased name
-///    contributes its owning file, Def strictly above Unknown. A symbol
-///    whose entire name happens to equal only a SUB-token of a multi-word
-///    query (e.g. a def literally named "store" against the query
-///    "IAI_MCP_STORE") must never reach this tier.
-/// 2. b=0 BM25 over the symbol-name postings CSR (persisted since the
-///    tracer), scored against the symbol lane's own `TermStats`, for
-///    candidates the exact-name tier did not already claim -- reaches a
-///    target whose only overlap with the query is a sub-token, using the
-///    fully decomposed `tokenize()` token set (snake/camel parts included).
-/// 3. A path/filename overlap boost, applied within and across both tiers
-///    above as a tie-break, never large enough to cross a tier boundary --
-///    also uses the fully decomposed token set, since a loose path-overlap
-///    signal was never the precision-sensitive part of this ranking.
 pub fn search(store_root: &Path, query: &str, k: usize) -> Result<Vec<(String, f64)>, SymbolIndexError> {
     let set = load_manifest(store_root)?;
     search_in(&set, store_root, query, k)
 }
 
-/// Same ranking as `search`, plus the `(n_files, generation)` pair read
-/// off the SAME `load_manifest` binding the hits themselves came from --
-/// same single-load rationale as `index::search_with_scope`.
 pub fn search_with_scope(
     store_root: &Path,
     query: &str,
@@ -400,10 +334,6 @@ fn search_in(
         }
     }
 
-    // Exact-name tier uses ONLY whole (non-decomposed) query tokens -- a
-    // snake/camel sub-part of a multi-word query (folded into `query_fids`
-    // above for the fuzzy BM25 tier) must never stand in for the full
-    // identifier when deciding a Def-tier exact match.
     let mut exact_query_fids: Vec<u32> = Vec::new();
     for tok in tokenize_whole(query) {
         let fid = feature_id(&tok);
@@ -412,10 +342,7 @@ fn search_in(
         }
     }
 
-    // Tier 1: path -> strongest kind observed across every exact-name match
-    // in every loaded segment (Def wins over Unknown for the same path).
     let mut exact_best: HashMap<String, SymbolKind> = HashMap::new();
-    // Tier 2: path -> summed b=0 BM25 score over sub-token postings hits.
     let mut bm25_scores: HashMap<String, f64> = HashMap::new();
 
     for handle in &set.segments {
@@ -435,7 +362,7 @@ fn search_in(
                 continue;
             }
             if set.tombstones.contains(&(handle.id, entry.doc_slot)) {
-                continue; // superseded by a newer posting -- must never surface
+                continue;
             }
             let path = seg.files[entry.doc_slot as usize].path.clone();
             let slot_kind = exact_best.entry(path).or_insert(SymbolKind::Unknown);
@@ -454,7 +381,7 @@ fn search_in(
             for i in start..end {
                 let slot = seg.postings.post_doc_slots[i];
                 if set.tombstones.contains(&(handle.id, slot)) {
-                    continue; // superseded by a newer posting -- must never surface
+                    continue;
                 }
                 let tf = seg.postings.post_tfs[i] as f64;
                 let length = seg.postings.doc_len[slot as usize] as f64;
@@ -479,9 +406,6 @@ fn search_in(
         ranked.push((path.clone(), base + boost));
     }
     for (path, score) in &bm25_scores {
-        // Strict separation: a path the exact-name tier already claimed
-        // stays at its tier-1 score -- a sub-token BM25 sum never adds to
-        // or replaces a genuine exact-name hit.
         if exact_best.contains_key(path) {
             continue;
         }
@@ -548,11 +472,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// Non-vacuous single-load proof, mirroring
-    /// `index::search_with_scope_reads_the_manifest_exactly_once`: value
-    /// equality alone cannot distinguish a single combined read from two
-    /// separate ones under single-writer quiescence, so this asserts the
-    /// call count directly via the thread-local counter.
     #[test]
     fn search_with_scope_reads_the_manifest_exactly_once() {
         let dir = std::env::temp_dir().join(format!("lsym-single-load-{}", std::process::id()));
@@ -580,7 +499,7 @@ mod tests {
         assert_eq!(
             LOAD_MANIFEST_CALLS.with(|c| c.get()),
             2,
-            "a separate search + manifest_stats pair reads the manifest twice -- the torn-read shape this fix replaces"
+            "a separate search + manifest_stats pair reads the manifest twice, so the two reads can disagree"
         );
 
         fs::remove_dir_all(&dir).ok();
@@ -620,12 +539,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// Tier separation gate: a Def-tier hit ranks strictly above an
-    /// Unknown-tier hit, which ranks strictly above a b=0 sub-token BM25
-    /// hit -- even when the BM25 hit carries a deliberately inflated raw
-    /// term frequency across many files. Also proves the query survives
-    /// prose-wrapping: the identifier resolves on its own token, not a
-    /// whole-query exact match.
     #[test]
     fn exact_def_outranks_unknown_mention_outranks_inflated_subtoken_bm25() {
         let dir = std::env::temp_dir().join(format!("lsym-tier-{}", std::process::id()));
@@ -642,9 +555,6 @@ mod tests {
             "beta.py",
             "from alpha import rare_widget_locator\nresult = rare_widget_locator()\n",
         );
-        // Shares the "widget" sub-token with the query but never the exact
-        // name -- many distinct widget_* mentions inflate the b=0 BM25 sum
-        // for this file well past any single-occurrence score.
         let mut noisy_lines = String::new();
         for i in 0..40 {
             noisy_lines.push_str(&format!("widget_factory_variant_{i}()\n"));
@@ -682,25 +592,14 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// Precision regression gate for the Def-tier over-match bug: a
-    /// multi-word query that is DEFINED NOWHERE as a whole identifier
-    /// (e.g. "IAI_MCP_STORE", whose only occurrence anywhere is a string
-    /// literal) must never reach the exact-name tier (Def or Unknown) just
-    /// because one of its snake-decomposed sub-tokens ("store", "iai")
-    /// happens to equal some OTHER, unrelated symbol's whole name. Those
-    /// unrelated symbols may still surface through the b=0 BM25 sub-token
-    /// tier; a file sharing no token at all must not appear.
     #[test]
     fn exact_tier_never_promotes_on_a_query_sub_token_matching_an_unrelated_whole_name_def() {
         let dir = std::env::temp_dir().join(format!("lsym-subtok-overmatch-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store_root = dir.join("symbols");
 
-        // Each defines a DIFFERENT single-word symbol that is only ever a
-        // SUB-token of the query "IAI_MCP_STORE" -- never its whole name.
         let store_def = write_file(&dir, "alpha.py", "def store():\n    pass\n");
         let iai_def = write_file(&dir, "beta.rs", "fn iai() {}\n");
-        // Shares zero tokens with the query -- must not appear at all.
         let unrelated = write_file(&dir, "gamma.py", "def unrelated_marker():\n    pass\n");
 
         append_batch(&store_root, &[store_def.clone(), iai_def.clone(), unrelated.clone()]).unwrap();
@@ -726,12 +625,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// Positive counterpart to the over-match regression above: when the
-    /// query's WHOLE token genuinely equals a symbol's whole name, that
-    /// symbol must still rank first at the Def tier -- fixing the
-    /// over-match must not also break the legitimate exact match. An
-    /// unrelated file that only shares one decomposed sub-token
-    /// ("store") must not be promoted to the exact tier alongside it.
     #[test]
     fn exact_tier_still_promotes_the_true_owner_of_a_multi_word_symbol_name() {
         let dir = std::env::temp_dir().join(format!("lsym-subtok-truematch-{}", std::process::id()));
@@ -766,18 +659,12 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// A query token that is only a SUB-token of the target symbol name
-    /// (never an exact match anywhere) still reaches the target through
-    /// the b=0 BM25 sub-token tier.
     #[test]
     fn subtoken_only_query_reaches_target_via_b_zero_bm25_tier() {
         let dir = std::env::temp_dir().join(format!("lsym-subtok-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store_root = dir.join("symbols");
 
-        // Only ever mentioned, never defined, and never named exactly
-        // "DAEMON_SOCKET_PATH" -- the query's identifier token is a
-        // sub-token of this longer name.
         let target_file = write_file(
             &dir,
             "delta.py",
@@ -787,7 +674,6 @@ mod tests {
 
         append_batch(&store_root, &[target_file.clone(), unrelated_file.clone()]).unwrap();
 
-        // Prose word "override" never appears in the corpus -- harmless.
         let hits = search(&store_root, "DAEMON_SOCKET_PATH override", 10).unwrap();
         assert!(
             hits.iter().any(|(p, _)| p == &target_file.to_string_lossy()),
@@ -837,11 +723,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// Correctness GATE, not a note: indexes the SAME fixed corpus two
-    /// ways -- arm A one batch, arm B more single-file batches than the
-    /// locked compaction threshold (so >=1 merge fires by batch count
-    /// alone) -- and asserts each file's own defining-name search ranks
-    /// identically between arms.
     #[test]
     fn append_equals_rebuild_matches_single_shot_symbol_index_across_a_compaction() {
         let dir = std::env::temp_dir().join(format!("lsym-a-eq-r-{}", std::process::id()));
@@ -854,13 +735,9 @@ mod tests {
             paths.push(write_file(&dir, &format!("file{i}.py"), &content));
         }
 
-        // Arm A: one batch, one store root.
         let root_a = dir.join("store-a");
         append_batch(&root_a, &paths).unwrap();
 
-        // Arm B: one single-file batch per path -- more batches than the
-        // locked threshold, so compaction fires by batch count alone,
-        // never by lowering or overriding the constant.
         let root_b = dir.join("store-b");
         for p in &paths {
             append_batch(&root_b, std::slice::from_ref(p)).unwrap();
@@ -928,12 +805,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// Exercises BOTH enumerated slot-to-path tombstone sites in one test:
-    /// a whole-name marker only ever reachable through the exact-name tier
-    /// (`seg.exact_entries`), and a snake-decomposed sub-token marker only
-    /// ever reachable through the b=0 BM25 tier (`seg.postings`). Neither
-    /// marker shares a token with the other's replacement, so a leak
-    /// through either site is unambiguous.
     #[test]
     fn changed_symbol_file_replaces_prior_symbols() {
         let dir = std::env::temp_dir().join(format!("lsym-replace-{}", std::process::id()));
@@ -954,7 +825,6 @@ mod tests {
         );
         append_batch(&store_root, &[a.clone()]).unwrap();
 
-        // Exact-name tier (whole identifier lookup).
         let old_hits_whole = search(&store_root, "markeroldonlywhole", 5).unwrap();
         assert!(
             old_hits_whole.is_empty(),
@@ -966,8 +836,6 @@ mod tests {
             "the new whole-name marker must be findable after the file changed, got: {new_hits_whole:?}"
         );
 
-        // b=0 BM25 sub-token tier (snake-decomposed part, never a whole
-        // identifier -- unreachable through the exact-name tier).
         let old_hits_subtoken = search(&store_root, "oldsubtokenpart", 5).unwrap();
         assert!(
             old_hits_subtoken.is_empty(),
@@ -988,38 +856,26 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let store_root = dir.join("symbols");
 
-        // No underscore/camel case in the name -- these tokenize to exactly
-        // ONE token each, so the three files share zero sub-tokens, and the
-        // b=0 sub-token BM25 tier cannot bridge a query for one file's name
-        // to another file's postings.
         let a = write_file(&dir, "alpha.py", "def uniquetokenalphaonly():\n    pass\n");
         append_batch(&store_root, &[a.clone()]).unwrap();
         let b = write_file(&dir, "beta.py", "def uniquetokenbetaonly():\n    pass\n");
         append_batch(&store_root, &[b.clone()]).unwrap();
 
-        // Corrupt the first-appended segment (id 1, alpha's) in place --
-        // flips CRC mismatch, so `SymbolSegment::load` fails closed for it.
         let corrupt_path = store_root.join(segment_file_name(1));
         let mut raw = fs::read(&corrupt_path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
         fs::write(&corrupt_path, &raw).unwrap();
 
-        // The healthy segment's content must still be found -- a search
-        // must not raise just because one OTHER segment is unloadable.
         let hits = search(&store_root, "uniquetokenbetaonly", 5).unwrap();
         assert!(
             hits.iter().any(|(p, _)| p == &b.to_string_lossy()),
             "the healthy segment must still serve results despite a sibling corrupt segment"
         );
 
-        // The corrupted segment's own content is unreachable, but the
-        // query must still return cleanly (empty), never error.
         let hits_alpha = search(&store_root, "uniquetokenalphaonly", 5).unwrap();
         assert!(hits_alpha.is_empty());
 
-        // A store with one corrupt segment must still accept a new
-        // append -- no permanent wedge.
         let c = write_file(&dir, "gamma.py", "def uniquetokengammaonly():\n    pass\n");
         let append_result = append_batch(&store_root, &[c.clone()]);
         assert!(

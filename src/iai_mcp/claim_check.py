@@ -1,9 +1,3 @@
-"""Freshness-verdict synthesis over a memory_recall response.
-
-Pure -- no store/embed/foresight import, no I/O. Reads only the JSON fields
-_hit_to_json already emits (score, valid_to, captured_at, community_id).
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -13,8 +7,6 @@ CURRENT = "CURRENT"
 UNCONFIRMED = "UNCONFIRMED"
 NO_EVIDENCE = "NO_EVIDENCE"
 
-# A note untouched while >= 1 week of newer same-topic evidence accrued is
-# the staleness signal.
 CLAIM_CHECK_STALE_DAYS = 7
 
 
@@ -50,16 +42,9 @@ def synthesize_verdict(recall_response: dict, *, now: datetime) -> dict:
     if not hits:
         return {"tier": NO_EVIDENCE, "reason": "no matching memory found"}
 
-    # Anchor by score -- unconditionally populated by _hit_to_json.
-    # Staleness pairs on captured_at -- reliably populated on the recall
-    # path (backfilled where None), unlike community_id which is None for
-    # cache-served hits not community-gated on this call; community_id is
-    # therefore a negative filter only, never a required pairing key.
     anchor = max(hits, key=lambda h: float(h.get("score") or 0.0))
     anchor_captured = _parse_ts(anchor.get("captured_at"))
 
-    # anchor.valid_to is guaranteed None here -- any hit with a parseable
-    # valid_to already returned CONTRADICTED above.
     if anchor_captured is not None:
         anchor_community = anchor.get("community_id")
         for h in hits:
@@ -83,8 +68,4 @@ def synthesize_verdict(recall_response: dict, *, now: datetime) -> dict:
                 "reason": "newer related evidence found, not formally linked",
             }
 
-    # Accepted false negative: if the newer evidence outscores the stale
-    # note, the anchor itself is recent and nothing postdates it by the
-    # stale window -- reads as CURRENT, a miss under precision-over-recall,
-    # not a bug.
     return {"tier": CURRENT, "reason": "no contradiction or staleness signal found"}

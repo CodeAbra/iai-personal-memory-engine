@@ -1,11 +1,3 @@
-"""End-to-end tracer for `iai-tools index`/`search` as real subprocesses.
-
-Confirms A1 (PyO3 binding reachable from Python) and A2 (a second
-setuptools-rust RustExtension is sufficient to ship a second wheel module)
-against the live `iai-tools` console script, and that a `search` dispatch
-never loads a brain module.
-"""
-
 from __future__ import annotations
 
 import json
@@ -46,7 +38,7 @@ def test_tools_index_then_search_ranks_owning_file_first(tmp_path: Path) -> None
     env = os.environ.copy()
     env["PYTHONPATH"] = str(REPO / "src") + os.pathsep + env.get("PYTHONPATH", "")
     env["IAI_MCP_ROOT"] = str(tmp_path / "iai-mcp-root")
-    env["HOME"] = str(tmp_path)  # default_store_root() resolves under $HOME/.iai-mcp
+    env["HOME"] = str(tmp_path)
 
     index_proc = _run_iai_tools(["index", str(corpus)], env=env)
     assert index_proc.returncode == 0, index_proc.stderr

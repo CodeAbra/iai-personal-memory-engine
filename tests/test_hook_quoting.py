@@ -38,8 +38,6 @@ def test_resolve_bash_falls_back_to_the_bare_token_when_the_finder_misses():
 
 
 def test_quoting_functions_are_not_idempotent():
-    # A caller must apply the quoting exactly once -- a second pass on an
-    # already-quoted value nests quotes and breaks the result.
     value = "a value with a space"
     once = _hook_quoting.quote_posix(value)
     twice = _hook_quoting.quote_posix(once)

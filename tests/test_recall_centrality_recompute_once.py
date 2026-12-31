@@ -1,19 +1,3 @@
-"""Regression: the recall path must not recompute betweenness on every recall.
-
-The build-time graph resolves centrality exactly once (cached-fresh, child map,
-or a legitimate all-zero map for an edgeless corpus). A recall against that built
-graph must reuse the resolved centrality, never trigger a fresh sampled-betweenness
-pass per recall.
-
-On an edgeless corpus every node's betweenness is identically zero, so a guard that
-keys the recompute on ``not np.any(centrality_arr)`` fires on EVERY recall — the
-O(N) recompute then dominates p95 at scale. The at-most-once-per-build contract is
-delivered by a build-stamped "centrality resolved" flag: once a graph is built, the
-recall path reads the resolved map and never recomputes.
-
-This test installs a counting spy around the lazily-imported
-``centrality_for_runtime`` and asserts it fires at most once across M recalls.
-"""
 from __future__ import annotations
 
 import pytest
@@ -46,14 +30,8 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 def test_recall_does_not_recompute_centrality_per_recall(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Across M recalls against one built graph the betweenness recompute fires
-    at most once. RED on the per-recall-recompute guard (fires M times on an
-    edgeless corpus); GREEN once the build stamps centrality as resolved."""
     from tests.test_pipeline_perf import _seed_store
 
-    # Edgeless corpus (plain inserts, no boost_edges): betweenness is identically
-    # zero, exactly the condition that makes np.any(centrality_arr) False on
-    # every recall.
     store, embedder, graph, assignment, rich_club = _seed_store(
         tmp_path, n=300, seed=0,
     )
@@ -65,8 +43,6 @@ def test_recall_does_not_recompute_centrality_per_recall(
         call_count["n"] += 1
         return real_centrality_for_runtime(g)
 
-    # Patch on the module object so the pipeline's lazy
-    # `from iai_mcp.centrality_approx import centrality_for_runtime` binds the spy.
     monkeypatch.setattr(
         centrality_approx,
         "centrality_for_runtime",

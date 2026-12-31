@@ -176,8 +176,6 @@ def test_bundle_over_cap_no_store_logs_then_raises(caplog) -> None:
         with pytest.raises(BundleCapacityError):
             bundle(pairs)
 
-    # EMIT-THEN-RAISE contract: with store=None and n > max_pairs, the saturation
-    # signal must still be recorded (degraded to a log-only emit) before the raise.
     saturation_logs = [
         r for r in caplog.records
         if r.levelno >= logging.ERROR

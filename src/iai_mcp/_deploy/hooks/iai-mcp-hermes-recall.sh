@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Hermes pre_llm_call adapter: first turn gets the session-start recall,
-# later turns the per-turn slice; output rides Hermes {"context": ...}
-# envelope, which appends to the user message without touching the system
-# prompt. Fail-safe: empty stdout + exit 0 on any error.
 set -u
 input=$(cat 2>/dev/null || true)
 here="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
@@ -39,5 +35,5 @@ except Exception:
 if text.strip():
     print(json.dumps({"context": text}))
 '
-printf '%s' "$input" | python3 -c "$PY_SCRIPT" "$here" 2>/dev/null || true
+printf '%s' "$input" | python3 -I -X utf8 -c "$PY_SCRIPT" "$here" 2>/dev/null || true
 exit 0

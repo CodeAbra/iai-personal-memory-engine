@@ -66,8 +66,6 @@ def test_uninstall_removes_per_turn_recall_entry_and_script(fake_home):
 
 
 def test_uninstall_keeps_turn_capture_removal_independent(fake_home):
-    # Both UserPromptSubmit hooks (turn-capture + per-turn recall) must be
-    # removed without one filter pass resurrecting or shadowing the other.
     from iai_mcp import cli as cli_mod
 
     cli_mod.cmd_capture_hooks_install(argparse.Namespace())

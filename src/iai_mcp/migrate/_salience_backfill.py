@@ -1,16 +1,3 @@
-"""Backfill the value signal (salience + entity/AAAK coverage) across the
-entire existing store.
-
-Two metadata-only mutation classes, both monotonic/idempotent, neither ever
-touching ``literal_surface``:
-- entity/AAAK: reuses ``backfill_entity_anchors`` verbatim (no re-derivation).
-- salience: the capture-time composite (``classify_salience``) for ordinary
-  rows, and the cluster-size rule (existing ``cls_summary`` rows -> notable)
-  for pre-existing summaries that predate that rule, via
-  ``raise_salience_level_if_higher`` (raise-only, never lowers).
-
-Dry-run by default; ``--apply`` snapshots the store dir first.
-"""
 from __future__ import annotations
 
 import json
@@ -39,8 +26,8 @@ def backfill_salience(
         src_hippo = iai_root / "hippo"
         snapshot_source = src_hippo if src_hippo.exists() else iai_root
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        # A rerun within the same second must never collide with the prior
-        # snapshot -- try successive suffixes rather than overwriting it.
+        # A rerun within the same second must never collide with the prior snapshot --
+        # try successive suffixes rather than overwriting it.
         for suffix in ("", "-2", "-3", "-4", "-5"):
             snap = iai_root / f"hippo-pre-salience-backfill-{ts}{suffix}"
             try:
@@ -121,17 +108,13 @@ def backfill_salience(
                         promoted += 1
                     else:
                         final_level = salience_level
-                except Exception as exc:  # noqa: BLE001 -- one bad record must not abort the sweep
+                except Exception as exc:  # noqa: BLE001
                     errors.append(f"{rid_s}: apply: {type(exc).__name__}: {exc}")
                     final_level = salience_level
         projected_dist[final_level] = projected_dist.get(final_level, 0) + 1
 
     cache_invalidated = False
     if apply and promoted:
-        # The runtime-graph cache key covers record/edge counts only, and
-        # this sweep changes neither — a daemon rebooting onto the cached
-        # graph would serve pre-backfill salience marks. Dropping the cache
-        # forces a rebuild from the store.
         from iai_mcp.runtime_graph_cache import CACHE_FILENAME
 
         cache_root = Path(store_path) if store_path is not None else Path(store.root)

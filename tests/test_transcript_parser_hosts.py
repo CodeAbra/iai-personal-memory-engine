@@ -95,10 +95,6 @@ class TestCodexRegression:
 
 
 class TestManualImportPaths:
-    """capture_transcript and write_deferred_captures share the same parser
-    as the hook path — a Cursor or Antigravity transcript imported manually
-    must not silently capture zero turns."""
-
     def test_write_deferred_captures_parses_cursor_and_antigravity(
         self, tmp_path, monkeypatch,
     ) -> None:

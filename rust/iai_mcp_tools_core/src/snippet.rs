@@ -1,15 +1,3 @@
-//! Query-time snippet extraction: given a hit file already known from a
-//! search result, re-reads it and returns a bounded window of the lines
-//! most relevant to the query. The on-disk index carries no offsets (see
-//! `segment.rs`'s frozen v1 payload), so this is necessarily a fresh read
-//! at query time, not an index lookup -- content may have changed since
-//! the file was indexed; that staleness window is accepted, never solved.
-//!
-//! Line selection reuses the crate's own fuzzy `tokenize()` (the same
-//! tokenizer that built the postings), so the highlighted line is
-//! consistent with why the file ranked, rather than a stricter exact-token
-//! match that could select a different line -- or none at all.
-
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -17,29 +5,10 @@ use std::io::Read;
 
 use super::tokenize::{feature_id, tokenize};
 
-/// Per-hit line cap default. Distinct constant from `exec::tail`'s
-/// byte-offset caps -- this one bounds a line-indexed window, not a
-/// file-offset stream, so it is not shared with that module.
 pub const SNIPPET_LINE_CAP: usize = 10;
 
-/// Upper bound on bytes read per hit before line-selection runs. Every
-/// hit file is re-read fresh at query time (no offset in the index), so
-/// an unbounded read on a huge matching file would load it whole, once
-/// per hit, on every search call that ranks it -- this caps that cost
-/// regardless of file size.
 pub(crate) const MAX_SNIPPET_READ_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Reads `path` and returns `(line_start_1based, line_end_1based,
-/// snippet_text, elided_lines)`. `line_start`/`line_end` are both 0 on an
-/// empty file (0-length range, never an error). `elided_lines` counts
-/// query-matching lines that exist in the file but fall outside the
-/// returned window -- 0 when every matching line is shown or nothing
-/// matched at all. The read is capped at `MAX_SNIPPET_READ_BYTES`; a
-/// file larger than that is line-selected from its truncated prefix
-/// only, never read past the cap. A genuinely non-UTF-8 file returns
-/// `InvalidData`; only an incomplete trailing byte sequence introduced
-/// by the cap itself cutting mid-character is tolerated, by dropping
-/// that incomplete tail.
 pub fn extract_snippet(path: &str, query: &str, line_cap: usize) -> io::Result<(usize, usize, String, usize)> {
     let mut file = fs::File::open(path)?;
     let mut buf = Vec::new();
@@ -59,12 +28,6 @@ fn line_feature_ids(line: &str) -> HashSet<u32> {
     tokenize(line).iter().map(|t| feature_id(t)).collect()
 }
 
-/// Pure line-selection core, no I/O -- the anchor line is the query's
-/// highest-overlap line (lowest line number breaks a tie), and the
-/// returned window is a CONTIGUOUS run of at most `line_cap` lines
-/// starting at that anchor. A window is never widened to also cover a
-/// second high-overlap line far away in the file -- the per-hit line cap
-/// is a hard bound, not a target the window stretches to reach.
 fn select_snippet(text: &str, query: &str, line_cap: usize) -> (usize, usize, String, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
@@ -103,7 +66,7 @@ fn select_snippet(text: &str, query: &str, line_cap: usize) -> (usize, usize, St
     };
 
     let start = anchor;
-    let end = (start + cap).min(total); // exclusive, 0-based
+    let end = (start + cap).min(total);
     let window_matches = matching_indices
         .iter()
         .filter(|&&i| i >= start && i < end)
@@ -167,8 +130,7 @@ mod tests {
         }
         let (start, end, _snippet, elided) = select_snippet(&text, "marker_token_far_apart", 10);
         assert!(end - start + 1 <= 10);
-        assert_eq!(start, 4); // 0-based index 3 -> 1-based line 4
-        // The second far-apart match (index 480) falls outside the window.
+        assert_eq!(start, 4);
         assert_eq!(elided, 1);
     }
 
@@ -181,7 +143,7 @@ mod tests {
         let (start, end, snippet, elided) =
             extract_snippet(path.to_str().unwrap(), "zebracorn", SNIPPET_LINE_CAP).unwrap();
         assert_eq!(start, 1);
-        assert_eq!(end, 2); // both file lines fit under the default line cap
+        assert_eq!(end, 2);
         assert!(snippet.contains("zebracorn_finder"));
         assert_eq!(elided, 0);
     }
@@ -197,10 +159,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("huge.py");
         let filler_line = "filler_line_padding_to_grow_the_file_size\n";
-        // A marker line placed well past MAX_SNIPPET_READ_BYTES must never
-        // be seen -- proving the read genuinely stops at the cap rather
-        // than merely capping how much of an already-fully-read buffer is
-        // scanned.
         let past_cap_lines = (MAX_SNIPPET_READ_BYTES as usize) / filler_line.len() + 1000;
         let mut content = filler_line.repeat(past_cap_lines);
         content.push_str("zzz_marker_past_the_cap_zzz\n");
@@ -221,20 +179,12 @@ mod tests {
     fn extract_snippet_still_errors_on_a_genuinely_non_utf8_file() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("binary.bin");
-        // An interior invalid byte well before the cap must still error --
-        // only a cap-induced incomplete trailing sequence is tolerated.
         std::fs::write(&path, [b'a', b'b', 0xff, b'c', b'd']).unwrap();
 
         let result = extract_snippet(path.to_str().unwrap(), "query", SNIPPET_LINE_CAP);
         assert!(result.is_err());
     }
 
-    /// Pinned per the `FROZEN_GATE_THRESHOLD` discipline (fusion.rs) --
-    /// update this value together with this test, never after the fact.
-    /// The Python side (`tools/__init__.py`'s own `SNIPPET_LINE_CAP`)
-    /// passes this same numeric value as the `line_cap` argument; the two
-    /// constants are not shared across the language boundary and must be
-    /// kept in sync by hand.
     #[test]
     fn snippet_line_cap_is_pinned() {
         assert_eq!(SNIPPET_LINE_CAP, 10);

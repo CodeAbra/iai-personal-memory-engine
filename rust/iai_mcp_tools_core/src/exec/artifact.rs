@@ -1,7 +1,3 @@
-//! Artifact store: one directory per run under `{IAI_TOOLS_ROOT}/artifacts/{run_id}/`,
-//! holding `stdout.log`, `stderr.log`, and `meta.json`. Owner-only `0600` on
-//! unix; not permission-restricted on a platform without unix mode bits.
-
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
@@ -22,17 +18,11 @@ pub struct RunMeta {
     pub cmd: String,
     pub args: Vec<String>,
     pub pid: u32,
-    /// The POSIX process-group id on a platform that has one; a negative
-    /// sentinel where it does not.
     pub pgid: i32,
     pub started_at: u128,
     pub exit_code: Option<i32>,
     pub stdout_offset: u64,
     pub stderr_offset: u64,
-    /// Whether resource caps were enforced for this run: `true` where the
-    /// platform applies `setrlimit` (a failed `setrlimit` in `pre_exec`
-    /// fails the spawn itself, so every persisted unix run has this set),
-    /// `false` where the platform has no such mechanism.
     pub rlimits_applied: bool,
 }
 
@@ -51,8 +41,6 @@ pub fn tools_root() -> Result<PathBuf, ExecError> {
     Ok(PathBuf::from(home).join(".iai-tools"))
 }
 
-/// Nanos+pid prefix gives cross-restart/cross-process uniqueness; the
-/// process-local sequence gives intra-process uniqueness -- no UUID crate.
 pub fn new_run_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -67,14 +55,6 @@ pub fn run_dir(run_id: &str) -> Result<PathBuf, ExecError> {
     run_dir_under(&tools_root()?, run_id)
 }
 
-/// Every path built from a caller-supplied `run_id` MUST go through this
-/// check first -- the sole choke point that keeps `root.join("artifacts").join(run_id)`
-/// from ever escaping the artifact root via `..`/absolute-path substitution.
-/// Allowlist, not denylist: accepts only the exact shape `new_run_id()`
-/// produces (three lowercase-hex groups joined by `-`), so anything a
-/// generator never emits -- traversal segments, absolute paths, non-ASCII,
-/// stray separators -- is rejected by construction rather than by
-/// enumerating forbidden characters.
 fn validate_run_id(run_id: &str) -> Result<(), ExecError> {
     fn is_lower_hex_group(s: &str) -> bool {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -89,8 +69,6 @@ fn validate_run_id(run_id: &str) -> Result<(), ExecError> {
     )))
 }
 
-/// Create-new semantics on the leaf directory: fails on collision, so the
-/// create-time chmod 0o600 on its files is never a no-op on a reused path.
 fn run_dir_under(root: &Path, run_id: &str) -> Result<PathBuf, ExecError> {
     validate_run_id(run_id)?;
     let artifacts = root.join("artifacts");
@@ -126,9 +104,6 @@ pub fn create_artifact_file(dir: &Path, name: &str) -> Result<(File, PathBuf), E
     Ok((file, path))
 }
 
-/// `meta.json`'s first write creates it at 0o600 (the run dir is always
-/// fresh, so this is never a reused-file no-op); later writes within the
-/// SAME run (offset persistence) reuse that already-0o600 file.
 pub fn write_meta(dir: &Path, meta: &RunMeta) -> Result<(), ExecError> {
     let path = dir.join("meta.json");
     let json = serde_json::to_vec_pretty(meta)?;
@@ -146,9 +121,6 @@ pub fn read_meta(dir: &Path) -> Result<RunMeta, ExecError> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// Serializes every test in this crate that mutates the process-global
-/// `IAI_TOOLS_ROOT` env var -- each `#[test]` fn runs on its own thread, so
-/// without this lock two such tests can race on the shared env var.
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

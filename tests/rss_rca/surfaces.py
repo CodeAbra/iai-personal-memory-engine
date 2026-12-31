@@ -1,25 +1,3 @@
-"""Nine-surface attribution registry for the RSS RCA harness.
-
-Each surface couples a file:line evidence pattern (lifted verbatim from the
-phase research per-surface tables) with a classification rule that combines a
-tracemalloc snapshot diff (Python + numpy domain), the macOS ``vmmap -resident``
-text dump, and a per-cycle internal-probe state dict (HNSW counts, SQLite
-PRAGMAs, gc instance counts) into one of:
-
-- ``CONFIRMED-LEAKING``: per-cycle steady-state growth above the surface's
-  threshold, with a falsifiable signal documented in the row.
-- ``CONFIRMED-CLEAN``: per-cycle steady-state growth below the surface's
-  threshold AND the surface was actually exercised (the harness saw at least
-  some allocation against the file:line pattern across the run).
-- ``INDETERMINATE``: the surface could not be measured at this scale (e.g. an
-  un-exercised codepath, or vmmap unavailable on Linux, or a transient peak
-  the snapshot pattern cannot catch). Includes an attribution-gap reason.
-
-The classification is intentionally a deterministic, threshold-based function
-of the inputs rather than an ML model — the planner consuming
-RCA-FINDINGS.md needs reproducible attributions.
-"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Sequence
@@ -28,42 +6,19 @@ if TYPE_CHECKING:
     import tracemalloc
 
 
-# Classification labels — kept as module-level constants so callers can compare
-# against them without re-typing the strings.
 LEAKING: str = "CONFIRMED-LEAKING"
 CLEAN: str = "CONFIRMED-CLEAN"
 INDETERMINATE: str = "INDETERMINATE"
 
 
-# Nine surface registry. Each row is a dict with:
-#   id: 1..9 (stable surface ordering)
-#   name: human-readable label
-#   files_lines: tuple of "file:line" strings lifted from research
-#   tm_patterns: tuple of substrings that match against
-#       ``stat.traceback[0].filename`` so the tracemalloc diff is filtered to
-#       this surface's allocation sites without coupling to absolute paths.
-#   attribution_method: short label describing how the surface is measured
-#       (tracemalloc-python, tracemalloc-numpy, vmmap-anonymous,
-#        vmmap-file-backed-mmap, internal-probe, or hybrid).
-#   prior_hypothesis: the research-derived expectation (CLEAN-by-design /
-#       LEAKING-hypothesized / INDETERMINATE) — surfaces in the table get this
-#       label as a fallback classification if the harness produced no
-#       discriminating evidence at the run scale.
-#   threshold_kb_clean: per-cycle steady-state growth ≤ this in KB is CLEAN.
-#   threshold_kb_leaking: per-cycle steady-state growth ≥ this in KB is
-#       LEAKING; values strictly between the two thresholds resolve via the
-#       prior hypothesis.
-#   recommended_fix: one-line fix description for the ranked fix list.
 SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 1,
         "name": "Capture buffers",
-        "files_lines": (
-            "events.py:43",
-            "events.py:111",
-            "_buffers.py:16",
-            "_buffers.py:72",
-            "peri_event_buffer.py:29",
+        "files": (
+            "events.py",
+            "_buffers.py",
+            "peri_event_buffer.py",
         ),
         "tm_patterns": (
             "iai_mcp/events.py",
@@ -82,10 +37,8 @@ SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 2,
         "name": "HNSW standby buffer",
-        "files_lines": (
-            "hippo/_db.py:441",
-            "hippo/_db.py:443-459",
-            "hippo/_db.py:530-537",
+        "files": (
+            "hippo/_db.py",
         ),
         "tm_patterns": (),
         "attribution_method": "internal-probe + vmmap-anonymous",
@@ -101,9 +54,8 @@ SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 3,
         "name": "SQLite page cache",
-        "files_lines": (
-            "hippo/_db.py:121",
-            "hippo/_db.py:127-130",
+        "files": (
+            "hippo/_db.py",
         ),
         "tm_patterns": (
             "iai_mcp/hippo/_db.py",
@@ -122,9 +74,9 @@ SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 4,
         "name": "Rust embedder",
-        "files_lines": (
-            "embed.py:107",
-            "daemon/__init__.py:616-635",
+        "files": (
+            "embed.py",
+            "daemon/__init__.py",
         ),
         "tm_patterns": (
             "iai_mcp/embed.py",
@@ -141,10 +93,8 @@ SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 5,
         "name": "lilli HD tier vectors",
-        "files_lines": (
-            "lilli/tiers/bsc.py:19",
-            "lilli/tiers/bsc.py:78-87",
-            "lilli/tiers/bsc.py:141-149",
+        "files": (
+            "lilli/tiers/bsc.py",
             "lilli/tiers/fhrr.py",
             "lilli/tiers/sparse_vsa.py",
         ),
@@ -163,14 +113,8 @@ SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 6,
         "name": "Numba JIT cache",
-        "files_lines": (
-            "mosaic.py:10",
-            "mosaic.py:387",
-            "mosaic.py:408",
-            "mosaic.py:448",
-            "mosaic.py:485",
-            "mosaic.py:542",
-            "mosaic.py:634",
+        "files": (
+            "mosaic.py",
         ),
         "tm_patterns": (),
         "attribution_method": "vmmap-anonymous + USS-residual",
@@ -185,11 +129,8 @@ SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 7,
         "name": "PyArrow accumulators",
-        "files_lines": (
-            "maintenance.py:18",
-            "maintenance.py:19-50",
-            "maintenance.py:243-249",
-            "maintenance.py:305-312",
+        "files": (
+            "maintenance.py",
         ),
         "tm_patterns": (
             "iai_mcp/maintenance.py",
@@ -207,11 +148,9 @@ SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 8,
         "name": "Drain worker pool",
-        "files_lines": (
-            "capture.py:714",
-            "capture.py:834",
-            "daemon/__init__.py:956-960",
-            "daemon/__init__.py:1046-1047",
+        "files": (
+            "capture.py",
+            "daemon/__init__.py",
         ),
         "tm_patterns": (
             "iai_mcp/capture.py",
@@ -228,10 +167,8 @@ SURFACES: tuple[dict[str, Any], ...] = (
     {
         "id": 9,
         "name": "SCHEMA_MINE intermediate",
-        "files_lines": (
-            "lilli/cycle/schema.py:67-96",
-            "lilli/cycle/schema.py:68",
-            "lilli/cycle/schema.py:72",
+        "files": (
+            "lilli/cycle/schema.py",
         ),
         "tm_patterns": (
             "iai_mcp/lilli/cycle/schema.py",
@@ -243,7 +180,7 @@ SURFACES: tuple[dict[str, Any], ...] = (
         "recommended_fix": (
             "stream-and-aggregate the record column iter without "
             "materializing all rows into a list — drop the list(...) wrapper "
-            "at schema.py:68 and hold only the pair_counts dict"
+            "in schema.py and hold only the pair_counts dict"
         ),
     },
 )
@@ -253,13 +190,6 @@ def _sum_size_diff_for_patterns(
     diff: "list[tracemalloc.StatisticDiff] | None",
     patterns: Sequence[str],
 ) -> tuple[int, int]:
-    """Return ``(size_diff_bytes, hit_count)`` summed over patterns.
-
-    Iterates the snapshot diff once and accumulates ``stat.size_diff`` for
-    every frame whose top-of-stack filename contains any of the listed
-    pattern substrings. Returns zero-size and zero-hit when ``diff`` is None
-    (smoke-test stub path) or empty.
-    """
     if not diff or not patterns:
         return 0, 0
     total = 0
@@ -289,15 +219,6 @@ def _classify_by_threshold(
     measured: bool,
     indeterminate_reason: str | None = None,
 ) -> tuple[str, str]:
-    """Return ``(classification, evidence_suffix)`` for a tracemalloc-attributed surface.
-
-    The threshold pair on each surface gives a deterministic ternary mapping:
-    growth below the clean threshold maps to ``CLEAN`` (if the harness saw
-    *any* allocation against the surface so we know the codepath was
-    exercised), growth above the leaking threshold maps to ``LEAKING``, and
-    the in-between band resolves via the prior research hypothesis so a
-    borderline reading does not flip-flop between runs.
-    """
     if not measured:
         reason = indeterminate_reason or (
             "no allocation observed against this surface in the harness — "
@@ -322,7 +243,6 @@ def _classify_hnsw_standby(
     state: dict[str, Any],
     prior_state: dict[str, Any] | None,
 ) -> tuple[str, float, str]:
-    """Surface 2 — return ``(classification, kb_per_cycle, evidence)``."""
     cap = state.get("hnsw_standby_capacity")
     count = state.get("hnsw_standby_count")
     if cap is None or count is None:
@@ -336,7 +256,7 @@ def _classify_hnsw_standby(
     if prior_cap is None:
         return INDETERMINATE, 0.0, "prior cycle had no standby buffer"
     cap_growth = int(cap) - int(prior_cap)
-    bytes_per_slot = 1536  # M=16 × 4 + dim 384 × 4 ≈ 1.5 KB per element
+    bytes_per_slot = 1536
     kb_growth = max(0.0, cap_growth * bytes_per_slot / 1024.0)
     if cap_growth <= 0:
         return CLEAN, 0.0, (
@@ -361,7 +281,6 @@ def _classify_sqlite_page_cache(
     prior_state: dict[str, Any] | None,
     surface: dict[str, Any],
 ) -> tuple[str, float, str]:
-    """Surface 3 — combine tracemalloc and PRAGMA probes."""
     tm_bytes, hits = _sum_size_diff_for_patterns(diff_py, surface["tm_patterns"])
     tm_kb = max(0.0, tm_bytes / 1024.0)
 
@@ -395,7 +314,6 @@ def _classify_rust_embedder(
     state: dict[str, Any],
     prior_state: dict[str, Any] | None,
 ) -> tuple[str, float, str]:
-    """Surface 4 — gc instance count probe."""
     instances = state.get("embedder_instances")
     if instances is None:
         return INDETERMINATE, 0.0, "Embedder instance count not captured"
@@ -414,7 +332,6 @@ def _classify_numba(
     prior_state: dict[str, Any] | None,
     cycle_idx: int,
 ) -> tuple[str, float, str]:
-    """Surface 6 — USS residual after the first cycle should be stable."""
     if prior_state is None or cycle_idx == 0:
         return INDETERMINATE, 0.0, (
             "first cycle (cold) — JIT compile is a one-time boot cost, "
@@ -449,13 +366,6 @@ def classify_all(
     *,
     cycle_idx: int = 0,
 ) -> list[dict[str, Any]]:
-    """Return one row per surface for the RCA findings table.
-
-    Each row is a dict with ``id``, ``name``, ``classification``,
-    ``kb_per_cycle``, ``evidence``, ``recommended_fix``, ``files_lines``,
-    ``attribution_method`` so the harness can render the per-surface table
-    and the ranked fix list directly without further per-surface logic.
-    """
     rows: list[dict[str, Any]] = []
     for surface in SURFACES:
         sid = int(surface["id"])
@@ -548,7 +458,7 @@ def classify_all(
                 kb, surface, measured=hits > 0,
                 indeterminate_reason=(
                     "SCHEMA_MINE did not produce a tracemalloc hit at "
-                    "schema.py:68/72 — auto-induction may not have fired at "
+                    "schema.py — auto-induction may not have fired at "
                     "this corpus scale or with this tag distribution"
                 ),
             )
@@ -568,7 +478,7 @@ def classify_all(
             "kb_per_cycle": float(kb),
             "evidence": evidence,
             "recommended_fix": surface["recommended_fix"],
-            "files_lines": surface["files_lines"],
+            "files": surface["files"],
             "attribution_method": surface["attribution_method"],
         })
 
@@ -579,15 +489,6 @@ def render_findings_md(
     rows: Sequence[dict[str, Any]],
     run_metadata: dict[str, Any],
 ) -> str:
-    """Render the RCA-FINDINGS.md body for the harness output directory.
-
-    Schema matches the planner-consumed format documented in the phase
-    research §Expected Output: header block with run metadata, executive
-    summary (top-3 ranked), harness description, full 9-row per-surface
-    table, ranked fix list (LEAKING first then INDETERMINATE), untested
-    surfaces section (any row that ended INDETERMINATE), threshold
-    suggestion table, and sources-of-per-cycle-data pointer.
-    """
     iso_ts = run_metadata.get("iso_ts", "")
     n = run_metadata.get("n_records", 0)
     dim = run_metadata.get("dim", 0)
@@ -672,7 +573,7 @@ def render_findings_md(
         "|---|---------|----------------|----------|-------------|-----------------|"
     )
     for row in rows:
-        files = ", ".join(row["files_lines"])
+        files = ", ".join(row["files"])
         lines.append(
             f"| {row['id']} | {row['name']} | {row['classification']} | "
             f"{row['kb_per_cycle']:.0f} | {files} | {row['recommended_fix']} |"
@@ -689,8 +590,7 @@ def render_findings_md(
     lines.append("")
     if leaking:
         lines.append(
-            "Sorted by KB/cycle impact; planner consumes this for the "
-            "follow-up per-surface fix phases."
+            "Sorted by KB/cycle impact."
         )
         lines.append("")
         for rank, row in enumerate(leaking, start=1):
@@ -723,7 +623,7 @@ def render_findings_md(
 
     lines.append("## Threshold Suggestion")
     lines.append("")
-    lines.append("Theoretical warm plateau target (post-fix):")
+    lines.append("Theoretical warm plateau target:")
     lines.append("")
     lines.append("| Contributor | Bytes |")
     lines.append("|-------------|-------|")
@@ -734,7 +634,7 @@ def render_findings_md(
     lines.append("| HNSW standby index (same) | ~38 MB |")
     lines.append("| SQLite page cache (capped 64 MB) | ~64 MB |")
     lines.append("| Drain peak transient (250 events × ~10 KB) | ~3 MB |")
-    lines.append("| SCHEMA_MINE intermediate (post-fix streaming) | ~5 MB |")
+    lines.append("| SCHEMA_MINE intermediate (streaming) | ~5 MB |")
     lines.append("| HippoDB connection + label_map | ~20 MB |")
     lines.append("| Misc Python objects (gc heap, asyncio loop, etc) | ~150 MB |")
     lines.append("| **Subtotal** | **~650 MB** |")
@@ -744,7 +644,7 @@ def render_findings_md(
     lines.append("")
     lines.append(
         "Current cap of 4.0 GB at `src/iai_mcp/daemon/_watchdog.py` is "
-        "operating as a band-aid; subsequent fix-shipping phases should "
+        "a workaround; it should "
         "converge to the 2.0 GB cap as the leaking surfaces are addressed."
     )
     lines.append("")
@@ -758,7 +658,7 @@ def render_findings_md(
     )
     lines.append(
         "- `vmmap-cycle-N.txt` — full `vmmap -resident` text dump per cycle "
-        "on macOS; raw text only so the planner can do its own diff."
+        "on macOS; raw text only, for manual diffing."
     )
     lines.append(
         "- `tracemalloc-top-cycle-N.txt` — top 30 file:line allocations from "

@@ -34,8 +34,8 @@ def _seed_two_hop_gold(store, cue_vec: "list | None") -> None:
     ann_top_k = {r.id for r, _ in store.query_similar(cue_vec, k=K_CANDIDATES)}
     assert UUID(int=5) not in ann_top_k, (
         f"PRECONDITION FAILED: structural-only gold UUID(5) is a "
-        f"DIRECT ANN top-{K_CANDIDATES} hit — the 2-hop spread is not "
-        f"load-bearing.  store size={store.active_records_count()}."
+        f"DIRECT ANN top-{K_CANDIDATES} hit — the test does not "
+        f"exercise the 2-hop spread.  store size={store.active_records_count()}."
     )
 
 
@@ -201,7 +201,7 @@ def test_down_hippocampus_led_never_empty_never_hangs(
 
 def test_capture_and_last_flow(live_daemon: SimpleNamespace) -> None:
     nonce = uuid4().hex[:12]
-    marker_text = f"a load-bearing live-gate decision marker {nonce}"
+    marker_text = f"a live-gate decision marker {nonce}"
 
     result_cap = live_daemon.iai("capture", marker_text)
     assert result_cap.returncode == 0, (
@@ -336,7 +336,7 @@ def test_asleep_settled_in_process_structural_under_bound(
     if load1 > _LATENCY_SKIP_LOAD:
         pytest.skip(
             f"os.getloadavg()[0]={load1:.1f} > {_LATENCY_SKIP_LOAD} — "
-            "skipping latency assert to avoid false-fail under high load (REL-03)"
+            "skipping latency assert to avoid false-fail under high load"
         )
 
     cli_env = dict(os.environ)
@@ -385,7 +385,7 @@ def test_asleep_settled_in_process_structural_under_bound(
 
     assert UUID_TWO_HOP_SURFACE in surfaces, (
         f"ASLEEP-SETTLED STRUCTURAL GOLD MISSING: {UUID_TWO_HOP_SURFACE!r} not in surfaces.\n"
-        f"With EX free and lifecycle=SLEEP, the in-process recall path (LAT-05) "
+        f"With EX free and lifecycle=SLEEP, the in-process recall path "
         f"must run the 2-hop spread and surface the structural-only gold.\n"
         f"A recency degrade would miss this gold — its absence means the "
         f"asleep short-circuit path degraded instead of running structural recall.\n"
@@ -396,7 +396,7 @@ def test_asleep_settled_in_process_structural_under_bound(
 
     assert best_elapsed < _LATENCY_BOUND_S, (
         f"ASLEEP-SETTLED: best-of-{_LATENCY_BEST_OF_N} latency "
-        f"{best_elapsed:.3f} s > {_LATENCY_BOUND_S} s (REL-03 structural bound).\n"
+        f"{best_elapsed:.3f} s > {_LATENCY_BOUND_S} s (structural bound).\n"
         f"The in-process settled-asleep path must complete structural recall "
         f"under {_LATENCY_BOUND_S} s on a lightly loaded machine.\n"
         f"If this is a CI load issue, the os.getloadavg skip guard (above) "

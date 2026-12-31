@@ -1,12 +1,3 @@
-"""Static (no-import) guard: iai_mcp_native is imported by embed_worker.py
-only, never by any other file in the tools subsystem or its two
-console-script entrypoints.
-
-Source text is parsed with `ast` -- these modules are never imported to
-inspect them, since importing embed_worker would load the brain's native
-extension into THIS test process.
-"""
-
 from __future__ import annotations
 
 import ast

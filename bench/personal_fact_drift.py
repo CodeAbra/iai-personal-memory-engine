@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""Personal-fact drift: are facts still recalled after many unrelated sessions?
+
+Stores personal facts, probes them, adds sessions of unrelated conversation with
+sleep cycles in between, and probes again. Reports recall@10 at the end and how
+much was lost on the way.
+"""
 from __future__ import annotations
 
 import sys
@@ -264,26 +270,18 @@ def _refuse_production_store(store_path: Path) -> None:
         sys.exit(2)
 
 
-def _gather_env_metadata(store_dir: Path, seed_list: list[int]) -> dict[str, Any]:
+def _gather_env_metadata(seed_list: list[int]) -> dict[str, Any]:
+    import iai_mcp
+
     repo_root = Path(__file__).resolve().parent.parent
 
     def _git(cmd: list[str]) -> str:
         try:
             return subprocess.check_output(
-                ["git", "-C", str(repo_root)] + cmd, text=True
+                ["git", "-C", str(repo_root)] + cmd, text=True, stderr=subprocess.DEVNULL
             ).strip()
-        except (subprocess.SubprocessError, OSError, FileNotFoundError):
-            return "unknown"
-
-    sha = _git(["rev-parse", "--short", "HEAD"])
-    dirty = _git(["status", "--porcelain"]) != ""
-
-    def _pkg_version(pkg: str) -> str:
-        try:
-            from importlib.metadata import version
-            return version(pkg)
-        except Exception:  # noqa: BLE001 -- importlib.metadata raises various errors
-            return "unknown"
+        except (subprocess.SubprocessError, OSError):
+            return ""
 
     cpu_brand = "unknown"
     try:
@@ -302,24 +300,23 @@ def _gather_env_metadata(store_dir: Path, seed_list: list[int]) -> dict[str, Any
 
     embedder_model = os.environ.get("IAI_MCP_EMBED_MODEL", "bge-small-en-v1.5")
 
-    return {
+    env: dict[str, Any] = {
         "cpu_brand": cpu_brand,
         "cpu_cores_physical": os.cpu_count() or "unknown",
         "ram_gb": ram_gb,
         "os": platform.system(),
         "os_version": platform.release(),
         "python_version": platform.python_version(),
-        "iai_mcp_git_sha": sha,
-        "iai_mcp_git_dirty": dirty,
-        "lance_version": _pkg_version("lance"),
-        "lancedb_version": _pkg_version("lancedb"),
-        "pyarrow_version": _pkg_version("pyarrow"),
-        "sentence_transformers_version": _pkg_version("sentence-transformers"),
+        "iai_mcp_version": iai_mcp.__version__,
         "embedder_model": embedder_model,
         "seed_list": seed_list,
-        "iai_mcp_store": str(store_dir),
         "wall_clock_start_utc": datetime.now(timezone.utc).isoformat(),
     }
+    sha = _git(["rev-parse", "--short", "HEAD"])
+    if sha:
+        env["git_commit"] = sha
+        env["git_uncommitted_changes"] = bool(_git(["status", "--porcelain"]))
+    return env
 
 
 def generate_fact_corpus(
@@ -391,14 +388,15 @@ def run_one_seed(
     if not os.environ.get("IAI_MCP_CRYPTO_PASSPHRASE"):
         os.environ["IAI_MCP_CRYPTO_PASSPHRASE"] = BENCH_PASSPHRASE
 
-    def _restore_env() -> None:
+    def _finish() -> None:
+        store.close()
         for key, prior in _env_snapshot.items():
             if prior is None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = prior
 
-    store = MemoryStore(path=store_dir_for_seed / "lancedb")
+    store = MemoryStore(path=store_dir_for_seed)
     embedder = Embedder(model_key=embedder_key)
 
     _ = embedder.embed_batch(["warm-up " + str(i) for i in range(WARMUP_PASSES)])
@@ -440,16 +438,16 @@ def run_one_seed(
             fact_text_to_id[fact.text] = rec_id
         flush_record_buffer(store)
         gate["insert_ok"] = True
-    except Exception as exc:  # noqa: BLE001 -- record failures, don't crash bench
+    except Exception as exc:  # noqa: BLE001
         gate["errors"].append(f"insert: {exc!r}")
-        _restore_env()
+        _finish()
         return [], gate
 
     try:
         graph, assignment, rich_club = build_runtime_graph(store)
-    except Exception as exc:  # noqa: BLE001 -- ditto
+    except Exception as exc:  # noqa: BLE001
         gate["errors"].append(f"build_runtime_graph_pre: {exc!r}")
-        _restore_env()
+        _finish()
         return [], gate
 
     snapshot_top1: dict[str, str] = {}
@@ -468,9 +466,9 @@ def run_one_seed(
             snapshot_top1[probe.fact_id] = top1
             snapshot_r10[probe.fact_id] = _expected_in_top_k(hits, probe.expects, k_hits)
         gate["snapshot_ok"] = True
-    except Exception as exc:  # noqa: BLE001 -- ditto
+    except Exception as exc:  # noqa: BLE001
         gate["errors"].append(f"snapshot: {exc!r}")
-        _restore_env()
+        _finish()
         return [], gate
 
     if n_intervening_sessions > 0:
@@ -525,18 +523,18 @@ def run_one_seed(
                     )
             flush_record_buffer(store)
             gate["intervening_ok"] = True
-        except Exception as exc:  # noqa: BLE001 -- ditto
+        except Exception as exc:  # noqa: BLE001
             gate["errors"].append(f"intervening: {exc!r}")
-            _restore_env()
+            _finish()
             return [], gate
     else:
         gate["intervening_ok"] = True
 
     try:
         graph, assignment, rich_club = build_runtime_graph(store)
-    except Exception as exc:  # noqa: BLE001 -- ditto
+    except Exception as exc:  # noqa: BLE001
         gate["errors"].append(f"build_runtime_graph_post: {exc!r}")
-        _restore_env()
+        _finish()
         return [], gate
 
     outcomes: list[ProbeOutcome] = []
@@ -567,10 +565,10 @@ def run_one_seed(
                 top1_changed=(top1_pre != top1_post),
             ))
         gate["reprobe_ok"] = True
-    except Exception as exc:  # noqa: BLE001 -- ditto
+    except Exception as exc:  # noqa: BLE001
         gate["errors"].append(f"reprobe: {exc!r}")
 
-    _restore_env()
+    _finish()
     return outcomes, gate
 
 
@@ -701,9 +699,10 @@ def write_outputs(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Personal-fact-drift bench (VAL-03)",
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--scale", choices=list(SCALE_PRESETS.keys()), default="smoke")
+    parser.add_argument("--scale", choices=list(SCALE_PRESETS.keys()), default="smoke",
+                        help="corpus size; the published numbers use 'honest'")
     parser.add_argument("--store-dir", default=DEFAULT_STORE_DIR)
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
@@ -713,7 +712,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if len(args.seeds) < 3:
         print(
-            f"[setup-gate] REFUSE: need >=3 seeds, got {len(args.seeds)}.",
+            f"error: at least three seeds are required, got {len(args.seeds)}",
             file=sys.stderr,
         )
         return 2
@@ -726,7 +725,7 @@ def main(argv: list[str] | None = None) -> int:
 
     n_facts, n_probes, n_intervening, n_chatter = SCALE_PRESETS[args.scale]
 
-    env = _gather_env_metadata(store_dir, args.seeds)
+    env = _gather_env_metadata(args.seeds)
     env.update({
         "scale": args.scale,
         "n_facts": n_facts,
@@ -741,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_id = (
         f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-        f"-{env['iai_mcp_git_sha']}"
+        f"-v{env['iai_mcp_version']}"
         f"-seeds{'-'.join(map(str, args.seeds))}"
         f"-scale_{args.scale}"
     )
@@ -751,8 +750,7 @@ def main(argv: list[str] | None = None) -> int:
           f"{n_intervening} intervening sessions, {n_chatter} chatter turns)")
     print(f"[bench] Seeds: {args.seeds}")
     print(f"[bench] Store: {store_dir}")
-    print(f"[bench] git: {env['iai_mcp_git_sha']} "
-          f"({'dirty' if env['iai_mcp_git_dirty'] else 'clean'})")
+    print(f"[bench] Version: {env['iai_mcp_version']}")
 
     t0 = time.time()
     per_seed_outcomes: dict[int, list[ProbeOutcome]] = {}

@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import os
@@ -48,10 +47,6 @@ def _minimal_record(literal: str, embedding: list[float] | None = None) -> Memor
 def _setup_rotated_store(
     tmp_path: Path,
 ) -> tuple[MemoryStore, MemoryRecord, MemoryRecord, MemoryRecord, bytes, int]:
-    """Build a store with a tombstoned record, a pending-embedding record, and a
-    live control record, all written under a prior key, then rotate the on-disk
-    key so recovery must decrypt under the prior key and re-key under the new one.
-    """
     root = tmp_path / "recover-preserve"
     root.mkdir()
     key_a = secrets.token_bytes(32)
@@ -216,8 +211,6 @@ def test_recover_prior_key_atomic_swap_and_idempotent(tmp_path: Path) -> None:
     kpath.write_bytes(key_b)
     os.chmod(kpath, 0o600)
     store_b = MemoryStore(path=root, user_id="default")
-    # A wrong-generation record surfaces as a NAMED integrity error carrying
-    # the recover-prior-key runbook — never a bare empty-message InvalidTag.
     from iai_mcp.hippo import HippoIntegrityError
 
     with pytest.raises(HippoIntegrityError, match="recover-prior-key"):
@@ -240,11 +233,6 @@ def test_recover_prior_key_atomic_swap_and_idempotent(tmp_path: Path) -> None:
 def test_recover_prior_key_preserves_rowid_vec_label_alignment_on_gap(
     tmp_path: Path,
 ) -> None:
-    """A store that has ever hard-deleted a record carries a non-contiguous
-    `vec_label` sequence. Recovery staging must preserve `vec_label` as the
-    `rowid` alias so the two never diverge, and the `id` uniqueness
-    constraint must survive the swap.
-    """
     from iai_mcp.errors import IntegrityError
     from iai_mcp.hippo._table import _decode_raw_row_embedding
     from iai_mcp.store import RECORDS_TABLE, _uuid_literal
@@ -349,18 +337,6 @@ def test_recover_prior_key_preserves_rowid_vec_label_alignment_on_gap(
 def test_recover_prior_key_refuses_on_duplicate_id_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A source whose loaded `records` snapshot holds a duplicate `id` must
-    never be silently amplified or collapsed by recovery — the pre-flight
-    distinct-id guard raises fail-loud before any staging happens.
-
-    The mismatch is injected via monkeypatch rather than a raw duplicate-id
-    seed: the two storage drivers disagree on whether a raw `INSERT OR
-    IGNORE` can even land a duplicate id (the native engine's OR IGNORE falls
-    back to the `vec_label` PK and lets it through; stdlib's OR IGNORE honors
-    `id UNIQUE` and no-ops it), so a driver-specific seed is not what this
-    guard exercises. Monkeypatching the extracted `_duplicate_id_count` is
-    driver-independent and tests the guard itself.
-    """
     import iai_mcp.migrate._crypto_mig as crypto_mig
 
     root = tmp_path / "recover-dirty-source"
@@ -376,9 +352,6 @@ def test_recover_prior_key_refuses_on_duplicate_id_source(
     flush_record_buffer(store_a)
     del store_a
 
-    # Rotate the key so recovery is genuinely needed (a store where every row
-    # already decrypts with the current key short-circuits before the
-    # pre-flight guard ever runs).
     key_b = secrets.token_bytes(32)
     kpath.write_bytes(key_b)
     os.chmod(kpath, 0o600)
@@ -393,7 +366,6 @@ def test_recover_prior_key_refuses_on_duplicate_id_source(
     with pytest.raises(RuntimeError, match="duplicate id"):
         migrate_crypto_recover_prior_key(store_b, key_a, dry_run=False)
 
-    # The refusal must not have created (or left behind) a staging table.
     from iai_mcp.migrate import CRYPTO_RECOVER_STAGING, _db_table_names_set
 
     assert CRYPTO_RECOVER_STAGING not in _db_table_names_set(store_b.db)

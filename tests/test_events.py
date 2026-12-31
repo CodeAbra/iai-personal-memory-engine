@@ -268,9 +268,6 @@ def test_fallback_rate_derivable_from_recall_source(tmp_path):
 
 
 def test_query_events_sql_pushdown(tmp_path, monkeypatch):
-    """The rewritten query_events must NOT route through HippoTable.to_pandas
-    (the full-table materialization wedge). Monkeypatch the production class
-    method to raise if hit; expect query_events to succeed without raising."""
     from iai_mcp.events import query_events, write_event
     from iai_mcp.hippo._table import HippoTable
     from iai_mcp.store import MemoryStore
@@ -291,9 +288,6 @@ def test_query_events_sql_pushdown(tmp_path, monkeypatch):
 
 
 def test_query_events_since_exclusive(tmp_path):
-    """The additive keyword-only since_exclusive flips the boundary operator
-    from >= (default) to > (strict). Default callers retain the existing
-    inclusive contract; the temporal recall surface opts in to strict >."""
     from iai_mcp.events import query_events, write_event
     from iai_mcp.store import MemoryStore
 
@@ -341,9 +335,6 @@ def test_query_events_session_id_filter(tmp_path):
 
 @pytest.mark.perf
 def test_query_events_constant_memory_at_10k_events(tmp_path):
-    """SQL LIMIT pushdown + per-row decrypt decouples peak memory from corpus
-    size. With 10_000 events flushed to the table, querying with LIMIT 10
-    must keep tracemalloc peak well below the in-memory full-table footprint."""
     import tracemalloc
 
     from iai_mcp.events import flush_event_buffer, query_events, write_event
@@ -366,12 +357,6 @@ def test_query_events_constant_memory_at_10k_events(tmp_path):
 
 
 def test_event_corrupt_zstd_frame_fail_soft_returns_empty_dict(tmp_path):
-    """Event rows are telemetry, not lossless-recall content — the events
-    column must fail SOFT on corrupt compressed payloads. A row whose AEAD
-    layer authenticates but whose envelope body fails to decompress must be
-    returned by query_events with data == {}, NEVER raise an exception. This
-    is the inverse policy from the records path (which fails LOUD on the
-    same corruption class)."""
     import base64
     import secrets
 
@@ -383,9 +368,6 @@ def test_event_corrupt_zstd_frame_fail_soft_returns_empty_dict(tmp_path):
     store = MemoryStore(path=tmp_path)
     event_id = write_event(store, kind="probe", data={"x": 1}, severity="info")
 
-    # Build an AEAD-valid wire whose plaintext is a 0x01 envelope with a body
-    # that carries the zstd magic prefix but garbage afterwards — passes the
-    # AEAD tag check, fails the codec decompress step.
     bad_payload = bytes([0x01]) + b"\x28\xb5\x2f\xfd" + b"\x00" * 16 + b"garbage"
     ad = str(event_id).encode("ascii")
     nonce = secrets.token_bytes(12)

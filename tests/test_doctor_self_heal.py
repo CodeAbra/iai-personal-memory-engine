@@ -67,8 +67,6 @@ class TestCheckJParkedEngine:
 
         self._write_lifecycle(_isolated_store, "HIBERNATION")
         self._write_daemon_state(_isolated_store, pid=os.getpid())
-        # The real probe demands an iai_mcp.daemon cmdline; the pytest pid
-        # can never satisfy it, so pin the liveness answer.
         monkeypatch.setattr(
             "iai_mcp.lifecycle_lock._is_pid_alive", lambda pid: True,
         )
@@ -76,8 +74,6 @@ class TestCheckJParkedEngine:
         assert result.passed is True
 
     def test_wake_with_dead_daemon_passes_here(self, _isolated_store: Path) -> None:
-        # A dead daemon in WAKE is check (a)'s finding; (j) stays green so
-        # the respawn heal (not the signal-first wake) is planned.
         self._write_lifecycle(_isolated_store, "WAKE")
         self._write_daemon_state(_isolated_store, pid=None)
         result = check_j_lifecycle_current_state()
@@ -252,9 +248,6 @@ class TestRepairActionShape:
 
 
 class TestAutoSafeAllowlist:
-    """The unattended subset is a closed list. A new action becoming
-    auto_safe must be a deliberate decision that updates this test."""
-
     def test_full_board_auto_safe_set_is_exactly_the_allowlist(self) -> None:
         results = [
             _result("(a) daemon process alive", False, "ABSENT"),
@@ -284,7 +277,7 @@ class TestAutoSafeAllowlist:
         actions = _plan_repair_actions(results)
         auto = {a.label for a in actions if a.auto_safe}
         assert auto == {
-            "unlink_stale_socket",  # only because (a) failed too
+            "unlink_stale_socket",
             "wake_parked_engine",
             "quarantine_state_file",
             "quarantine_vec_index",
@@ -293,8 +286,6 @@ class TestAutoSafeAllowlist:
         }
 
     def test_socket_unlink_not_auto_when_daemon_alive(self) -> None:
-        # (b) alone fails on a 1s connect timeout — a busy daemon. The
-        # unattended reflex must never sever a live daemon's socket.
         results = [_result("(b) socket file fresh", False, "unreachable")]
         actions = _plan_repair_actions(results)
         unlink = next(a for a in actions if a.label == "unlink_stale_socket")

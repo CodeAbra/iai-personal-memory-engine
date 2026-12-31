@@ -198,9 +198,6 @@ def test_memory_recall_emits_pask_event_with_dry_run_flag(
 
     assert "pask_teachback" in response
 
-    # pask_teachback_pass is written buffered=True (matching the sibling
-    # recall_dispatched event); flush before reading, same precedent as
-    # test_anticipation_economy.py.
     flush_event_buffer(store)
     events = query_events(
         store, kind="pask_teachback_pass", limit=10,

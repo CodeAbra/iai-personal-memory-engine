@@ -92,7 +92,6 @@ def test_m3_token_budget_empty(tmp_path):
     assert compute_m3_token_budget(store, "s-empty") == 0.0
 
 def test_m3_reads_what_session_start_writes(tmp_path):
-    """The live serve path and the M3 metric must share one event kind."""
     from iai_mcp.community import CommunityAssignment
     from iai_mcp.session import assemble_session_start
     from iai_mcp.trajectory import compute_m3_token_budget

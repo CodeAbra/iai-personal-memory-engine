@@ -1,27 +1,3 @@
-"""RACC-01 phase-gate: one command composing SC-1..SC-5 into runnable assertions.
-
-This file does not duplicate the per-plan test suites (tests/test_recall_accuracy_gate.py,
-tests/test_recall_trace_accuracy_marks.py,
-tests/test_recall_literal_surface_byte_identity.py, tests/test_multi_seed_recall.py,
-tests/test_cleanup_attractor_recall.py, tests/test_working_tier.py). It composes one
-end-to-end low-confidence recall and a high-confidence control recall, then asserts
-every SC against the resulting trace, hits, and literal_surface snapshot in a single
-pytest command.
-
-Witness (locked, owner-approved): the crafted bench/recall_accuracy.py eval set
-(seed=42, n_filler=220, three archetypes) is the accuracy witness. Baseline
-numbers are recorded verbatim below. A real-session labelled eval is a queued
-follow-up, NOT introduced here.
-
-Honest finding: the strict-improvement bar is NOT reached on this crafted eval
-set by the shipped mechanisms + associative fallback alone — the harness's own
-dense-filler construction keeps the aggregate confidence signal permanently
-HIGH on all three cues, and the harness never exercises the fallback or sets
-structural_weight>0. The non-regression (<=) bound holds; the strict (<) bound
-is xfailed here, pointing at the real-thread labelled eval.
-
-No src/ edits. No working_tier import or consult anywhere in this file.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -37,24 +13,13 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim; avoids loading the Rust embedder
+_DIM = 16
 
-# Baseline constants, recorded verbatim at eval-set creation (both drivers
-# byte-identical at this corpus size).
 BASELINE_RECALL_AT_K = 0.0
 BASELINE_MISS_COSINE_RANK = 1
 BASELINE_MISS_EDGE_LESS = 2
 BASELINE_MISS_SPREAD_DISABLED = 0
 
-# Reference-only p95 latency figure carried from 184-BASELINE.md Table 3 /
-# 172-VERIFICATION.md — not re-measured hermetically in this file (see SC-5).
-PRE_184_P95_MS_AT_37K = 256.0
-P95_TOLERANCE_FACTOR = 1.15
-
-
-# ---------------------------------------------------------------------------
-# Shared fixtures (mirrors the per-plan test files' fixture pattern)
-# ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
 def _small_embed_dim(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,8 +66,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder — a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -117,7 +80,6 @@ def _seeded_vec(seed: int) -> list[float]:
 
 
 def _orthogonal_vec(seed: int) -> list[float]:
-    """A unit vector with near-zero cosine similarity to _seeded_vec(seed)."""
     rng = np.random.default_rng(seed + 9000)
     v = rng.random(_DIM).astype(np.float32) - 0.5
     return (v / np.linalg.norm(v)).tolist()
@@ -159,7 +121,7 @@ def _dispatch_traced_recall(store: MemoryStore, cue_vec: list[float], *, session
     store._build_exact_index_sync()
     _pm._last_recall_latency_ms = 0.0
     return _core.dispatch(store, "memory_recall", {
-        "cue": "phase-gate composite recall cue, embedder is stubbed",
+        "cue": "composite recall cue, embedder is stubbed",
         "session_id": session_id,
         "budget_tokens": 2000,
         "cue_embedding": cue_vec,
@@ -175,11 +137,6 @@ def _make_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _seed_low_confidence_corpus(store: MemoryStore, cue_vec: list[float]) -> list[UUID]:
-    """A small, low-confidence-inducing corpus, mirroring the shared
-    fixture used by test_recall_trace_accuracy_marks.py: no near-duplicate
-    cluster, so top cosine stays below the high-confidence threshold — the
-    marks this test asserts on (soft_gate, multi_seed, cleanup_attractor)
-    all become reachable on this fixture."""
     record_ids: list[UUID] = []
     target_id = uuid4()
     target = _make_rec(target_id, "the associative target record", cue_vec)
@@ -197,16 +154,8 @@ def _read_module_source(module_path: str) -> str:
     return Path(module_path).read_text(encoding="utf-8")
 
 
-# ---------------------------------------------------------------------------
-# recall_at_k / miss_counts on the crafted archetype eval set.
-# Non-regression (<=) holds; strict improvement (<) is xfailed, pointing at
-# the owner-authorized real-thread labelled eval.
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc1_non_regression_holds_on_crafted_eval_set(tmp_path, monkeypatch, driver):
-    """SC-1 non-regression: recall_at_k >= baseline and miss_counts <= baseline
-    on the crafted archetype eval set (seed=42, n_filler=220), both drivers."""
+def test_non_regression_holds_on_crafted_eval_set(tmp_path, monkeypatch, driver):
     _select_driver(driver, monkeypatch)
 
     store, graph, assignment, rich_club, embedder, cases = build_eval_set(
@@ -216,21 +165,21 @@ def test_sc1_non_regression_holds_on_crafted_eval_set(tmp_path, monkeypatch, dri
         result = run_accuracy(store, graph, assignment, rich_club, embedder, cases, k=10)
 
         assert result["recall_at_k"] >= BASELINE_RECALL_AT_K - 0.001, (
-            f"[SC-1] recall_at_k regressed vs. baseline: got {result['recall_at_k']}, "
+            f"recall_at_k regressed vs. baseline: got {result['recall_at_k']}, "
             f"baseline {BASELINE_RECALL_AT_K}"
         )
         miss_counts = result["miss_counts_by_archetype"]
         assert miss_counts.get(Archetype.COSINE_RANK_BEYOND_CUTOFF, 0) <= BASELINE_MISS_COSINE_RANK, (
-            f"[SC-1] COSINE_RANK_BEYOND_CUTOFF miss_count regressed: {miss_counts}"
+            f"COSINE_RANK_BEYOND_CUTOFF miss_count regressed: {miss_counts}"
         )
         assert miss_counts.get(Archetype.EDGE_LESS_ISLAND, 0) <= BASELINE_MISS_EDGE_LESS, (
-            f"[SC-1] EDGE_LESS_ISLAND miss_count regressed: {miss_counts}"
+            f"EDGE_LESS_ISLAND miss_count regressed: {miss_counts}"
         )
         assert miss_counts.get(Archetype.SPREAD_DISABLED_BY_PRIOR_LATENCY, 0) == BASELINE_MISS_SPREAD_DISABLED, (
-            f"[SC-1] SPREAD_DISABLED_BY_PRIOR_LATENCY must stay at baseline 0: {miss_counts}"
+            f"SPREAD_DISABLED_BY_PRIOR_LATENCY must stay at baseline 0: {miss_counts}"
         )
         assert result["unattributed"] == 0, (
-            f"[SC-1] unattributed misses found, attribution incomplete: {result['unattributed']}"
+            f"unattributed misses found, attribution incomplete: {result['unattributed']}"
         )
     finally:
         store.close()
@@ -238,23 +187,20 @@ def test_sc1_non_regression_holds_on_crafted_eval_set(tmp_path, monkeypatch, dri
 
 @pytest.mark.xfail(
     reason=(
-        "[SC-1] strict-improvement bar NOT reached on the crafted archetype eval set "
-        "by the shipped mechanisms (soft_gate/multi_seed/cleanup_attractor) + D-A alone "
+        "strict-improvement bar NOT reached on the crafted archetype eval set "
+        "by the shipped mechanisms (soft_gate/multi_seed/cleanup_attractor) + the authority merge alone "
         "— the harness's own dense-filler construction (cosine 0.3-0.99 spread, required "
         "to push the target beyond K_CANDIDATES=200) never routes through core.dispatch "
-        "(D-A's merge_authority_hits is never exercised) and never sets "
+        "(merge_authority_hits is never exercised) and never sets "
         "structural_weight>0 (cleanup-attractor's snap is a no-op by design). "
         "Non-regression holds (see the sibling test above); strict improvement is "
-        "deferred to the owner-authorized labelled real-thread eval routed through "
+        "deferred to the labelled real-thread eval routed through "
         "core.dispatch that exercises all shipped mechanisms."
     ),
     strict=True,
 )
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_strict_improvement_deferred_to_real_thread_eval(tmp_path, monkeypatch, driver):
-    """Strict improvement: recall_at_k > baseline (or a miss_count strictly
-    decreased) on the crafted eval set. Documented xfail — the real-thread
-    labelled eval carries the strict bar."""
     _select_driver(driver, monkeypatch)
 
     store, graph, assignment, rich_club, embedder, cases = build_eval_set(
@@ -270,47 +216,34 @@ def test_strict_improvement_deferred_to_real_thread_eval(tmp_path, monkeypatch, 
             or miss_counts.get(Archetype.EDGE_LESS_ISLAND, 0) < BASELINE_MISS_EDGE_LESS
         )
         assert strictly_improved, (
-            f"[SC-1] strict improvement not reached: recall_at_k={result['recall_at_k']}, "
+            f"strict improvement not reached: recall_at_k={result['recall_at_k']}, "
             f"miss_counts={miss_counts}, baseline_recall_at_k={BASELINE_RECALL_AT_K}"
         )
     finally:
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# SC-2: shipped trace marks present on a low-confidence cue.
-# No working_tier_bias mark asserted anywhere (D-C).
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc2_all_four_trace_marks_present_on_low_confidence_cue(tmp_path, _make_store, monkeypatch, driver):
-    """One low-confidence recall's trace MUST contain all of {soft_gate,
-    multi_seed, cleanup_attractor}. No working_tier_bias mark exists or is
-    asserted (D-C)."""
+def test_all_trace_marks_present_on_low_confidence_cue(tmp_path, _make_store, monkeypatch, driver):
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     store = _make_store(driver)
     cue_vec = _seeded_vec(2)
     _seed_low_confidence_corpus(store, cue_vec)
     _stub_embedder_for_store(monkeypatch, cue_vec)
 
-    resp = _dispatch_traced_recall(store, cue_vec, session_id=f"phase-gate-sc2-{driver}")
+    resp = _dispatch_traced_recall(store, cue_vec, session_id=f"gate-marks-{driver}")
 
     marks = {name for name, _ms in resp.get("_recall_trace_ms", [])}
     expected_marks = {"soft_gate", "multi_seed", "cleanup_attractor"}
     missing = expected_marks - marks
     assert not missing, (
-        f"[SC-2] missing trace marks {sorted(missing)}, got marks={sorted(marks)}"
+        f"missing trace marks {sorted(missing)}, got marks={sorted(marks)}"
     )
     assert "working_tier_bias" not in marks, (
-        "[SC-2/D-C] a working_tier_bias mark was found in the trace — this mark must "
+        "a working_tier_bias mark was found in the trace — this mark must "
         "never exist (working-tier bias was intentionally dropped from the recall path)"
     )
 
-
-# ---------------------------------------------------------------------------
-# SC-4: literal_surface byte-identity for every record touched by a recall
-# that fires the four shipped plug-ins + retrieval-reconsolidation.
-# ---------------------------------------------------------------------------
 
 _VERBATIM_SURFACES: list[str] = [
     "line one\n\n  line two with   extra   spaces\t\ttabbed",
@@ -320,10 +253,7 @@ _VERBATIM_SURFACES: list[str] = [
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc4_literal_surface_byte_identity_after_plugin_recall(tmp_path, _make_store, monkeypatch, driver):
-    """literal_surface bytes for every touched record are unchanged after a
-    recall that fires soft_gate/multi_seed/cleanup_attractor and
-    reinforce_record(is_retrieval=True) (queue_reinforce)."""
+def test_literal_surface_byte_identity_after_plugin_recall(tmp_path, _make_store, monkeypatch, driver):
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     store = _make_store(driver)
     cue_vec = _seeded_vec(31)
@@ -334,46 +264,36 @@ def test_sc4_literal_surface_byte_identity_after_plugin_recall(tmp_path, _make_s
         vec = cue_vec if i == 0 else _seeded_vec(31 + i)
         store.insert(_make_rec(rid, surface, vec))
         record_ids.append(rid)
-    # low-confidence filler so soft_gate/multi_seed/cleanup_attractor all
-    # have a branch to fire on, same construction as the SC-2 fixture.
     for i in range(4):
         store.insert(_make_rec(uuid4(), f"unrelated filler {i}", _orthogonal_vec(131 + i)))
     flush_record_buffer(store)
 
     before = {rid: store.get(rid).literal_surface for rid in record_ids}
     for rid, surface in zip(record_ids, _VERBATIM_SURFACES):
-        assert before[rid] == surface, "[SC-4] pre-recall literal_surface already diverges from input"
+        assert before[rid] == surface, "pre-recall literal_surface already diverges from input"
 
     _stub_embedder_for_store(monkeypatch, cue_vec)
-    resp = _dispatch_traced_recall(store, cue_vec, session_id=f"phase-gate-sc4-{driver}")
-    assert resp.get("hits"), "[SC-4] recall returned no hits — cannot exercise the reinforce path"
+    resp = _dispatch_traced_recall(store, cue_vec, session_id=f"gate-verbatim-{driver}")
+    assert resp.get("hits"), "recall returned no hits — cannot exercise the reinforce path"
 
     marks = {name for name, _ms in resp.get("_recall_trace_ms", [])}
     assert {"soft_gate", "multi_seed", "cleanup_attractor"} <= marks, (
-        f"[SC-4] expected the shipped plug-ins to all fire on this fixture, got marks={sorted(marks)}"
+        f"expected the shipped plug-ins to all fire on this fixture, got marks={sorted(marks)}"
     )
 
     after = {rid: store.get(rid).literal_surface for rid in record_ids}
     for rid, surface in zip(record_ids, _VERBATIM_SURFACES):
         assert after[rid] == surface, (
-            f"[SC-4] literal_surface changed after a reinforcing recall for record {rid}: "
+            f"literal_surface changed after a reinforcing recall for record {rid}: "
             f"before={before[rid]!r} after={after[rid]!r}"
         )
         assert after[rid] == before[rid], (
-            f"[SC-4] literal_surface diverged from its pre-recall value for record {rid}"
+            f"literal_surface diverged from its pre-recall value for record {rid}"
         )
 
 
-# ---------------------------------------------------------------------------
-# SC-5: no O(corpus) reads on the recall path; both drivers; no p95 latency
-# regression.
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_sc5_no_o_corpus_reads_on_recall_path(tmp_path, _make_store, monkeypatch, driver):
-    """Structural guard: a low-confidence recall MUST NEVER call
-    store.all_records(), store._exact_scan_full_corpus(), or query_similar
-    with an unbounded k on the read path."""
+def test_no_o_corpus_reads_on_recall_path(tmp_path, _make_store, monkeypatch, driver):
     store = _make_store(driver)
     cue_vec = _seeded_vec(41)
 
@@ -386,52 +306,27 @@ def test_sc5_no_o_corpus_reads_on_recall_path(tmp_path, _make_store, monkeypatch
     _stub_embedder_for_store(monkeypatch, cue_vec)
 
     def _raise_all_records(*_a, **_k):
-        raise AssertionError("[SC-5] store.all_records() called on the recall path")
+        raise AssertionError("store.all_records() called on the recall path")
     monkeypatch.setattr(store, "all_records", _raise_all_records)
 
     if hasattr(store, "_exact_scan_full_corpus"):
         def _raise_exact_scan(*_a, **_k):
-            raise AssertionError("[SC-5] store._exact_scan_full_corpus() called on the recall path")
+            raise AssertionError("store._exact_scan_full_corpus() called on the recall path")
         monkeypatch.setattr(store, "_exact_scan_full_corpus", _raise_exact_scan)
 
     _orig_query_similar = store.query_similar
 
     def _bounded_query_similar(vec, k=10, *args, **kwargs):
         if k > K_CANDIDATES + 100:
-            raise AssertionError(f"[SC-5] query_similar called with unbounded k={k} on the recall path")
+            raise AssertionError(f"query_similar called with unbounded k={k} on the recall path")
         return _orig_query_similar(vec, k, *args, **kwargs)
     monkeypatch.setattr(store, "query_similar", _bounded_query_similar)
 
-    _dispatch_traced_recall(store, cue_vec, session_id=f"phase-gate-sc5-{driver}")
+    _dispatch_traced_recall(store, cue_vec, session_id=f"gate-reads-{driver}")
 
-
-def test_sc5_p95_latency_no_regression():
-    """SC-5 p95 latency: bench/full_recall_latency_probe.py requires a real
-    @37k-record store built out-of-band (see 172-VERIFICATION.md); it cannot
-    be run hermetically inside this unit test. Per 184-05-PLAN.md's own
-    fallback instruction, this sub-assert is skipped here — the p95
-    comparison against the pre-184 snapshot (256ms @37k, 184-BASELINE.md
-    Table 3 / 172-VERIFICATION.md Observable Truth 5) is recorded directly
-    in 184-VERIFICATION.md instead."""
-    pytest.skip(
-        "p95 measured out-of-band via bench/full_recall_latency_probe.py at phase "
-        "verification; comparison recorded in 184-VERIFICATION.md (pre-184 baseline "
-        f"{PRE_184_P95_MS_AT_37K}ms @37k, tolerance factor {P95_TOLERANCE_FACTOR})"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Structural lock: the shipped no-working-tier guard still passes both
-# drivers, plus an inlined source-grep check immune to future refactors.
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_dc_recall_path_stays_working_tier_free(tmp_path, monkeypatch, driver):
-    """D-C structural lock: dispatching memory_recall never touches
-    iai_mcp.working_tier (monkeypatch-raise guard), and the source files on
-    the awake recall path contain zero references to working_tier at the
-    grep level — immune to future refactors that might route the import
-    through a different indirection."""
+def test_recall_path_stays_working_tier_free(tmp_path, monkeypatch, driver):
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(_DIM))
     monkeypatch.setenv("IAI_MCP_CRYPTO_PASSPHRASE", "test-passphrase-not-secret")
@@ -440,23 +335,21 @@ def test_dc_recall_path_stays_working_tier_free(tmp_path, monkeypatch, driver):
     from iai_mcp import working_tier as wt
 
     def _boom(*args, **kwargs):
-        raise AssertionError("[D-C] working-tier function called during memory_recall dispatch")
+        raise AssertionError("working-tier function called during memory_recall dispatch")
 
     monkeypatch.setattr(wt, "read_task", _boom)
     monkeypatch.setattr(wt, "update_from_record", _boom)
     monkeypatch.setattr(wt, "populate_from_sensory", _boom)
 
-    store = MemoryStore(path=tmp_path / f"dc-store-{driver}")
+    store = MemoryStore(path=tmp_path / f"tier-store-{driver}")
     try:
         cue_vec = _seeded_vec(51)
-        # The synthetic-dim store has no real embedder; the supplied
-        # cue_embedding drives recall and the stub hosts the dispatch.
         _stub_embedder_for_store(monkeypatch, cue_vec)
-        store.insert(_make_rec(uuid4(), "reference content for D-C recall no-op probe", cue_vec))
+        store.insert(_make_rec(uuid4(), "reference content for the recall no-op probe", cue_vec))
         flush_record_buffer(store)
 
-        resp = _dispatch_traced_recall(store, cue_vec, session_id=f"phase-gate-dc-{driver}")
-        assert "error" not in resp, f"[D-C] recall dispatch errored: {resp.get('error')}"
+        resp = _dispatch_traced_recall(store, cue_vec, session_id=f"gate-tier-{driver}")
+        assert "error" not in resp, f"recall dispatch errored: {resp.get('error')}"
     finally:
         store.close()
 
@@ -467,10 +360,10 @@ def test_dc_recall_path_stays_working_tier_free(tmp_path, monkeypatch, driver):
     core_source = _read_module_source(_core_mod.__file__.replace("__init__.pyc", "__init__.py"))
 
     assert "working_tier" not in pipeline_source, (
-        "[D-C] found a 'working_tier' reference in src/iai_mcp/pipeline.py — "
+        "found a 'working_tier' reference in src/iai_mcp/pipeline.py — "
         "the recall path must stay working-tier-import-free"
     )
     assert "working_tier" not in core_source, (
-        "[D-C] found a 'working_tier' reference in src/iai_mcp/core/__init__.py — "
+        "found a 'working_tier' reference in src/iai_mcp/core/__init__.py — "
         "the recall path must stay working-tier-import-free"
     )

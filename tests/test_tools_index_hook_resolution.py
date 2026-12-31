@@ -1,6 +1,3 @@
-"""Hermetic regression coverage for the SessionStart code-index hook's
-CLI-resolution ladder (source hook only, never the installed copy)."""
-
 import json
 import os
 import stat
@@ -92,9 +89,6 @@ def test_no_venv_stays_fail_safe(tmp_path):
 
 
 def test_project_local_venv_binary_never_auto_executes(tmp_path):
-    """The removed discovery surface must not resurrect itself: an
-    executable planted at <project>/.venv/bin/iai-tools is never a trusted
-    resolution source, git-tracked or not, symlinked or not."""
     assert HOOK_PATH.is_file()
 
     tmp_home = tmp_path / "home"
@@ -115,12 +109,6 @@ def test_project_local_venv_binary_never_auto_executes(tmp_path):
     log_dir = tmp_home / ".iai-mcp" / "logs"
     log_files = list(log_dir.glob("tools-index-*.log"))
     assert len(log_files) == 1
-    # Machine-independent: a real system `iai-tools` at one of the baked
-    # candidate paths (/opt/homebrew/bin, /usr/local/bin) could still
-    # resolve here and make an exact "CLI not found" assertion false for
-    # the wrong reason. Assert on the deleted-surface property instead: the
-    # log must never reference the project's own .venv path, regardless of
-    # which resolution rung (or none) ends up satisfied.
     log_content = log_files[0].read_text()
     assert str(planted_stub) not in log_content, (
         "hook log references the project-local .venv path at all"
@@ -128,9 +116,6 @@ def test_project_local_venv_binary_never_auto_executes(tmp_path):
 
 
 def test_non_timeout_failure_backs_off_without_reinvoking(tmp_path):
-    """rc -ne 0 (not just rc -eq 124) must stamp the attempt watermark, so a
-    plain non-zero exit backs off the same as a timeout instead of
-    re-invoking the CLI on every session start."""
     assert HOOK_PATH.is_file()
 
     tmp_home = tmp_path / "home"

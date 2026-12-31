@@ -1,20 +1,3 @@
-"""Cross-layer staleness fence: source_watermark == derived_watermark.
-
-Compares the episodic sidecar against consolidated_watermark
-(lifecycle_state.json) and the session-start pack's leading
-source_watermark line. Daemon-independent: no import of the daemon
-package, pure stdlib + store_watermark + lifecycle_state.
-
-Status rules:
-- derived > source (pack or consolidation ahead of episodic): hard-FAIL,
-  independent of any threshold.
-- Consolidation: current when equal or within CONSOLIDATION_LAG_WARN_SEC,
-  lagging (WARN) beyond it, never_run when no consolidation watermark
-  exists yet.
-- Pack: any inequality -> lagging. The hour-granularity grace for a
-  healthy in-flight pack lives in the session-start shell hook's own
-  marker, not here.
-"""
 from __future__ import annotations
 
 import re
@@ -23,23 +6,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 CONSOLIDATION_LAG_WARN_SEC: int = 48 * 3600
-"""WARN threshold for consolidation lag. Tunable -- never affects the
-derived>source hard-FAIL, only the current/lagging boundary."""
 
 _STATUS_CURRENT = "current"
 _STATUS_LAGGING = "lagging"
 _STATUS_IMPOSSIBLE = "impossible"
 _STATUS_NEVER_RUN = "never_run"
 
-# Anchored to the exact leading line format format_payload_as_markdown emits
-# and the session-start shell hook's own sed parse matches -- a crafted
-# cache cannot inject a fake sentinel anywhere but the leading line.
 _PACK_WATERMARK_RE = re.compile(r"^<!-- iai-mcp:source_watermark=(.*) -->$")
 
-# Duplicated literal, not an import of daemon.SESSION_START_CACHE_PATH --
-# daemon-independence forbids importing the daemon package here. A known,
-# accepted duplication shared with cli/_capture.py's own precache-path
-# helper; MUST be kept in sync by hand on any rename.
 _DEFAULT_PACK_CACHE_PATH = Path.home() / ".iai-mcp" / ".session-start-payload.cached.md"
 
 
@@ -58,9 +32,6 @@ class FenceResult:
 
 
 def read_episodic_watermark(store_root: "Path | str") -> "str | None":
-    """Thin wrapper over store_watermark.read, resolved the same way
-    session.py's composer and the sleep pipeline's pre-cycle read do:
-    the sidecar lives under <store_root>/hippo, not <store_root> directly."""
     from iai_mcp import store_watermark
 
     return store_watermark.read(Path(store_root) / "hippo")
@@ -75,9 +46,6 @@ def read_consolidation_watermark(store_root: "Path | str | None" = None) -> "str
 
 
 def read_pack_watermark(cache_path: "Path | str | None" = None) -> "str | None":
-    """Extract the leading sentinel watermark line, anchored to line 1 only
-    -- mirrors the session-start shell hook's parse so the two can never
-    diverge on what counts as a valid marker."""
     path = Path(cache_path) if cache_path is not None else _DEFAULT_PACK_CACHE_PATH
     try:
         with path.open("r", encoding="utf-8") as fh:
@@ -89,10 +57,6 @@ def read_pack_watermark(cache_path: "Path | str | None" = None) -> "str | None":
 
 
 def _normalize_ts(value: "str | None") -> "datetime | None":
-    """datetime.fromisoformat normalization -- handles Z / +00:00 /
-    microsecond suffix differences so a format-only divergence never flips
-    a lagging/impossible verdict (unlike the shell hook's hour-prefix
-    string equality, this comparator has datetime available)."""
     if not value:
         return None
     text = value.strip()
@@ -114,9 +78,6 @@ def _pack_layer_status(
         return _STATUS_CURRENT, True
     pack_dt = _normalize_ts(pack)
     if pack_dt is None or episodic_dt is None:
-        # Malformed/absent source -- degrade to a safe, non-crashing,
-        # non-escalating status; cannot rule impossible without a
-        # comparable source timestamp.
         return _STATUS_CURRENT, True
     if pack_dt > episodic_dt:
         return _STATUS_IMPOSSIBLE, False
@@ -151,9 +112,6 @@ def check_fence(
     now: "datetime | None" = None,
     warn_lag_sec: float = CONSOLIDATION_LAG_WARN_SEC,
 ) -> FenceResult:
-    """now is accepted for API symmetry with other fence-style checks but
-    unused -- every comparison here is source-vs-derived, never wall-clock
-    relative."""
     del now
     episodic_dt = _normalize_ts(episodic)
 

@@ -1,5 +1,3 @@
-"""Database lifecycle class and transaction helpers for the Hippo storage backend."""
-
 from __future__ import annotations
 
 import contextlib
@@ -30,24 +28,13 @@ from iai_mcp.crypto import (
     is_encrypted,
 )
 
-# AccessMode is defined in __init__.py (DEFINE-IN-INIT).  It must be available
-# at class-body execution time because HippoDB.__init__ uses it as a default
-# argument value.  Since __init__.py defines AccessMode before triggering this
-# sub-module import, the partially-initialised package module already carries it.
 from iai_mcp.hippo import AccessMode  # noqa: E402
 
 _log = logging.getLogger(__name__)
 
-# The storage driver a fresh store is created with when LILLI_STORAGE_DRIVER
-# is unset. An existing file's on-disk header always wins over this default
-# (see _resolve_effective_driver); the env var still overrides it for a fresh
-# store. Sole source of truth — no second copy of this literal exists.
 DEFAULT_STORAGE_DRIVER = "lilli"
 
 
-# Every RO pool open on a store path, so a committed write through ANY writer
-# connection for that path invalidates ALL in-process pooled readers — not just
-# the pool owned by the HippoDB instance that issued the write.
 _RO_POOLS_BY_PATH: dict[str, "weakref.WeakSet"] = {}
 _RO_POOLS_LOCK = threading.Lock()
 
@@ -63,27 +50,17 @@ def _mark_path_pools_stale(db_path: str) -> None:
     for pool in pools:
         try:
             pool.mark_stale()
-        except Exception as exc:  # noqa: BLE001 -- no-raise: staleness marking must never fail a write
+        except Exception as exc:  # noqa: BLE001
             _log.debug("mark_stale failed for pool on %s: %s", db_path, exc)
 
 
-# events is append-only (except its ciphertext envelope column) and
-# literal_surface is write-once. HippoTable.update()/.delete() is the
-# PRIMARY, column-precise enforcement (values arrive there as a
-# column-name-keyed mapping). This module's check is a best-effort
-# backstop at the connection-execute boundary for raw _conn.execute paths
-# that bypass HippoTable entirely (e.g. a direct-write migration) -- a
-# text-pattern check cannot see column semantics with full SQL-parser
-# accuracy, so it does NOT claim completeness; it only catches the shapes
-# below. Mirrors _ENCRYPTED_EVENTS_COLUMNS in hippo/__init__.py -- keep in
-# sync (test_write_once_guard.py asserts they match).
+# Mirrors _ENCRYPTED_EVENTS_COLUMNS in hippo/__init__.py -- keep in sync
+# (test_write_once_guard.py asserts they match).
 _EVENTS_MUTABLE_COLUMNS = frozenset({"data_json"})
 
 _SQL_EVENTS_IDENT = r'(?:"events"|`events`|\[events\]|events\b)'
 _SQL_SCHEMA_PREFIX = r"(?:\w+\s*\.\s*)?"
 _SQL_EVENTS_REF = rf"{_SQL_SCHEMA_PREFIX}{_SQL_EVENTS_IDENT}"
-# Tolerates a leading SQL line/block comment (or none) before the verb --
-# comment text is not whitespace, so an anchor on \s* alone misses it.
 _LEADING_COMMENT_OR_SPACE = r"(?:\s|--[^\n]*\n|/\*.*?\*/)*"
 
 _EVENTS_UPDATE_RE = re.compile(
@@ -94,19 +71,11 @@ _EVENTS_DELETE_RE = re.compile(
     rf"^{_LEADING_COMMENT_OR_SPACE}DELETE\s+FROM\s+{_SQL_EVENTS_REF}",
     re.I | re.S,
 )
-# Non-greedy up to WHERE (or end) isolates the SET clause from any WHERE
-# predicate that happens to reference the same column name, so a read
-# filter on literal_surface (or on an events column) is never mistaken for
-# a rewrite of it.
 _SET_CLAUSE_RE = re.compile(r"\bSET\b(?P<clause>.*?)(?:\bWHERE\b|$)", re.I | re.S)
 _LITERAL_SURFACE_ASSIGN_RE = re.compile(
     r'(?:"literal_surface"|`literal_surface`|\[literal_surface\]|\bliteral_surface\b)\s*=',
     re.I,
 )
-# Column-assignment scanner for a SET clause: each quoted form is already
-# unambiguously delimited by its closing quote/bracket and needs no \b; the
-# bareword form gets its own \b so it does not match a longer identifier
-# that merely starts with the same characters.
 _SET_ASSIGN_COLUMN_RE = re.compile(
     r'(?:"(?P<dq>\w+)"|`(?P<bq>\w+)`|\[(?P<bk>\w+)\]|\b(?P<bare>\w+)\b)\s*='
 )
@@ -121,12 +90,6 @@ def _set_clause_columns(clause: str) -> set[str]:
     return cols
 
 
-# Captures the RHS token of a literal_surface assignment: a bound `?`
-# placeholder, or anything else (an inline literal, `excluded.col`, ...).
-# Unlike the events column check, literal_surface's legitimate/illegitimate
-# split is a VALUE-shape distinction (already-ciphertext vs plaintext), not
-# a column-name distinction -- the SQL text never carries the value for a
-# `?` placeholder, so telling them apart requires the caller's bound params.
 _LITERAL_SURFACE_ASSIGN_VALUE_RE = re.compile(
     r'(?:"literal_surface"|`literal_surface`|\[literal_surface\]|\bliteral_surface\b)'
     r"\s*=\s*(?P<rhs>\?|[^\s,]+)",
@@ -135,24 +98,6 @@ _LITERAL_SURFACE_ASSIGN_VALUE_RE = re.compile(
 
 
 def _literal_surface_swap_permitted(clause: str, params: Any) -> bool:
-    """True only when the SET clause's literal_surface value is a bound `?`
-    placeholder whose corresponding positional parameter is already
-    ciphertext-shaped -- the shape every legitimate key-rotation/redaction
-    swap submits. This is a shape check only: it proves the value went
-    through encrypt_field, not that it decrypts to the same plaintext
-    already stored, so it cannot distinguish a ciphertext swap from a
-    caller encrypting genuinely new content under the same shape. Fails
-    closed (False) for any inline/non-placeholder RHS, a missing/malformed
-    params sequence, or a `?` index outside params -- this backstop trades
-    recall for precision, per its own best-effort charter.
-
-    `params` may be a single flat bind sequence (execute()) or a batch of
-    per-row sequences (executemany() -- e.g. HippoMergeInsert's fallback
-    UPDATE path, which real production migrations use). Distinguished by
-    whether the first element is itself a sequence: a scalar bound value
-    (execute()) vs. a row tuple (executemany()). Every row in a batch must
-    be ciphertext-shaped, or the whole statement fails closed.
-    """
     m = _LITERAL_SURFACE_ASSIGN_VALUE_RE.search(clause)
     if not m or m.group("rhs") != "?":
         return False
@@ -170,27 +115,9 @@ def _literal_surface_swap_permitted(clause: str, params: Any) -> bool:
 
 
 def _reject_if_forbidden(sql: Any, params: Any = None) -> None:
-    """Best-effort backstop for raw _conn.execute paths that bypass
-    HippoTable's column-precise primary guard (see module docstring above).
-
-    DELETE FROM events is unconditionally forbidden -- tombstone instead,
-    no legitimate path deletes an event row. UPDATE events SET ... is
-    permitted only when every assigned column is in
-    _EVENTS_MUTABLE_COLUMNS (the ciphertext envelope, rewritten by key
-    rotation / redaction as a ciphertext swap); any other assigned column,
-    or a SET clause this backstop cannot parse, fails closed. A
-    literal_surface SET assignment is rejected in either a bare UPDATE or
-    an INSERT ... ON CONFLICT DO UPDATE SET upsert, UNLESS its bound
-    value(s) are already ciphertext-shaped (see
-    _literal_surface_swap_permitted -- covers both a single execute() call
-    and an executemany() batch, e.g. HippoMergeInsert's fallback UPDATE
-    path). A statement with no params visible fails closed. The one
-    legitimate write -- the initial column-list INSERT -- carries no SET
-    clause and is unaffected.
-    """
     try:
         text = str(sql)
-    except Exception:  # noqa: BLE001 -- an unstringable statement is not this guard's concern
+    except Exception:  # noqa: BLE001
         return
     if _EVENTS_DELETE_RE.match(text):
         raise errors.CanonicalSourceViolation(
@@ -214,24 +141,6 @@ def _reject_if_forbidden(sql: Any, params: Any = None) -> None:
 
 
 class _MutationSignallingConn:
-    """Writer-connection proxy that reports mutations to the RO reader pools.
-
-    A pooled read-only reader is a snapshot-at-open; it never live-tracks the
-    writer. Without a staleness bump on EVERY mutating statement (not only
-    corpus-count-changing ones), a warm reader would keep serving pre-write
-    field values (e.g. an updated provenance_json) indefinitely — this proxy
-    closes that hazard: it bumps the pool's generation counter on every
-    mutating statement AND on commit, so a warm slot refreshes on its next
-    borrow after any commit. Staleness through this proxy is bounded to at
-    most one borrow behind the last commit, and is zero for already-committed
-    data — a caller that borrows after a commit always sees it.
-
-    The only connection that evades this fence is a raw writer connection
-    opened outside the proxy; that path is forbidden by default and requires
-    an explicit opt-in from its caller (see the raw-connection primitive's
-    own contract for the opt-in and its staleness implications).
-    """
-
     _MUTATING_VERBS = frozenset(
         {
             "INSERT",
@@ -259,12 +168,6 @@ class _MutationSignallingConn:
             return
         mutating = verb in self._MUTATING_VERBS
         if not mutating and verb == "WITH":
-            # A CTE-prefixed write (WITH ... UPDATE/DELETE/INSERT) does not
-            # start with a mutating verb; a missed signal here means warm RO
-            # slots serve pre-write values until an unrelated fence trips.
-            # Word-scan the statement — over-signalling a CTE read costs one
-            # cheap slot refresh; under-signalling a CTE write costs
-            # correctness.
             upper = text.upper()
             mutating = any(
                 re.search(rf"\b{v}\b", upper)
@@ -273,14 +176,11 @@ class _MutationSignallingConn:
         if mutating:
             try:
                 self._on_mutation()
-            except Exception as exc:  # noqa: BLE001 -- no-raise into the write path
+            except Exception as exc:  # noqa: BLE001
                 _log.debug("RO-pool mutation signal failed: %s", exc)
 
     def execute(self, *args: Any, **kwargs: Any) -> Any:
         if args:
-            # Bound params (positional arg 1) are needed to tell a
-            # legitimate literal_surface ciphertext swap from a content
-            # rewrite -- see _literal_surface_swap_permitted. executemany()
             _reject_if_forbidden(args[0], args[1] if len(args) > 1 else None)
         result = self._wrapped.execute(*args, **kwargs)
         if args:
@@ -289,11 +189,6 @@ class _MutationSignallingConn:
 
     def executemany(self, *args: Any, **kwargs: Any) -> Any:
         if args:
-            # HippoMergeInsert's fallback UPDATE path (used by the v2->v3
-            # encryption migration when the table has extra columns) is a
-            # real executemany() caller of a literal_surface rewrite --
-            # threading params through here is required for the same
-            # ciphertext-swap exemption execute() gets above.
             _reject_if_forbidden(args[0], args[1] if len(args) > 1 else None)
         result = self._wrapped.executemany(*args, **kwargs)
         if args:
@@ -304,7 +199,7 @@ class _MutationSignallingConn:
         result = self._wrapped.commit()
         try:
             self._on_mutation()
-        except Exception as exc:  # noqa: BLE001 -- no-raise into the write path
+        except Exception as exc:  # noqa: BLE001
             _log.debug("RO-pool mutation signal failed: %s", exc)
         return result
 
@@ -316,26 +211,12 @@ class _MutationSignallingConn:
 
     @property
     def __class__(self) -> type:  # type: ignore[override]
-        # isinstance-transparent: callers type-checking the connection must
-        # see the engine class, not the signalling seam.
         return type(object.__getattribute__(self, "_wrapped"))
 
 
-# Bounds for the deferred-embed pass driven by the wake sequence. The pass
-# embeds pending rows (written cheaply by the in-daemon drain) in windows of
-# REEMBED_BATCH_SIZE, releasing idle allocator pages between windows, and yields
-# once the resident set exceeds REEMBED_RSS_SOFT_CAP — leaving the remaining
-# rows pending for the next cycle. This keeps a large deferred backlog from
-# climbing the resident set through one long synchronous embed run. Both are
-# operator-overridable; a non-positive / malformed value disables that bound.
 REEMBED_BATCH_SIZE_DEFAULT = 128
 REEMBED_RSS_SOFT_CAP_DEFAULT_BYTES = 2_684_354_560
 REEMBED_RSS_GROWTH_BUDGET_BYTES = 805_306_368
-# Absolute backstop over the growth-relative cap: the growth budget floats
-# with the pass's starting baseline, so a baseline creeping cycle-over-cycle
-# (allocator fragmentation) would otherwise never bound absolute RSS. Half of
-# physical memory is far above any legitimate daemon baseline; at that level
-# starving the backlog is the correct trade against an OS memory kill.
 REEMBED_RSS_HARD_CEILING_FRACTION = 0.5
 
 
@@ -344,7 +225,7 @@ def _reembed_rss_hard_ceiling() -> int:
         import psutil
 
         return int(psutil.virtual_memory().total * REEMBED_RSS_HARD_CEILING_FRACTION)
-    except Exception:  # noqa: BLE001 -- unknown total memory: no ceiling
+    except Exception:  # noqa: BLE001
         return 0
 
 
@@ -370,25 +251,13 @@ def _reembed_rss_soft_cap() -> int:
     return val if val > 0 else 0
 
 
-# Bounds for the nightly embedding-integrity self-heal step. Lane A scans up to
-# ZERO_SCAN_BATCH active rows for all-zero vectors; Lane B samples up to
-# SAMPLE_SIZE active rows, re-embeds their text, and flags rows whose stored
-# vector scores below COSINE_FLOOR against the fresh one. When the flagged
-# fraction of a trusted-size sample exceeds MASS_MISMATCH_FRACTION the signal is
-# systemic (embedder identity drift) and Lane B heals nothing that cycle. Below
-# MIN_MASS_SAMPLE compared rows the fraction is not trustworthy as "systemic":
-# Lane B must NOT rewrite on that ambiguous signal (it could migrate good vectors
-# into a drifted space) — it defers, holding its cursor and flagging low_sample so
-# the window is re-examined when more rows can be compared.
 EMBED_INTEGRITY_ZERO_SCAN_BATCH_DEFAULT = 2000
 EMBED_INTEGRITY_SAMPLE_SIZE_DEFAULT = 500
 EMBED_INTEGRITY_COSINE_FLOOR_DEFAULT = 0.98
 EMBED_INTEGRITY_MASS_MISMATCH_FRACTION_DEFAULT = 0.20
 EMBED_INTEGRITY_MIN_MASS_SAMPLE = 25
-# A method-level (not per-row) write-back fault holds the lane cursor so the
-# window retries — but a permanent storage fault must not livelock the lane on
-# one window forever. After this many consecutive faults at the same window the
-# lane advances past it (the flagged rows stay recoverable from literal_surface).
+# A method-level (not per-row) write-back fault holds the lane cursor so the window retries —
+# but a permanent storage fault must not livelock the lane on one window forever.
 EMBED_INTEGRITY_MAX_WRITEBACK_RETRIES = 3
 EMBED_INTEGRITY_CURSOR_FILE = ".embed-integrity-cursor.json"
 
@@ -438,7 +307,6 @@ def _embed_integrity_mass_mismatch_fraction() -> float:
 
 
 def _ro_pool_off() -> bool:
-    """Kill-switch: force ro_conn() onto the writer-lock fallback path."""
     return os.environ.get("IAI_MCP_RO_POOL_OFF", "").strip() in ("1", "true", "TRUE", "yes")
 
 
@@ -449,10 +317,6 @@ _txn_owners_lock: threading.Lock = threading.Lock()
 @contextlib.contextmanager  # type: ignore[misc]
 def _txn(conn: Any):
     from iai_mcp.hippo import HippoIntegrityError
-    # Owner keys use the UNWRAPPED connection: two HippoDBs sharing one raw
-    # lilli connection wrap it in distinct signalling proxies, and keying on
-    # the proxy id would give each its own owner slot — the double-writer
-    # tripwire would silently yield instead of raising.
     conn_id = id(getattr(conn, "_wrapped", conn))
     if conn.in_transaction:
         with _txn_owners_lock:
@@ -478,11 +342,6 @@ def _txn(conn: Any):
             try:
                 conn.execute("ROLLBACK")
             except (errors.Error, RuntimeError):
-                # errors.Error covers driver rollback failures (both the
-                # engine and the translated stdlib driver). RuntimeError
-                # covers the lilli engine's pager.rollback() when the
-                # transaction state is already cleared — suppress both so
-                # the original exception propagates unmasked.
                 pass
             raise
         conn.execute("COMMIT")
@@ -503,23 +362,6 @@ def _validate_table_name(name: str) -> str:
 
 
 def _resolve_effective_driver(db_path: str) -> str:
-    """Resolve the storage driver for a backing file, on-disk format first.
-
-    The ``LILLI_STORAGE_DRIVER`` environment variable expresses intent, and an
-    absent variable means the native engine. An existing file's on-disk header
-    always wins over both: its full 16-byte header unambiguously identifies
-    the writer:
-
-    - a native-engine store begins with the engine magic (``DB_MAGIC``);
-    - a stdlib ``sqlite3`` store begins with the full SQLite header magic
-      (``b"SQLite format 3\\x00"``, also 16 bytes).
-
-    Detection wins over the env for an existing file: whichever process opens
-    the store reads it with the driver that wrote it, regardless of the ambient
-    variable. The env (or its default) is honoured only when there is no file
-    to sniff yet (a fresh store), so a first open still creates the intended
-    format.
-    """
     from iai_mcp.lillibrain.constants import DB_MAGIC  # noqa: PLC0415
 
     _SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -533,7 +375,6 @@ def _resolve_effective_driver(db_path: str) -> str:
         header = b""
 
     if not header:
-        # No file yet (fresh store) or unreadable — honour the env intent.
         return env_driver
 
     if header[:len(DB_MAGIC)] == DB_MAGIC:
@@ -541,8 +382,6 @@ def _resolve_effective_driver(db_path: str) -> str:
     elif header[:len(_SQLITE_MAGIC)] == _SQLITE_MAGIC:
         detected = "stdlib"
     else:
-        # Unknown/corrupt header: defer to the env so the writer that produced
-        # it (or the intended driver) reports its own error, unchanged.
         return env_driver
 
     if detected != env_driver:
@@ -563,25 +402,6 @@ def _open_storage_connection(
     cached_statements: int,
     driver: str | None = None,
 ):
-    """Open the storage connection for the backing database file.
-
-    The backend is selected by ``driver`` when provided, else resolved from the
-    on-disk file format (falling back to the ``LILLI_STORAGE_DRIVER`` env for a
-    fresh store) via :func:`_resolve_effective_driver`:
-
-    - ``"stdlib"`` / any non-``"lilli"`` value → the stdlib ``sqlite3`` driver
-      (the default; the connection kwargs are byte-identical to the historical
-      direct ``sqlite3.connect`` call).
-    - ``"lilli"`` → the in-tree pager/B+tree/WAL engine. The engine connection
-      is registered under ``db_path`` so raw-access helpers can reach it without
-      opening a second pager on the same file.
-
-    The connection is the only seam through which the encrypted fields flow;
-    encryption is applied above this layer (in the table/crypto code), so no
-    crypto key or provider is ever threaded through here — the engine stores
-    ciphertext BLOBs and the plaintext embedding only. ``cached_statements`` is
-    honoured by the stdlib driver and accepted-and-ignored by the engine.
-    """
     if driver is None:
         driver = _resolve_effective_driver(db_path)
     if driver == "lilli":
@@ -591,27 +411,12 @@ def _open_storage_connection(
         )
         from iai_mcp_native import engine  # noqa: PLC0415
 
-        # The engine holds an exclusive advisory file lock on the store for the
-        # life of the connection, so a single file admits exactly one open pager
-        # in-process (the single-writer durability invariant). A second open at
-        # the same path therefore reuses the already-registered live connection
-        # rather than opening a second pager — which would fail the lock. The
-        # in-process serialization that makes this safe lives one layer up in
-        # HippoDB (_PROCESS_LOCKS refcount + _conn_lock); the engine connection
-        # is shared, never duplicated. The borrower does not own the connection
-        # and must not close it (the owner — the first opener — closes it).
+        # The borrower does not own the connection and must not close it (the owner —
+        # the first opener — closes it).
         existing = get_lilli_engine_conn(db_path)
         if existing is not None:
             return existing, False
 
-        # First opener: the Rust engine opens the store, replays the persisted
-        # DDL + root mappings, and presents a sqlite3-shaped Connection. It is
-        # registered under db_path so the daemon-down raw path resolves it and
-        # calls conn.raw_conn(read_only=) on it for direct access.
-        # A just-closed pager releases its advisory lock a beat after close()
-        # returns; retry briefly so open-after-close does not fail on that
-        # lag. A lock held by a LIVE owner (the daemon) still fails after the
-        # bound — callers handle that honestly.
         _deadline = time.monotonic() + 2.0
         while True:
             try:
@@ -651,9 +456,6 @@ class HippoDB:
         self._crypto_key_provider: Callable[[], bytes] | None = crypto_key_provider
         self._access_mode: AccessMode = access_mode
         self._read_only: bool = read_only
-        # Disk hnsw is derived data (SQLite is the source of truth); only the
-        # index-owning handle may persist it, or a stale in-RAM index from a
-        # concurrent SHARED client would clobber the owner's on-disk file.
         self._persist_index: bool = persist_index
 
         root = _resolve_root(path)
@@ -679,20 +481,11 @@ class HippoDB:
         except ValueError:
             _cached_stmts = 128
 
-        # Resolved before the connection so the storage driver receives the
-        # embedding dimension (the engine sizes its vector column from it).
-        # The meta-table override below may refine this for an existing store.
         _env_dim = os.environ.get("IAI_MCP_EMBED_DIM")
         self._embed_dim: int = (
             int(_env_dim) if _env_dim and _env_dim.isdigit() else _EMBED_DIM
         )
 
-        # Record the driver chosen at open-time so close() uses the same branch
-        # regardless of later env mutations (e.g. between open and close in tests).
-        # Resolved from the on-disk file format first (env only for a fresh
-        # store) so a process without LILLI_STORAGE_DRIVER — e.g. the user-shell
-        # `iai recall` direct-store fallback — still opens a native-engine store
-        # with the engine, never mis-opening it as stdlib sqlite3.
         self._storage_driver: str = _resolve_effective_driver(self._db_path)
         self._conn, self._owns_conn = _open_storage_connection(
             self._db_path,
@@ -701,30 +494,17 @@ class HippoDB:
             driver=self._storage_driver,
         )
         if self._storage_driver == "lilli":
-            # The registry keeps the RAW engine connection; only this
-            # instance's SQL surface goes through the signalling proxy.
             self._conn = _MutationSignallingConn(
                 self._conn,
                 lambda _p=self._db_path: _mark_path_pools_stale(_p),
             )
         else:
-            # Engine rows are name-keyed natively; only the stdlib driver
-            # needs the Row factory (assigning it on the lilli branch would
-            # lazily import sqlite3 into an engine-only process).
             self._conn.row_factory = _sqlite_stdlib.Row
-            # The legacy driver has no RO-pool staleness signal to bump, but
-            # the canonical-source guard must see every statement on this
-            # branch too -- a guard wired only into the lilli branch would
-            # leave a legacy-format store unprotected.
             self._conn = _MutationSignallingConn(self._conn, lambda: None)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=2000")
-        # Cap the SQLite page cache so a long-running daemon process cannot
-        # let it drift unbounded across cycles. Negative values are KiB.
-        # tracemalloc cannot see C-level allocations, so this cap is the
-        # only explicit bound on the page cache footprint in process RSS.
         from iai_mcp.lillibrain.constants import (  # noqa: PLC0415
             MAIN_CACHE_KIB,
             resolve_cache_size_kib,
@@ -740,33 +520,8 @@ class HippoDB:
         self._hnsw_tmp_path: Path = self._hippo_dir / "records.hnsw.tmp"
         self._hnsw_lock: threading.RLock = threading.RLock()
         self._conn_lock: threading.RLock = threading.RLock()
-        # Single-writer invariant for ANN rebuilds: every rebuild entry point
-        # (wake sequence, mid-run reconcile, sleep-pipeline reconcile,
-        # migrations, child-worker swap in maintenance.py) MUST hold this lock
-        # across build->swap. Two unserialized builders mutating one vector-index
-        # buffer is a C++ data race (GIL released inside add_items); two
-        # unserialized swaps can publish a stale buffer as active. Lock order:
-        # _rebuild_lock OUTER, then _hnsw_lock, then _conn_lock.
         self._rebuild_lock: threading.RLock = threading.RLock()
-        # Journal of active-index mutations committed while a rebuild is in
-        # flight. Non-None only between snapshot and swap (set/cleared under
-        # _hnsw_lock by the rebuilder); writers holding _hnsw_lock append
-        # ("add", vec, label, rid) / ("del", None, label, rid) so the
-        # swapped-in buffer AND the off-lock-loaded label map replay them —
-        # without it a record add()-committed during the build window
-        # silently vanishes from ANN until the next rebuild.
         self._ann_journal: "list[tuple[str, Any, int, str]] | None" = None
-        # Schema (including the records vec_label index) is persisted into engine
-        # meta ONLY by a read-write open — _ensure_tables runs the CREATE INDEX
-        # passthrough that meta.record_ddl stores. A read-only open reconstructs
-        # the catalog purely from previously-persisted DDL via meta.replay, so it
-        # sees the vec_label index only if some earlier read-write open already
-        # recorded it. A store upgraded on an older binary whose FIRST post-upgrade
-        # open is read-only therefore full-scans its vec_label lookups until a
-        # read-write open heals the meta — correct (scan-parity), just ~8s slow.
-        # In the normal daemon lifecycle a read-write boot precedes any read-only
-        # recall, so this window is transient. See _db._debug_log_readonly_index_gap
-        # for the operator-visible DEBUG signal on the read-only path.
         if not read_only:
             self._ensure_tables()
 
@@ -778,45 +533,15 @@ class HippoDB:
             if meta_dim is not None:
                 self._embed_dim = int(meta_dim[0])
         self._label_map: dict[str, int] = {}
-        # Set when a read-only open cannot repopulate the label map from the
-        # store; the open still succeeds and serves empty vector recall until a
-        # read-write open heals it. Distinguishes empty-by-failure from empty.
         self._label_map_degraded: bool = False
         self._write_counter: int = 0
-        # Observable counter for the reuse-path collision fallback (fresh
-        # C++ allocation on a rebuild). The zero-per-cycle-allocation invariant
-        # holds only while this stays near zero; consumers read it via
-        # rebuild results / doctor surfaces rather than grepping warnings.
         self._reuse_collision_count: int = 0
-        # Recency buffer integration callbacks — registered by MemoryStore eagerly
-        # at construction time (before any lifecycle tick can fire a reembed or
-        # pending-row write that must be visible to the buffer).
-        # Both slots are None until a MemoryStore registers them; HippoDB never
-        # calls them if None, and fires them inside try/except so a callback
-        # failure never disrupts a write or the reembed pass.
         self._recency_reconcile: "Callable[[str], None] | None" = None
         self._recency_pending_feed: "Callable | None" = None
-        # Corpus-count invalidation callback — registered by MemoryStore eagerly
-        # at construction time (after _corpus_count_cache is built).  Fires with
-        # the affected count-cache key names so the caller invalidates only the
-        # counts that changed.  None until a MemoryStore registers it; HippoDB
-        # fires it hook-isolated (try/except) and never calls it when None.
         self._corpus_count_invalidate: "Callable | None" = None
-        # Exact-delta twin: fires with (key, delta) where the write's count
-        # delta is known exactly, so the cached count shifts instead of being
-        # dropped and recounted by a full filtered scan on the next read.
         self._corpus_count_adjust: "Callable | None" = None
-        # Exact-cosine authority feed callback — registered by MemoryStore
-        # eagerly at construction time.  Fires with (record_id: str, vec) at
-        # the reembed pending->active flag flip so the resident matrix stays
-        # in sync without a rebuild.  None until a MemoryStore registers it;
-        # HippoDB fires it hook-isolated and never calls it when None.
         self._exact_index_feed: "Callable | None" = None
 
-        # Pooled read-only reader substrate (lilli only, eager object / lazy
-        # fill — construction here pays nothing until the first ro_conn()
-        # borrow actually opens a slot). None on the stdlib driver: ro_conn()
-        # falls back to the shared writer connection unconditionally.
         self._ro_pool: "Any | None" = None
         if self._storage_driver == "lilli":
             from iai_mcp.hippo._ro_pool import RoConnPool as _RoConnPool
@@ -839,32 +564,17 @@ class HippoDB:
             self._repopulate_label_map_from_sqlite()
             self._initialize_hnsw_index()
 
-        # One-shot guard so the read-only-full-scan DEBUG signal fires at most
-        # once per connection instead of on every recall (hot path stays clean).
         self._readonly_index_gap_logged: bool = False
 
     @property
     def storage_driver(self) -> str:
-        """The driver resolved at open time (``"lilli"`` or ``"stdlib"``)."""
         return self._storage_driver
 
     def _debug_log_readonly_index_gap(self, conn: object) -> None:
-        """Emit a one-time DEBUG signal when a read-only open serves a
-        ``vec_label IN`` recall by full scan.
-
-        A store upgraded on an older binary whose first post-upgrade open is
-        read-only lacks the records vec_label index in engine meta (it is
-        persisted only by a read-write ``_ensure_tables``), so its recall
-        full-scans — correct but ~8s slow. A read-write boot heals it. This
-        signal lets an operator observe an un-upgraded store still on the slow
-        path rather than silently paying the latency; it never runs a check on
-        the hot path (only reads a counter the engine already maintains) and
-        logs at most once per connection.
-        """
         if self._readonly_index_gap_logged or not self._read_only:
             return
         counter = getattr(conn, "full_scan_count", None)
-        if counter is None:  # stdlib driver has no engine scan counter
+        if counter is None:
             return
         try:
             scans = counter()
@@ -933,8 +643,7 @@ class HippoDB:
         _intent_path = self._hippo_dir / ".consolidation-pending"
 
         def _intent_blocks() -> bool:
-            # Honor the consolidation intent ONLY when a live holder owns it. An
-            # orphaned intent (PID dead / unreadable / past the time ceiling) is
+            # An orphaned intent (PID dead / unreadable / past the time ceiling) is
             # left behind by a crashed daemon — a dead daemon must NEVER gate a
             # write, so self-heal by removing it and proceeding to acquire SH.
             if not _intent_path.exists():
@@ -1043,10 +752,6 @@ class HippoDB:
                 return
             base_fd, refcount = held
             if fcntl.SHARED_IS_EXCLUSIVE:
-                # No shared locks on this platform: a re-lock of the region
-                # this process already owns raises (and a blocking one polls
-                # forever against itself) — keep the held exclusive region and
-                # change only the bookkeeping label.
                 pass
             else:
                 try:
@@ -1076,12 +781,6 @@ class HippoDB:
         )
         _intent_path = self._hippo_dir / ".consolidation-pending"
 
-        # Stamp the intent with the holder PID + timestamp so a daemon-free
-        # writer can tell a live in-progress consolidation (PID alive, holds the
-        # EX flock) from an orphan left by a SIGKILL'd daemon (PID dead). The
-        # write is atomic (temp file + rename) so a concurrent reader never sees
-        # a half-written PID. A pre-existing intent from a crashed daemon is
-        # reclaimed — the rename overwrites it with our own live PID.
         _intent_payload = f"{os.getpid()}\n{time.time()}\n".encode()
         _intent_tmp = self._hippo_dir / f".consolidation-pending.tmp.{os.getpid()}"
         try:
@@ -1110,8 +809,6 @@ class HippoDB:
         deadline = time.monotonic() + intent_budget_ms / 1000.0
         acquired = False
         if held is not None and fcntl.SHARED_IS_EXCLUSIVE:
-            # The "shared" label on this platform already holds the exclusive
-            # region — re-locking it would fail against ourselves. Relabel.
             acquired = True
         while not acquired and time.monotonic() < deadline:
             try:
@@ -1215,16 +912,9 @@ class HippoDB:
             )
             self._rebuild_index_from_sqlite()
 
-        # Second standby buffer, reused across rebuilds so steady-state
-        # consolidation cycles never allocate a fresh C++ index.  Allocated
-        # after any boot-integrity rebuild so the rebuild above takes the
-        # fresh-alloc fallback path (the standby is intentionally absent then).
         self._allocate_standby_index(cap)
 
     def _loaded_hnsw_matches_sqlite_sample(self) -> bool:
-        """Reject a stale on-disk vector index after a model or dimension
-        migration: sample rows from both ends of the label range and require
-        the indexed vector to equal the stored embedding (normalized)."""
         with self._conn_lock:
             rows = self._conn.execute(
                 "SELECT vec_label, embedding FROM records"
@@ -1274,10 +964,6 @@ class HippoDB:
         self._hnsw_standby: _vecindex.Index | None = standby
 
     def _load_label_map_from_sqlite(self) -> "dict[str, int]":
-        """Fresh id->vec_label map for the live corpus. O(corpus) — callers
-        on the rebuild path run this OFF _hnsw_lock and commit the result by
-        an O(1) reference swap; holding the recall lock across this read
-        stalls every concurrent knn_query for the scan's duration."""
         _lock = getattr(self, "_conn_lock", None)
         if _lock is not None:
             with _lock:
@@ -1298,8 +984,6 @@ class HippoDB:
         for row in rows:
             label = row["vec_label"]
             if label is None:
-                # The boot heal backfills these; one appearing here means a
-                # writer is still inserting without the rowid alias.
                 raise HippoIntegrityError(
                     f"records row {row['id']!r} has NULL vec_label; the "
                     "records table lost its INTEGER PRIMARY KEY alias — "
@@ -1314,9 +998,6 @@ class HippoDB:
         self._label_map.update(fresh)
 
     def _rebuild_index_from_sqlite(self) -> dict:
-        # All rebuild entry points serialize here — see _rebuild_lock's
-        # declaration for the invariant. The journal is cleared in the finally
-        # so an exception mid-build never leaves writers appending forever.
         with self._rebuild_lock:
             try:
                 return self._rebuild_index_impl()
@@ -1332,10 +1013,6 @@ class HippoDB:
             HNSW_EF,
             RECALL_INDEX_EF,
         )
-        # Journal must open BEFORE the row snapshot: a write that lands after
-        # the snapshot is replayed from the journal at swap time; one that
-        # lands before is in the snapshot. A write in both is an idempotent
-        # in-place label update.
         with self._hnsw_lock:
             self._ann_journal = []
         with self._conn_lock:
@@ -1358,9 +1035,6 @@ class HippoDB:
             labels = np.array([int(row["vec_label"]) for row in rows], dtype=np.int64)
 
         if getattr(self, "_hnsw_standby", None) is None:
-            # Boot path: the standby is not allocated yet (it is created at the
-            # end of _initialize_hnsw_index, after any boot-integrity rebuild).
-            # Build a fresh active index directly.
             self._hnsw = _vecindex.Index(space="cosine", dim=self._embed_dim)
             self._hnsw.init_index(
                 max_elements=cap,
@@ -1376,19 +1050,9 @@ class HippoDB:
             self._repopulate_label_map_from_sqlite()
             return {"action": "rebuild", "rebuilt_count": n}
 
-        # Steady-state reuse path: build into the standby buffer lock-free so
-        # readers never observe a torn index, then commit with a single atomic
-        # buffer swap under the recall lock.  Reusing the standby avoids
-        # allocating a fresh C++ index every consolidation cycle.
         standby = self._hnsw_standby
         self._refill_index_in_place(standby, vecs, labels)
 
-        # Correctness net for the reuse fast-path: verify every expected label
-        # is resolvable in the rebuilt standby before committing it; the check
-        # is cheap relative to the build and runs lock-free on the
-        # not-yet-published buffer. With the in-place refill this should never
-        # fire — a hit means a new drop mechanism, count it and fall back to
-        # the known-good fresh-allocation build.
         commit_buffer = standby
         if n > 0 and not self._standby_has_all_labels(standby, labels):
             _log.warning(
@@ -1399,22 +1063,9 @@ class HippoDB:
             self._reuse_collision_count += 1
             commit_buffer = self._build_fresh_index(cap, vecs, labels)
 
-        # Everything O(corpus) happens OFF the recall lock: the fresh label
-        # map is loaded here, and the not-yet-published buffer is saved to
-        # disk here (it is private, so the save needs no lock). The disk file
-        # can miss journal rows landing before the swap — the boot integrity
-        # check (labels vs sqlite count) heals that with a rebuild, which is
-        # the pre-existing cold-boot path, not a new failure mode.
         new_label_map = self._load_label_map_from_sqlite()
         self._save_index_atomic(index=commit_buffer)
 
-        # Publish the freshly-built buffer together with its label map under the
-        # recall lock so a concurrent knn_query reader always sees a consistent
-        # (buffer, label_map) pair — never a half-deleted or half-refilled index.
-        # The critical section is O(journal) + two reference swaps — a recall
-        # landing mid-swap no longer stalls behind a corpus scan or a disk
-        # write. Swap atomicity relies on the CPython GIL; a free-threaded
-        # build needs explicit synchronization at this site.
         with self._hnsw_lock:
             journal = self._ann_journal
             self._ann_journal = None
@@ -1436,13 +1087,6 @@ class HippoDB:
     def _refill_index_in_place(
         index: "_vecindex.Index", vecs: "np.ndarray | None", labels: "np.ndarray | None"
     ) -> None:
-        """Bring a retired buffer to the snapshot state by updating in place:
-        survivors are re-added under their existing labels (an existing label
-        MUST update its slot, never allocate or re-home one — the invariant
-        this refill relies on), stale labels are only marked deleted, and
-        labels new to the buffer append. No slot a live label points at is
-        ever reassigned mid-refill.
-        """
         incoming: "dict[int, int]" = (
             {int(l): i for i, l in enumerate(labels)} if labels is not None else {}
         )
@@ -1451,14 +1095,12 @@ class HippoDB:
             try:
                 index.mark_deleted(stale)
             except RuntimeError:
-                # Already soft-deleted in a prior cycle — already the goal state.
                 pass
         survivors = [l for l in incoming if l in in_lookup]
         for l in survivors:
             try:
                 index.unmark_deleted(l)
             except RuntimeError:
-                # Not deleted — the common case; nothing to restore.
                 pass
         if survivors:
             index.add_items(
@@ -1482,14 +1124,6 @@ class HippoDB:
         entries: "list[tuple[str, Any, int, str]]",
         label_map: "dict[str, int] | None" = None,
     ) -> None:
-        """Replay journaled active-index mutations into the about-to-publish
-        buffer (and, when given, the about-to-publish label map — it was
-        loaded off-lock BEFORE these writes landed). Held under _hnsw_lock by
-        the caller so no new entries land mid-replay. Adds never use
-        replace_deleted: a journaled label can already be live in the buffer
-        (committed pre-snapshot AND journaled), and the replace path would
-        re-home it, leaking its old slot as a duplicate ghost;
-        unmark-then-add updates in place or plain-inserts."""
         for op, vec, label, rid in entries:
             if op == "add":
                 try:
@@ -1512,25 +1146,15 @@ class HippoDB:
                 try:
                     buffer.mark_deleted(label)
                 except RuntimeError:
-                    # Not present in the snapshot-built buffer — already absent.
                     pass
                 if label_map is not None and rid:
                     label_map.pop(rid, None)
 
     @staticmethod
     def _standby_has_all_labels(index: "_vecindex.Index", labels: np.ndarray) -> bool:
-        """True iff every expected label is resolvable in the rebuilt index.
-
-        get_items raises when any label is missing (the slot-reuse drop), so a
-        single bulk lookup over the full label set is a complete check: it
-        succeeds only when all labels are present, and the active element count
-        must also equal the expected live count.
-        """
         try:
             if index.get_current_count() < len(labels):
                 return False
-            # get_items raises RuntimeError("Label not found") for a dropped
-            # label, so a successful bulk lookup proves all labels are present.
             index.get_items(labels.tolist())
         except RuntimeError:
             return False
@@ -1539,8 +1163,6 @@ class HippoDB:
     def _build_fresh_index(
         self, cap: int, vecs: np.ndarray, labels: np.ndarray
     ) -> "_vecindex.Index":
-        """Allocate and fill a fresh ANN index — the boot-path build, reused as
-        the reuse-path correctness fallback. No slot reuse, so no overlap drop."""
         from iai_mcp.hippo import (
             HNSW_EF_CONSTRUCTION,
             HNSW_M,
@@ -1560,12 +1182,6 @@ class HippoDB:
         return fresh
 
     def _save_index_atomic(self, index: "_vecindex.Index | None" = None) -> None:
-        # Saving the ACTIVE index requires _hnsw_lock (concurrent add_items
-        # during save_index is a C++ race); the rebuild path instead passes
-        # its still-private commit buffer and saves lock-free. The temp file
-        # is UNIQUE per save (mkstemp): the off-lock rebuild save and the
-        # on-lock periodic savers would otherwise interleave on one shared
-        # temp name and publish a torn index file.
         if not self._persist_index:
             _log.debug("hnsw index save skipped: non-persisting handle")
             return
@@ -1599,112 +1215,39 @@ class HippoDB:
         if max_el > 0 and current > HNSW_RESIZE_HEADROOM * max_el:
             self._hnsw.resize_index(max_el * 2)
 
-    # ------------------------------------------------------------------
-    # Recency buffer callback registration (set by MemoryStore at init time)
-    # ------------------------------------------------------------------
-
     def register_recency_reconcile(self, cb: "Callable[[str], None]") -> None:
-        """Register the callback fired after each successful reembed flag-flip.
-
-        The callback receives the record id (str) and should flip the
-        ``embedding_pending`` flag on the in-process recency buffer entry for
-        that id.  Registered once and eagerly by MemoryStore at construction.
-        """
         self._recency_reconcile = cb
 
     def register_recency_pending_feed(self, cb: "Callable") -> None:
-        """Register the callback fired after each successful insert_pending_row.
-
-        The callback receives the same plaintext keyword arguments that were
-        passed to ``insert_pending_row`` (minus ``updated_at`` and ``tier``
-        which the buffer does not use).  Fired before the method returns so
-        the buffer is current for any reader that checks immediately after
-        the insert.  Registered once and eagerly by MemoryStore at construction.
-        """
         self._recency_pending_feed = cb
 
     def register_corpus_count_invalidate(self, cb: "Callable") -> None:
-        """Register the callback fired after each count-changing write in HippoDB.
-
-        The callback receives one or more cache-key names (``"active"``,
-        ``"pending"``) as positional strings.  HippoDB fires it inside
-        ``insert_pending_row`` (pending-only) and ``reembed_pending_rows``
-        (both active and pending).
-
-        Stored in a separate slot from the recency callbacks so the two concerns
-        remain independent.  Registered once and eagerly by MemoryStore at
-        construction.
-        """
         self._corpus_count_invalidate = cb
 
     def register_corpus_count_adjust(self, cb: "Callable") -> None:
-        """Register the exact-delta twin of the invalidation callback.
-
-        The callback receives ``(key, delta)``. HippoDB fires it where the
-        write's count delta is known exactly (a pending insert is +1 pending;
-        a reembed flip is +1 active / -1 pending), so the cached value shifts
-        in place instead of forcing the next reader into a full filtered
-        COUNT scan. When absent, the fire sites fall back to invalidation.
-        """
         self._corpus_count_adjust = cb
 
     def mark_ro_pool_stale(self) -> None:
-        """Bump the RO pool's staleness generation. No-raise, no-op on stdlib.
-
-        Called by the ``CorpusCountCache.on_invalidate`` hook (wired at
-        ``MemoryStore.__init__``) and directly at the ``insert_pending_row`` /
-        ``reembed_pending_rows`` fire sites so a bare ``HippoDB`` used without
-        a ``MemoryStore`` (no cache exists there) still bounds RO staleness.
-        Double-firing through both routes is harmless — the bump is an
-        idempotent int increment. Takes only the pool's own trivial lock,
-        never ``_conn_lock``/``_hnsw_lock`` — no new lock-ordering edge.
-        """
         pool = getattr(self, "_ro_pool", None)
         if pool is None:
             return
         try:
             pool.mark_stale()
-        except Exception as exc:  # noqa: BLE001 -- no-raise contract
+        except Exception as exc:  # noqa: BLE001
             _log.debug("mark_ro_pool_stale failed: %s", exc)
 
     @contextlib.contextmanager
     def ro_conn(self):
-        """Yield a read-only connection for the recall read path.
-
-        On the lilli driver (pool healthy, kill-switch unset): yields a
-        borrowed pooled lock-free RO connection — acquisition never touches
-        ``_conn_lock``. On the stdlib driver, or when
-        ``IAI_MCP_RO_POOL_OFF=1``, or on any borrow/open failure: falls back
-        to today's exact behavior — enters ``_conn_lock`` and yields the
-        shared writer ``_conn``. The fallback IS the current code path, not a
-        new one, so every existing caller of this pattern stays correct even
-        when the pool is disabled or fails.
-
-        Callers write ``with self.db.ro_conn() as conn: conn.execute(...)``
-        uniformly regardless of which branch actually served the call. Only a
-        failure to ACQUIRE a pool slot triggers the writer-path fallback — an
-        exception raised by the caller's own use of the yielded connection
-        (e.g. a rejected write attempt) propagates unchanged, exactly as it
-        would from the shared writer connection.
-
-        The two branches are equivalent for reading already-committed data:
-        the stdlib branch yields the writer connection directly (autocommit
-        semantics, so a committed row is immediately visible on the same
-        connection); the lilli branch yields a generation-fenced pooled
-        snapshot, refreshed on borrow after the writer proxy's last commit,
-        and the underlying engine itself autocommits every execute. Neither
-        branch can observe a stale value for data that was actually committed.
-        """
         pool = getattr(self, "_ro_pool", None)
         borrowed = None
         if pool is not None and not _ro_pool_off():
             try:
                 borrowed = pool.borrow()
-            except Exception as exc:  # noqa: BLE001 -- fall back, never raise into recall
+            except Exception as exc:  # noqa: BLE001
                 _log.debug("ro_conn: pool borrow failed, falling back to writer conn: %s", exc)
                 try:
                     pool.writer_fallback_count += 1
-                except Exception:  # noqa: BLE001 -- counting must never break the fallback
+                except Exception:  # noqa: BLE001
                     pass
                 borrowed = None
         if borrowed is not None:
@@ -1715,13 +1258,6 @@ class HippoDB:
             yield self._conn
 
     def register_exact_index_feed(self, cb: "Callable") -> None:
-        """Register the callback fired after each successful reembed flag-flip.
-
-        The callback receives the record id (str) and the newly-embedded
-        vector, so the resident exact-cosine matrix can upsert the row without
-        a full rebuild.  Registered once and eagerly by MemoryStore at
-        construction.
-        """
         self._exact_index_feed = cb
 
     def insert_pending_row(
@@ -1738,21 +1274,10 @@ class HippoDB:
     ) -> None:
         import struct as _struct
         zero_blob = _struct.pack(f"<{self._embed_dim}f", *([0.0] * self._embed_dim))
-        # Capture the plaintext surface before encryption so the recency buffer
-        # feed callback receives the human-readable text (the buffer holds
-        # already-decrypted plaintext in volatile RAM, never ciphertext).
         _plaintext_surface = literal_surface
         _plaintext_provenance = provenance_json
-        # Encrypt the confidential columns at rest with the same key provider and
-        # uuid-derived associated data the normal insert path uses, so a row in
-        # the deferred-embed window is indistinguishable from a fully-embedded
-        # row on disk. When no key provider is configured these are no-ops and
-        # the values are stored as plaintext, unchanged.
         literal_surface = self._encrypt_for_uuid(record_id, literal_surface)
         provenance_json = self._encrypt_for_uuid(record_id, provenance_json)
-        # Derive the role value from the tags JSON so the role column is set
-        # at insert time. This mirrors the _derive_role helper in the store layer
-        # so write-time and read-time derivation are always identical.
         import json as _json
         _pending_role: str | None = None
         try:
@@ -1761,15 +1286,10 @@ class HippoDB:
                 if isinstance(_t, str) and _t.startswith("role:"):
                     _pending_role = _t[len("role:"):]
                     break
-        except Exception:  # noqa: BLE001 — tags parse failure must not abort insert
+        except Exception:  # noqa: BLE001
             pass
 
         from iai_mcp.hippo._table import _upsert_record_tags
-        # The record row and its tag rows must land atomically: a crash or
-        # exception between them would leave a committed pending record with no
-        # record_tags, silently invisible to tag-gated recall until a rebuild
-        # re-derives them. _txn makes both one transaction (autocommit mode
-        # would otherwise commit the INSERT alone), matching _table.add().
         with self._conn_lock, _txn(self._conn):
             self._conn.execute(
                 "INSERT INTO records"
@@ -1796,10 +1316,7 @@ class HippoDB:
             )
             _upsert_record_tags(self._conn, record_id, tags_json)
 
-        # Fire the recency buffer pending-feed callback (if registered) so the
-        # buffer is current for any reader that checks immediately after this
-        # insert — without requiring a boot rebuild.  Hook isolation: any
-        # failure must not disrupt the insert.
+        # Hook isolation: any failure must not disrupt the insert.
         _rfeed = self._recency_pending_feed
         if _rfeed is not None:
             try:
@@ -1811,19 +1328,16 @@ class HippoDB:
                     created_at=created_at,
                     tier=tier,
                 )
-            except Exception as _exc:  # noqa: BLE001 -- hook isolation
+            except Exception as _exc:  # noqa: BLE001
                 _log.debug(
                     "recency_pending_feed callback failed id=%s: %s", record_id, _exc
                 )
 
-        # A new pending row increases the pending count by exactly one while
-        # leaving the active count unchanged — shift the cached value in place
-        # (fall back to invalidation when no adjust callback is registered).
         _cca = self._corpus_count_adjust
         if _cca is not None:
             try:
                 _cca("pending", 1)
-            except Exception as _exc:  # noqa: BLE001 -- hook isolation
+            except Exception as _exc:  # noqa: BLE001
                 _log.debug(
                     "corpus_count_adjust callback failed (pending) id=%s: %s",
                     record_id,
@@ -1834,22 +1348,15 @@ class HippoDB:
             if _cci is not None:
                 try:
                     _cci("pending")
-                except Exception as _exc:  # noqa: BLE001 -- hook isolation
+                except Exception as _exc:  # noqa: BLE001
                     _log.debug(
                         "corpus_count_invalidate callback failed (pending) id=%s: %s",
                         record_id,
                         _exc,
                     )
-        # Direct RO-pool staleness bump for the bare-HippoDB case (no
-        # MemoryStore, so no CorpusCountCache.on_invalidate hook exists).
-        # Idempotent with the cache-hook route when a MemoryStore IS present.
         self.mark_ro_pool_stale()
 
     def has_pending_rows(self) -> bool:
-        # MUST match reembed_pending_rows' predicate exactly: a tombstoned row
-        # keeps its pending flag forever, and a looser check here makes every
-        # wake-sequence pass fire (and rebuild the ANN) for rows the embed
-        # pass will never select.
         with self._conn_lock:
             row = self._conn.execute(
                 "SELECT 1 FROM records WHERE COALESCE(embedding_pending, 0) = 1"
@@ -1864,21 +1371,6 @@ class HippoDB:
         batch_size: int = 0,
         rss_soft_cap_bytes: int = 0,
     ) -> int:
-        """Embed pending rows, optionally bounded by batch size and resident set.
-
-        The deferred-embed pass of the two-phase capture drain. With the defaults
-        (both bounds 0) it embeds every pending row in one pass — the historical
-        behaviour direct-write recovery and the wake sequence rely on.
-
-        When ``batch_size`` is positive the rows are embedded in windows of that
-        size, each window committed before the next is read, with an allocator
-        relief between windows so the per-window embedder/columnar transient is
-        handed back to the OS instead of accumulating. When ``rss_soft_cap_bytes``
-        is positive the pass stops cleanly before reading the next window once the
-        resident set exceeds the cap — the remaining rows stay pending for the
-        next cycle, exactly like the drain's own soft cap. This keeps a large
-        deferred backlog from climbing the resident set through one long run.
-        """
         with self._conn_lock:
             ids = [
                 r["id"]
@@ -1909,29 +1401,14 @@ class HippoDB:
         rss_soft_cap_bytes: int = 0,
         count_transition: bool = True,
     ) -> tuple[int, int]:
-        # Returns (written_count, last_attempted_index). last_attempted_index is
-        # the position of the last id in the last window fully examined before
-        # the resident-set budget cut the pass short — NOT the last row that was
-        # successfully written. A caller advances its resume cursor only when
-        # this reaches the end of its flagged list, so a budget-truncated window
-        # retries next cycle while a permanently unembeddable row still lets the
-        # cursor pass (a per-write-success test would livelock on it).
-        #
-        # count_transition gates the pending->active corpus-count bookkeeping:
-        # heal-in-place callers whose rows were already active MUST pass False,
-        # or the corpus-count cache double-counts.
         import struct as _struct
 
         if not ids:
             return 0, -1
 
         window = batch_size if batch_size and batch_size > 0 else len(ids)
-        # The cap must track the pass's own GROWTH, not an absolute number: a
-        # daemon whose legitimate resident baseline already exceeds an absolute
-        # cap would have every pass die on its first check and the backlog
-        # would starve forever. The hard ceiling (fraction of physical memory)
-        # backstops the float — a creeping baseline must not carry the "cap"
-        # toward an OS memory kill.
+        # The hard ceiling (fraction of physical memory) backstops the float — a
+        # creeping baseline must not carry the "cap" toward an OS memory kill.
         soft_cap = rss_soft_cap_bytes if rss_soft_cap_bytes and rss_soft_cap_bytes > 0 else 0
         if soft_cap > 0:
             rss_start = self._reembed_rss_bytes()
@@ -1945,10 +1422,6 @@ class HippoDB:
         count = 0
         last_attempted = -1
         for start in range(0, len(ids), window):
-            # Soft resident-memory ceiling — checked before reading the next
-            # window so the pass yields with the remaining rows still pending
-            # (deferred, not lost). A 0 reading (psutil unavailable) is treated as
-            # unknown and never trips the cap.
             if soft_cap > 0 and start > 0:
                 rss_now = self._reembed_rss_bytes()
                 if rss_now > soft_cap:
@@ -1962,10 +1435,6 @@ class HippoDB:
                     break
 
             window_ids = ids[start:start + window]
-            # ONE lock acquisition reads the whole window: a per-row
-            # SELECT/UPDATE round-trip against a consolidating pipeline that
-            # holds _conn_lock for long stretches makes the pass crawl at
-            # lock-wait speed (observed ~1 row/40s on a live SLEEP daemon).
             placeholders = ", ".join("?" for _ in window_ids)
             with self._conn_lock:
                 surface_rows = self._conn.execute(
@@ -1975,11 +1444,6 @@ class HippoDB:
                 ).fetchall()
             surfaces = {r["id"]: (r["literal_surface"] or "") for r in surface_rows}
 
-            # Decrypt + embed OUTSIDE the lock. Decrypt mirrors the record-read
-            # path: plaintext store passes through, encrypted store recovers the
-            # message so the vector is never of the ciphertext. A row whose text
-            # is empty, undecryptable, or unembeddable is skipped — no vector is
-            # fabricated.
             embedded: list[tuple[bytes, str]] = []
             vecs: dict[str, list[float]] = {}
             for rid in window_ids:
@@ -1989,7 +1453,7 @@ class HippoDB:
                     surface = self._decrypt_record_field(
                         rid, "literal_surface", surfaces[rid]
                     )
-                except Exception as exc:  # noqa: BLE001 -- decrypt fail-safe, skip
+                except Exception as exc:  # noqa: BLE001
                     _log.warning(
                         "reembed_pending_rows: decrypt failed for id=%s: %s", rid, exc
                     )
@@ -2008,7 +1472,6 @@ class HippoDB:
 
             window_count = len(embedded)
             if window_count > 0:
-                # ONE lock acquisition writes + commits the whole window.
                 with self._conn_lock:
                     self._conn.executemany(
                         "UPDATE records SET embedding = ?, embedding_pending = 0"
@@ -2019,49 +1482,35 @@ class HippoDB:
                 count += window_count
 
             for _blob, rid in embedded:
-                # Notify the recency buffer that this row's pending flag has
-                # flipped 1→0 so the buffer can move the entry from the pending
-                # branch to the role branch without dropping or duplicating it.
                 _rr = self._recency_reconcile
                 if _rr is not None:
                     try:
                         _rr(str(rid))
-                    except Exception as _exc:  # noqa: BLE001 -- hook isolation
+                    except Exception as _exc:  # noqa: BLE001
                         _log.debug(
                             "recency_reconcile callback failed id=%s: %s", rid, _exc
                         )
-                # Feed the flip into the LIVE ANN buffer incrementally — the
-                # wake sequence then needs no full index rebuild for a clean
-                # pass. A failed add self-heals: the next wake's index/count
-                # mismatch probe routes that pass through the full rebuild.
                 try:
                     self._ann_add_flipped_row(str(rid), vecs[rid])
-                except Exception as _exc:  # noqa: BLE001 -- hook isolation
+                except Exception as _exc:  # noqa: BLE001
                     _log.debug(
                         "ann incremental add failed id=%s: %s", rid, _exc
                     )
-                # Feed the newly-embedded row into the resident exact-cosine
-                # matrix so the flipped row is answerable without a rebuild.
                 _xf = self._exact_index_feed
                 if _xf is not None:
                     try:
                         _xf(str(rid), vecs[rid])
-                    except Exception as _exc:  # noqa: BLE001 -- hook isolation
+                    except Exception as _exc:  # noqa: BLE001
                         _log.debug(
                             "exact_index_feed callback failed id=%s: %s", rid, _exc
                         )
-                # The flip moves exactly one row from pending to active: shift
-                # BOTH cached counts in place (touching only one leaves the
-                # other stale). Falls back to invalidation when no adjust
-                # callback is registered. Skipped when count_transition is
-                # False — the row was already active, so no count changes.
                 if count_transition:
                     _cca = self._corpus_count_adjust
                     if _cca is not None:
                         try:
                             _cca("active", 1)
                             _cca("pending", -1)
-                        except Exception as _exc:  # noqa: BLE001 -- hook isolation
+                        except Exception as _exc:  # noqa: BLE001
                             _log.debug(
                                 "corpus_count_adjust callback failed (active,pending)"
                                 " id=%s: %s",
@@ -2073,7 +1522,7 @@ class HippoDB:
                         if _cci is not None:
                             try:
                                 _cci("active", "pending")
-                            except Exception as _exc:  # noqa: BLE001 -- hook isolation
+                            except Exception as _exc:  # noqa: BLE001
                                 _log.debug(
                                     "corpus_count_invalidate callback failed (active,pending)"
                                     " id=%s: %s",
@@ -2081,20 +1530,11 @@ class HippoDB:
                                     _exc,
                                 )
             if window_count > 0:
-                # Direct RO-pool staleness bump for the bare-HippoDB case (no
-                # MemoryStore, so no CorpusCountCache.on_invalidate hook
-                # exists). Idempotent with the cache-hook route when a
-                # MemoryStore IS present.
                 self.mark_ro_pool_stale()
 
-            # Hand the per-window embedder/columnar transient back to the OS
-            # between windows so the bounded pass does not build a warm plateau.
             if bounded and window_count > 0:
                 self._reembed_window_relief()
 
-            # The whole window was examined — the RSS budget only ever breaks
-            # BEFORE the next window, never mid-window — so its far edge is the
-            # furthest position a resume cursor may advance to this cycle.
             last_attempted = start + len(window_ids) - 1
 
         return count, last_attempted
@@ -2105,7 +1545,7 @@ class HippoDB:
             import psutil
 
             return int(psutil.Process().memory_info().rss)
-        except Exception:  # noqa: BLE001 -- psutil flakiness must not stop the pass
+        except Exception:  # noqa: BLE001
             return 0
 
     @staticmethod
@@ -2116,7 +1556,7 @@ class HippoDB:
             )
 
             _step_memory_relief(label="reembed_pending")
-        except Exception as exc:  # noqa: BLE001 -- relief is advisory, never fatal
+        except Exception as exc:  # noqa: BLE001
             _log.debug("reembed_pending_rows: window relief failed: %s", exc)
 
     def _embed_integrity_cursor_path(self) -> Path:
@@ -2176,24 +1616,6 @@ class HippoDB:
         embedder_for_zero_lane: Any = None,
         interrupt_check: Callable[[], bool] | None = None,
     ) -> dict:
-        """Detect and heal zero-vector and text/embedding-mismatched rows.
-
-        Two independently keyset-cursor-bounded scan lanes over active
-        (``embedding_pending=0``, not tombstoned) rows, followed by a shared
-        bounded write-back that reuses :meth:`_reembed_write_ids` with
-        ``count_transition=False`` (the rows stay active — their count must not
-        move). Lane A flags all-zero vectors; Lane B re-embeds a rotating sample
-        and flags rows whose stored vector drifts below ``cosine_floor``.
-
-        ``embedder`` is the identity-guarded embedder (``None`` when the caller
-        could not resolve one — Lane B is then skipped entirely).
-        ``embedder_for_zero_lane`` is the separately-resolved embedder used for
-        Lane A's write-back only; a zero vector is invalid regardless of model,
-        so it may carry an unconfirmed identity where Lane B may not.
-
-        Never raises: every embedder/decrypt/SQL call is wrapped, so a fault in
-        one row or one lane degrades to "found but not healed", never an abort.
-        """
         import numpy as _np
 
         zero_scan_batch = (
@@ -2250,8 +1672,6 @@ class HippoDB:
                 list(blob) if blob is not None else [], dtype=_np.float32
             )
 
-        # ---- Lane A: zero-vector scan (blob decode only, no embedder needed
-        # to DETECT; write-back still needs embedder_for_zero_lane) ----
         try:
             with self._conn_lock:
                 rows_a = self._conn.execute(
@@ -2262,7 +1682,7 @@ class HippoDB:
                     " ORDER BY id LIMIT ?",
                     (zero_last, int(zero_scan_batch)),
                 ).fetchall()
-        except Exception as exc:  # noqa: BLE001 -- lane isolation, never abort
+        except Exception as exc:  # noqa: BLE001
             _log.warning("selfheal zero-scan query failed: %s", exc)
             rows_a = []
 
@@ -2274,7 +1694,7 @@ class HippoDB:
             scan_a_last = rid
             try:
                 vec = _decode_vec(r["embedding"])
-            except Exception:  # noqa: BLE001 -- a bad decode is not a zero flag
+            except Exception:  # noqa: BLE001
                 continue
             if vec.size == 0 or not bool(_np.any(vec)):
                 result["zero_found"] += 1
@@ -2284,10 +1704,6 @@ class HippoDB:
         new_zero_faults = 0
         if zero_flagged:
             if embedder_for_zero_lane is None:
-                # Cannot heal without an embedder — hold so the same window
-                # retries once one is resolvable again. Not a write-back fault:
-                # carry the retry budget forward so a flapping embedder cannot
-                # reset it and mask a permanent fault.
                 can_advance_a = False
                 new_zero_faults = zero_faults
             else:
@@ -2298,15 +1714,12 @@ class HippoDB:
                         batch_size=bs, rss_soft_cap_bytes=rss,
                         count_transition=False,
                     )
-                except Exception as exc:  # noqa: BLE001 -- lane isolation
+                except Exception as exc:  # noqa: BLE001
                     _log.warning("selfheal zero-lane write-back failed: %s", exc)
                     written_a, last_idx_a = 0, -1
                     writeback_failed = True
                 result["zero_healed"] = written_a
                 if writeback_failed:
-                    # A method-level (not per-row) fault. Hold the window and
-                    # retry — but bound the retries so a permanent storage fault
-                    # cannot livelock the lane on one window forever.
                     new_zero_faults = zero_faults + 1
                     if new_zero_faults >= EMBED_INTEGRITY_MAX_WRITEBACK_RETRIES:
                         _log.warning(
@@ -2325,13 +1738,12 @@ class HippoDB:
         if can_advance_a:
             new_zero_last = "" if result["cursor_wrapped_a"] else scan_a_last
 
-        # ---- yield to the foreground before the embedder-heavy Lane B ----
         def _foreground_waiting() -> bool:
             if interrupt_check is None:
                 return False
             try:
                 return bool(interrupt_check())
-            except Exception:  # noqa: BLE001 -- caller predicate may raise anything
+            except Exception:  # noqa: BLE001
                 return False
 
         new_sample_faults = sample_faults
@@ -2358,7 +1770,7 @@ class HippoDB:
                 zero_writeback_faults=new_zero_faults,
                 sample_writeback_faults=new_sample_faults,
             )
-        except Exception as exc:  # noqa: BLE001 -- a cursor save fault must not abort
+        except Exception as exc:  # noqa: BLE001
             _log.warning("selfheal cursor save failed: %s", exc)
 
         return result
@@ -2381,7 +1793,7 @@ class HippoDB:
                     " ORDER BY id LIMIT ?",
                     (sample_last, int(sample_size)),
                 ).fetchall()
-        except Exception as exc:  # noqa: BLE001 -- lane isolation, never abort
+        except Exception as exc:  # noqa: BLE001
             _log.warning("selfheal drift-sample query failed: %s", exc)
             rows_b = []
 
@@ -2391,10 +1803,6 @@ class HippoDB:
         examined = 0
         flagged_ids: list[str] = []
         for idx, r in enumerate(rows_b):
-            # Yield to a waiting foreground read every N rows: a long sequential
-            # decrypt+embed GIL hold starves live recall. A mid-sample yield
-            # defers the whole lane and holds its cursor (nothing healed, no
-            # partial breaker decision); the same window is re-examined next cycle.
             if idx and idx % 32 == 0 and foreground_waiting():
                 result["sample_scanned"] = examined
                 result["sample_lane_deferred"] = True
@@ -2405,13 +1813,10 @@ class HippoDB:
             raw = r["literal_surface"] or ""
             try:
                 surface = self._decrypt_record_field(rid, "literal_surface", raw)
-            except Exception:  # noqa: BLE001 -- never fabricate on an undecryptable row
+            except Exception:  # noqa: BLE001
                 continue
             if not (surface or "").strip():
                 continue
-            # An all-zero stored vector is Lane A's business; excluding it keeps
-            # it out of the drift denominator so a pile of zeros can never trip
-            # the systemic-drift breaker and suppress genuine drift healing.
             try:
                 stored = decode_vec(r["embedding"])
             except Exception:  # noqa: BLE001
@@ -2420,7 +1825,7 @@ class HippoDB:
                 continue
             try:
                 fresh = list(embedder.embed(surface))
-            except Exception:  # noqa: BLE001 -- embed fault: skip the row
+            except Exception:  # noqa: BLE001
                 continue
             compared += 1
             try:
@@ -2441,23 +1846,11 @@ class HippoDB:
         low_sample = breaker and compared < EMBED_INTEGRITY_MIN_MASS_SAMPLE
 
         advance_b = True
-        # Carry the write-back retry budget forward on any non-write-back hold;
-        # reset it only on a resolved window (heal success, force-advance, or a
-        # clean/decided window).
         new_sample_faults = sample_faults
         if breaker and not low_sample:
-            # Systemic signal (embedder identity drift) on a trusted-size sample,
-            # not sparse corruption: heal nothing this cycle, report. The window
-            # was fully examined — intentionally held, not truncated — so the
-            # cursor still advances.
             result["mass_mismatch_detected"] = True
             new_sample_faults = 0
         elif low_sample:
-            # The breaker would trip but the sample is too small to trust as
-            # systemic. Rewriting here could migrate good vectors into a drifted
-            # embedder's space, so defer: hold the cursor and re-examine next
-            # cycle when more rows can be compared. literal_surface is untouched,
-            # so the flagged rows stay recoverable.
             result["low_sample"] = True
             advance_b = False
         elif flagged_ids:
@@ -2468,7 +1861,7 @@ class HippoDB:
                     batch_size=bs, rss_soft_cap_bytes=rss,
                     count_transition=False,
                 )
-            except Exception as exc:  # noqa: BLE001 -- lane isolation
+            except Exception as exc:  # noqa: BLE001
                 _log.warning("selfheal drift-lane write-back failed: %s", exc)
                 written_b, last_idx_b = 0, -1
                 writeback_failed = True
@@ -2545,14 +1938,6 @@ class HippoDB:
         return ingested
 
     def _ann_add_flipped_row(self, rid: str, vec) -> None:
-        """Add one pending→active flip to the live ANN buffer in place.
-
-        Same discipline as the insert path: the label is the row's rowid, the
-        add is journaled when a rebuild is between snapshot and swap, and the
-        label map is updated under ``_hnsw_lock`` (``_conn_lock`` nested
-        inside, matching the reuse-path lock order). Re-adding an existing
-        label is hnsw's update-in-place, so a re-flip is safe.
-        """
         import numpy as _np
 
         with self._hnsw_lock:
@@ -2583,9 +1968,6 @@ class HippoDB:
                 " AND COALESCE(embedding_pending, 0) = 0"
             ).fetchone()
         if non_pending_row is None:
-            # A COUNT(*) must return a row; None means the shared cursor was
-            # reset mid-fetch. Coercing to 0 would fake a mismatch and drive a
-            # needless rebuild (or mask a real one) — fail loud instead.
             raise HippoIntegrityError(
                 "pending_embeddings_wake_sequence: COUNT(*) returned no row"
             )
@@ -2598,11 +1980,6 @@ class HippoDB:
 
         reembed_count = 0
         if has_pending and embedder is not None:
-            # Bounded deferred-embed pass: windowed embed + per-window allocator
-            # relief + resident-set soft cap, so a large pending backlog (the
-            # two-phase drain writes all genuinely-new turns as pending rows) is
-            # embedded in resident-memory-bounded steps. Rows beyond the cap stay
-            # pending for the next wake.
             reembed_count = self.reembed_pending_rows(
                 embedder,
                 batch_size=_reembed_batch_size(),
@@ -2613,31 +1990,16 @@ class HippoDB:
         if has_sidecars:
             ingest_count = self.ingest_pending_embeddings()
 
-        # Flips land in the ANN incrementally (per-row add above), so a clean
-        # pass needs NO full rebuild — an unconditional rebuild here re-added
-        # the whole corpus for a handful of flipped rows on every ambient
-        # drain. The full rebuild remains the self-heal for a pre-existing
-        # index/corpus mismatch and for the sidecar-ingest path (which does
-        # not add incrementally).
         if has_mismatch or ingest_count > 0:
             rebuild_result = self._rebuild_index_from_sqlite()
         else:
             rebuild_result = {"action": "skip", "reason": "incremental_adds"}
 
-        # A pending->ready transition (a row flipping embedding_pending 1->0, or a
-        # sidecar embedding landing) adds an active, index-findable row whose +1
-        # corpus delta can stay within the warm graph's drift tolerance and not
-        # flip its staleness-window cache key. Without invalidation the next warm
-        # build reuses the stale node set and the re-embedded row is absent from
-        # community gating and centrality until an unrelated over-tolerance
-        # rebuild. Invalidate at the data-operation boundary so every caller of
-        # the wake sequence — not just the daemon — forces the row into the next
-        # warm graph. The unlink is key-free; the AES fence is untouched.
         if reembed_count > 0 or ingest_count > 0:
             try:
                 from iai_mcp import runtime_graph_cache as _rgc
                 _rgc.invalidate_at_root(self._store_root)
-            except Exception:  # noqa: BLE001 -- invalidation must never break wake
+            except Exception:  # noqa: BLE001
                 pass
 
         return {
@@ -2712,11 +2074,6 @@ class HippoDB:
             "column": column,
             "error": error,
         })
-        # This runs from the off-lock decrypt loop, so the write MUST take
-        # _conn_lock + _txn like every other mutator — a bare execute on the
-        # shared source-of-truth connection would interleave with a concurrent
-        # writer's open transaction and corrupt its cursor/commit. Telemetry
-        # stays best-effort (swallowed), but never at the cost of the writer.
         try:
             with self._conn_lock, _txn(self._conn):
                 self._conn.execute(
@@ -2813,13 +2170,6 @@ class HippoDB:
         self._heal_null_vec_labels()
 
     def _heal_null_vec_labels(self) -> None:
-        """Backfill NULL ``vec_label`` from the rowid. A staging table built
-        without the ``INTEGER PRIMARY KEY`` alias (a past reembed migration
-        did exactly that) leaves every post-swap insert with a NULL
-        vec_label; the first label-map load after restart then dies on
-        ``int(None)`` and launchd respawns the daemon into a crash loop.
-        ``lastrowid == rowid`` for those inserts, so the rowid IS the label
-        the ANN index and the in-memory map were using."""
         with self._conn_lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) FROM records WHERE vec_label IS NULL"
@@ -2885,7 +2235,7 @@ class HippoDB:
         if missing_plain:
             try:
                 tbl.add_columns(missing_plain)
-            except Exception:  # noqa: BLE001 -- aggregate names, raise once below
+            except Exception:  # noqa: BLE001
                 failing.extend(f.name for f in missing_plain)
 
         for col_name, sqlite_type in missing_with_default:
@@ -2898,7 +2248,7 @@ class HippoDB:
             )
             try:
                 self._conn.execute(alter_stmt)
-            except Exception:  # noqa: BLE001 -- aggregate names, raise once below
+            except Exception:  # noqa: BLE001
                 failing.append(col_name)
 
         if failing:
@@ -2942,10 +2292,6 @@ class HippoDB:
                     col_name = _validate_table_name(f.name)
                     cols.append(f"{col_name} {sqlite_type}")
                 ddl = f"CREATE TABLE IF NOT EXISTS {name} ({', '.join(cols)})"
-                # Serialize DDL under _conn_lock + _txn: a bare BEGIN on the
-                # shared connection while another thread holds an open txn would
-                # error ("transaction within a transaction") or commit that
-                # thread's work, and bypasses the double-writer tripwire.
                 with self._conn_lock, _txn(self._conn):
                     self._conn.execute(ddl)
         return HippoTable(self._conn, name, embed_dim=self._embed_dim, db=self)
@@ -2977,9 +2323,6 @@ class HippoDB:
                     self._save_index_atomic()
             except Exception:  # noqa: BLE001
                 pass
-        # A borrowed (non-owned) engine connection is shared with the first
-        # opener and is closed by that owner, not here — committing or closing
-        # it would tear the owner's live handle. Only the owner commits + closes.
         owns_conn = getattr(self, "_owns_conn", True)
         if owns_conn:
             try:
@@ -2999,21 +2342,11 @@ class HippoDB:
                     )
 
                     _conn_for_dereg = getattr(self, "_conn", None)
-                    # The registry stores the raw engine connection; unwrap the
-                    # signalling proxy or the identity check never matches.
                     _conn_for_dereg = getattr(_conn_for_dereg, "_wrapped", _conn_for_dereg)
                     deregister_lilli_conn(self._db_path, _conn_for_dereg)
                 except Exception:  # noqa: BLE001
                     pass
         elif getattr(self, "_storage_driver", "stdlib") == "lilli":
-            # A borrowed (non-owned) lilli handle is a distinct shared holder of
-            # the backing store. Close it deterministically rather than waiting for
-            # garbage collection: the engine release is refcount-gated, so this
-            # frees the file/lock only when this borrow is the last live holder —
-            # while any other holder remains, it is a safe flush-only no-op on the
-            # release side. This restores last-reference release at close() time
-            # for the borrow case (no GC dependence) without risking a premature
-            # release under a live holder.
             try:
                 self._conn.close()
             except Exception:  # noqa: BLE001

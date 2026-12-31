@@ -1,15 +1,3 @@
-"""A retrieved record must be measurably protected from decay.
-
-Composed gates: retrieval -> `last_reviewed` stamp -> erasure sweep exclusion,
-plus whether cluster replay can ever see a recently used record. Every
-downstream assertion is preceded by a positive gate proving the retrieval
-happened and the sweep actually selected the arm it was supposed to.
-
-Gates are collected rather than raised immediately, so a single test run
-observes every gate's outcome even when an earlier one fails — that is what
-lets the same run prove both "the recall reached the record" and "the sweep
-really selected its untouched twin" without one masking the other.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -23,9 +11,6 @@ from iai_mcp.lilli.cycle.sleep_pipeline import SleepPipeline
 from iai_mcp.store import RECORDS_TABLE, MemoryStore
 from iai_mcp.types import EMBED_DIM, MemoryRecord
 
-# Real wall clock, patched into the pipeline below. A hardcoded past constant
-# would make the erasure assertion pass for the wrong reason and would push
-# the cluster-replay stamp outside its lookback window.
 FROZEN_NOW = datetime.now(timezone.utc)
 CREATED_AT = FROZEN_NOW - timedelta(days=60)
 
@@ -51,13 +36,6 @@ _DRIVER_PARAMS = [
         ),
     ),
 ]
-
-
-def _set_driver(monkeypatch: pytest.MonkeyPatch, driver: str) -> None:
-    if driver == "stdlib":
-        monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
-    else:
-        monkeypatch.setenv("LILLI_STORAGE_DRIVER", driver)
 
 
 def _make_record(
@@ -118,9 +96,6 @@ def _make_pipeline(store: MemoryStore, tmp_path, monkeypatch) -> SleepPipeline:
     monkeypatch.setattr(
         "iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: FROZEN_NOW,
     )
-    # The retrieval stamp must share the frozen clock, or a run crossing
-    # 00:00 UTC stamps a different date than FROZEN_NOW and the date-prefix
-    # gate fails spuriously.
     monkeypatch.setattr(
         "iai_mcp.store._store._utc_now", lambda: FROZEN_NOW,
     )
@@ -130,30 +105,20 @@ def _make_pipeline(store: MemoryStore, tmp_path, monkeypatch) -> SleepPipeline:
 
 
 def _record_gate(failures: list[str], condition: bool, message: str) -> bool:
-    """Collect a gate outcome instead of raising, so later gates still run."""
     if not condition:
         failures.append(message)
     return condition
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
-def test_retrieved_record_survives_erasure_sweep_that_tombstones_its_twin(
+def test_retrieval_stamps_only_the_recalled_record_and_both_survive(
     tmp_path, monkeypatch, driver,
 ):
-    """A recalled record must outlive an untouched twin the sweep would drop.
-
-    The reconsolidation dry-run guard is left at its pytest default
-    (unset -> True under `PYTEST_CURRENT_TEST`) on purpose: this proves the
-    stamp under test does not depend on that unrelated write site.
-
-    Parametrized over both storage drivers -- the stamp's text form and the
-    sweep's cutoff comparison must agree on the driver production actually
-    runs, not only on the default one a fresh store resolves to under test.
-    """
-    _set_driver(monkeypatch, driver)
+    monkeypatch.setenv("LILLI_STORAGE_DRIVER", driver)
     monkeypatch.setenv("IAI_MCP_ERASURE_DRY_RUN", "false")
 
     store = MemoryStore(path=tmp_path)
+    assert store.db.storage_driver == driver
     pipe = _make_pipeline(store, tmp_path, monkeypatch)
 
     failures: list[str] = []
@@ -174,9 +139,6 @@ def test_retrieved_record_survives_erasure_sweep_that_tombstones_its_twin(
         },
     )
 
-    # Gate 1: the recall actually reached the treatment record. A recall that
-    # returns nothing enqueues nothing, and every later assertion would pass
-    # for free.
     hit_ids = {h["record_id"] for h in resp["hits"]}
     _record_gate(
         failures,
@@ -185,8 +147,6 @@ def test_retrieved_record_survives_erasure_sweep_that_tombstones_its_twin(
         f"asserted; got hits={hit_ids}",
     )
 
-    # The control is inserted only now, after the recall, so it cannot be
-    # picked up by the same recall call.
     control = _make_record(
         literal_surface="bob's note never retrieved, identical age otherwise",
         embedding=[0.01] * (EMBED_DIM - 1) + [0.9],
@@ -194,8 +154,6 @@ def test_retrieved_record_survives_erasure_sweep_that_tombstones_its_twin(
     )
     store.insert(control)
 
-    # Gate 2 (primary red signal): the stamp landed on the retrieved record
-    # and only on it.
     treatment_stamp = _read_last_reviewed(store, treatment.id)
     control_stamp = _read_last_reviewed(store, control.id)
     stamp_landed = _record_gate(
@@ -214,70 +172,35 @@ def test_retrieved_record_survives_erasure_sweep_that_tombstones_its_twin(
         _record_gate(
             failures,
             stamp_text.startswith(FROZEN_NOW.strftime("%Y-%m-%d")),
-            "the stamp's on-disk text form must sort correctly against the "
-            f"sweep's cutoff strings; got {stamp_text!r}",
+            "the stamp's on-disk text form must start with the recall date; "
+            f"got {stamp_text!r}",
         )
 
-    ok, payload = pipe._step_erasure_agent(None)
-    assert ok is True, payload
-    assert payload.get("dry_run") is False, (
-        f"the sweep must run live for this gate to mean anything; got {payload}"
-    )
+    for step in pipe._STEP_ORDER[:6]:
+        done, payload = pipe._step_methods[step](None)
+        assert done is True, f"{step.name}: {payload}"
 
     tbl = store.db.open_table(RECORDS_TABLE)
     df = tbl.to_pandas()
 
-    # Gate 3: the control really was selected by the sweep. A count_rows
-    # failure degrades to zero eligible rows, under which "the treatment
-    # survives" would pass vacuously.
-    control_row = _row_for(df, control.id)
-    control_present = _record_gate(
-        failures, control_row is not None, "control record disappeared from the table",
-    )
-    if control_present:
-        _record_gate(
-            failures,
-            _is_tombstoned(control_row),
-            "the untouched control record must be selected by the erasure sweep; "
-            f"got tombstoned_at={control_row.get('tombstoned_at')!r}",
-        )
-    _record_gate(
-        failures,
-        payload.get("count_quarantined", 0) >= 1,
-        f"the sweep must have selected at least the control; got {payload}",
-    )
-
-    # Gate 4: the retrieved record must NOT be selected.
-    treatment_row = _row_for(df, treatment.id)
-    treatment_present = _record_gate(
-        failures, treatment_row is not None, "treatment record disappeared from the table",
-    )
-    if treatment_present:
-        _record_gate(
-            failures,
-            not _is_tombstoned(treatment_row),
-            "a recently retrieved record must be excluded from the erasure sweep; "
-            f"got tombstoned_at={treatment_row.get('tombstoned_at')!r}",
-        )
+    for name, rid in (("control", control.id), ("treatment", treatment.id)):
+        row = _row_for(df, rid)
+        if _record_gate(
+            failures, row is not None, f"{name} record disappeared from the table",
+        ):
+            _record_gate(
+                failures,
+                not _is_tombstoned(row) and row["live"] == 1,
+                f"{name} record must stay live through a night; got "
+                f"tombstoned_at={row.get('tombstoned_at')!r} "
+                f"live={row.get('live')!r}",
+            )
 
     if failures:
         pytest.fail("\n".join(failures))
 
 
 def test_two_recently_retrieved_records_form_a_replay_cluster(tmp_path, monkeypatch):
-    """Cluster replay must see records retrieved moments ago.
-
-    Both records are inserted before the single recall that touches them, the
-    opposite ordering from the erasure gate above: here both stamps are meant
-    to land inside the same lookback window.
-
-    Only `clusters_replayed` is asserted. `avg_cluster_size` lives in the
-    emitted event body, not in this payload, and asserting it would error the
-    test rather than fail it for the right reason. `edges_boosted` is not
-    trustworthy either: under the pytest-default dry-run it reports the count
-    of edges it would have written, not what it wrote, so a positive value
-    there proves nothing about reachability.
-    """
     store = MemoryStore(path=tmp_path)
     pipe = _make_pipeline(store, tmp_path, monkeypatch)
 
@@ -304,9 +227,6 @@ def test_two_recently_retrieved_records_form_a_replay_cluster(tmp_path, monkeypa
         },
     )
 
-    # Gate: the recall reached both records. Cluster replay only forms
-    # clusters of size >= 2, so a single retrieved record would pass every
-    # downstream assertion vacuously.
     hit_ids = {h["record_id"] for h in resp["hits"]}
     _record_gate(
         failures,
@@ -344,11 +264,6 @@ def test_two_recently_retrieved_records_form_a_replay_cluster(tmp_path, monkeypa
 def test_cluster_replay_forms_no_cluster_over_records_never_retrieved(
     tmp_path, monkeypatch,
 ):
-    """The negative control: replay must stay empty when nothing was recalled.
-
-    This distinguishes "replay sees retrieved records" from "replay sees
-    everything".
-    """
     store = MemoryStore(path=tmp_path)
     pipe = _make_pipeline(store, tmp_path, monkeypatch)
 
@@ -371,13 +286,6 @@ def test_cluster_replay_forms_no_cluster_over_records_never_retrieved(
 
 
 def test_retrieval_reinforce_issues_exactly_one_records_update(tmp_path, monkeypatch):
-    """One retrieval reinforce must carry both stamps in a single statement.
-
-    `boost_edges` opens the edges table before any records write, and the
-    conftest autouse fixture flushes buffers through both `insert` and
-    `boost_edges`; the spy is installed after the insert and filtered to the
-    records table so neither of those touches inflate the count.
-    """
     from iai_mcp.hippo._table import HippoTable
 
     monkeypatch.setenv("IAI_MCP_RECONSOLIDATION_DRY_RUN", "false")
@@ -416,12 +324,6 @@ def test_retrieval_reinforce_issues_exactly_one_records_update(tmp_path, monkeyp
 
 
 def test_reinforce_without_retrieval_does_not_stamp(tmp_path, monkeypatch):
-    """Reinforcement not driven by a retrieval must not stamp last_reviewed.
-
-    The nightly reconsolidation step reinforces records with
-    `is_retrieval=False`; if that stamped the column, a sleep cycle would
-    protect its own records from the erasure step running in the same cycle.
-    """
     store = MemoryStore(path=tmp_path)
     record = _make_record(
         literal_surface="bob's record reinforced without being retrieved",
@@ -439,12 +341,6 @@ def test_reinforce_without_retrieval_does_not_stamp(tmp_path, monkeypatch):
 def test_malformed_reconsolidation_config_does_not_cancel_the_stamp(
     tmp_path, monkeypatch,
 ):
-    """A broken reconsolidation config must not take the stamp down with it.
-
-    The config load lives in its own nested error handler; removing that
-    handler lets the ValueError escape past the records update and the
-    stamp is lost.
-    """
     monkeypatch.setenv("IAI_MCP_LABILE_WINDOW_SEC", "not-a-number")
 
     store = MemoryStore(path=tmp_path)
@@ -462,13 +358,6 @@ def test_malformed_reconsolidation_config_does_not_cancel_the_stamp(
 
 
 def test_missing_column_error_degrades_without_raising(tmp_path, monkeypatch):
-    """A records-UPDATE that fails on a missing column must not escape.
-
-    Drives the driver's own missing-column error (`OperationalError`, the
-    PEP-249 class `iai_mcp.errors.DatabaseError` subclasses) through the
-    records-table update: the retrieval reinforce must swallow it and simply
-    leave the stamp unwritten, not propagate it out of `reinforce_record`.
-    """
     from iai_mcp.errors import OperationalError
     from iai_mcp.hippo._table import HippoTable
 
@@ -488,7 +377,7 @@ def test_missing_column_error_degrades_without_raising(tmp_path, monkeypatch):
 
     monkeypatch.setattr(HippoTable, "update", _raise_missing_column)
 
-    store.reinforce_record(record.id, is_retrieval=True)  # must not raise
+    store.reinforce_record(record.id, is_retrieval=True)
 
     assert _read_last_reviewed(store, record.id) is None, (
         "a missing-column error must degrade without ever writing the stamp"
@@ -496,13 +385,6 @@ def test_missing_column_error_degrades_without_raising(tmp_path, monkeypatch):
 
 
 def test_unrelated_records_update_error_still_propagates(tmp_path, monkeypatch):
-    """A records-UPDATE error unrelated to a missing column must still raise.
-
-    Proves the exception-type widening that lets the missing-column case
-    degrade does not turn into a blanket swallow: a real driver error of the
-    same caught type, whose message does not match the column-missing
-    matcher, must still escape `reinforce_record`.
-    """
     from iai_mcp.errors import OperationalError
     from iai_mcp.hippo._table import HippoTable
 

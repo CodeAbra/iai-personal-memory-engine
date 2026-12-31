@@ -145,7 +145,7 @@ def test_cpm_floor_calibrated_from_fixtures():
     from iai_mcp.mosaic_policy import CPM_MODULARITY_FLOOR
 
     assert CPM_MODULARITY_FLOOR != 0.2, (
-        "CPM_MODULARITY_FLOOR must not match the legacy community.py:44 "
+        "CPM_MODULARITY_FLOOR must not match community.py's "
         "MODULARITY_FLOOR (0.2) -- that value was calibrated for the classical "
         "Newman-modularity ModularityVertexPartition. CPM-Q is "
         "gamma-dependent and falls in a different range; it is calibrated "
@@ -219,11 +219,6 @@ def test_should_fall_back_to_flat_q_too_low():
 
 
 def test_should_fall_back_to_flat_only_modularity_decides():
-    """Secondary signals (singleton ratio, community count) must NOT veto a
-    strong-modularity partition into flat: a k=1 flat assignment disables the
-    recall community gate, which is strictly worse than any structured
-    partition at or above the floor. The old count veto (k > n/5) collapsed
-    the live sparse corpus's 0.78-modularity partition into one community."""
     from iai_mcp.mosaic_policy import (
         CPM_MODULARITY_FLOOR,
         should_fall_back_to_flat,
@@ -495,22 +490,17 @@ def test_gamma_tuner_closes_karate_gap():
     print(
         f"\n[KARATE-GAP] tuner-chosen final NMI vs leidenalg@gamma=0.5 = "
         f"{nmi_v_05:.4f}; vs leidenalg@gamma=1.0 = {nmi_v_10:.4f}; "
-        f"M3 baseline at gamma=0.5 was 0.7753; "
+        f"baseline at gamma=0.5 was 0.7753; "
         f"super-level pairwise merge needed for >= 0.90"
     )
     assert nmi_v_05 >= 0.74, (
         f"Karate NMI regression: NMI vs leidenalg@gamma=0.5 = {nmi_v_05:.4f} "
-        f"< 0.74. 21-03 baseline was 0.7753; tuner-chosen partition should "
+        f"< 0.74. The baseline was 0.7753; tuner-chosen partition should "
         f"match it (gamma=0.5 by composite score)."
     )
 
 
 def test_sparse_fragmented_corpus_keeps_structure_over_flat():
-    """A sparse memory-shaped graph (many small tight communities, community
-    count above n/5) must yield its structured partition, not flat. The live
-    corpus regressed to a single flat community exactly this way: strong
-    modularity, thousands of small communities, and a count veto plus a
-    timeout-to-flat path threw the structure away."""
     import uuid as _uuid
 
     from iai_mcp.community import detect_communities
@@ -530,7 +520,6 @@ def test_sparse_fragmented_corpus_keeps_structure_over_flat():
                 g.add_edge(members[i], members[j], weight=1.0)
         all_nodes.extend(members)
         clique_members.append(members)
-    # Sparse inter-clique links (average degree stays ~3, like live hebbian).
     for _ in range(n_cliques // 2):
         a = rng.choice(clique_members)
         b = rng.choice(clique_members)
@@ -546,8 +535,6 @@ def test_sparse_fragmented_corpus_keeps_structure_over_flat():
         "sparse structured corpus collapsed to flat — the community gate "
         "would be disabled"
     )
-    # The exact count depends on how many linked cliques merge; the invariant
-    # is fine-grained structure (hundreds of communities), never a handful.
     assert k >= 100, f"expected fine-grained structure, got k={k} at n={n}"
     assert assignment.modularity > 0.5, (
         f"expected strong modularity on a clique forest, got "

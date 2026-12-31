@@ -1,12 +1,3 @@
-"""Write-path proof for salience_level through capture_turn: default-safety
-(omission stays "unflagged", byte-unchanged for existing callers), invalid
-value coercion, and monotone-raise-never-lowers across both dedup-fold
-branches (exact idem-key and near-dup cosine).
-
-The mark is rank-boost-only: never_merge and pinned must stay untouched by
-every path exercised here.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -82,7 +73,7 @@ def test_capture_turn_stores_explicit_salience_level(driver, store, monkeypatch)
     _select_driver(driver, monkeypatch)
 
     result = capture_turn(
-        store=store, cue="c", text="alice's decision to ship on Friday is load-bearing",
+        store=store, cue="c", text="alice's decision to ship on Friday is final",
         salience_level="critical", session_id="s1", role="user",
     )
 
@@ -125,9 +116,6 @@ def test_invalid_salience_level_coerced_to_unflagged(driver, store, monkeypatch)
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_exact_idem_key_fold_raises_salience_level(driver, store, monkeypatch):
-    """Two captures with the SAME session_id/role/ts/text hit the exact
-    idem-key fold branch. A higher second-call salience_level must raise the
-    existing record's stored level, never fork a second record."""
     _select_driver(driver, monkeypatch)
 
     fixed_ts = "2026-01-01T00:00:00+00:00"
@@ -162,9 +150,6 @@ def test_exact_idem_key_fold_raises_salience_level(driver, store, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_exact_idem_key_fold_never_lowers_salience_level(driver, store, monkeypatch):
-    """A THIRD capture on the exact idem-key fold path with a LOWER
-    salience_level than what's currently stored must leave the stored value
-    unchanged (monotone raise, never lower)."""
     _select_driver(driver, monkeypatch)
 
     fixed_ts = "2026-01-01T00:00:00+00:00"
@@ -194,9 +179,6 @@ def test_exact_idem_key_fold_never_lowers_salience_level(driver, store, monkeypa
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_near_dup_fold_raises_salience_level(driver, store, monkeypatch):
-    """Two near-duplicate (not identical) captures via the cosine fold
-    branch (near_dup_gate=True). A higher second-call salience_level must
-    raise the existing record's stored level."""
     _select_driver(driver, monkeypatch)
 
     result_a = capture_turn(
@@ -236,8 +218,6 @@ def test_near_dup_fold_raises_salience_level(driver, store, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_near_dup_fold_never_lowers_salience_level(driver, store, monkeypatch):
-    """A THIRD near-dup fold with a LOWER salience_level than what's
-    currently stored must leave the stored value unchanged."""
     _select_driver(driver, monkeypatch)
 
     result_a = capture_turn(
@@ -393,10 +373,6 @@ def test_capture_turn_explicit_notable_not_overridden_by_composite(driver, store
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_pinned_neighbour_salience_untouched_by_capture(driver, store, monkeypatch):
-    """A never_merge=True neighbour is never reinforced (existing invariant,
-    test_capture_dedup_never_merge.py's regression guard) -- confirm the
-    salience field on it is likewise never mutated by an incoming capture
-    that skips it entirely."""
     _select_driver(driver, monkeypatch)
 
     pinned_id = uuid4()

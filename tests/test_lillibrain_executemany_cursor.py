@@ -12,12 +12,6 @@ from iai_mcp.lillibrain.connection import (
 
 
 def test_cursor_executemany_inserts_full_batch(tmp_path: Path) -> None:
-    """conn.cursor().executemany(insert, N rows) inserts the whole batch.
-
-    Builds a pure engine connection on a tmp file (no encryption, no ANN),
-    creates a small table, runs a batch insert through the cursor delegate,
-    then proves a follow-up COUNT(*) equals the batch size.
-    """
     pager, catalog, root_map = _open_lilli_db(tmp_path / "engine.db")
     conn = LilliBrainConnection(pager, catalog, root_map)
     try:
@@ -39,7 +33,6 @@ def test_cursor_executemany_inserts_full_batch(tmp_path: Path) -> None:
 
 
 def test_cursor_executemany_returns_self(tmp_path: Path) -> None:
-    """The executemany delegate returns the same cursor object (DB-API contract)."""
     pager, catalog, root_map = _open_lilli_db(tmp_path / "engine.db")
     conn = LilliBrainConnection(pager, catalog, root_map)
     try:
@@ -54,7 +47,6 @@ def test_cursor_executemany_returns_self(tmp_path: Path) -> None:
 
 
 def test_unbound_cursor_executemany_raises() -> None:
-    """An unbound cursor (no connection) raises rather than silently no-op'ing."""
     cur = LilliBrainCursor([], [])
     with pytest.raises(RuntimeError):
         cur.executemany("INSERT INTO t (a, b) VALUES (?, ?)", [("alice", 1)])

@@ -1,7 +1,5 @@
-
 import type { PythonCoreBridge } from "./bridge.js";
 
-// Wire contract with the daemon socket (iai_mcp.errors.ERR_EMBEDDER_REFUSAL).
 export const ERR_EMBEDDER_REFUSAL = -32011;
 
 import { spawn, type SpawnOptions } from "node:child_process";
@@ -264,7 +262,7 @@ export const toolSchemas: Record<ToolName, ToolSchema> = {
           enum: ["unflagged", "notable", "critical"],
           default: "unflagged",
           description:
-            "Caller-declared salience level for a decision, correction, or load-bearing " +
+            "Caller-declared salience level for a decision, correction, or important " +
             "preference marked in-turn. Additive rank-fusion boost only -- never a merge/drop " +
             "lock. Omit for 'unflagged' (default, no behavior change). A value outside the " +
             "enum is coerced to 'unflagged' server-side, never rejected.",
@@ -821,8 +819,6 @@ export async function runDirectRecency(
   });
 }
 
-// Forwards only literal/text + session_id; tier/role/epistemic_status/salience_level
-// land as server defaults on this degraded path. The record is still persisted.
 export async function runDirectWrite(
   args: Record<string, unknown>,
   spawnFn: typeof spawn = spawn,
@@ -903,10 +899,6 @@ export async function runDirectRecall(
     proc.on("close", (code: number | null) => {
       clearTimeout(t);
       if (code !== 0) {
-        // The CLI child reports a refusal as a JSON error document on a
-        // non-zero exit — silently discarding it would relabel a store
-        // misconfiguration as an empty degraded rail. Keyed on the typed
-        // error_code, never the exit status (argparse also exits 2).
         try {
           const doc = JSON.parse(stdout) as Record<string, unknown>;
           if (doc["error_code"] === ERR_EMBEDDER_REFUSAL) {
@@ -1143,10 +1135,6 @@ export async function invokeTool(
       try {
         return await bridge.call("memory_recall", args);
       } catch (err) {
-        // An embedder refusal (typed wire code from the daemon socket) is
-        // store misconfiguration, not availability — the degraded rails
-        // cannot answer it either, so relabeling it as an unreachable
-        // daemon hides the repair the operator must run.
         if ((err as { code?: number })?.code === ERR_EMBEDDER_REFUSAL) {
           throw err;
         }

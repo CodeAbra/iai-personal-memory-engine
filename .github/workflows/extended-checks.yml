@@ -1,10 +1,7 @@
 name: Extended checks
 
-# Non-blocking checks that track work in progress without gating every push:
-#   - Linux build/test (the native engine is code-complete on Linux but not yet
-#     validated end-to-end)
-#   - the lint backlog
-# Runs weekly and on demand, so day-to-day pushes stay quiet.
+# Checks that run weekly and on demand and do not gate pushes: the full test
+# suite on Linux, and lint.
 
 on:
   schedule:

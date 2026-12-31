@@ -1,7 +1,3 @@
-//! Parser parity tests: the Rust recursive-descent parser must produce the
-//! reference AST shape for every supported statement and fail loud — with the
-//! reference's verbatim message text — on every shape outside the subset.
-
 use lillibrain::Value;
 use lilliengine::ast::{Expr, Stmt};
 use lilliengine::error::EngineError;
@@ -27,10 +23,6 @@ fn ddl(stmt: Stmt) -> lilliengine::ast::DdlStmt {
         other => panic!("expected Ddl, got {other:?}"),
     }
 }
-
-// ---------------------------------------------------------------------------
-// DDL
-// ---------------------------------------------------------------------------
 
 #[test]
 fn create_table_with_column_and_table_constraints() {
@@ -84,10 +76,6 @@ fn pragma_passthrough() {
     let d = ddl(parse("PRAGMA table_info(records)").unwrap());
     assert_eq!(d.kind, "pragma");
 }
-
-// ---------------------------------------------------------------------------
-// SELECT
-// ---------------------------------------------------------------------------
 
 #[test]
 fn select_plain_columns() {
@@ -250,10 +238,6 @@ fn select_where_is_not_null() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// INSERT / UPDATE / DELETE
-// ---------------------------------------------------------------------------
-
 #[test]
 fn insert_on_conflict_do_update_excluded() {
     let i = insert(
@@ -321,10 +305,6 @@ fn delete_where() {
         other => panic!("expected Delete, got {other:?}"),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Fail-loud on unsupported shapes — verbatim reference message text.
-// ---------------------------------------------------------------------------
 
 fn parse_err_msg(sql: &str) -> String {
     match parse(sql) {

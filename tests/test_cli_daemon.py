@@ -227,7 +227,7 @@ def test_install_without_yes_prompts_consent_banner_aborts(
 
     err = capsys.readouterr().err
     assert "~400 MB" in err or "400 MB" in err
-    assert "1%" in err
+    assert "10,000 a day" in err
     assert "iai-mcp daemon uninstall" in err
 
 
@@ -561,7 +561,6 @@ def test_logs_macos_invokes_tail(
 def test_logs_macos_tail_path_matches_launchd_write_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """macOS tail argv must point at the path the launchd plist writes to."""
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     calls: list[list[str]] = []
     monkeypatch.setattr(
@@ -573,9 +572,7 @@ def test_logs_macos_tail_path_matches_launchd_write_path(
     assert rc == 0
     tail_calls = [c for c in calls if c and c[0] == "tail"]
     assert tail_calls, "expected at least one tail invocation"
-    # The last element of the argv is the file path passed to tail.
     tailed_path = tail_calls[0][-1]
-    # Must end with the path both launchd plists write to.
     assert tailed_path.endswith(".iai-mcp/logs/launchd-stderr.log"), (
         f"tail path {tailed_path!r} does not match launchd StandardErrorPath "
         f"(.iai-mcp/logs/launchd-stderr.log)"
@@ -675,8 +672,6 @@ def _patch_stop_collaborators(
     import iai_mcp.lifecycle_lock as lifecycle_lock
     from iai_mcp.cli import _daemon as daemon_mod
 
-    # Identity is asserted separately (see the identity-guard tests); these
-    # cases pin the signal ORDER, so the identity answer is supplied.
     monkeypatch.setattr(
         daemon_mod, "_pid_serves_this_store", lambda _pid: serves_this_store,
     )
@@ -874,9 +869,6 @@ def test_start_rebootstraps_booted_out_job(
 def test_stop_refuses_pid_that_is_not_this_stores_daemon(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The lock pid is a claim, not proof: a stale record can name a
-    recycled pid or another store's daemon, and signalling on that claim
-    alone is how a stop for one store fells another."""
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     calls, sig = _patch_stop_collaborators(
         monkeypatch, pid=9191, alive_sequence=[True], serves_this_store=False,
@@ -893,9 +885,6 @@ def test_stop_refuses_pid_that_is_not_this_stores_daemon(
 def test_start_does_not_bootout_a_live_daemon_of_this_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """bootout SIGTERMs the running instance — a heal-driven start (the
-    unattended doctor reflex) must not tear down a daemon that is merely
-    busy."""
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     from iai_mcp.cli import _daemon as daemon_mod
 
@@ -917,8 +906,6 @@ def test_start_does_not_bootout_a_live_daemon_of_this_store(
     rc = cli_mod.cmd_daemon_start(object())
     assert rc == 0
     assert not any("bootout" in c for c in calls), calls
-    # bootstrap does NOT signal a live instance, and skipping it would
-    # leave the job uninstalled whenever a daemon outlives its job.
     assert any("bootstrap" in c for c in calls), calls
     assert any("kickstart" in c for c in calls), calls
 

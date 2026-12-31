@@ -1,7 +1,3 @@
-"""FHRR D=10000 mint-side encoder: format, determinism, fail-loud input
-validation, projection byte-identity, and geometry sanity of the phase
-quantization against real cosine similarity.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -57,19 +53,12 @@ def test_zero_norm_raises() -> None:
 
 
 def test_projection_byte_identity_fence() -> None:
-    """Independent hardcoded literal, NOT a comparison against P_SHA256_HASH
-    itself — the literal is the load-bearing half that catches a joint edit
-    of P and the constant together."""
     actual = hashlib.sha256(P.tobytes()).hexdigest()
     assert actual == _HARDCODED_P_SHA256
     assert P_SHA256_HASH == _HARDCODED_P_SHA256
 
 
 def test_geometry_sanity_tracks_cosine_similarity() -> None:
-    """Interpolate between two random unit vectors at controlled cosines and
-    confirm the FHRR similarity of their encoded payloads tracks the real
-    cosine similarity via Spearman rank correlation (not strict monotonicity,
-    which flakes on a stochastic phase estimate)."""
     rng = np.random.default_rng(42)
     v0 = rng.standard_normal(EMBED_DIM).astype(np.float32)
     v0 = v0 / float(np.linalg.norm(v0))
@@ -99,9 +88,6 @@ def test_geometry_sanity_tracks_cosine_similarity() -> None:
 
 
 def test_real_embedder_output_has_finite_positive_norm(tmp_path) -> None:
-    """Informational A1 check: real embedder_for_store outputs are finite and
-    have a positive L2 norm, documenting (without depending on) the
-    unit-norm-ish assumption the encoder's normalize contract absorbs."""
     from iai_mcp.embed import embedder_for_store
     from iai_mcp.store import MemoryStore
 
@@ -114,8 +100,6 @@ def test_real_embedder_output_has_finite_positive_norm(tmp_path) -> None:
         assert np.all(np.isfinite(arr))
         assert norm > 0.0
 
-
-# --- shared mint site wiring: round-trip, fail-closed codec, fail-loud ---
 
 _MEMBER_COUNT = 5
 
@@ -233,9 +217,6 @@ def test_fail_closed_codec_bogus_hv_tier_emits_telemetry(driver, tmp_path, monke
     store.insert(rec)
     flush_record_buffer(store)
 
-    # Row-level UPDATE bypasses MemoryRecord.__post_init__'s HV_TIER_ENUM
-    # validation — the DDL column is TEXT NOT NULL DEFAULT 'bsc' with no CHECK,
-    # so a bogus enum string is schema-legal at the row level.
     with store.db._conn_lock:
         store.db._conn.execute(
             "UPDATE records SET hv_tier = ? WHERE id = ?",
@@ -274,7 +255,7 @@ def test_fail_loud_at_mint_boundary_on_malformed_embedding(driver, tmp_path, mon
 
     class _BadEmbedder:
         def embed(self, text: str) -> list:
-            return [0.1] * (EMBED_DIM - 1)  # wrong length -> store.insert raises
+            return [0.1] * (EMBED_DIM - 1)
 
     monkeypatch.setattr(
         embed_mod, "embedder_for_store", lambda store, **kwargs: _BadEmbedder()

@@ -1,15 +1,3 @@
-//! vec_index -- tools-owned exact-cosine vector index.
-//!
-//! Flat matrix of L2-normalized f32 vectors, own on-disk format (own magic,
-//! distinct from the brain's iai_mcp_vec_core LVECIDX1), CRC32 + atomic
-//! rename, fail-closed load. Copied by shape (never by dependency) from
-//! iai_mcp_vec_core -- see this crate's top-level module doc.
-//!
-//! Unlike the whole-file/symbol/xref lanes' append-per-batch segment-set
-//! model, this lane REBUILDS a single flat segment on every index pass --
-//! a deliberate choice for a background-only, whole-corpus-reindex lane,
-//! not an oversight; there is no incremental segment set to compact.
-
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -20,13 +8,11 @@ const SEGMENT_FILE_NAME: &str = "vectors.idx";
 
 pub struct VecSegment {
     dim: usize,
-    // Row-major, len == paths.len() * dim, each row L2-normalized.
     rows: Vec<f32>,
     paths: Vec<String>,
-    // Set when the source text's length exceeded the embed window at
-    // encode time. A whitespace-token-count proxy stands in for the
-    // embedder's own tokenizer length -- an approximation, not an exact
-    // count, documented here because callers must not treat it as exact.
+    // A whitespace-token-count proxy stands in for the embedder's own tokenizer length --
+    // an approximation, not an exact count, documented here because callers must not treat
+    // it as exact.
     truncated: Vec<bool>,
 }
 
@@ -69,9 +55,6 @@ impl VecSegment {
         })
     }
 
-    /// Cosine-ranked (path, score) pairs, highest similarity first. A
-    /// serial dot-product sweep -- a rayon threshold is out of scope at
-    /// this lane's tracer corpus size.
     pub fn top_k(&self, query: &[f32], k: usize) -> Vec<(String, f64)> {
         let n = self.paths.len();
         if n == 0 || query.len() != self.dim {
@@ -211,9 +194,6 @@ pub fn segment_path(store_root: &Path) -> PathBuf {
     store_root.join(SEGMENT_FILE_NAME)
 }
 
-/// Rebuilds the store's single vector segment from `vectors`/`paths`/
-/// `truncated` (row-aligned, same length). Overwrites whatever segment
-/// was there -- see the module doc for why this lane has no append model.
 pub fn index_vectors(
     store_root: &Path,
     vectors: &[Vec<f32>],
@@ -231,13 +211,6 @@ pub fn index_vectors(
         .map_err(|e| e.to_string())
 }
 
-/// A missing store (never indexed) returns an empty result rather than an
-/// error, matching the other lanes' "nothing indexed yet" posture. A store
-/// that DOES exist but was built at a different embedding dimension (e.g.
-/// after an embedder model change) is a distinct, louder failure -- it
-/// returns Err rather than collapsing to the same silent empty result,
-/// since that would be indistinguishable from "nothing indexed yet" and
-/// mask a stale index that needs a rebuild.
 pub fn search_vector(
     store_root: &Path,
     query: &[f32],
@@ -306,15 +279,11 @@ mod tests {
         let dir = tmp_dir("overflow");
         let path = dir.join("overflow.idx");
 
-        // n * dim overflows usize on any realistic width; a naive
-        // unchecked multiplication would wrap to a small truncation-check
-        // value and let this payload through to the row-reading loop,
-        // which would then panic on out-of-bounds slicing.
         let huge = 1u64 << 40;
         let mut payload: Vec<u8> = Vec::new();
         payload.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        payload.extend_from_slice(&huge.to_le_bytes()); // dim
-        payload.extend_from_slice(&huge.to_le_bytes()); // n
+        payload.extend_from_slice(&huge.to_le_bytes());
+        payload.extend_from_slice(&huge.to_le_bytes());
         let crc = crc32fast::hash(&payload);
 
         let mut raw: Vec<u8> = Vec::new();
@@ -389,9 +358,6 @@ mod tests {
             &[false],
         )
         .unwrap();
-        // Index built at dim 2; query at dim 3 -- an embedder-model-change
-        // scenario, distinct from "nothing indexed yet" and must not
-        // collapse to the same silent empty result.
         let err = search_vector(&dir, &[1.0, 0.0, 0.0], 1).unwrap_err();
         assert!(err.contains("dimension mismatch"), "unexpected error: {err}");
         std::fs::remove_dir_all(&dir).ok();

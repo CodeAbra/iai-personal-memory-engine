@@ -1,9 +1,3 @@
-//! Allocator PEAK-counting regression guard: a `SELECT id` scan over a
-//! 41-column, 15k-row table must not scale its peak allocation with the
-//! catalog's column count. This is its own test binary (its own crate, its
-//! own `#[global_allocator]`) so the counting wrapper never affects any other
-//! test binary or production build.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,11 +17,6 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 struct CountingAllocator;
 
-// `realloc` is NOT overridden: the default `GlobalAlloc::realloc` delegates to
-// alloc(new)+copy+dealloc(old), which is what preserves the both-buffers-live
-// peak while a growing `Vec<Row>` reallocates. A direct `System.realloc`
-// override would delegate around alloc/dealloc and lose the very peak this
-// test exists to catch.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = System.alloc(layout);
@@ -47,10 +36,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-/// ~41 columns: the 6 real `records` columns plus 35 filler columns, matching
-/// the production catalog width the boot-residual decomposition measured
-/// (`boot_perf.rs`'s `WideFixture` is only 6 columns wide and under-measures
-/// the per-row column-name clone this guard exists to catch).
 const DDL_RECORDS: &str = "CREATE TABLE IF NOT EXISTS records ( \
     vec_label        INTEGER PRIMARY KEY AUTOINCREMENT , \
     id               TEXT NOT NULL UNIQUE , \
@@ -102,7 +87,7 @@ impl WideFixture {
                 Value::Text(format!("id-{k:06}")),
                 Value::Text("episodic".to_string()),
                 tombstoned_at,
-                Value::Int(0), // embedding_pending = 0
+                Value::Int(0),
                 Value::Blob(blob),
             ];
             for i in 1..=10 {
@@ -153,20 +138,12 @@ impl WideFixture {
     }
 }
 
-/// Pinned pre-fix PEAK-allocation floor for `SELECT id FROM records` on this
-/// test's 41-column/15k-row fixture (own shape, not shared with other fixtures).
-/// A regression that reintroduces the per-row column-name clone must clear it.
 const PRE_FIX_PEAK_DELTA_BYTES: usize = 92_215_972;
 
 #[test]
 fn row_alloc_peak_delta_floor() {
     let f = WideFixture::new();
 
-    // Warm the pager/page cache with a throwaway query before pinning the
-    // baseline: a cold first query's page-cache fill would otherwise be
-    // charged to the pinned per-query PEAK delta even though `SELECT id`
-    // masks the embedding BLOB out of decode (this repo's warm/cold
-    // measurement discipline applies to allocator peaks too).
     let warm = f.run_sql("SELECT id FROM records");
     assert_eq!(warm.rows.len(), N_ROWS as usize);
 
@@ -176,22 +153,16 @@ fn row_alloc_peak_delta_floor() {
     assert_eq!(rs.rows.len(), N_ROWS as usize);
     let peak_delta = PEAK.load(Ordering::SeqCst).saturating_sub(baseline);
 
-    // Diagnostic only (not asserted): the predicted post-fix floor once Row
-    // holds only Values (no per-row column-name Strings), so a later task's
-    // ceiling can be checked against a computed expectation instead of a
-    // guess.
     let predicted_value_only_floor = std::mem::size_of::<Value>() * N_COLS * (N_ROWS as usize);
     println!(
         "row_alloc_regression: peak_delta(SELECT id) = {peak_delta} bytes ({:.2} MiB)",
         peak_delta as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "row_alloc_regression: predicted post-fix Value-only floor = {predicted_value_only_floor} bytes ({:.2} MiB)",
+        "row_alloc_regression: predicted Value-only floor = {predicted_value_only_floor} bytes ({:.2} MiB)",
         predicted_value_only_floor as f64 / (1024.0 * 1024.0)
     );
 
-    // The decode-free COUNT(*) path's own non-Row overhead, for context only
-    // (not asserted): compare against the final ceiling below when tuning it.
     let baseline_count = CURRENT.load(Ordering::SeqCst);
     PEAK.store(baseline_count, Ordering::SeqCst);
     let count_rs = f.run_sql("SELECT COUNT ( * ) FROM records");
@@ -202,8 +173,6 @@ fn row_alloc_peak_delta_floor() {
         count_peak_delta as f64 / (1024.0 * 1024.0)
     );
 
-    // Final ceiling: a non-surviving row is never allocated, and a survivor
-    // projects straight into its output OutRow inside the scan closure.
     assert!(
         peak_delta < PRE_FIX_PEAK_DELTA_BYTES / 10,
         "peak_delta {peak_delta} did not clear the final ceiling of {} \

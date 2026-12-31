@@ -40,7 +40,7 @@ def test_tagline_reads_iai_cli(monkeypatch):
 
 
 def test_brand_internals_intact():
-    from iai_mcp import iai_cli  # noqa: F401  module importable
+    from iai_mcp import iai_cli  # noqa: F401
 
     assert callable(iai_cli._color), "_color helper missing"
     assert callable(iai_cli._print_logo), "_print_logo missing"

@@ -1,11 +1,3 @@
-"""save() must decide the size-cap shed BEFORE encoding node_payload.
-
-Encoding every node (embedding + surface) then discarding the result over
-cap is a transient full-corpus materialization on the cache-miss path. These
-tests pin: over-cap never touches per-node embeddings, under-cap output is
-unchanged field-for-field, and payload_record_count keeps counting only
-dict-valued entries.
-"""
 from __future__ import annotations
 
 import json as real_json
@@ -45,8 +37,6 @@ def _empty_assignment() -> CommunityAssignment:
 
 
 class _TrackingDict(dict):
-    """Dict subclass recording every key passed to .get() into a shared Counter."""
-
     def __init__(self, data, counter: Counter):
         super().__init__(data)
         self._counter = counter
@@ -78,8 +68,6 @@ def _make_tracking_node_payload(count: int, counter: Counter, embed_dim: int = 3
 
 
 def test_over_cap_never_encodes_embeddings(tmp_path, monkeypatch):
-    """Over-cap: the cheap centrality pass runs for every node, but no node's
-    embedding is ever read -- the giant encoded dict is never built."""
     monkeypatch.setattr(rgc, "MAX_CACHE_BYTES", 50_000)
     store = _make_fake_store(tmp_path)
     n = 20
@@ -107,7 +95,6 @@ def test_over_cap_never_encodes_embeddings(tmp_path, monkeypatch):
 
 
 def test_under_cap_encodes_fully_and_identically(tmp_path):
-    """Under-cap output is byte-identical (field-for-field) to the encode shape."""
     store = _make_fake_store(tmp_path)
     node_payload = {
         "u0": {
@@ -189,8 +176,6 @@ def test_under_cap_encodes_fully_and_identically(tmp_path):
 
 
 def test_payload_record_count_counts_dict_entries_only(tmp_path):
-    """A non-dict node_payload value is skipped by the encode filter, so
-    payload_record_count must count only the dict-valued entries."""
     store = _make_fake_store(tmp_path)
     node_payload = {
         "u0": {

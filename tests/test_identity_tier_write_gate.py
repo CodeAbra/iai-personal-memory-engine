@@ -76,7 +76,7 @@ def test_identity_tier_with_clean_text_proceeds_to_voting(tmp_path):
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path)
-    good = _identity_record(text="User is alice Smith, LA producer")
+    good = _identity_record(text="User is alice Smith, marine biologist")
     ok, reason = check_identity_anchor_on_write(store, good, profile_state={})
     assert ok is True
 
@@ -87,7 +87,7 @@ def test_identity_tier_direct_without_consensus_still_rejected(tmp_path):
 
     store = MemoryStore(path=tmp_path)
     good = _identity_record(
-        text="User is alice, creative producer",
+        text="User is alice, field botanist",
         tags=["identity"],
     )
     ok, reason = check_identity_anchor_on_write(store, good, profile_state={})
@@ -106,8 +106,7 @@ def test_identity_tier_cross_language_warning(tmp_path):
     store.insert(anchor_en)
 
     rus = _identity_record(
-        # non-English fixture data: multilingual behavior under test — keep
-        text="Пользователь - креативный продюсер",
+        text="Пользователь - морской биолог",
         language="ru",
     )
     ok, _reason = check_identity_anchor_on_write(store, rus, profile_state={})
@@ -127,17 +126,14 @@ def test_identity_tier_monolingual_commit(tmp_path, storage_driver):
     anchor.pinned = True
     store.insert(anchor)
 
-    update = _identity_record(text="User role: LA producer", language="en")
+    update = _identity_record(text="User role: marine biologist", language="en")
     ok, _reason = check_identity_anchor_on_write(store, update, profile_state={})
     assert ok is True
     events = query_events(store, kind="identity_cross_lingual_warning", limit=5)
     assert len(events) == 0, storage_driver
 
-    # Discrimination arm on the same store: a different-language update must
-    # warn, so the zero above reflects a matched read, not an empty one.
     other_lang = _identity_record(
-        # non-English fixture data: multilingual behavior under test — keep
-        text="Пользователь - креативный продюсер", language="ru",
+        text="Пользователь - морской биолог", language="ru",
     )
     ok, _reason = check_identity_anchor_on_write(store, other_lang, profile_state={})
     assert ok is True
@@ -178,8 +174,7 @@ def test_identity_tier_cross_language_warning_bounded_scan_both_drivers(
     store.insert(anchor_en)
 
     rus = _identity_record(
-        # non-English fixture data: multilingual behavior under test — keep
-        text="Пользователь - креативный продюсер",
+        text="Пользователь - морской биолог",
         language="ru",
     )
     ok, _reason = check_identity_anchor_on_write(store, rus, profile_state={})
@@ -214,7 +209,7 @@ def test_identity_tier_read_failure_never_fails_write(
     orig_ro_conn = store.db.ro_conn
     monkeypatch.setattr(store.db, "ro_conn", _raising_ro_conn)
 
-    update = _identity_record(text="User role: LA producer", language="ru")
+    update = _identity_record(text="User role: marine biologist", language="ru")
     ok, reason = check_identity_anchor_on_write(store, update, profile_state={})
     assert ok is True, storage_driver
     assert reason == "", storage_driver
@@ -242,7 +237,7 @@ def test_identity_tier_warning_emit_failure_never_fails_write(
     orig_write_event = s5_mod.write_event
     monkeypatch.setattr(s5_mod, "write_event", _raising_write_event)
 
-    update = _identity_record(text="User role: LA producer", language="ru")
+    update = _identity_record(text="User role: marine biologist", language="ru")
     ok, reason = check_identity_anchor_on_write(store, update, profile_state={})
     assert ok is True, storage_driver
     assert reason == "", storage_driver

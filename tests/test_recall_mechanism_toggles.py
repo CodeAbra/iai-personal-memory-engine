@@ -1,14 +1,3 @@
-"""Bench-only kill-switch guard for the multi_seed gate.
-
-``IAI_MCP_MULTI_SEED_OFF`` is an additive env-var toggle mirroring the
-existing ``IAI_MCP_EXACT_AUTHORITY_OFF`` precedent (``core/__init__.py:120,
-388``). Default (env unset) fires the ``multi_seed`` trace mark
-unconditionally on every recall call; setting the toggle to ``"true"`` skips
-the widen step and its trace_mark entirely, independent of cue confidence.
-
-Dual-driver: every test parametrizes the storage driver since each dispatch
-exercises a real ``MemoryStore`` insert + recall round-trip.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -22,7 +11,7 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim; avoids loading the Rust embedder
+_DIM = 16
 
 
 @pytest.fixture(autouse=True)
@@ -68,8 +57,6 @@ def _clear_multi_seed_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder — a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -84,7 +71,6 @@ def _seeded_vec(seed: int) -> list[float]:
 
 
 def _orthogonal_vec(seed: int) -> list[float]:
-    """A unit vector with near-zero cosine similarity to _seeded_vec(seed)."""
     rng = np.random.default_rng(seed + 9000)
     v = rng.random(_DIM).astype(np.float32) - 0.5
     return (v / np.linalg.norm(v)).tolist()
@@ -155,7 +141,6 @@ def _seed_small_corpus(store: MemoryStore, cue_vec: list[float]) -> None:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_multi_seed_fires_by_default(driver, _store, monkeypatch):
-    """Test 1: env unset (default) -> multi_seed mark present."""
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     store = _store(driver)
     cue_vec = _seeded_vec(1)
@@ -170,7 +155,6 @@ def test_multi_seed_fires_by_default(driver, _store, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_multi_seed_off_disables_multi_seed(driver, _store, monkeypatch):
-    """Test 2: IAI_MCP_MULTI_SEED_OFF=true -> multi_seed absent; response stays well-formed."""
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     monkeypatch.setenv("IAI_MCP_MULTI_SEED_OFF", "true")
     store = _store(driver)

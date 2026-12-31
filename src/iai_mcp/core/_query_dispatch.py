@@ -1,5 +1,3 @@
-"""Read-only schema/events store queries."""
-
 from __future__ import annotations
 
 import logging
@@ -31,8 +29,6 @@ EVENTS_QUERY_WHITELIST: frozenset[str] = frozenset({
     "embed_nonfinite_rejected",
 })
 
-# events_query strips free-text insight synthesis from the wire; only
-# pass/fail/skip metadata leaves.
 _REM_CYCLE_REDACTED_FIELDS: frozenset[str] = frozenset({"main_insight_text"})
 
 

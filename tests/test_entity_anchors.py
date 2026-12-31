@@ -1,5 +1,3 @@
-"""Named things must be recallable by name: anchors at capture and by
-backfill, flowing into the AAAK E: field the rank overlap reads."""
 from __future__ import annotations
 
 import json
@@ -19,9 +17,7 @@ def _passphrase(monkeypatch: pytest.MonkeyPatch):
 
 def test_extractor_catches_the_incident_shapes() -> None:
     text = (
-        # non-English fixture data: multilingual behavior under test — keep
         "Работаем над Zephyrbot: правим `parse_kit` в render_skill.py, "
-        # non-English fixture data: multilingual behavior under test — keep
         "деплой через @shipbot, дальше SkyPilot и text_rewriter."
     )
     got = extract_entities(text)
@@ -45,9 +41,6 @@ def test_extractor_never_emits_aaak_structural_chars() -> None:
 def test_extractor_survives_pathological_input() -> None:
     import signal
 
-    # 60 underscore-separated groups ending in a separator that forces the
-    # trailing lookahead to fail — the old ambiguous pattern was exponential.
-    # The alarm turns a backtracking regression into a failure, not a hang.
     def _hang(_signum, _frame):
         raise TimeoutError("extractor backtracked exponentially")
 
@@ -64,14 +57,10 @@ def test_extractor_survives_pathological_input() -> None:
 
 def test_extractor_skips_sentence_starts_and_furniture() -> None:
     got = extract_entities(
-        # non-English fixture data: multilingual behavior under test — keep
         "Это просто предложение. Когда мы начали, The plan was ready. "
-        # non-English fixture data: multilingual behavior under test — keep
         "Внутри упоминается Лилли и проект Hippo."
     )
-    # non-English fixture data: multilingual behavior under test — keep
     assert "лилли" in got and "hippo" in got
-    # non-English fixture data: multilingual behavior under test — keep
     for absent in ("это", "когда", "the"):
         assert absent not in got
 
@@ -118,7 +107,6 @@ def test_backfill_anchors_old_records(tmp_path):
         store, cue="", text="Working on Zephyrbot card generation today.",
         tier="episodic", session_id="s-old", role="user", live_turn=True,
     )["record_id"])
-    # Simulate a pre-anchor record: strip the anchors capture just wrote.
     rec = store.get(rid)
     store.remove_tags(rid, [t for t in rec.tags if t.startswith("entity:")])
     store.set_aaak_index(rid, "")
@@ -128,9 +116,6 @@ def test_backfill_anchors_old_records(tmp_path):
     assert dry["records_to_anchor"] >= 1
     assert dry["records_written"] == 0
 
-    # The runtime-graph cache key covers record/edge counts only — a
-    # payload-only sweep must drop it or a rebooting daemon serves
-    # pre-backfill payloads without the anchors.
     stale_cache = tmp_path / "store" / "runtime_graph_cache.json"
     stale_cache.write_text("{}")
 
@@ -154,13 +139,11 @@ def test_backfill_anchors_old_records(tmp_path):
 
 def test_extractor_denies_stopwords_and_machine_tokens() -> None:
     got = extract_entities(
-        # non-English fixture data: multilingual behavior under test — keep
         "Знаешь Что? Из-за Чего-то сломалось, Пока непонятно. "
         "Quoted <task-notification> and tool-use-id tokens, path "
         "/Users/alice/Desktop stuff, Request from Thanks."
     )
     for junk in (
-        # non-English fixture data: multilingual behavior under test — keep
         "что", "из-за", "чего-то", "чего", "пока", "task-notification",
         "tool-use-id", "users", "desktop", "request", "thanks",
     ):
@@ -172,8 +155,6 @@ def test_extractor_rejects_code_fragments() -> None:
         'Call `req.get("method")=="brain_view` then `$files` and '
         "`0.6*cos+0.4*centrality` but keep `parse_kit` working."
     )
-    # Whole code fragments and formulas must never anchor; clean
-    # identifier tokens inside them are fine.
     assert "parse_kit" in got
     for tok in got:
         assert not any(c in tok for c in "()\"'=$*+«»<>"), got
@@ -190,8 +171,6 @@ def test_refresh_removes_junk_anchors(tmp_path):
         store, cue="", text="Deploying Zephyrbot to the fleet today.",
         tier="episodic", session_id="s-junk", role="user", live_turn=True,
     )["record_id"])
-    # Simulate anchors written by the older, junk-happy extractor.
-    # non-English fixture data: multilingual behavior under test — keep
     store.add_tags(rid, ["entity:что", "entity:users"])
 
     dry = backfill_entity_anchors(
@@ -204,11 +183,9 @@ def test_refresh_removes_junk_anchors(tmp_path):
     )
     assert applied["records_written"] >= 1
     refreshed = store.get(rid)
-    # non-English fixture data: multilingual behavior under test — keep
     assert "entity:что" not in refreshed.tags
     assert "entity:users" not in refreshed.tags
     assert "entity:zephyrbot" in refreshed.tags
-    # non-English fixture data: multilingual behavior under test — keep
     assert "что" not in refreshed.aaak_index
     assert "zephyrbot" in refreshed.aaak_index
 
@@ -229,9 +206,6 @@ def test_entity_tags_never_enter_schema_induction() -> None:
         id: UUID = field(default_factory=uuid4)
         tags: list = field(default_factory=list)
 
-    # 10 anchors per record over a shared vocabulary: without the entity:
-    # exclusion this all-pairs dict goes quadratic in the anchor
-    # vocabulary and floods schema induction with per-record identity.
     recs = [
         _Rec(tags=["capture", "role:user"]
              + [f"entity:name{i % 7}x{j}" for j in range(10)])
@@ -242,7 +216,7 @@ def test_entity_tags_never_enter_schema_induction() -> None:
         assert not any(t.startswith("entity:") for t in key), (
             f"entity anchors leaked into schema co-occurrence: {set(key)}"
         )
-    assert len(pairs) == 1  # capture+role:user only
+    assert len(pairs) == 1
 
 
 def test_backfill_surfaces_apply_errors(tmp_path, monkeypatch):
@@ -281,8 +255,6 @@ def test_backfill_refreshes_index_of_tagged_records(tmp_path):
         store, cue="", text="Debugging Zephyrbot spool rotation.",
         tier="episodic", session_id="s-refresh", role="user", live_turn=True,
     )["record_id"])
-    # Entity tags present but the stored index is empty: the backfill must
-    # refresh the index without proposing duplicate tags.
     store.set_aaak_index(rid, "")
 
     applied = backfill_entity_anchors(store, apply=True, store_path=tmp_path / "store")
@@ -345,13 +317,9 @@ def test_session_display_regenerates_stale_room_and_truncates(tmp_path, monkeypa
     _persist_community_assignment(
         store, [rids], {rid: store.get(rid) for rid in rids}
     )
-    # Freeze a stale mint-time index: the display must ignore it and show
-    # the live room.
     store.set_aaak_index(rids[0], "W:E/R:unknown/E:-/T:capture")
     room = str(min(rids))[:8]
 
-    # Legacy verbose label (kill-switch OFF): room hash is directly
-    # observable, so the live-vs-stale regeneration is checked verbatim.
     monkeypatch.setenv("IAI_MCP_RICH_CLUB_COMPACT_LABEL", "0")
     legacy_segment = _rich_club_segment(store, rids)
     assert f"/R:{room}/" in legacy_segment
@@ -360,9 +328,6 @@ def test_session_display_regenerates_stale_room_and_truncates(tmp_path, monkeypa
         head = line.split(": ", 1)[0]
         assert len(head.split(" (")[0]) <= 89, line
 
-    # Compact label (default ON): the room hash is dropped from the display
-    # entirely -- assert it never leaks, and the frozen stale index string
-    # is never echoed verbatim (generation still regenerates fresh).
     monkeypatch.delenv("IAI_MCP_RICH_CLUB_COMPACT_LABEL", raising=False)
     compact_segment = _rich_club_segment(store, rids)
     assert "R:" not in compact_segment

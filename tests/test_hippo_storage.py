@@ -145,9 +145,6 @@ def test_e2e_async_write_queue_drains(tmp_path: Path) -> None:
 
 
 def test_close_drains_async_writes_without_explicit_disable(tmp_path: Path) -> None:
-    """Closing a store that has async writes enabled tears down the queue, the
-    background loop, and the thread, leaving no pending coalesce task — even when
-    the caller never calls ``disable_async_writes`` explicitly."""
     import asyncio
 
     store = MemoryStore(tmp_path, user_id="test")
@@ -158,7 +155,6 @@ def test_close_drains_async_writes_without_explicit_disable(tmp_path: Path) -> N
     bg_thread = store._async_thread
     assert bg_thread is not None and bg_thread.is_alive()
 
-    # Close WITHOUT an explicit disable — the drain must run inside close().
     store.close()
 
     assert store._write_queue is None
@@ -174,9 +170,6 @@ def test_close_drains_async_writes_without_explicit_disable(tmp_path: Path) -> N
 
 
 def test_close_is_noop_for_async_when_never_enabled(tmp_path: Path) -> None:
-    """The async drain on close is a strict no-op when async writes were never
-    enabled — closing a plain sync store does not create or touch any async
-    handles."""
     store = MemoryStore(tmp_path, user_id="test")
     store.insert(_make_record(seed=4000))
     assert store._write_queue is None

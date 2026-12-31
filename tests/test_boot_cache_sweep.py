@@ -1,11 +1,3 @@
-"""Boot-time invalidation of the two per-session staleness surfaces:
-a fresh process has no in-RAM focal task, so a pre-restart
-.working-tier.<sid>.cached.md and a substantive .session-continuity.cached.md
-live-state block must both be rebuilt-from-canonical, not just one of them --
-sweeping only the working-tier glob would re-route the same stale focal
-framing into the continuity file's 6h fallback window.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -42,8 +34,6 @@ def test_boot_sweep_deletes_working_tier_and_empties_continuity_live_state(
     store_root.mkdir(parents=True, exist_ok=True)
     store = SimpleNamespace(root=store_root)
 
-    # Pre-restart state: a real focal task with a real next_action, seeding
-    # both the per-session snapshot AND the eager continuity live-state block.
     wt.open_task("investigate the recall regression", session_id="s1")
     wt.update_task(
         focus="pipeline.py hot path",
@@ -57,9 +47,6 @@ def test_boot_sweep_deletes_working_tier_and_empties_continuity_live_state(
     assert working_tier_path.exists()
     assert "reproduce locally" in continuity_path.read_text(encoding="utf-8")
 
-    # Simulate a process restart: the in-RAM focal task is gone (a fresh
-    # daemon starts with _FOCAL=None), but the on-disk caches from the prior
-    # process are still there.
     wt._reset()
 
     _rebuild_session_caches_on_boot(store)
@@ -80,10 +67,6 @@ def test_boot_sweep_deletes_working_tier_and_empties_continuity_live_state(
 
 
 def test_boot_sweep_deletes_clear_continuation_markers(tmp_path, monkeypatch):
-    """The content-free /clear-continuation marker the SessionStart hook
-    stamps must not survive a boot indefinitely -- it has the same
-    unbounded-growth risk as the working-tier snapshot and is swept by the
-    same boot helper."""
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / "store"
     store_root.mkdir(parents=True, exist_ok=True)
@@ -103,9 +86,6 @@ def test_boot_sweep_deletes_clear_continuation_markers(tmp_path, monkeypatch):
 
 
 def test_boot_sweep_agent_registry_block_still_renders(tmp_path, monkeypatch):
-    """Targeted, not blunt: the agent-registry block (sourced independently
-    from daemon_state.json) must survive the same boot sweep that empties
-    the live-state block."""
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / "store"
     store_root.mkdir(parents=True, exist_ok=True)
@@ -133,13 +113,6 @@ def test_boot_sweep_agent_registry_block_still_renders(tmp_path, monkeypatch):
 
 
 def test_boot_sweep_deletes_env_override_working_tier_cache(tmp_path, monkeypatch):
-    """IAI_MCP_WORKING_TIER_CACHE makes _cache_path return one path verbatim,
-    escaping the base-relative glob the sweep otherwise uses -- also a live
-    production configuration (the per-turn hook consumes it, not just
-    tests). The boot sweep must delete that path directly, or a deployment
-    using the override keeps serving a stale pre-restart focal task after
-    every restart.
-    """
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / "store"
     store_root.mkdir(parents=True, exist_ok=True)
@@ -165,10 +138,6 @@ def test_boot_sweep_deletes_env_override_working_tier_cache(tmp_path, monkeypatc
 
 
 def test_clear_preserve_guard_unchanged_outside_boot(tmp_path, monkeypatch):
-    """The default (non-boot) write_continuity_cache(store) call, with
-    allow_downgrade left at its False default, must still preserve a
-    substantive stale block for the /clear reconstruction case -- only the
-    boot helper's explicit allow_downgrade=True bypasses that guard."""
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / "store"
     store_root.mkdir(parents=True, exist_ok=True)
@@ -183,8 +152,6 @@ def test_clear_preserve_guard_unchanged_outside_boot(tmp_path, monkeypatch):
     seeded = continuity_path.read_text(encoding="utf-8")
     assert "focus: A's real focus" in seeded
 
-    # A thin park-then-reopen with no focus/next_action yet -- an incidental
-    # task switch, not an explicit clear -- must not clobber the prior block.
     wt._reset()
     wt.open_task("a fresh, still-empty task", session_id="s2")
 

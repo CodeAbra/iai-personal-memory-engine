@@ -1,10 +1,3 @@
-"""Daemon, socket, lifecycle, sleep-cycle, heartbeat, idle, subscription and CLI-reachability health checks.
-
-Read-only probes of the running daemon and its lifecycle surface. The store is
-never written; a store held by the live daemon is reported as a normal, passing
-condition (the daemon is sleep/consolidation only, never a gatekeeper).
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -32,7 +25,6 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_hippo_db_path(*args, **kwargs):
-    # re-fetch the package attribute per call so monkeypatches stay visible
     from iai_mcp import doctor as _pkg
 
     return _pkg._resolve_hippo_db_path(*args, **kwargs)
@@ -93,7 +85,7 @@ def check_a_daemon_alive() -> CheckResult:
                 False,
                 f"PID {pid} is NOT iai_mcp.daemon (got: {proc.name()!r})",
             )
-    except Exception as e:  # noqa: BLE001 — psutil edge cases all roll up here
+    except Exception as e:  # noqa: BLE001
         logger.debug("check_a: psutil verify PID %d failed: %s", pid, e)
         return CheckResult(
             "(a) daemon process alive",
@@ -134,8 +126,6 @@ async def _socket_connect_probe(socket_path: Path, timeout: float) -> str | None
 def check_b_socket_fresh() -> CheckResult:
     socket_path = _resolve_socket_path()
     if sys.platform == "win32":
-        # Windows serves the daemon over loopback TCP; the bound port lives
-        # in PORT_FILE and there is no unix-socket path to stat.
         from iai_mcp._ipc import PORT_FILE
 
         if not PORT_FILE.exists():
@@ -154,7 +144,7 @@ def check_b_socket_fresh() -> CheckResult:
     t0 = time.monotonic()
     try:
         err = asyncio.run(_socket_connect_probe(socket_path, timeout=1.0))
-    except Exception as e:  # noqa: BLE001 — surface any unexpected probe failure
+    except Exception as e:  # noqa: BLE001
         logger.debug("check_b: socket probe failed: %s", e)
         return CheckResult(
             "(b) socket file fresh",
@@ -208,7 +198,7 @@ def check_c_lock_healthy() -> CheckResult:
                     f"{lock_path} held (consolidating or recall active — normal)",
                 )
             raise
-    except Exception as e:  # noqa: BLE001 — fcntl/OSError/permission all FAIL
+    except Exception as e:  # noqa: BLE001
         logger.debug("check_c: store-lock probe failed: %s", e)
         return CheckResult(
             "(c) lock file healthy",
@@ -246,7 +236,7 @@ def check_d_no_orphan_core() -> CheckResult:
             False,
             f"{len(orphans)} found: PIDs {orphans}",
         )
-    except Exception as e:  # noqa: BLE001 — psutil edge cases
+    except Exception as e:  # noqa: BLE001
         logger.debug("check_d: psutil probe failed: %s", e)
         return CheckResult(
             "(d) no orphan iai_mcp.core procs",
@@ -260,7 +250,7 @@ def check_e_state_file_valid() -> CheckResult:
 
     try:
         state = load_state() or {}
-    except Exception as e:  # noqa: BLE001 — corrupt JSON / IO error
+    except Exception as e:  # noqa: BLE001
         logger.debug("check_e: daemon state unreadable: %s", e)
         return CheckResult(
             "(e) daemon state file valid",
@@ -276,8 +266,6 @@ def check_e_state_file_valid() -> CheckResult:
             "no state file (daemon never booted — not a bug)",
         )
 
-    # TRANSITIONING is the legacy-file spelling the reconciler writes for
-    # canonical DROWSY — a healthy daemon parked in DROWSY must not FAIL here.
     valid = {
         "WAKE", "DROWSY", "TRANSITIONING", "SLEEP", "SLEEPING",
         "DREAMING", "HIBERNATION",
@@ -319,8 +307,6 @@ def check_g_no_dup_binders() -> CheckResult:
         )
     binder_pids = _extract_binder_pids(result.stdout, socket_path)
     if not binder_pids and platform.system() == "Linux":
-        # Non-root Linux cannot read other procs' /proc/<pid>/fd/ via lsof; fall back to
-        # `ss -lxp`, which reads the globally-readable /proc/net/unix.
         try:
             ss_result = subprocess.run(
                 ["ss", "-lxp"],
@@ -392,7 +378,7 @@ def _daemon_process_alive() -> bool:
     try:
         pid = (_load_ds() or {}).get("daemon_pid")
         return isinstance(pid, int) and pid > 0 and _is_pid_alive(pid)
-    except Exception:  # noqa: BLE001 — unreadable state reads as not-alive
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -408,9 +394,6 @@ def check_j_lifecycle_current_state() -> CheckResult:
 
     detail = f"{current} since {elapsed} (shadow_run={'true' if shadow_run else 'false'})"
 
-    # A parked engine (persisted HIBERNATION, or SLEEP after a mid-cycle
-    # death) with no live daemon cannot wake itself on engines that need
-    # the wake-signal file — someone running doctor IS the demand.
     if current in ("HIBERNATION", "SLEEP", "SLEEPING") and not _daemon_process_alive():
         return CheckResult(
             name="(j) lifecycle current state",
@@ -490,8 +473,6 @@ def check_y_rss_24h_plateau() -> CheckResult:
 
     name = "(y) RSS 24h plateau"
 
-    # Env-aware watchdog-log path (honors IAI_MCP_STORE), resolved locally to
-    # avoid importing the daemon package from the doctor surface.
     root = os.environ.get("IAI_MCP_STORE")
     log_path = (Path(root) if root else Path.home() / ".iai-mcp") / ".daemon-watchdog.log"
 
@@ -504,7 +485,6 @@ def check_y_rss_24h_plateau() -> CheckResult:
         )
 
     def _settled_kib(row: dict) -> int | None:
-        """Prefer phys_footprint_kib (excludes MADV_FREE reusable pages); fall back to rss_kib."""
         v = row.get("phys_footprint_kib")
         if isinstance(v, int):
             return v
@@ -555,10 +535,6 @@ def check_y_rss_24h_plateau() -> CheckResult:
             status="PASS",
         )
 
-    # Median-of-thirds: compare the median of the oldest third of samples against
-    # the median of the newest third. This is robust to single-sample transients
-    # (e.g. a VACUUM spike landing on the first or last raw endpoint) while still
-    # detecting a genuine sustained climb across the full window.
     samples.sort(key=lambda s: s["ts"])
     third = max(1, len(samples) // 3)
     base_kib = _stats.median(s["kib"] for s in samples[:third])
@@ -674,7 +650,7 @@ def check_n_hid_idle_source() -> CheckResult:
 def check_o_subscription_credentials() -> CheckResult:
     try:
         from iai_mcp.claude_cli import verify_credentials_subscription
-    except Exception as exc:  # noqa: BLE001 -- defensive
+    except Exception as exc:  # noqa: BLE001
         return CheckResult(
             name="(o) Claude subscription credentials",
             passed=True,
@@ -721,7 +697,7 @@ def check_q_iai_cli_reachable() -> CheckResult:
         )
 
     try:
-        completed = subprocess.run(  # noqa: S603 -- argv list, no shell
+        completed = subprocess.run(  # noqa: S603
             [iai_path, "--version"],
             capture_output=True,
             text=True,
@@ -757,8 +733,6 @@ def check_q_iai_cli_reachable() -> CheckResult:
     )
 
 
-# Consecutive elapsed nightly windows with no minted insight before this check
-# alarms.
 _INSIGHT_MINT_ALARM_THRESHOLD_NIGHTS: int = 3
 _INSIGHT_MINT_QUERY_LIMIT: int = 200
 
@@ -767,15 +741,6 @@ _INSIGHT_MINT_CHECK_NAME: str = "(bb) nightly insight mint"
 
 
 def _read_last_sleep_step_failure() -> str | None:
-    """Best-effort read of the last recorded sleep-step failure.
-
-    Reads the lifecycle-state record directly -- a local file, independent
-    of daemon reachability -- and returns the ``sleep_cycle_progress.last_error``
-    string when present. Every failure mode (missing file, unreadable file,
-    malformed payload, missing sub-dict, wrong types) returns ``None``; this
-    helper must never raise, since a diagnostic that crashes the checklist
-    is worse than one that omits a hint.
-    """
     try:
         from iai_mcp import lifecycle_state
 
@@ -790,7 +755,6 @@ def _read_last_sleep_step_failure() -> str | None:
 
 
 def _with_last_sleep_step_failure(detail: str) -> str:
-    """Append the last recorded sleep-step failure to a WARN/FAIL detail."""
     failure = _read_last_sleep_step_failure()
     if not failure:
         return detail
@@ -803,13 +767,6 @@ def _evaluate_nightly_insight_events(
     *,
     no_history: bool,
 ) -> CheckResult:
-    """Shared FAIL/WARN/PASS verdict logic for both read paths.
-
-    ``events`` are ``rem_cycle_completed`` rows shaped ``{"ts": datetime,
-    "data": dict}``, already windowed to the alarm's lookback. ``no_history``
-    signals a confirmed empty history (fresh install or daemon never run),
-    bypassing the bucketing entirely.
-    """
     from datetime import timedelta as _td
     from datetime import timezone as _tz
 
@@ -913,18 +870,9 @@ def _evaluate_nightly_insight_events(
 
 
 class _SocketUnavailable(Exception):
-    """Sentinel: the daemon socket could not be reached at all -- caller must
-    fall back to a direct store open, not treat this as a genuine failure."""
-
+    """Sentinel: the daemon socket could not be reached at all -- caller must fall back to a direct store open, not treat this as a real failure."""
 
 def _normalize_socket_events(events_raw: list[Any]) -> tuple[list[dict], int]:
-    """Coerce wire-shaped event rows to ``{"ts": datetime, "data": dict}``.
-
-    Returns ``(events, dropped)``. A row is dropped only when its ``ts``
-    cannot be parsed at all (or the row itself is not a dict) -- the caller
-    must treat any drop as an ambiguous read, never as if the row never
-    existed, or the verdict gets computed on data known to be incomplete.
-    """
     from datetime import datetime as _dt
     from datetime import timezone as _tz
 
@@ -949,16 +897,6 @@ def _normalize_socket_events(events_raw: list[Any]) -> tuple[list[dict], int]:
 
 
 def _rem_events_via_socket(now: Any, *, since: Any) -> CheckResult:
-    """Read ``rem_cycle_completed`` events through the daemon's socket.
-
-    The daemon serves a generic JSON-RPC dispatch (``events_query`` ->
-    ``core.dispatch``) over its unix socket even in steady state, when a
-    same-process direct store open would contend for the OS lock the daemon
-    already holds. Raises ``_SocketUnavailable`` when the daemon cannot be
-    reached at all, so the caller falls back to the direct-open path; any
-    other failure (malformed response, dispatch error) is a genuine WARN --
-    the daemon answered, but the answer was not usable.
-    """
     from iai_mcp.cli import _send_jsonrpc_request
 
     name = _INSIGHT_MINT_CHECK_NAME
@@ -1001,10 +939,6 @@ def _rem_events_via_socket(now: Any, *, since: Any) -> CheckResult:
         read_timeout=5.0,
     )
     if not isinstance(windowed_resp, dict) or "result" not in windowed_resp:
-        # The daemon already answered the probe -- it is up. A now-failing
-        # second call is a genuine WARN, not grounds to fall back to a
-        # direct open that would contend for the same lock this path exists
-        # to avoid.
         return CheckResult(
             name=name,
             passed=True,
@@ -1022,10 +956,6 @@ def _rem_events_via_socket(now: Any, *, since: Any) -> CheckResult:
         )
     events, dropped = _normalize_socket_events(events_raw)
     if dropped:
-        # Some windowed rows could not be interpreted (bad ts shape) -- the
-        # verdict below would be computed on data known to be incomplete.
-        # An empty windowed response (dropped == 0) still falls through to
-        # the legitimate "no elapsed nightly window" PASS.
         return CheckResult(
             name=name,
             passed=True,
@@ -1036,20 +966,6 @@ def _rem_events_via_socket(now: Any, *, since: Any) -> CheckResult:
 
 
 def check_bb_nightly_insight_mint(*, store: Any = None, now: Any = None) -> CheckResult:
-    """Alarm when the nightly synthesis step stops producing insights.
-
-    Counts consecutive fully-elapsed nightly windows with no confirmed
-    successful mint. A confirmed mint in the current, not-yet-elapsed
-    window still clears the alarm immediately; an empty or insight-less
-    bucket for that same window is never counted toward the alarm.
-
-    A caller-supplied ``store`` (tests, or a future in-process caller) is
-    always read directly and never routes through the socket. Otherwise the
-    daemon's steady-state lock hold means a same-process direct open would
-    contend for the lock the daemon already has; the socket is tried first
-    and a direct SHARED read-only open is the fallback for when the daemon
-    is unreachable.
-    """
     from datetime import datetime as _dt
     from datetime import timedelta as _td
     from datetime import timezone as _tz
@@ -1070,7 +986,7 @@ def check_bb_nightly_insight_mint(*, store: Any = None, now: Any = None) -> Chec
             return _rem_events_via_socket(now, since=since)
         except _SocketUnavailable:
             pass
-        except Exception as exc:  # noqa: BLE001 -- a diagnostic must never crash the run
+        except Exception as exc:  # noqa: BLE001
             logger.debug("check_bb: socket read failed: %s", exc)
             return CheckResult(
                 name=name,
@@ -1096,11 +1012,8 @@ def check_bb_nightly_insight_mint(*, store: Any = None, now: Any = None) -> Chec
             from iai_mcp.hippo import AccessMode
             from iai_mcp.store import MemoryStore
 
-            # SHARED + read-only coexists with the daemon's steady-state
-            # SHARED lock (it downgrades from EXCLUSIVE after boot) instead of
-            # contending for the EXCLUSIVE lock a default open would demand.
-            # Hippo reads must stay daemon-independent — never gate a read on
-            # the daemon holding the store's lock.
+            # Hippo reads must stay daemon-independent — never gate a read on the
+            # daemon holding the store's lock.
             _store = MemoryStore(access_mode=AccessMode.SHARED, read_only=True)
             _owns_store = True
 
@@ -1118,10 +1031,6 @@ def check_bb_nightly_insight_mint(*, store: Any = None, now: Any = None) -> Chec
         )
         return _evaluate_nightly_insight_events(events, now, no_history=False)
     except HippoLockHeldError as exc:
-        # A SHARED read-only open coexists with the daemon's steady-state
-        # SHARED lock, so reaching this branch means something genuinely
-        # unexpected is holding the store exclusively -- a real WARN, never
-        # a blind PASS-defer.
         logger.debug("check_bb: store lock unavailable: %s", exc)
         return CheckResult(
             name=name,
@@ -1137,7 +1046,7 @@ def check_bb_nightly_insight_mint(*, store: Any = None, now: Any = None) -> Chec
             detail=f"unable to read nightly cycle history: {type(exc).__name__}",
             status="WARN",
         )
-    except Exception as exc:  # noqa: BLE001 -- a diagnostic must never crash the run
+    except Exception as exc:  # noqa: BLE001
         logger.debug("check_bb: unexpected failure: %s", exc)
         return CheckResult(
             name=name,
@@ -1170,27 +1079,11 @@ def _row_identity(row: dict[str, Any]) -> str | None:
 
 
 def _row_fully_saturated(row: dict[str, Any], candidates: int) -> bool:
-    """True when a row's zero-processed candidates are all accounted for by
-    a producer-reported saturation count (every labile candidate was already
-    at its value ceiling, so the write was correctly declined) rather than
-    left unexplained."""
     saturated = row.get("valence_saturated")
     return isinstance(saturated, int) and saturated == candidates
 
 
 def _classify_liveness_window(rows: list[dict[str, Any]], alarm_rows: int) -> str:
-    """Verdict for one identity's last ``alarm_rows`` recorded rows.
-
-    Returns one of ``"fail"``, ``"warn"``, ``"unknown"``, ``"pass"``. A row
-    carrying ``error`` is excluded from the window entirely (the crashed-step
-    domain is the watchdog/quarantine check, not this one) rather than
-    counted as evidence either way; a row with an unreadable
-    candidate/processed/spec-version triple is excluded the same way but
-    marks the identity unknown so an ambiguous window can never resolve to a
-    silent PASS. A zero-processed window where every candidate is
-    saturation-accounted-for (see ``_row_fully_saturated``) is healthy
-    operation, not a stall.
-    """
     window = sorted(rows, key=lambda r: r.get("ts") or "")[-alarm_rows:]
 
     usable: list[tuple[int, int, dict[str, Any]]] = []
@@ -1221,13 +1114,6 @@ def _classify_liveness_window(rows: list[dict[str, Any]], alarm_rows: int) -> st
 
 
 def check_cc_background_liveness(*, now: Any = None) -> CheckResult:
-    """Row-relative verdict over ``sleep_step_completed`` and ``promise_liveness`` rows.
-
-    Reads the JSONL lifecycle log directly -- no store open, daemon-independent.
-    Each identity (a sleep step by name, or a promise by id) is evaluated over
-    its own last few recorded rows, never a wall-clock day bucket, because the
-    covered promises run on unrelated clocks (per-cycle, hourly, per-session).
-    """
     from datetime import datetime as _dt
     from datetime import timedelta as _td
     from datetime import timezone as _tz
@@ -1256,7 +1142,6 @@ def check_cc_background_liveness(*, now: Any = None) -> CheckResult:
         try:
             events = log.read_all(date_str=date_str)
         except OSError:
-            # Absent or rotated (.jsonl.gz) day-file -- unreadable, not "no work".
             continue
         for ev in events:
             identity = _row_identity(ev)
@@ -1319,16 +1204,12 @@ _CODE_CURRENT_CHECK_NAME = "(ff) daemon sleep-path code current"
 
 
 def check_ff_daemon_code_current() -> CheckResult:
-    """Compare the daemon's boot-time source stamp against the source on disk.
-
-    Never FAILs: the only remedy is a daemon stop+start, an operator decision.
-    """
     from iai_mcp.daemon_state import load_state
 
     name = _CODE_CURRENT_CHECK_NAME
     try:
         state = load_state() or {}
-    except Exception as e:  # noqa: BLE001 -- an unreadable state file is advisory here
+    except Exception as e:  # noqa: BLE001
         logger.debug("check_ff: daemon-state.json unreadable: %s", e)
         return CheckResult(
             name, True, f"daemon-state.json unreadable: {type(e).__name__}", status="WARN",
@@ -1383,13 +1264,6 @@ _BUILD_SKEW_CHECK_NAME = "(hh) daemon build matches installed package"
 
 
 def check_hh_daemon_build_skew() -> CheckResult:
-    """The daemon's own reported package version vs the installed one.
-
-    Never FAILs; the only remedy is an operator-decided stop and start.
-    Warns on the package-version dimension only -- the source-digest
-    dimension stays owned by the check above, so one underlying skew never
-    produces two warnings.
-    """
     name = _BUILD_SKEW_CHECK_NAME
     from iai_mcp import doctor as _pkg
 
@@ -1398,7 +1272,7 @@ def check_hh_daemon_build_skew() -> CheckResult:
         status = asyncio.run(
             _pkg._socket_status_probe(_pkg._resolve_socket_path(), 2.0)
         )
-    except Exception as exc:  # noqa: BLE001 -- any probe failure reads as no-daemon
+    except Exception as exc:  # noqa: BLE001
         logger.debug("check_hh: socket probe failed: %s", exc)
 
     if not isinstance(status, dict):

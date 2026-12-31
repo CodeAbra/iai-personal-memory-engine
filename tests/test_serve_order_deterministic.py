@@ -1,10 +1,3 @@
-"""Served hit ordering is a pure function of (score, record_id).
-
-Python's sort is stable, so a score-only key lets equal-scored hits keep
-whatever candidate scan order produced them — the same cue could serve
-different orderings across calls. ``sort_served_hits`` breaks ties on
-``record_id`` and is the single sorter for every serve path.
-"""
 from __future__ import annotations
 
 import random

@@ -1,11 +1,3 @@
-"""Process-exit and daemon-absent durability guards for the reinforce queue.
-
-All four recall-answer-path write types are best-effort-drop (see
-257-DURABILITY.md). These tests prove that classification is honored, not
-merely declared: a hard process kill must never lose a write with zero
-signal anywhere queryable, and the queue must never depend on a separate
-daemon process to ever run.
-"""
 from __future__ import annotations
 
 import json
@@ -62,12 +54,6 @@ def _edge_weight(store, a: UUID, b: UUID, edge_type: str) -> "float | None":
     return float(df.loc[mask, "weight"].iloc[0])
 
 
-# Subprocess body: insert one record, enqueue a reinforcement write for it,
-# then either explicitly flush-and-close (landed) or hard-kill via os._exit
-# with NO flush signal (not landed).  coalesce_ms is set far larger than the
-# process lifetime in the not-landed case so the worker never gets a chance
-# to run the actual DB write before the process dies -- deterministic, not
-# a timing race.
 _SUBPROCESS_TEMPLATE = textwrap.dedent("""
     import os
     import sys
@@ -148,9 +134,6 @@ def _json_markers(text: str, event: str) -> "list[dict]":
 
 
 def test_process_exit_landed_write_present_and_drained_marker_seen(tmp_path):
-    """Fast in-window flush before a process exit: the reinforcement write
-    IS present after reopening the store, and the drain-completion marker
-    confirms it -- the positive half of the non-vacuous pair."""
     store_path = tmp_path / "landed"
     rec_id = uuid4()
 
@@ -177,11 +160,6 @@ def test_process_exit_landed_write_present_and_drained_marker_seen(tmp_path):
 
 
 def test_process_exit_dropped_write_absent_but_accounted_for(tmp_path):
-    """Hard kill (os._exit, no flush) before the coalesce window elapses:
-    the reinforcement write is genuinely NOT present, but it is accounted
-    for by the enqueue-time marker -- never a silent, signal-free vanish.
-    coalesce_ms=60000 makes the drop deterministic: the worker cannot reach
-    the DB-write step before the process dies."""
     store_path = tmp_path / "dropped"
     rec_id = uuid4()
 
@@ -207,17 +185,12 @@ def test_process_exit_dropped_write_absent_but_accounted_for(tmp_path):
 
     w = _edge_weight(store, rec_id, rec_id, "hebbian")
     assert w is None, (
-        "the reinforcement edge boost must genuinely NOT have landed -- "
+        "the reinforcement edge boost must NOT have landed -- "
         "otherwise this scenario is not testing the drop path"
     )
 
 
 def test_process_exit_marker_absence_is_itself_detectable(tmp_path):
-    """Non-vacuity control: if the enqueue-time marker were silently
-    disabled (the exact 'write vanished with zero signal' regression this
-    suite guards against), that absence is directly observable here -- which
-    is precisely what the accounted-for assertion in the sibling test above
-    depends on to fail loudly instead of passing vacuously."""
     store_path = tmp_path / "suppressed"
     rec_id = uuid4()
 
@@ -229,21 +202,11 @@ def test_process_exit_marker_absence_is_itself_detectable(tmp_path):
 
     deferred = _json_markers(proc.stderr, "reinforce_deferred")
     assert not deferred, (
-        "control precondition: the marker write must be genuinely suppressed "
+        "control precondition: the marker write must be suppressed "
         "for this scenario to demonstrate detectability"
     )
-    # This is the exact condition under which
-    # test_process_exit_dropped_write_absent_but_accounted_for's
-    # `assert deferred and ...` line would raise -- proving that assertion
-    # is sensitive to a real regression, not tautologically true.
-
 
 def test_daemon_absent_apply_or_drop_without_error(tmp_path, capsys):
-    """The reinforce queue is same-process (threading.Thread), never a
-    separate daemon process -- this whole test runs with no daemon anywhere
-    on the machine. A queued profile_modulates write must land after an
-    explicit flush, or be accounted for by the overflow marker; it must
-    never raise and never require a daemon process to exist."""
     store = MemoryStore(path=tmp_path)
     rec_a = _record("a")
     rec_b = _record("b")

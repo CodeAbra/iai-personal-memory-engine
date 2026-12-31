@@ -1,14 +1,7 @@
-//! Rule-based (non-LLM) classification of a raw tool-hook payload into a
-//! `SessionEvent`. Ordered pattern match, most-specific first, so an error
-//! or a marker-tagged prompt is never mis-bucketed as a routine
-//! tool-command event.
-
 use serde::Deserialize;
 
 use super::{data_hash, rfc3339_now, SessionEvent};
 
-/// All fields optional/defaulted so malformed or partial hook JSON never
-/// fails to deserialize.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HookInput {
     #[serde(default)]
@@ -63,8 +56,6 @@ fn build_event(
     }
 }
 
-/// Matches a leading `"<marker>:"` prefix (case-insensitive on the marker
-/// only) and returns the mapped category plus the trimmed remainder.
 fn marker_category(prompt: &str) -> Option<(&'static str, &str)> {
     let trimmed = prompt.trim_start();
     let lower = trimmed.to_ascii_lowercase();
@@ -105,10 +96,6 @@ fn first_non_empty(candidates: &[Option<&str>]) -> String {
         .to_string()
 }
 
-/// Maps a hook event to one of the 14 load-bearing categories (file, task,
-/// rule, decision, cwd, error, env, git, subagent, intent, goal, skill,
-/// role, user-prompt), most-specific pattern first. Returns `None` on an
-/// unmapped tool event or on null/empty/malformed input -- never panics.
 pub fn classify(input: &HookInput) -> Option<SessionEvent> {
     if input.is_error == Some(true) {
         let data = first_non_empty(&[
@@ -305,7 +292,7 @@ mod tests {
     fn skill_event_maps_skill_tool() {
         let input = HookInput {
             tool_name: Some("Skill".to_string()),
-            content: Some("i-have-adhd".to_string()),
+            content: Some("release-notes".to_string()),
             ..base()
         };
         let event = classify(&input).unwrap();

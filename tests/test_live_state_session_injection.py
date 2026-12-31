@@ -1,9 +1,3 @@
-"""Session-continuity block renders at session start with no cue/rank/
-similarity gate -- a direct read of the maintained live-state record,
-distinct from the standing-orders block, sanitized against marker
-smuggling, empty when no focal task is live.
-"""
-
 from __future__ import annotations
 
 import inspect
@@ -44,10 +38,6 @@ def test_render_live_state_segment_contains_goal_focus_next_action():
 
 
 def test_render_live_state_segment_has_no_store_or_rank_gate_parameter():
-    # A direct global read never accepts a store/cue/embedding argument --
-    # mechanically proves there is no cue/rank/similarity gate on the path.
-    # Render-only toggles (e.g. fold_sensory) are legitimate and excluded
-    # from this check.
     forbidden = {"store", "session_id", "cue", "rank", "embedding"}
     sig = inspect.signature(render_live_state_segment)
     assert not forbidden & set(sig.parameters)

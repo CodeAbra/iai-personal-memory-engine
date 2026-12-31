@@ -102,11 +102,10 @@ def test_no_bare_blocking_call_in_async_def() -> None:
         finder.visit(tree)
         all_violations.extend(finder.violations)
     assert not all_violations, (
-        "R4 regression fence: bare sync calls to blocking functions "
-        "inside `async def`. Each violation must be either (a) wrapped "
-        "in `await asyncio.to_thread(...)` or (b) added to ALLOWLIST "
-        "with a row in 07.2-BLOCKING-CALLS-AUDIT.md classifying it as "
-        "`safe-fast` with measurement evidence. Violations:\n"
+        "bare sync calls to blocking functions inside `async def`. Each "
+        "violation must be either (a) wrapped in "
+        "`await asyncio.to_thread(...)` or (b) added to ALLOWLIST with a "
+        "measurement that shows the call is fast. Violations:\n"
         + "\n".join(
             f"  {f}:{ln} async def {fn} -> {callee}()"
             for f, fn, callee, ln in all_violations
@@ -114,10 +113,6 @@ def test_no_bare_blocking_call_in_async_def() -> None:
     )
 
 def test_daemon_file_is_actually_scanned() -> None:
-    """The async-blocking-call fence skips any listed file whose path does not
-    exist (`if not path.exists(): continue`), so it FAILS OPEN: a bad repath
-    drops daemon coverage with no error. Pin the daemon package file so the
-    scan is proven to visit it."""
     daemon_path = SRC / "daemon" / "__init__.py"
     assert daemon_path.exists(), "daemon package source not on disk"
     reachable = [SRC / n for n in DAEMON_REACHABLE if (SRC / n).exists()]

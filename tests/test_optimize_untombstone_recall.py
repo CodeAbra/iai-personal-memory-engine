@@ -1,19 +1,3 @@
-"""Recall reconciliation for the storage-optimization untombstone path.
-
-The storage-optimization step restores pinned / never-decay records that were
-anomalously tombstoned (a defensive safety net — the erasure agent never
-tombstones such records on the normal path). That restore is a plain SQLite
-UPDATE that flips ``tombstoned_at`` back to NULL; it does not touch the ANN
-recall index. The index rebuild that runs at the start of the same step
-measures the corpus *before* the restore, so without an explicit
-reconciliation the restored record is live in SQLite yet absent from the
-recall index and its label map — semantically unrecallable.
-
-This test drives the full storage-optimization step (not the rebuild in
-isolation) and asserts a restored pinned record is both live in SQLite and
-recallable through the ANN index afterwards.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -66,8 +50,6 @@ def _make_record(vec: np.ndarray, *, pinned: bool = False) -> MemoryRecord:
 
 
 class _PipelineShim:
-    """Minimal driver exposing only what the optimize step reads."""
-
     def __init__(self, store: MemoryStore) -> None:
         self._store = store
 
@@ -79,9 +61,6 @@ class _PipelineShim:
 
 
 def test_optimize_untombstone_restores_pinned_record_to_recall_index(tmp_path):
-    """A pinned record tombstoned out-of-band and restored by the optimize
-    step must be live in SQLite AND recallable through the ANN index after the
-    full step runs."""
     from iai_mcp.lilli.cycle.sleep_pipeline._optimize import step_compact_hippo
 
     rng = np.random.default_rng(5)
@@ -100,8 +79,6 @@ def test_optimize_untombstone_restores_pinned_record_to_recall_index(tmp_path):
         seed_label = db._label_map.get(str(seed.id))
         assert seed_label is not None, "seed not indexed after flush"
 
-        # Anomalous / defensive trigger: a pinned record gets tombstoned
-        # out-of-band (the erasure agent never does this on the normal path).
         tbl.update(
             where=f"id = '{seed.id}'",
             values={"tombstoned_at": datetime.now(timezone.utc)},
@@ -111,7 +88,6 @@ def test_optimize_untombstone_restores_pinned_record_to_recall_index(tmp_path):
         assert done is True
         assert info["count_untombstoned_by_pin_override"] >= 1
 
-        # SQLite: the pinned record is restored (tombstoned_at cleared).
         with db._conn_lock:
             row = db._conn.execute(
                 f"SELECT tombstoned_at FROM records WHERE id = '{seed.id}'"
@@ -119,8 +95,6 @@ def test_optimize_untombstone_restores_pinned_record_to_recall_index(tmp_path):
         assert row is not None
         assert row["tombstoned_at"] is None, "pinned record not restored in SQLite"
 
-        # Recall index: the restored record is back in the label map and
-        # resolves to its own vector through the ANN index.
         assert str(seed.id) in db._label_map, (
             "restored pinned record absent from recall label map"
         )

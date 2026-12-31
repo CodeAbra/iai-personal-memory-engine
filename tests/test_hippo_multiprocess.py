@@ -169,11 +169,6 @@ def _insert_seed_records(store_root: Path, n: int, seed_base: int = 200) -> None
 def test_multiprocess_serial_write_then_read_no_corruption(
     hermetic_store: Path, tmp_path: Path
 ) -> None:
-    # Verifies post-commit final state: writer completes first, then reader opens.
-    # Sequentialized for determinism (the reader's fixed-count assert only makes
-    # sense after the writer has committed all records). Does NOT cover WAL
-    # cross-process overlap; see test_multiprocess_concurrent_write_read_wal_safe
-    # for that.
     n_records = 5
     env = _child_env(hermetic_store, tmp_path)
     env["IAI_TEST_N_RECORDS"] = str(n_records)
@@ -228,23 +223,8 @@ def test_multiprocess_serial_write_then_read_no_corruption(
 def test_multiprocess_concurrent_write_read_wal_safe(
     hermetic_store: Path, tmp_path: Path, monkeypatch
 ) -> None:
-    # Asserts a second process opens the store concurrently while a writer
-    # holds it -- stdlib sqlite3 WAL admits concurrent readers alongside one
-    # writer. The native engine enforces a single-writer exclusive advisory
-    # file lock (the single-writer durability invariant): a concurrent second
-    # open across processes correctly fails with 'store is locked'. That is
-    # expected-correct engine behavior, not a defect, so this test runs
-    # against the legacy driver explicitly. Cross-process serial open and
-    # same-process multi-open are covered by
-    # test_multiprocess_serial_write_then_read_no_corruption and the
-    # registry-reuse path.
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
 
-    # Restores concurrent-overlap WAL coverage: writer and reader run genuinely
-    # overlapping in separate processes. Asserts only the weaker invariants
-    # (no crash, no integrity error, no corruption) — NOT a fixed final record
-    # count, since the reader may open before or after individual commits.
-    # The MCP wrapper reads while the daemon writes — exactly this overlap.
     n_records = 5
     env = _child_env(hermetic_store, tmp_path)
     env["IAI_TEST_N_RECORDS"] = str(n_records)
@@ -259,10 +239,6 @@ def test_multiprocess_concurrent_write_read_wal_safe(
         text=True,
     )
 
-    # Open the reader only after the writer's FIRST commit — the overlap under
-    # test is read-during-write, not read-before-schema-creation. A fixed sleep
-    # loses that race under load: the writer subprocess may not even finish its
-    # imports in time.
     deadline = time.monotonic() + 30
     while not ready_file.exists():
         if writer.poll() is not None or time.monotonic() > deadline:
@@ -306,7 +282,7 @@ def test_hnswlib_concurrent_load_index_no_error(
     _insert_seed_records(hermetic_store, n=3, seed_base=200)
 
     hnsw_path = hermetic_store / "hippo" / "records.hnsw"
-    assert hnsw_path.exists(), "records.hnsw must exist after seeding for A1 test"
+    assert hnsw_path.exists(), "records.hnsw must exist after seeding"
 
     env = _child_env(hermetic_store, tmp_path)
 

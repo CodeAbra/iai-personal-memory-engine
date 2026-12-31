@@ -1,11 +1,6 @@
-"""Procedural chunk minter: a gated CofirePairCandidate becomes a real
-tier="procedural" MemoryRecord plus one directed proc_transitions row.
-
-Payload is ids/role/source only -- never another record's literal_surface.
-"""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from iai_mcp.events import write_event
@@ -17,20 +12,9 @@ from iai_mcp.lilli.cycle.proc_mine import (
 from iai_mcp.store import RECORDS_TABLE, MemoryStore, _uuid_literal, flush_record_buffer
 from iai_mcp.types import MemoryRecord, SCHEMA_VERSION_CURRENT
 
-#: Below tier=3, __post_init__ leaves never_decay caller-controlled -- a
-#: chunk must stay retirable, unlike a permanent schema record.
 CHUNK_DETAIL_LEVEL: int = 1
 
 _TRANSITIONS_TABLE = "proc_transitions"
-
-#: A chunk becomes decay-eligible only once BOTH windows have elapsed
-#: (AND, not OR): it must be old enough (age) AND not recently reinforced
-#: (staleness). Reinforcement (persist_proc_chunk's repeat-sighting path)
-#: advances last_reviewed and resets the staleness clause independently of
-#: age, so a chunk that keeps recurring never decays regardless of its
-#: original mint date.
-CHUNK_DECAY_AGE_DAYS: int = 180
-CHUNK_DECAY_STALENESS_DAYS: int = 90
 
 
 def _chunk_label(candidate: CofirePairCandidate) -> str:
@@ -48,9 +32,6 @@ def _live_transition_chunk_id(
     if row is None or not row["chunk_id"]:
         return None
     candidate_id = UUID(row["chunk_id"])
-    # store.insert() buffers rows until a flush threshold; a same-process
-    # sighting of a just-minted chunk must see it as live, or dedup mints
-    # a second chunk for the same (src,dst,source) instead of reinforcing.
     flush_record_buffer(store)
     tbl = store.db.open_table(RECORDS_TABLE)
     live = (
@@ -163,41 +144,3 @@ def persist_proc_chunk(store: MemoryStore, candidate: CofirePairCandidate) -> UU
         source_ids=[chunk_id],
     )
     return chunk_id
-
-
-def decay_proc_chunks(
-    store: MemoryStore, *, now: datetime | None = None, dry_run: bool = False,
-) -> dict[str, int]:
-    """Tombstone stale procedural chunks (tombstoned_at set, live=0, row
-    kept). Mirrors step_erasure_agent's tombstone mechanism but scoped to
-    tier='procedural' and driven by its own AND-gated age/staleness
-    constants rather than the shared erasure config -- reinforcement
-    (persist_proc_chunk's repeat-sighting path) resets last_reviewed
-    independently, so a still-recurring chunk never decays.
-    """
-    now = now or datetime.now(timezone.utc)
-    age_cutoff = now - timedelta(days=CHUNK_DECAY_AGE_DAYS)
-    staleness_cutoff = now - timedelta(days=CHUNK_DECAY_STALENESS_DAYS)
-    # Lexical TEXT comparison against stored timestamps: match the stored
-    # column format (space-separated, no 'T'), not .isoformat().
-    age_cutoff_str = age_cutoff.strftime("%Y-%m-%d %H:%M:%S")
-    staleness_cutoff_str = staleness_cutoff.strftime("%Y-%m-%d %H:%M:%S")
-
-    tbl = store.db.open_table(RECORDS_TABLE)
-    eligibility_where = (
-        f"tier = 'procedural' "
-        f"AND (last_reviewed IS NULL OR last_reviewed < '{staleness_cutoff_str}') "
-        f"AND created_at < '{age_cutoff_str}' "
-        f"AND pinned = false "
-        f"AND never_decay = false "
-        f"AND tombstoned_at IS NULL "
-        f"AND (directive = 0 OR directive IS NULL)"
-    )
-
-    quarantined = int(tbl.count_rows(filter=eligibility_where))
-    retired = 0
-    if not dry_run and quarantined > 0:
-        tbl.update(where=eligibility_where, values={"tombstoned_at": now, "live": 0})
-        retired = quarantined
-
-    return {"quarantined": quarantined, "retired": retired}

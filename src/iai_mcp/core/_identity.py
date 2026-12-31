@@ -1,5 +1,3 @@
-"""L0 identity seed (idempotent, one-time at boot)."""
-
 from __future__ import annotations
 
 import json
@@ -55,14 +53,12 @@ def _seed_l0_identity(store: MemoryStore) -> None:
     now = datetime.now(timezone.utc)
     seed_dim = store.embed_dim
     surface = _load_l0_identity_seed()
-    # The identity anchor must be semantically findable: a zero-embedded seed
-    # has cosine ~0 to every cue and never surfaces on identity questions.
-    # Embed failure degrades to zeros (seeding must not block store init) —
-    # the record stays verbatim/lexically findable either way.
+    # Embed failure degrades to zeros (seeding must not block store init) — the record stays
+    # verbatim/lexically findable either way.
     try:
         from iai_mcp.embed import embedder_for_store
         seed_embedding = list(embedder_for_store(store).embed(surface))
-    except Exception:  # noqa: BLE001 -- init must not fail on the embedder
+    except Exception:  # noqa: BLE001
         seed_embedding = [0.0] * seed_dim
     seed = MemoryRecord(
         id=L0_ID,

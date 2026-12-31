@@ -1,4 +1,3 @@
-
 import { TOOL_NAMES, toolSchemas, type ToolName } from "./tools.js";
 
 export const HOT_TOOLS: readonly ToolName[] = [...TOOL_NAMES] as const;

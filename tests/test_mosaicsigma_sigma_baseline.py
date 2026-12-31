@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +13,7 @@ from iai_mcp.sigma import classify_regime  # noqa: E402
 
 FIXTURE_PATH = pathlib.Path(__file__).parent / "fixtures" / "sigma_baseline.json"
 
-SIGMA_BASELINE_SHA256 = "79b90bd3e2b66515ba394a924500ebb6eda811bd367aaf624c8e327f805eddef"
+SIGMA_BASELINE_SHA256 = "e5d6f15c253e13d4a614334c0d45e228c4fcfdfae80f9f62de7b0414ff1934f5"
 
 
 def _load_fixture() -> dict:

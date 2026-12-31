@@ -1,10 +1,3 @@
-"""Working-tier snapshot cache + the daemon-independent per-turn hook.
-
-The per-turn reader (a UserPromptSubmit shell hook) must surface the active
-task WITHOUT a daemon socket and WITHOUT importing iai_mcp — it reads only
-the snapshot cache this module emits on every feed. Recall/capture never
-depend on the file; its absence merely yields no injected context.
-"""
 from __future__ import annotations
 
 import os
@@ -96,9 +89,6 @@ def test_close_task_removes_snapshot(tmp_path, monkeypatch):
 
 
 def test_close_task_with_no_store_never_touches_continuity_cache(monkeypatch):
-    """close_task(store=None) has no resolvable store root -- the continuity
-    refresh must stay filesystem-inert rather than falling back to the real
-    ~/.iai-mcp default path."""
     from iai_mcp import session as session_mod
 
     calls: list[object] = []

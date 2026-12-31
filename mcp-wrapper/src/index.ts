@@ -20,6 +20,7 @@ import {
   type SessionPayloadRaw,
 } from "./caching.js";
 import { WrapperLifecycle } from "./lifecycle.js";
+import { dropRelativePythonPath } from "./pythonPath.js";
 import {
   CONTEXT_EDITING_CONFIG,
   HOT_TOOLS,
@@ -78,7 +79,7 @@ export function buildServer(
   const server = new Server(
     {
       name: "iai-mcp",
-      version: "3.3.0",
+      version: "3.3.1",
     },
     {
       capabilities: { tools: {} },
@@ -136,6 +137,7 @@ export function buildServer(
 }
 
 async function main(): Promise<void> {
+  dropRelativePythonPath(process.env);
   const { server, bridge: b } = buildServer();
 
   const lifecycle = new WrapperLifecycle();

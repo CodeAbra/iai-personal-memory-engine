@@ -1,15 +1,3 @@
-"""The crisis drop phase's IN-UPDATE must ride the engine col-index.
-
-The sleep step clears dropped communities with ``UPDATE records SET
-community_id = NULL WHERE community_id IN (...)``. That shape is fast only
-while three things hold together: ``idx_records_community`` stays in the
-table schema, the engine catalog keeps that (non-partial) index in its
-ColIndex, and the UPDATE planner serves col-IN through it. Any of the three
-regressing silently returns the step to one full table scan per batch —
-results stay correct, cycles take hours. Only the engine's own tests pinned
-this before, on a hand-built ColIndex; this one pins it end-to-end on a
-store the Python schema created.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -22,7 +10,7 @@ from iai_mcp.types import EMBED_DIM, MemoryRecord
 
 _N_COMMUNITIES = 6
 _ROWS_PER_COMMUNITY = 40
-_UPDATE_BATCH = 3  # communities per IN-batch, several batches over the set
+_UPDATE_BATCH = 3
 
 
 def _record(community_id) -> MemoryRecord:

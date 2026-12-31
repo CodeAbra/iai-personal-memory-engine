@@ -1,13 +1,3 @@
-//! B-tree deletion: leaf removal, borrow/merge rebalance, interior underflow,
-//! and root shrink.
-//!
-//! A non-root node below the minimum occupancy rebalances. The minimum is
-//! byte-driven by default (a leaf under half a page is underfull) with a
-//! count floor that fires only under a small injected cell ceiling so the
-//! borrow/merge paths can be exercised without large payloads. The root is
-//! exempt and may hold any number of keys, including zero — a zero-key interior
-//! root collapses, decreasing tree height while keeping the root page fixed.
-
 use crate::btree::cursor::{
     build_cell_for, leaf_max_cells, read_full_cell, small_cap_active, Cell,
 };
@@ -24,21 +14,14 @@ use crate::error::{Result, StoreError};
 use crate::freelist::free_page;
 use crate::pager::Pager;
 
-/// Minimum cell count for a non-root leaf under a small injected ceiling.
 pub fn leaf_min_cells() -> usize {
     leaf_max_cells() / 2
 }
 
-/// Minimum key count for a non-root interior node under a small injected ceiling.
 fn interior_min_keys() -> usize {
     leaf_max_cells() / 2
 }
 
-/// Whether a non-root interior node is below minimum occupancy. Byte-driven
-/// by default (under half a page is underfull); the count floor applies only
-/// under a small injected cell ceiling, mirroring the leaf rules. Interior
-/// cells carry variable-length varint keys, so a count threshold derived from
-/// the injected ceiling is meaningless against real byte capacity.
 fn interior_underflows_node(keys: &[i64]) -> bool {
     if keys.is_empty() {
         return true;
@@ -49,10 +32,6 @@ fn interior_underflows_node(keys: &[i64]) -> bool {
     interior_used_bytes(keys) < USABLE_END / 2
 }
 
-/// Write an interior node, splitting push-up style when it exceeds one page.
-/// A delete-path parent rewrite can GROW the page (a replacement separator's
-/// varint may be longer than the one it replaces), so every such rewrite must
-/// be prepared to split.
 fn write_interior_or_split(
     pager: &Pager,
     path_stack: Vec<(u32, usize)>,
@@ -68,11 +47,6 @@ fn write_interior_or_split(
     }
 }
 
-/// Split index for redistributing an over-capacity merged interior node: the
-/// key at the returned index is promoted to the parent; both remaining halves
-/// must fit one page, with the larger half minimized. The pre-merge boundary
-/// is always feasible, so this cannot fail for a node built by a merge of two
-/// valid pages.
 fn interior_byte_midpoint(keys: &[i64]) -> Result<usize> {
     let cap = leaf_max_cells();
     let mut best: Option<(usize, usize)> = None;
@@ -95,7 +69,6 @@ fn interior_byte_midpoint(keys: &[i64]) -> Result<usize> {
     })
 }
 
-/// On-page footprint of a leaf laid out from `(key, full_len)` cells.
 fn leaf_footprint(cells: &[(i64, usize)]) -> usize {
     let ptr_area = LEAF_PTR_ARRAY_START + cells.len() * 2;
     let cell_bytes: usize = cells
@@ -105,7 +78,6 @@ fn leaf_footprint(cells: &[(i64, usize)]) -> usize {
     ptr_area + cell_bytes
 }
 
-/// Used on-page byte footprint of an existing leaf page.
 fn leaf_used_bytes(page: &[u8], num_cells: usize) -> Result<usize> {
     let mut used = LEAF_PTR_ARRAY_START + num_cells * 2;
     for i in 0..num_cells {
@@ -115,7 +87,6 @@ fn leaf_used_bytes(page: &[u8], num_cells: usize) -> Result<usize> {
     Ok(used)
 }
 
-/// Whether a leaf is below the half-page fill threshold (or empty).
 pub fn leaf_underflows(page: &[u8], num_cells: usize) -> Result<bool> {
     if num_cells == 0 {
         return Ok(true);
@@ -123,9 +94,6 @@ pub fn leaf_underflows(page: &[u8], num_cells: usize) -> Result<bool> {
     Ok(leaf_used_bytes(page, num_cells)? < USABLE_END / 2)
 }
 
-/// Whether a leaf built from `cells` would sit below the half-page fill
-/// threshold — the byteful mirror of [`leaf_underflows`] for an in-memory cell
-/// list, so a borrow donor can be tested without re-reading its page.
 fn leaf_cells_underflow(cells: &[Cell]) -> bool {
     if cells.is_empty() {
         return true;
@@ -134,7 +102,6 @@ fn leaf_cells_underflow(cells: &[Cell]) -> bool {
     leaf_footprint(&footprint) < USABLE_END / 2
 }
 
-/// Reassemble every `(key, value)` cell on a leaf page with full payloads.
 fn read_all_full(pager: &Pager, page_no: u32) -> Result<(Vec<Cell>, u32)> {
     let page = pager.read_page(page_no)?;
     let hdr = read_leaf_header(&page);
@@ -145,7 +112,6 @@ fn read_all_full(pager: &Pager, page_no: u32) -> Result<(Vec<Cell>, u32)> {
     Ok((cells, get_sibling(&page)))
 }
 
-/// Free the overflow chains of every spilled cell on a leaf page.
 fn free_spilled_chains(pager: &Pager, page: &[u8], num_cells: usize) -> Result<()> {
     for i in 0..num_cells {
         let raw = read_leaf_cell_raw(page, i, OVERFLOW_THRESHOLD)?;
@@ -157,7 +123,6 @@ fn free_spilled_chains(pager: &Pager, page: &[u8], num_cells: usize) -> Result<(
     Ok(())
 }
 
-/// Write `(key, value)` cells to a page, re-spilling oversize payloads.
 fn write_leaf_cells(pager: &Pager, page_no: u32, cells: &[Cell], sibling: u32) -> Result<()> {
     let mut raw_cells: Vec<Vec<u8>> = Vec::with_capacity(cells.len());
     for (k, v) in cells {
@@ -167,14 +132,6 @@ fn write_leaf_cells(pager: &Pager, page_no: u32, cells: &[Cell], sibling: u32) -
     pager.write_page(page_no, &page)
 }
 
-// ---------------------------------------------------------------------------
-// Leaf cell removal
-// ---------------------------------------------------------------------------
-
-/// Remove the cell for `key` from a leaf. Returns whether a cell was removed.
-///
-/// The removed cell's overflow chain (if any) is freed; the remaining cells are
-/// copied verbatim so their overflow pointers are preserved without re-alloc.
 pub fn remove_cell_from_leaf(pager: &Pager, leaf_page_no: u32, key: i64) -> Result<bool> {
     let page = pager.read_page(leaf_page_no)?;
     let hdr = read_leaf_header(&page);
@@ -202,10 +159,6 @@ pub fn remove_cell_from_leaf(pager: &Pager, leaf_page_no: u32, key: i64) -> Resu
     pager.write_page(leaf_page_no, &new_page)?;
     Ok(true)
 }
-
-// ---------------------------------------------------------------------------
-// Parent helpers
-// ---------------------------------------------------------------------------
 
 fn update_parent_separator(
     pager: &Pager,
@@ -253,10 +206,6 @@ fn remove_from_parent(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Leaf borrow / merge
-// ---------------------------------------------------------------------------
-
 fn borrow_fits_receiver(receiver: &[Cell], borrowed: &(i64, Vec<u8>)) -> bool {
     let mut probe: Vec<(i64, usize)> = receiver.iter().map(|(k, v)| (*k, v.len())).collect();
     probe.push((borrowed.0, borrowed.1.len()));
@@ -273,10 +222,6 @@ fn borrow_from_right_leaf(
 ) -> Result<()> {
     let (left_cells, left_sibling) = read_all_full(pager, leaf_page_no)?;
     let (right_cells, right_sibling) = read_all_full(pager, right_sibling_no)?;
-    // Free BOTH the receiver's and the donor's old spilled chains before the
-    // re-spilling rewrite: write_leaf_cells re-spills oversize payloads into
-    // fresh chains, so a retained receiver cell that was itself spilled would
-    // orphan its original chain unless freed here.
     let left_page = pager.read_page(leaf_page_no)?;
     free_spilled_chains(pager, &left_page, left_cells.len())?;
     let right_page = pager.read_page(right_sibling_no)?;
@@ -331,8 +276,6 @@ fn borrow_from_left_leaf(
     )
 }
 
-/// Split combined cells into (left, right) so both halves fit one page, choosing
-/// the boundary that minimizes the larger half.
 fn byte_midpoint_split(cells: &[Cell]) -> Result<(Vec<Cell>, Vec<Cell>)> {
     let n = cells.len();
     if n < 2 {
@@ -385,7 +328,6 @@ fn merge_leaves(
 
     let pairs: Vec<(i64, usize)> = merged.iter().map(|(k, v)| (*k, v.len())).collect();
     if leaf_footprint(&pairs) <= USABLE_END {
-        // True merge.
         write_leaf_cells(pager, left_page_no, &merged, right_sibling)?;
         free_page(pager, right_page_no)?;
         remove_from_parent(
@@ -398,7 +340,6 @@ fn merge_leaves(
         return Ok(());
     }
 
-    // Redistribute.
     let (new_left, new_right) = byte_midpoint_split(&merged)?;
     write_leaf_cells(pager, left_page_no, &new_left, right_page_no)?;
     write_leaf_cells(pager, right_page_no, &new_right, right_sibling)?;
@@ -411,7 +352,6 @@ fn merge_leaves(
     )
 }
 
-/// Fix an underflowing non-root leaf via borrow or merge.
 pub fn rebalance_leaf(
     pager: &Pager,
     path_stack: Vec<(u32, usize)>,
@@ -440,12 +380,6 @@ pub fn rebalance_leaf(
 
     let (recv_cells, _recv_sibling) = read_all_full(pager, leaf_page_no)?;
 
-    // Borrow from right. A donor qualifies when it stays at or above the
-    // half-page fill threshold after giving up its first cell (byte-driven by
-    // default, mirroring the interior rule); the count floor applies only under
-    // an injected small ceiling. The `> 1` / `.max(1)` floors also keep the
-    // donor at two-plus cells so the borrow's first-cell access never indexes an
-    // emptied list.
     if let Some(right_no) = right_sibling {
         let (right_cells, _) = read_all_full(pager, right_no)?;
         let donor_ok = if small_cap_active() {
@@ -464,7 +398,6 @@ pub fn rebalance_leaf(
             );
         }
     }
-    // Borrow from left.
     if let Some(left_no) = left_sibling {
         let (left_cells, _) = read_all_full(pager, left_no)?;
         let donor_ok = if small_cap_active() {
@@ -486,7 +419,6 @@ pub fn rebalance_leaf(
             }
         }
     }
-    // Merge: prefer the right sibling.
     if let Some(right_no) = right_sibling {
         merge_leaves(
             pager,
@@ -506,19 +438,11 @@ pub fn rebalance_leaf(
             child_idx - 1,
         )
     } else {
-        // A non-root leaf reached via a parent always has a sibling: a well-formed
-        // non-root interior holds two-plus children. No sibling here means the
-        // tree is structurally corrupt — fail loud rather than silently leaving an
-        // underfull leaf linked.
         Err(StoreError::Integrity {
             detail: "rebalance_leaf: underflowing non-root leaf has no sibling".to_string(),
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// Interior borrow / merge
-// ---------------------------------------------------------------------------
 
 fn borrow_from_right_interior(
     pager: &Pager,
@@ -628,7 +552,6 @@ fn merge_interior_nodes(
     merged_children.extend_from_slice(&right.children);
 
     if merged_keys.len() <= leaf_max_cells() && interior_fits(&merged_keys) {
-        // True merge.
         pager.write_page(
             left_page_no,
             &write_interior_node(&merged_keys, &merged_children)?,
@@ -653,10 +576,6 @@ fn merge_interior_nodes(
         return Ok(());
     }
 
-    // Redistribute: the combined cells exceed one page (interior cells carry
-    // variable-length varint keys, so count-balanced siblings need not be
-    // byte-mergeable). Re-split around a promoted separator; the parent keeps
-    // a replaced separator instead of losing one.
     let split_idx = interior_byte_midpoint(&merged_keys)?;
     let promoted = merged_keys[split_idx];
     pager.write_page(
@@ -708,9 +627,6 @@ fn check_interior_underflow(
 
     let node = read_interior_node(&pager.read_page(interior_page_no)?)?;
 
-    // A donor qualifies when it stays healthy after donating one cell; the
-    // receiver must fit the pulled separator. Count rules apply only under an
-    // injected small ceiling.
     if let Some(right_no) = right_sibling {
         let right = read_interior_node(&pager.read_page(right_no)?)?;
         let donor_ok = if small_cap_active() {
@@ -774,12 +690,6 @@ fn check_interior_underflow(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Root shrink
-// ---------------------------------------------------------------------------
-
-/// Collapse a zero-key interior root: its sole child's content moves into the
-/// fixed root page and the child page is freed. The root page number is fixed.
 pub fn shrink_root_if_needed(pager: &Pager, root_page_no: u32) -> Result<()> {
     loop {
         let root_data = pager.read_page(root_page_no)?;

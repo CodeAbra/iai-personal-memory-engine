@@ -1,9 +1,3 @@
-"""The injection shield must genuinely run on the capture write path.
-
-A dead/swallowed shield must never masquerade as a clean verdict: a real
-crash produces a distinct UNAVAILABLE outcome, a durable tag, and a loud
-alarm, while the record is still stored (capture stays lossless).
-"""
 from __future__ import annotations
 
 import platform

@@ -154,10 +154,6 @@ def test_slow_daemon_degrades_in_under_3s(monkeypatch, tmp_path, short_socket):
 
     monkeypatch.setenv("IAI_DAEMON_SOCKET_PATH", sock_path)
     monkeypatch.setenv("IAI_MCP_STORE", str(store_root))
-    # Pin the read timeout: this test verifies the fail-fast MACHINERY (the
-    # socket read gives up and the degrade path engages within the ceiling).
-    # The shipped default is deliberately longer — it waits out a
-    # consolidating daemon for a real answer; policy rides the env override.
     monkeypatch.setenv("IAI_RECALL_READ_TIMEOUT", "2.0")
 
     import iai_mcp.iai_cli as _iai_cli
@@ -179,7 +175,7 @@ def test_slow_daemon_degrades_in_under_3s(monkeypatch, tmp_path, short_socket):
 
     assert elapsed < FAIL_FAST_CEILING_S, (
         f"iai recall took {elapsed:.2f}s on a stalled daemon — expected <=3s. "
-        f"The LAT-04 short read_timeout fix may not be active."
+        f"The short read_timeout may not be active."
     )
 
     assert returncode == 0, f"cmd_recall returned non-zero: {returncode}"
@@ -234,7 +230,7 @@ def test_fast_daemon_uses_daemon_hits_no_degrade(monkeypatch, tmp_path, short_so
 
     assert not degrade_called, (
         "Degrade path was invoked even though the daemon replied promptly — "
-        "the LAT-04 fix must not degrade on a fast daemon."
+        "the short read_timeout must not degrade on a fast daemon."
     )
 
     output = captured.getvalue()

@@ -1,20 +1,4 @@
 #!/usr/bin/env bash
-# scripts/bootstrap.sh — install iai-pme from nothing, in one command.
-#
-#   curl -fsSL https://raw.githubusercontent.com/CodeAbra/iai-personal-memory-engine/main/scripts/bootstrap.sh | bash
-#
-# Clones the repo, then runs scripts/install.sh (venv, package, MCP wrapper,
-# CLI symlink, background engine), wires ambient capture, registers the MCP
-# server with Claude Code, and finishes with a health check.
-#
-# Options:
-#   --dir PATH         where to keep the source tree (default ~/.local/share/iai-pme)
-#   --branch NAME      branch to install (default main)
-#   --preflight-only   check prerequisites and exit, changing nothing
-#   --dry-run          print every step that would run, changing nothing
-#
-# Environment: IAI_SRC_DIR, IAI_BRANCH, IAI_REPO_URL override the defaults.
-# Idempotent: re-running updates an existing install in place.
 
 set -euo pipefail
 
@@ -49,9 +33,6 @@ run()  {
 
 DOCS_URL="https://github.com/CodeAbra/iai-personal-memory-engine#quick-start"
 
-# ---------------------------------------------------------------------------
-# 1. prerequisites
-# ---------------------------------------------------------------------------
 step "checking prerequisites"
 
 OS="$(uname -s)"
@@ -64,7 +45,6 @@ esac
 command -v git >/dev/null 2>&1 || die "git not found. Install it, then re-run."
 ok "git $(git --version | awk '{print $3}')"
 
-# The package supports 3.11 and 3.12 only; find one of those, whatever it's called.
 PYTHON=""
 for candidate in python3.12 python3.11 python3; do
     if command -v "${candidate}" >/dev/null 2>&1; then
@@ -83,7 +63,6 @@ NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 command -v npm >/dev/null 2>&1 || die "npm not found (it ships with Node.js)."
 ok "Node $(node -v)"
 
-# No prebuilt wheels are published yet, so the native engine always compiles here.
 if command -v cargo >/dev/null 2>&1; then
     ok "Rust $(cargo --version | awk '{print $2}')"
 else
@@ -98,9 +77,6 @@ if [ "${PREFLIGHT_ONLY}" = "1" ]; then
     exit 0
 fi
 
-# ---------------------------------------------------------------------------
-# 2. source tree
-# ---------------------------------------------------------------------------
 step "source tree at ${SRC_DIR}"
 if [ -d "${SRC_DIR}/.git" ]; then
     run git -C "${SRC_DIR}" fetch --quiet origin "${BRANCH}"
@@ -120,10 +96,6 @@ else
     ok "cloned ${BRANCH}"
 fi
 
-# ---------------------------------------------------------------------------
-# 3. build and install (delegated — install.sh owns venv, package, wrapper,
-#    CLI symlink and background-engine registration)
-# ---------------------------------------------------------------------------
 step "building (a few minutes: the Rust engine compiles from source)"
 if [ "${DRY_RUN}" = "1" ]; then
     printf '   \033[0;36m→\033[0m would run: IAI_PYTHON=%s bash %s/scripts/install.sh\n' "${PYTHON}" "${SRC_DIR}"
@@ -134,9 +106,6 @@ fi
 
 IAI_BIN="${SRC_DIR}/.venv/bin/iai-mcp"
 
-# ---------------------------------------------------------------------------
-# 4. ambient capture
-# ---------------------------------------------------------------------------
 step "ambient capture hooks"
 if [ "${DRY_RUN}" = "1" ]; then
     printf '   \033[0;36m→\033[0m would run: %s capture-hooks install\n' "${IAI_BIN}"
@@ -150,9 +119,6 @@ else
     warn "CLI not found at ${IAI_BIN} — skipping hooks"
 fi
 
-# ---------------------------------------------------------------------------
-# 5. register the MCP server with Claude Code
-# ---------------------------------------------------------------------------
 step "MCP host registration"
 WRAPPER="${SRC_DIR}/mcp-wrapper/dist/index.js"
 if [ "${DRY_RUN}" = "1" ]; then
@@ -171,9 +137,6 @@ else
     warn "  claude mcp add iai-mcp -- node ${WRAPPER}"
 fi
 
-# ---------------------------------------------------------------------------
-# 6. health check
-# ---------------------------------------------------------------------------
 step "health check"
 if [ "${DRY_RUN}" = "1" ]; then
     printf '   \033[0;36m→\033[0m would run: %s doctor\n' "${IAI_BIN}"
@@ -183,9 +146,6 @@ else
     warn "CLI not found at ${IAI_BIN} — skipping"
 fi
 
-# ---------------------------------------------------------------------------
-# done
-# ---------------------------------------------------------------------------
 step "done"
 echo
 echo "   Restart your assistant, then work normally — capture and recall are automatic."

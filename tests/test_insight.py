@@ -19,11 +19,6 @@ def _fresh_store(tmp_path, monkeypatch):
 
 
 def _seed_evidence(store, monkeypatch, n_patterns: int = 3):
-    """Insert real records and route them through tier0 as pattern evidence.
-
-    The insight mint requires verified consolidated_from sources; every test
-    that expects a mint seeds them here.
-    """
     from iai_mcp.schema import SchemaCandidate
 
     recs = []

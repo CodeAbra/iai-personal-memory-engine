@@ -1,26 +1,8 @@
-"""Labelled distinct-vs-duplicate eval set for the write-time dedup gate.
-
-Ground truth is synthetic exact cosine, never the real embedder — the same
-approach as ``tests/test_pattern_separation_never_merge_bypass.py``, so every
-pair's similarity is an exact, reproducible number, not an emergent embedder
-output.
-
-Verdicts are relative to the write-time gate's ``near_dup_threshold`` (default
-0.92, see ``daemon_config.py``): a pair at or above it is labelled
-``"duplicate"`` (expected SKIP-merge); below it, ``"distinct"`` (expected
-INSERT, its own row).
-"""
-
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
 
-# Each pair gets its own 2-d rotation plane (axis_index, axis_index + 1) inside
-# a shared embedding space, so anchors/candidates from DIFFERENT pairs are
-# mutually orthogonal (cosine 0) and never cross-contaminate when every pair
-# is inserted sequentially into the SAME store (as the eval-set tests do).
-# EMBED_DIM must cover the highest axis_index used below, plus one.
 EMBED_DIM = 18
 NEAR_DUP_THRESHOLD_DEFAULT: float = 0.92
 OLD_CAPTURE_THRESHOLD: float = 0.95
@@ -29,9 +11,6 @@ OLD_CAPTURE_THRESHOLD: float = 0.95
 def _make_embedding_at_cosine(
     cos_target: float, embed_dim: int = EMBED_DIM, axis_index: int = 0,
 ) -> list[float]:
-    """A unit vector at exact cosine ``cos_target`` against the unit vector
-    on ``axis_index``, confined to the (axis_index, axis_index + 1) plane —
-    zero everywhere else, so vectors on disjoint axis pairs are orthogonal."""
     if not (-1.0 <= cos_target <= 1.0):
         raise ValueError(f"cos_target must be in [-1.0, 1.0], got {cos_target}")
     if embed_dim < axis_index + 2:
@@ -54,11 +33,9 @@ def _reference_embedding(axis_index: int = 0, embed_dim: int = EMBED_DIM) -> lis
 
 @dataclass(frozen=True)
 class DedupEvalPair:
-    """One labelled (anchor, candidate) pair with known exact cosine."""
-
     name: str
     cosine: float
-    verdict: str  # "duplicate" or "distinct"
+    verdict: str
     anchor_surface: str
     candidate_surface: str
     axis_index: int
@@ -75,9 +52,6 @@ class DedupEvalPair:
         return _make_embedding_at_cosine(self.cosine, axis_index=self.axis_index)
 
 
-# Cosine ladder straddling both the write-time near_dup_threshold (0.92) and
-# the old capture-time DEDUP_COS_THRESHOLD (0.95). Covers >= 7 distinct
-# cosine values as required by the plan's acceptance criteria.
 DEDUP_EVAL_PAIRS: list[DedupEvalPair] = [
     DedupEvalPair(
         name="verbatim_identical_high_cos",
@@ -157,10 +131,10 @@ DEDUP_EVAL_PAIRS: list[DedupEvalPair] = [
         cosine=0.40,
         verdict="distinct",
         anchor_surface="the exact-cosine authority is a resident float32 matrix",
-        candidate_surface="never touch time machine on this machine",
+        candidate_surface="the lighthouse lamp turns twice a minute",
         axis_index=14,
         band="unrelated",
-        notes="genuinely-different-topic text; the clean-negative control",
+        notes="different-topic text; the clean-negative control",
     ),
 ]
 

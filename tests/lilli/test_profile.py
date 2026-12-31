@@ -36,7 +36,7 @@ def test_every_knob_has_autist_requirement_id():
             f"knob {name} missing AUTIST-* requirement_id"
         )
 
-def test_live_knob_defaults_match_d11():
+def test_live_knob_defaults_match():
     state = default_state()
     assert state["literal_preservation"] == "strong"
     assert state["masking_off"] is True
@@ -55,7 +55,7 @@ def test_profile_get_none_returns_total_10():
     assert len(result["live"]) == 10
     assert len(result["deferred"]) == 0
 
-def test_profile_get_none_live_values_match_d11():
+def test_profile_get_none_live_values_match():
     state = default_state()
     result = profile_get(None, state)
     assert result["live"]["literal_preservation"] == "strong"

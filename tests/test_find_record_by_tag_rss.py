@@ -118,11 +118,6 @@ def _seed_store(store, n: int) -> None:
 def test_old_full_scan_streams_corpus_each_probe(
     rss_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Baseline contrast: the retired implementation pays one whole-corpus
-    stream on EVERY probe. The streaming substrate has changed transports over
-    time (DataFrame -> to_batches -> keyset pages), so the count instruments
-    the stable seam — the per-probe corpus stream — not any one transport
-    beneath it."""
     from iai_mcp.store import MemoryStore
 
     monkeypatch.setattr(MemoryStore, "find_record_by_tag", _old_find_record_by_tag)
@@ -148,7 +143,7 @@ def test_old_full_scan_streams_corpus_each_probe(
         store.close()
 
     call_count = stream_call_count[0]
-    print(f"\n[RED] Old full-scan: corpus streamed {call_count} times for {_PROBE_TURNS} probes")
+    print(f"\nFull scan: corpus streamed {call_count} times for {_PROBE_TURNS} probes")
 
     assert call_count >= _PROBE_TURNS, (
         f"Expected old full-scan to stream the corpus at least {_PROBE_TURNS}"
@@ -180,11 +175,11 @@ def test_new_sql_does_not_call_to_batches(rss_env: Path, monkeypatch: pytest.Mon
         store.close()
 
     call_count = to_batches_call_count[0]
-    print(f"\n[GREEN] New SQL: to_batches called {call_count} times for {_PROBE_TURNS} probes")
+    print(f"\nSQL lookup: to_batches called {call_count} times for {_PROBE_TURNS} probes")
 
     assert call_count == 0, (
-        f"New SQL find_record_by_tag must NOT call to_batches; got {call_count} calls."
-        " The fix is not effective — the Arrow materialization path is still active."
+        f"find_record_by_tag must not call to_batches; got {call_count} calls."
+        " The Arrow materialization path is active."
     )
 
 

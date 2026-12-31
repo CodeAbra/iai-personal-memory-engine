@@ -1,82 +1,158 @@
-# IAI-MCP Benchmarks — v8.0 stack (measured 2026-06-04)
+# Benchmarks
 
-All numbers below are measured on the current **v8.0 stack** (Hippo storage + Lilli/HD substrate + Rust `iai_mcp_native.embed` bge-small-en-v1.5 384d + MOSAIC graph engine), on an Apple M2 Max (12-core, 64 GB). Each row carries a one-line reproduce command. Raw result JSONs live in `bench/results/v8.3/`.
+Every benchmark ships in [`bench/`](bench/), and the reports behind the numbers
+are in [`bench/results/`](bench/results/). Each section ends with the command that
+reproduces it.
 
-**Honesty rules applied:** no tuning-on-test, no hand-picked seeds, honest-scale (multi-seed) where applicable. The ONLY head-to-head comparison is LongMemEval vs mempalace; every other number is our own metric (no competitor column). Where a number is N/A or regressed, it is stated plainly.
+All results are from release 3.3.1, measured on 30 December 2026 on an Apple M2
+Max with 64 GB of memory (macOS 27.2, Python 3.12), with the default embedding
+model, `bge-small-en-v1.5`.
 
----
+| Benchmark | iai-memory | Flat cosine |
+|---|---:|---:|
+| [Current fact found after a correction](#corrections), Rescue@10 | **1.000** | 1.000 |
+| [Superseded wording still found](#corrections), hit@10 | **1.000** | 0.713 |
+| [Personal facts after 30 unrelated sessions](#personal-facts), recall@10 | **1.000** | – |
+| [Facts after a consolidation cycle](#consolidation), recall@10 | **1.000** | – |
+| [LongMemEval-S](#longmemeval-s), R@5 / R@10 | **0.962 / 0.978** | 0.962 / 0.978 |
 
-## Head-to-head — LongMemEval-S (the only competitive arena)
+*Flat cosine* is a plain nearest-neighbour search over the same vectors.
 
-| Metric | iai-mcp (measured on host) | mempalace (published, config-matched) |
-|---|---|---|
-| **R@5** (raw semantic) | **0.962** | 0.966 |
-| **R@10** | **0.978** | — |
-| R@5 + hybrid (tuned) | — (future) | 0.984 |
-| R@5 + LLM rerank | — (future) | ≥0.99 |
+## Quality
 
-- **Config (identical both sides):** LongMemEval-S **cleaned, 500 questions**, session granularity, metric = `recall_any@k` (any gold session-id in top-k), full haystack, **raw** (no rerank).
-- **Embedder:** iai-mcp = bge-small-en-v1.5 (384d); mempalace = all-MiniLM-L6-v2 (384d). Both 384d, both user-turns-only per session, both pure-dense. The **only** difference is the embedder model — and bge-small-en-v1.5 ranks **higher than all-MiniLM-L6-v2 on MTEB retrieval**.
-- **The gap = 0.962 vs 0.966 = 2 questions out of 500** (481 vs 483 hits) — within noise.
-- iai-mcp misses concentrate in single-session-preference (13%) + temporal-reasoning (5%); we are strong on the categories usually considered hardest (multi-session 1.5%, knowledge-update 1.3%).
-- **Track B note:** mempalace numbers are **published, config-matched** (NOT run on this host, by owner decision). Same 500q cleaned, raw = no-rerank.
-- Reproduce: `IAI_MCP_CRYPTO_PASSPHRASE=<x> .venv/bin/python bench/longmemeval_blind.py --split S --dataset cleaned --granularity session --out bench/results/v8.3/longmemeval_cleaned_full.json`
+### Corrections
 
----
+Facts are stated over 1,000 synthetic sessions and some are corrected later.
+The store is then asked for the current fact and for the exact wording of the
+superseded one, before and after a sleep cycle: 3,000 probes over three seeds.
 
-## Our own metrics (no competitor column)
+- The current fact is always in the first ten results, with the engine and with
+  flat cosine.
+- The superseded wording is always in the first ten results with the engine. Flat
+  cosine finds it for 71% of the probes.
+- Every probe of a corrected fact came back with a contradiction hint, which a
+  vector search cannot give.
+- The engine marks a contradiction and does not move the current fact up. Its
+  mean reciprocal rank is 0.04 below flat cosine, and 0.07 below after a sleep
+  cycle.
 
-| Benchmark | Result | Notes |
-|---|---|---|
-| **Sleep-ablation** (recall@10 preserved through one consolidation cycle) | recall@10 = **1.000 → 1.000** (Δ=0) · MRR Δ=−0.067 | 3 seeds × 160-record corpus (20 targets + 40 confusors + 100 noise); run_heavy_consolidation tier0 (no LLM); 4 cluster summaries added (schema records go to patterns_observed, not hits[]). Targets remain in top-10; mean rank nudges +0.25 because summaries/confusors occasionally outrank specific targets for broad probes. One-shot consolidation cannot produce a positive delta (cosine-dominated rank, no stability/weight terms, 90-day edge-decay grace, no ERASURE/DREAM steps). |
-| **Personal-fact drift** (recall@10) | **0.9933** | retention_loss@10 = 0.0067; honest-scale 3 seeds × (50 facts, 50 sessions, 30 intervening). Gate R@10≥0.80 passed with large margin. |
-| **Rescue@10** (post-contradiction current-fact) | **1.000** | Ranks the CURRENT winning fact top-10 after a contradiction. Unchanged v7.0→v8.0. honest-scale 3 seeds × 1000 sessions × 2 slices. |
-| **Session-start token cost** | **1629** (minimal) / **2993** (standard) | Both under the hard ≤3000-token session budget. tiktoken-cl100k proxy. |
-| Session-start payload (tokens bench) | fresh ~376–388 / warm steady ~1–12 | Under the 8000-fresh / 3000-steady limits. |
-| **Recall p95 latency** | 77 ms @N=100 · 105 ms @N=1k · **368 ms @N=10k** | Misses the internal <100 ms@10k target at scale; rank/centrality stage dominates. |
-| **Centrality recompute** | 471 ms @N=5k · 1695 ms @N=10k | Betweenness recompute is expensive → centrality cache stays ON by default (cross-validates the recall rank-stage cost). |
-| **Memory footprint (RSS)** | **589 MB @N=10,000** | Threshold 2000 MB; passed. |
-| **MOSAIC community-detection parity** | 36/36 LFR-gauntlet + 10/10 community pass | NMI vs ground-truth on karate / football / LFR n=1000 & 5000; 5× replay-deterministic; modularity-monotonic. |
-| **Rust embedder latency** | p50 70 ms / p95 253 ms (single embed) | bge-small-en-v1.5 384d. |
+```bash
+python -m bench.contradiction_longitudinal --scale honest --seeds 13 42 137 --n-slices 0 1
+```
 
-Reproduce commands (each with `IAI_MCP_STORE=<tmp> IAI_MCP_CRYPTO_PASSPHRASE=<x>` unless noted):
-- sleep-ablation: `python bench/sleep_ablation.py --seeds 13 42 137 --output bench/results/v8.3/sleep_ablation.json`
-- drift: `python -m bench.personal_fact_drift --scale honest --seeds 13 42 137`
-- rescue: `python -m bench.contradiction_longitudinal_claude --scale honest --seeds 13 42 137 --n-slices 0 1` (split CSV by `condition`)
-- session cost: `python -m bench.total_session_cost --wake-depth {minimal|standard}`
-- tokens: `python -m bench.tokens --wake-depth {minimal|standard}`
-- recall latency: `python -m bench.neural_map --n 100 --n 1000 --n 10000 --iterations 20`
-- centrality: `python -m bench.mosaicsigma_centrality_perf`
-- RSS: `python -m bench.memory_footprint --n 10000`
-- MOSAIC parity: `python -m pytest tests/test_mosaic_lfr_gauntlet.py tests/test_community.py -q`
-- embed latency (daemon OFF): `python -m bench.embedder_latency --backend rust`
+### Personal facts
 
----
+Fifty facts per seed are stored and probed, followed by 30 sessions with 500
+turns of unrelated conversation and sleep cycles in between. Every fact is in the
+first ten results before and after, over three seeds.
 
-## Honest caveats / not-yet-leads
+The exact fact is the first result for 96% of the probes before the sessions and
+for 49% after them. The next section explains why.
 
-- **Recall p95 at N=10k = 368 ms** — above the internal <100 ms target. The rank/centrality stage dominates; the betweenness recompute is ~1.7 s@10k (cache-mitigated). A latency-optimization candidate.
-- **historical-verbatim retrieval regressed 0.900 → 0.713 (v7.0→v8.0)** — the ability to retrieve the *superseded/archived* wording verbatim (MEM-05) dropped. This is SEPARATE from Rescue@10 (which is unchanged at 1.000). Likely cause (per Codex+Gemini code review): the v8.0 networkx→MosaicSigma centrality swap dropped Hebbian edge-weights (unweighted Brandes), shifting the seed-score landscape toward older densely-connected facts. Candidate for a focused v8.4 fix. (Note: the obvious stability-lift tweak would *worsen* this, not fix it.)
-- **Track D Rust-vs-PyTorch embed comparison = N/A** — the PyTorch/sentence-transformers embedder path was deliberately removed in v8.0 (Rust is the sole mandatory runtime; no backend knob). The manager-requested before/after cannot be measured. Rust absolute latency is reported instead.
-- **Track-A hybrid (dense+lexical) = future** — a BM25-over-user-turns hybrid would target our preference/temporal misses and could close the 2-question raw gap; not implemented (the gap is noise-level and our embedder is already the stronger model).
+```bash
+python -m bench.personal_fact_drift --scale honest --seeds 13 42 137
+```
 
----
+### Consolidation
 
-## Verdict — does "best-benchmarked" hold honestly?
+Twenty facts per seed are stored among 40 look-alikes and 100 unrelated
+records, then one consolidation cycle runs without an LLM. Every fact is in the
+first ten results before and after.
 
-**Two-pillar test (per the brief):**
+The position inside those ten changes. Consolidation adds summaries, and a
+summary can rank above the exact record: the mean rank of the expected fact goes
+from 1.4 to 3.2.
 
-1. **A strong, comparable LongMemEval number** — YES, near-tie. R@5 0.962 vs mempalace published raw 0.966 = 2 questions out of 500 on identical config, with iai-mcp on the stronger embedder. Not a raw win, but a defensible honest tie.
-2. **Breadth + reproducibility** — YES, clearly. We publish **10 distinct benchmarks**, each with a shipped script and a one-line reproduce command, honest-scale and multi-seed where applicable.
+```bash
+python -m bench.sleep_ablation --seeds 13 42 137
+```
 
-**Where iai-mcp genuinely leads** (axes peers do not document/match):
-- ≤3000-token session-start budget (2993 standard, measured).
-- Personal-fact retention: recall@10 0.9933 over 30 intervening sessions.
-- Rescue@10 = 1.000 (post-contradiction current-fact retrieval).
-- Local-first / no-cloud / verbatim-lossless / a real sleep-consolidation cycle (independently benchmarked: recall@10 preserved 1.000 through one tier0 consolidation cycle; mechanism analysis in bench/sleep_ablation.py).
-- MOSAIC community-detection parity vs ground-truth (karate/football/LFR), deterministic.
-- Memory footprint 589 MB @ 10k records.
+### LongMemEval-S
 
-**Where iai-mcp does NOT lead / honest gaps:** raw LongMemEval R@5 (−2 questions vs mempalace raw); recall p95 at 10k (368 ms); historical-verbatim retrieval (v8.0 regression, deferred); no Rust-vs-PyTorch embed comparison (path removed).
+500 questions of the [cleaned dataset](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned)
+at a pinned revision. One record holds the user turns of one session, a hit is
+any gold session in the first *k* results, and there is no reranker.
 
-**Honest one-line verdict:** "Best-benchmarked" holds as **breadth + reproducibility + honesty**, plus genuine leads on session-budget / drift / rescue / local-first. It does **not** hold as "tops the LongMemEval raw leaderboard" — there it is a 2-question near-tie. Recommend the public tagline lean on *breadth + reproducibility + the specific leads* rather than a single-leaderboard claim.
+| Question type | Questions | R@5 | R@10 |
+|---|---:|---:|---:|
+| Knowledge update | 78 | 0.987 | 0.987 |
+| Multi-session | 133 | 0.985 | 1.000 |
+| Single session, assistant | 56 | 0.964 | 0.982 |
+| Single session, user | 70 | 0.957 | 0.986 |
+| Temporal reasoning | 133 | 0.947 | 0.962 |
+| Single session, preference | 30 | 0.867 | 0.900 |
+| **All** | **500** | **0.962** | **0.978** |
+
+This is a one-shot retrieval test: it has no corrections and no memory that
+builds up over sessions. The full recall pipeline and flat cosine score the same
+on every question, so the result shows the embedding model more than the engine.
+
+For comparison, [MemPalace](https://github.com/MemPalace/mempalace) publishes R@5
+0.966 for raw retrieval on this benchmark, two questions out of 500 more, and
+higher numbers for its tuned hybrid modes. We did not run MemPalace ourselves.
+
+```bash
+python -m bench.longmemeval_blind
+```
+
+### Community detection
+
+Agreement of the MOSAIC clustering with the known communities of a graph, as
+normalized mutual information (1.0 is a perfect match). This one is part of the
+test suite and has no report file.
+
+| Graph | NMI |
+|---|---:|
+| LFR, 1,000 nodes, mixing 0.1 | 1.00 |
+| LFR, 1,000 nodes, mixing 0.3 | 1.00 |
+| LFR, 1,000 nodes, mixing 0.5 | 0.92 |
+| LFR, 5,000 nodes, mixing 0.1 | 1.00 |
+| American college football | 0.75 |
+| Zachary's karate club | 0.68 |
+
+The same input gives the same clusters on every run, in one process and across
+processes.
+
+```bash
+python -m pytest tests/test_mosaic_lfr_gauntlet.py -s
+```
+
+## Speed and memory
+
+These depend on the machine and on the size of the store. Stop the engine first
+(`iai-mcp daemon stop`) if you measure them yourself.
+
+| Measurement | Result |
+|---|---:|
+| Recall with 100 records, p95 | 11 ms |
+| Recall with 1,000 records, p95 | 42 ms |
+| Recall with 10,000 records, p95 | 268 ms |
+| Embedding one text, p50 / p95 | 56 ms / 222 ms |
+| Full centrality pass over 10,000 nodes, p50 | 1.7 s |
+| Memory of a process holding 10,000 records and the graph | 800 MB |
+| Peak while consolidating 10,000 records, embedding model loaded | 1.3 GB |
+
+Recall is timed on a synthetic store that is already open; embedding the question
+comes on top. The result of a centrality pass is cached between recalls.
+
+```bash
+python -m bench.neural_map --n 100 --n 1000 --n 10000 --iterations 50
+python -m bench.embedder_latency
+python -m bench.mosaicsigma_centrality_perf
+python -m bench.memory_footprint --n 10000
+python -m bench.consolidation_rss_peak --n 10000
+```
+
+The session-start payload is capped at about 3,000 tokens in the code
+([`session.py`](src/iai_mcp/session.py)). To see how large it is for your own
+store, stop the engine and run `python -m bench.tokens --wake-depth standard`.
+
+## Reproducing the results
+
+Install the package from a source checkout as described in
+[`CONTRIBUTING.md`](CONTRIBUTING.md) and run the commands from its root. Apart
+from `bench.tokens`, the benchmarks above work in a store of their own and do not
+touch `~/.iai-mcp`. The quality benchmarks take between 20 seconds and 15 minutes.
+
+LongMemEval-S also needs `pip install huggingface_hub`. It downloads the dataset
+(265 MB) on the first run and takes about 80 minutes.

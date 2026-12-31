@@ -69,7 +69,7 @@ def test_consolidator_acquires_lock_ex_under_continuous_readers(
     assert not reader_errors, f"reader loop errors: {reader_errors}"
     assert acquired, (
         "consolidator did not acquire LOCK_EX within 4 s under continuous readers "
-        "(REQ-4 yield protocol / F3 starvation)"
+        "(yield protocol)"
     )
 
 
@@ -248,11 +248,11 @@ def test_check_then_lock_toctou_consolidator_not_starved(
 
     assert not churn_errors, f"churn client errors: {churn_errors}"
     assert acquired, (
-        "H1 TOCTOU: consolidator did not acquire LOCK_EX within 4 s under "
-        "sustained client churn with post-acquire recheck (REQ-4 / H1)"
+        "TOCTOU: consolidator did not acquire LOCK_EX within 4 s under "
+        "sustained client churn with post-acquire recheck"
     )
     assert post_acquire_recheck_count > 0, (
-        "H1 TOCTOU: post-acquire intent recheck never fired — "
+        "TOCTOU: post-acquire intent recheck never fired — "
         "the recheck-and-release path was not exercised"
     )
 

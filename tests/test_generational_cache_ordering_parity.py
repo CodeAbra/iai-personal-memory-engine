@@ -1,18 +1,3 @@
-"""Cache-ON vs cache-OFF must serve byte-identical ordering and scores.
-
-A dedicated file, never folded into a perf test: a reordering regression
-must never be able to hide behind a passing latency assertion. Both storage
-drivers are exercised (a differential missing that plumbing silently
-validates only stdlib).
-
-The cache-ON arm reuses ONE graph across two calls and asserts a genuine
-cache HIT on the second call (zero graph.get_payload reads, the only
-retained Python-resident rank cache) before diffing -- otherwise both arms
-would be MISSes and the comparison would prove nothing. graph.degrees()
-runs fresh on every call by design (retired memoization, see
-test_rank_cache_retirement.py) and is not part of the HIT contract this
-file checks.
-"""
 from __future__ import annotations
 
 import sys
@@ -54,9 +39,6 @@ def _unit_vec(seed: int) -> list[float]:
 def _populate(
     store: MemoryStore, n: int, seed: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Batch-flush: per-insert commit is O(rows) index churn, not needed until
-    # the corpus is queried. Opts out of conftest's autoflush-per-insert via
-    # its documented env switch, then does the one flush the query below needs.
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     rng = np.random.default_rng(seed)
     for i in range(n):
@@ -90,12 +72,6 @@ def test_cache_on_off_hits_anti_hits_scores_byte_identical(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str, n: int,
 ) -> None:
     _select_driver(driver, monkeypatch)
-    # _age_penalty(created_at) reads datetime.now(timezone.utc) fresh on every
-    # call -- two temporally-separated calls (however close) see a different
-    # "now" and every candidate's recency term shifts by that same tiny wall-
-    # clock delta, producing a uniform ~1e-9 score drift unrelated to the
-    # cache. Frozen here so the differential isolates the cache mechanism,
-    # not the pre-existing, cache-independent recency-decay tick.
     monkeypatch.setattr(_pipeline_mod, "_age_penalty", lambda created_at: 0.0)
 
     store = MemoryStore(path=str(tmp_path / f"store-{driver}-{n}"))
@@ -103,8 +79,6 @@ def test_cache_on_off_hits_anti_hits_scores_byte_identical(
     graph, assignment, rich_club = build_runtime_graph(store)
     cue_vec = _unit_vec(999)
 
-    # Warm-up call on the cache-ON (default) path: populates the generational
-    # cache. Its own result is discarded -- it is a guaranteed MISS.
     _run(store, graph, assignment, rich_club, cue_vec)
 
     original_get_payload = graph.get_payload
@@ -122,12 +96,10 @@ def test_cache_on_off_hits_anti_hits_scores_byte_identical(
 
     assert not payload_calls, (
         "cache-ON second call must HIT the records_cache (zero graph reads) -- "
-        f"{len(payload_calls)} payload reads happened; without a genuine HIT "
+        f"{len(payload_calls)} payload reads happened; without a real HIT "
         "this differential proves nothing"
     )
 
-    # Cache-OFF arm: same graph, same store, no mutation in between -- the
-    # kill-switch forces the exact pre-cache unconditional rebuild.
     monkeypatch.setenv("IAI_MCP_GENERATIONAL_CACHE_OFF", "1")
     resp_off = _run(store, graph, assignment, rich_club, cue_vec)
 

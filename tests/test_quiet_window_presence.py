@@ -1,6 +1,3 @@
-"""Presence-based quiet-window learning, the deep-idle starvation
-override, the sleep entry/exit predicates, and the boot-time reset of a
-window the presence learner did not produce."""
 from __future__ import annotations
 
 import time
@@ -35,18 +32,15 @@ def _day_masks(n_days: int, busy_buckets) -> dict:
 
 
 def test_presence_learner_finds_the_truly_quiet_night() -> None:
-    # Busy 09:00-23:00 (buckets 18..45), quiet at night.
     busy = list(range(18, 46))
     window = learn_quiet_window_from_presence(_day_masks(10, busy))
     assert window is not None
     start, length = window
-    local = datetime(2026, 8, 5, 3, 0)  # 03:00 — deep night
+    local = datetime(2026, 8, 5, 3, 0)
     assert within_window((start, length), local, None)
 
 
 def test_presence_learner_picks_the_only_quiet_stretch() -> None:
-    # Busy 00:00-18:00 every day; the evening is the only quiet stretch
-    # and the window must land there, never at night.
     busy = list(range(0, 36))
     window = learn_quiet_window_from_presence(_day_masks(10, busy))
     assert window is not None
@@ -75,10 +69,8 @@ def test_presence_learner_no_quiet_stretch_returns_none() -> None:
 
 
 def test_presence_learner_busy_day_fraction_boundary() -> None:
-    """With 7 observed days the busy threshold is 2 days: a bucket busy on
-    a single day stays quiet, a bucket busy on two days turns busy."""
     day_busy = list(range(18, 46))
-    two_am = datetime(2026, 8, 5, 2, 0)  # bucket 4
+    two_am = datetime(2026, 8, 5, 2, 0)
 
     def masks_with_night_blip(blip_days: int) -> dict:
         masks = _day_masks(7, day_busy)
@@ -116,7 +108,7 @@ def test_prune_presence_masks_drops_old_days() -> None:
     masks = {
         "2026-08-07": 1,
         "2026-08-02": 1,
-        "2026-07-24": 1,  # exactly the default keep horizon — retained
+        "2026-07-24": 1,
         "2026-07-23": 1,
         "2026-06-01": 1,
     }
@@ -136,7 +128,6 @@ def test_deep_idle_override_thresholds(monkeypatch) -> None:
 
     monkeypatch.delenv(DEEP_IDLE_OVERRIDE_ENV, raising=False)
     wall = _starved_wall()
-    # No OS-level idle source: never override, whatever the heartbeat says.
     assert _deep_idle_override(None, wall) is False
     assert _deep_idle_override(89 * 60, wall) is False
     assert _deep_idle_override(90 * 60, wall) is True
@@ -168,9 +159,6 @@ def test_deep_idle_override_requires_starvation(monkeypatch) -> None:
 
 
 def test_may_enter_sleep_override_bypasses_heartbeat_gate(monkeypatch) -> None:
-    """An armed starvation override must not wait for wrapper-heartbeat
-    silence: agent sessions keeping the heartbeat fresh are exactly what
-    starves the pipeline on an always-driven machine."""
     from iai_mcp.daemon import (
         DEEP_IDLE_OVERRIDE_ENV,
         WINDOW_DEEP_IDLE_ENV,
@@ -178,19 +166,15 @@ def test_may_enter_sleep_override_bypasses_heartbeat_gate(monkeypatch) -> None:
     )
 
     monkeypatch.delenv(DEEP_IDLE_OVERRIDE_ENV, raising=False)
-    # The nightly-window arm is a separate entry path; disabled here so the
-    # starvation contract is pinned on its own regardless of run time.
     monkeypatch.setenv(WINDOW_DEEP_IDLE_ENV, "0")
     assert _may_enter_sleep(
         0.0, True, {},
         os_idle_sec=91 * 60.0, last_clean_cycle_wall=_starved_wall(),
     ) is True
-    # Without starvation the heartbeat gate stands, whatever the OS idle.
     assert _may_enter_sleep(
         0.0, True, {},
         os_idle_sec=91 * 60.0, last_clean_cycle_wall=time.time(),
     ) is False
-    # The override never outranks sleep_eligible.
     assert _may_enter_sleep(
         0.0, False, {},
         os_idle_sec=91 * 60.0, last_clean_cycle_wall=_starved_wall(),
@@ -198,10 +182,6 @@ def test_may_enter_sleep_override_bypasses_heartbeat_gate(monkeypatch) -> None:
 
 
 def test_armed_override_climbs_the_fsm_ladder_from_wake(monkeypatch) -> None:
-    """Composed pin: the FSM accepts IDLE_30MIN only from DROWSY, so an
-    armed override starting in WAKE must reach SLEEP through the dispatch
-    table in two ticks — a label the FSM drops on the floor is the whole
-    backstop silently dead."""
     from iai_mcp.daemon import (
         DEEP_IDLE_OVERRIDE_ENV,
         TRANSITION_DISPATCH,
@@ -237,10 +217,6 @@ def test_armed_override_climbs_the_fsm_ladder_from_wake(monkeypatch) -> None:
 
 
 def test_armed_override_outranks_a_live_wrapper_scanner(monkeypatch) -> None:
-    """A FRESH wrapper heartbeat (sessions open around the clock) must not
-    hold the armed backstop hostage — that standing wrapper is exactly the
-    starvation being broken. Outside the override the scanner keeps its
-    priority."""
     from iai_mcp.daemon import (
         DEEP_IDLE_OVERRIDE_ENV,
         WINDOW_DEEP_IDLE_ENV,
@@ -249,8 +225,6 @@ def test_armed_override_outranks_a_live_wrapper_scanner(monkeypatch) -> None:
     from iai_mcp.lifecycle import LifecycleState
 
     monkeypatch.delenv(DEEP_IDLE_OVERRIDE_ENV, raising=False)
-    # Pin the starvation contract alone: the nightly-window arm has its own
-    # tests and would otherwise flip the disarmed case during a night run.
     monkeypatch.setenv(WINDOW_DEEP_IDLE_ENV, "0")
     armed = {
         "os_idle_sec": 91 * 60.0,
@@ -265,15 +239,11 @@ def test_armed_override_outranks_a_live_wrapper_scanner(monkeypatch) -> None:
         True, 0.0, True, {},
         current_state=LifecycleState.DROWSY, **armed,
     ) == "sleep_starved"
-    # Disarmed: the live scanner wins as before.
     assert _idle_transition_event(
         True, 0.0, True, {},
         os_idle_sec=91 * 60.0, last_clean_cycle_wall=time.time(),
         drowsy_after_sec=300.0, current_state=LifecycleState.WAKE,
     ) == "wake_refresh"
-    # Armed but sleep-ineligible: suppressing the scanner would strand the
-    # daemon in DROWSY with every exit event dropped — the scanner must
-    # keep priority whenever the override cannot lead to SLEEP.
     assert _idle_transition_event(
         True, 0.0, False, {},
         current_state=LifecycleState.DROWSY, **armed,
@@ -281,9 +251,6 @@ def test_armed_override_outranks_a_live_wrapper_scanner(monkeypatch) -> None:
 
 
 def test_deep_idle_override_floors_the_knob_at_the_hid_threshold(monkeypatch) -> None:
-    """A configured override below the sleep_eligible HID threshold could
-    arm in a region where sleep is structurally ineligible; the floor keeps
-    the two gates consistent."""
     from iai_mcp.daemon import DEEP_IDLE_OVERRIDE_ENV, _deep_idle_override
 
     monkeypatch.setenv(DEEP_IDLE_OVERRIDE_ENV, "10")
@@ -312,7 +279,6 @@ def test_idle_transition_event_armed_truth_table(monkeypatch) -> None:
             False, idle, True, {},
             current_state=LifecycleState.DROWSY, **armed,
         ) == "sleep_starved", idle
-    # Legacy callers without a state still get a sleep-mapped label.
     assert _idle_transition_event(
         False, 0.0, True, {}, **armed
     ) == "sleep_starved"
@@ -343,20 +309,16 @@ def test_seed_starvation_clock_fallback_chain() -> None:
     )
     assert wall == baseline.timestamp() and minted is None
 
-    # Unparseable evidence falls through to the next key, never to zero.
     wall, minted = _seed_starvation_clock(
         {"last_clean_cycle_at": "not-a-date",
          "last_digest_shown_at": digest.isoformat()}
     )
     assert wall == digest.timestamp() and minted is None
 
-    # Legacy tz-naive stamps read as UTC, matching every sibling reader.
     naive = digest.replace(tzinfo=None)
     wall, minted = _seed_starvation_clock({"last_digest_shown_at": naive.isoformat()})
     assert wall == digest.timestamp() and minted is None
 
-    # No evidence at all: a fresh baseline is minted for the caller to
-    # persist, and it round-trips through the same chain on the next boot.
     wall, minted = _seed_starvation_clock({})
     assert minted is not None
     assert wall == datetime.fromisoformat(minted).timestamp()
@@ -367,13 +329,11 @@ def test_seed_starvation_clock_fallback_chain() -> None:
 def test_stamp_activity_presence_judges_busy_by_os_idle() -> None:
     from iai_mcp.daemon import PRESENCE_BUSY_IDLE_SEC, _stamp_activity_presence
 
-    # OS says active input — busy, even with no live Claude session.
     state: dict = {}
     assert _stamp_activity_presence(state, 10_000.0, os_idle_sec=0.0) is True
     assert len(state["activity_presence"]) == 1
     assert _stamp_activity_presence(state, 10_000.0, os_idle_sec=0.0) is False
 
-    # OS says nobody at the keyboard — not busy, even with a live session.
     state2: dict = {}
     assert (
         _stamp_activity_presence(
@@ -383,7 +343,6 @@ def test_stamp_activity_presence_judges_busy_by_os_idle() -> None:
     )
     assert state2.get("activity_presence") == {}
 
-    # OS source unreachable: heartbeat idle is the fallback signal.
     state3: dict = {}
     assert _stamp_activity_presence(state3, 0.0, os_idle_sec=None) is True
     state4: dict = {}
@@ -468,20 +427,15 @@ def test_must_leave_sleep_truth_table(monkeypatch) -> None:
     monkeypatch.delenv(DEEP_IDLE_OVERRIDE_ENV, raising=False)
 
     _env_window(monkeypatch, containing=True)
-    # In-window with the human at the keyboard: the nap ends — the awake
-    # path keeps the machine, WAL resume finishes the cycle later.
     assert _must_leave_sleep(
         {}, os_idle_sec=0.0, last_clean_cycle_wall=time.time()
     ) is True
-    # In-window with the human away: the cycle keeps running.
     assert _must_leave_sleep(
         {}, os_idle_sec=45 * 60.0, last_clean_cycle_wall=time.time()
     ) is False
-    # Unknown idle must never kick a running cycle on ignorance.
     assert _must_leave_sleep(
         {}, os_idle_sec=None, last_clean_cycle_wall=time.time()
     ) is False
-    # An explicit force keeps the machine even with the human present.
     assert _must_leave_sleep(
         {"force_rem_request": {"pending": True}},
         os_idle_sec=0.0, last_clean_cycle_wall=time.time(),
@@ -527,8 +481,6 @@ def test_effective_os_idle_tri_state() -> None:
 
     assert _effective_os_idle(7200, "HIDIdleTime") == 7200.0
     assert _effective_os_idle(0, "HIDIdleTime") == 0.0
-    # Source reachable, session NOT idle (Linux logind active user): the
-    # user is at the keyboard — idle 0, never a heartbeat fallback.
     assert _effective_os_idle(None, "logind") == 0.0
     assert _effective_os_idle(None, None) is None
 
@@ -536,8 +488,6 @@ def test_effective_os_idle_tri_state() -> None:
 def test_active_linux_user_is_stamped_busy() -> None:
     from iai_mcp.daemon import _effective_os_idle, _stamp_activity_presence
 
-    # logind reports (None, "logind") for an active session; the stamp
-    # must mark the bucket busy even with no Claude session alive.
     os_idle = _effective_os_idle(None, "logind")
     state: dict = {}
     assert _stamp_activity_presence(state, 10_000.0, os_idle_sec=os_idle) is True
@@ -545,8 +495,6 @@ def test_active_linux_user_is_stamped_busy() -> None:
 
 
 def test_tick_routes_through_the_predicates() -> None:
-    # The decision function carries the behavior; the tick must call it
-    # rather than re-inline the branch (name-token pin, format-insensitive).
     import inspect
     import re
 
@@ -555,10 +503,6 @@ def test_tick_routes_through_the_predicates() -> None:
     src = inspect.getsource(daemon_mod)
     assert src.count("_idle_transition_event") >= 2
     assert src.count("_must_leave_sleep") >= 2
-    # The tick must feed the OS value into the STAMP call specifically —
-    # dropping the kwarg would silently revert busy-judgement to the
-    # heartbeat (the parameter is keyword-required, but the stamp call
-    # sits in an advisory try/except where a TypeError would vanish).
     assert re.search(
         r"_stamp_activity_presence\([^)]*os_idle_sec=os_idle_sec", src, re.S
     ), "the tick must pass the OS idle into the presence stamp"
@@ -587,7 +531,6 @@ def test_transition_dispatch_table_is_complete() -> None:
 
 
 def test_every_transition_label_is_dispatchable(monkeypatch) -> None:
-    # Any label the decision function can emit must have a dispatch row.
     from iai_mcp.daemon import (
         DEEP_IDLE_OVERRIDE_ENV,
         SLEEP_HEARTBEAT_IDLE_SEC,
@@ -631,8 +574,6 @@ def test_wind_down_survives_an_unlearned_window(monkeypatch) -> None:
     from iai_mcp.bedtime import detect_wind_down
 
     monkeypatch.delenv("IAI_MCP_CONSOLIDATION_WINDOW", raising=False)
-    # No learned window: the night default (02:00-06:00) applies and the
-    # suggestion must NOT go dark.
     inside = datetime(2026, 8, 7, 3, 0, tzinfo=timezone.utc)
     assert detect_wind_down("good night", "en", {}, inside, timezone.utc)
 
@@ -680,8 +621,6 @@ def test_set_quiet_window_cli_rejects_out_of_range(monkeypatch, capsys) -> None:
 
 
 def test_window_arm_thresholds(monkeypatch) -> None:
-    """The nightly-window arm needs OS-level input idle past the knob and
-    membership in the effective window; unknown idle reads as present."""
     from iai_mcp.daemon import WINDOW_DEEP_IDLE_ENV, _window_deep_idle_arm
 
     _env_window(monkeypatch, containing=True)
@@ -691,25 +630,20 @@ def test_window_arm_thresholds(monkeypatch) -> None:
     assert _window_deep_idle_arm(29 * 60.0, {}) is False
     assert _window_deep_idle_arm(30 * 60.0, {}) is True
 
-    # <=0 disables the arm outright.
     monkeypatch.setenv(WINDOW_DEEP_IDLE_ENV, "0")
     assert _window_deep_idle_arm(10 ** 9, {}) is False
 
-    # A junk knob falls back to the default, floored at the HID threshold.
     for junk in ("nan", "inf", "junk", ""):
         monkeypatch.setenv(WINDOW_DEEP_IDLE_ENV, junk)
         assert _window_deep_idle_arm(30 * 60.0, {}) is True, junk
         assert _window_deep_idle_arm(29 * 60.0, {}) is False, junk
 
-    # A knob below the HID threshold is floored, never honored raw.
     monkeypatch.setenv(WINDOW_DEEP_IDLE_ENV, "5")
     assert _window_deep_idle_arm(6 * 60.0, {}) is False
     assert _window_deep_idle_arm(30 * 60.0, {}) is True
 
 
 def test_window_arm_is_night_only(monkeypatch) -> None:
-    """Outside the effective window the arm never fires, at any idle depth —
-    daytime consolidation stays reachable only through the 48h backstop."""
     from iai_mcp.daemon import WINDOW_DEEP_IDLE_ENV, _window_deep_idle_arm
 
     monkeypatch.delenv(WINDOW_DEEP_IDLE_ENV, raising=False)
@@ -718,8 +652,6 @@ def test_window_arm_is_night_only(monkeypatch) -> None:
 
 
 def test_window_arm_fails_closed_on_a_broken_gate(monkeypatch) -> None:
-    """The arm suppresses the live wrapper scanner, so a gate error must
-    read as OUTSIDE the window — never as permission."""
     from iai_mcp.daemon import WINDOW_DEEP_IDLE_ENV, _window_deep_idle_arm
 
     monkeypatch.delenv(WINDOW_DEEP_IDLE_ENV, raising=False)
@@ -728,9 +660,6 @@ def test_window_arm_fails_closed_on_a_broken_gate(monkeypatch) -> None:
 
 
 def test_window_arm_outranks_scanner_inside_the_window(monkeypatch) -> None:
-    """An open-but-idle session refreshes its heartbeat on a timer, so the
-    FRESH scanner must not block the nightly entry when the human is away:
-    the arm climbs WAKE -> DROWSY -> SLEEP through the dispatch ladder."""
     from iai_mcp.daemon import (
         DEEP_IDLE_OVERRIDE_ENV,
         WINDOW_DEEP_IDLE_ENV,
@@ -741,8 +670,6 @@ def test_window_arm_outranks_scanner_inside_the_window(monkeypatch) -> None:
     monkeypatch.delenv(DEEP_IDLE_OVERRIDE_ENV, raising=False)
     monkeypatch.delenv(WINDOW_DEEP_IDLE_ENV, raising=False)
     _env_window(monkeypatch, containing=True)
-    # A recent clean cycle: the starvation backstop is NOT armed, so any
-    # entry below comes from the window arm alone.
     fresh = {
         "os_idle_sec": 45 * 60.0,
         "last_clean_cycle_wall": time.time() - 3600.0,
@@ -756,14 +683,11 @@ def test_window_arm_outranks_scanner_inside_the_window(monkeypatch) -> None:
         True, 0.0, True, {},
         current_state=LifecycleState.DROWSY, **fresh,
     ) == "sleep_window"
-    # The human is present (shallow OS idle): the scanner keeps priority.
     assert _idle_transition_event(
         True, 0.0, True, {},
         os_idle_sec=5 * 60.0, last_clean_cycle_wall=time.time() - 3600.0,
         drowsy_after_sec=300.0, current_state=LifecycleState.WAKE,
     ) == "wake_refresh"
-    # Armed but sleep-ineligible: suppressing the scanner would strand the
-    # daemon in DROWSY, so the scanner keeps priority.
     assert _idle_transition_event(
         True, 0.0, False, {},
         current_state=LifecycleState.DROWSY, **fresh,
@@ -771,8 +695,6 @@ def test_window_arm_outranks_scanner_inside_the_window(monkeypatch) -> None:
 
 
 def test_may_enter_sleep_window_arm_bypasses_heartbeat_gate(monkeypatch) -> None:
-    """Inside the window with the human away, entry must not wait for
-    wrapper-heartbeat silence — and it still respects sleep_eligible."""
     from iai_mcp.daemon import (
         DEEP_IDLE_OVERRIDE_ENV,
         WINDOW_DEEP_IDLE_ENV,
@@ -789,7 +711,6 @@ def test_may_enter_sleep_window_arm_bypasses_heartbeat_gate(monkeypatch) -> None
     assert _may_enter_sleep(
         0.0, False, {}, os_idle_sec=45 * 60.0, last_clean_cycle_wall=recent,
     ) is False
-    # Outside the window the heartbeat gate stands as before.
     _env_window(monkeypatch, containing=False)
     assert _may_enter_sleep(
         0.0, True, {}, os_idle_sec=45 * 60.0, last_clean_cycle_wall=recent,

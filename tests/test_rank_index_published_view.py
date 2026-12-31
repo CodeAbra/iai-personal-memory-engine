@@ -1,9 +1,3 @@
-"""`_RankIndexHandle.published_view` in isolation: slot-map coverage, exact
-embedding equality against the store's own decode path, the pending
-all-zero placeholder, and memo identity across repeated calls at the same
-generation. Exercises the accessor directly -- `_collect_graph_pool` no
-longer wires through it (see the pipeline revert this test file replaces
-coverage for)."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -17,7 +11,7 @@ from iai_mcp.store import MemoryStore
 from iai_mcp.store._rank_index import rank_index_for
 from iai_mcp.types import MemoryRecord
 
-_DIM = 16  # small synthetic dim -- keeps this a single-file, native-embedder-free test
+_DIM = 16
 
 
 @pytest.fixture(autouse=True)

@@ -63,7 +63,7 @@ def fake_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def captured_launchctl(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
 
-    def _fake_run(argv, **kwargs):  # noqa: ANN001 -- mirrors subprocess.run
+    def _fake_run(argv, **kwargs):  # noqa: ANN001
         calls.append(list(argv))
 
         class _R:

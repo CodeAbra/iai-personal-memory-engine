@@ -1,16 +1,3 @@
-"""At-rest confidentiality of deferred-embed (pending) rows.
-
-A pending row is written before its embedding exists, on a fast path that does
-not go through the normal record-insert encryption. On an encrypted store the
-confidential record columns (``literal_surface``, ``provenance_json``) must be
-ciphertext at rest exactly like a fully-embedded row, and the later re-embed
-must operate on the recovered plaintext so the vector is of the message, never
-of the ciphertext. On an unencrypted store the same path stores plaintext and
-embeds it directly, unchanged.
-
-These tests are hermetic: a tmp store path, and the encrypted case supplies its
-own key provider directly (no daemon, no real home store, no socket).
-"""
 from __future__ import annotations
 
 import math
@@ -33,13 +20,6 @@ _PROVENANCE = '[{"src": "unit-test", "role": "user"}]'
 
 
 class _DeterministicEmbedder:
-    """Maps text to a stable unit vector by content.
-
-    Distinct texts produce near-orthogonal vectors, so ``embed(plaintext)`` and
-    ``embed(ciphertext)`` are easily distinguished by cosine. Identity is exact
-    for identical input, which is what the plaintext-vector proof relies on.
-    """
-
     def __init__(self, dim: int = EMBED_DIM) -> None:
         self._dim = dim
 
@@ -106,8 +86,6 @@ def encrypted_db(tmp_path: Path, test_key: bytes):
 
 @pytest.fixture()
 def plaintext_db(tmp_path: Path):
-    # No key provider: the store is unencrypted; the pending fast path must be
-    # unchanged (plaintext at rest, correct vector).
     db = HippoDB(tmp_path)
     yield db
     db.close()
@@ -116,7 +94,6 @@ def plaintext_db(tmp_path: Path):
 def test_encrypted_store_pending_row_columns_encrypted_at_rest(
     encrypted_db: HippoDB, tmp_path: Path
 ) -> None:
-    """(a) The at-rest leak is closed: confidential columns are ciphertext."""
     record_id = str(uuid4())
     _insert_pending(encrypted_db, record_id)
 
@@ -135,7 +112,6 @@ def test_encrypted_store_pending_row_columns_encrypted_at_rest(
     )
     assert raw_prov != _PROVENANCE
 
-    # The encrypted column still round-trips to the original plaintext.
     assert (
         encrypted_db._decrypt_record_field(record_id, "literal_surface", raw_literal)
         == _LITERAL
@@ -149,8 +125,6 @@ def test_encrypted_store_pending_row_columns_encrypted_at_rest(
 def test_encrypted_store_reembed_uses_plaintext_not_ciphertext(
     encrypted_db: HippoDB, tmp_path: Path
 ) -> None:
-    """(b) End-to-end: the wake re-embed vector is of the plaintext, not the
-    ciphertext, and the pending flag clears."""
     record_id = str(uuid4())
     _insert_pending(encrypted_db, record_id)
 
@@ -160,7 +134,6 @@ def test_encrypted_store_reembed_uses_plaintext_not_ciphertext(
     assert result["reembed_count"] == 1
 
     db_path = _brain_db_path(tmp_path)
-    # Read the stored embedding blob and the cleared pending flag directly.
     conn = open_store_raw(db_path)
     try:
         row = conn.execute(
@@ -199,7 +172,6 @@ def test_encrypted_store_reembed_uses_plaintext_not_ciphertext(
 def test_unencrypted_store_pending_row_plaintext_and_correct_vector(
     plaintext_db: HippoDB, tmp_path: Path
 ) -> None:
-    """(c) No key provider: plaintext at rest and a correct vector, unchanged."""
     record_id = str(uuid4())
     _insert_pending(plaintext_db, record_id)
 

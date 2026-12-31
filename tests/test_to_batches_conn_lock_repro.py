@@ -1,22 +1,3 @@
-"""Bounded-hold discipline for ``HippoQuery.to_batches``.
-
-A full-corpus ``to_batches`` scan must never hold the shared connection lock
-(``_conn_lock``) across the consumer's per-batch work. Holding it for the whole
-iteration starves every concurrent writer / index rebuild for the entire scan
-duration — the lock-held-across-consumer denial-of-service.
-
-These guards pin BOTH halves of the invariant:
-
-* the scan does not block on a writer that holds ``_conn_lock`` (it streams from
-  a dedicated read-only snapshot connection that holds no shared lock);
-* a second thread CAN acquire ``_conn_lock`` while the scan is suspended
-  mid-stream — i.e. the lock is genuinely available between yielded batches.
-
-The earlier repro asserted the inverse (the scan blocks on the held lock), which
-is structurally unable to detect the bounded-hold regression and silently passed
-against two refactors that broke it.
-"""
-
 from __future__ import annotations
 
 import threading
@@ -31,8 +12,6 @@ from iai_mcp.types import MemoryRecord
 
 _N_SEED = 200
 _HOLD_SEC = 1.5
-# The scan must finish well before the held-lock window elapses: if it streams
-# from a snapshot connection it never waits on the shared lock at all.
 _NONBLOCK_THRESHOLD = _HOLD_SEC * 0.5
 
 
@@ -94,13 +73,6 @@ def _hold_conn_lock(store: MemoryStore, hold_sec: float,
 
 
 def test_to_batches_does_not_block_on_held_conn_lock(tmp_path):
-    """A held ``_conn_lock`` must NOT stall a ``to_batches`` scan.
-
-    The scan streams from a read-only snapshot connection that holds no shared
-    lock, so it completes even while another thread holds ``_conn_lock`` for a
-    full window. Total rows + ordering must be identical to an unobstructed
-    drain (no row skipped/duplicated across the snapshot boundary).
-    """
     store_root = tmp_path / ".iai-mcp"
     store_root.mkdir(parents=True, exist_ok=True)
     store = MemoryStore(path=store_root)
@@ -143,14 +115,6 @@ def test_to_batches_does_not_block_on_held_conn_lock(tmp_path):
 
 
 def test_conn_lock_acquirable_while_to_batches_suspended_mid_stream(tmp_path):
-    """A second thread MUST be able to acquire ``_conn_lock`` mid-scan.
-
-    Consume one batch, then — with the generator suspended between yields —
-    assert ``_conn_lock`` is acquirable (non-blocking) from this thread. A scan
-    that held the lock across the consumer would make this acquire fail. Then
-    finish the drain and assert the full row set, in order, with no loss or
-    duplication.
-    """
     store_root = tmp_path / ".iai-mcp"
     store_root.mkdir(parents=True, exist_ok=True)
     store = MemoryStore(path=store_root)
@@ -158,7 +122,6 @@ def test_conn_lock_acquirable_while_to_batches_suspended_mid_stream(tmp_path):
     _seed_store(store, _N_SEED)
 
     try:
-        # Reference order from a fully-drained scan (no suspension).
         ref_ids = [
             r["id"]
             for r in store.iter_record_columns(["id"], batch_size=1024)
@@ -171,8 +134,6 @@ def test_conn_lock_acquirable_while_to_batches_suspended_mid_stream(tmp_path):
         first = next(gen)
         assert first.num_rows == 16
 
-        # The lock must be acquirable from another thread while the generator is
-        # suspended between batches — i.e. it is NOT held across consumer time.
         acquired = {"ok": False}
         blocker = threading.Event()
 
@@ -196,7 +157,6 @@ def test_conn_lock_acquirable_while_to_batches_suspended_mid_stream(tmp_path):
             "iteration (lock-held-across-consumer DoS)"
         )
 
-        # Finish the drain; ordering + completeness must match the reference.
         out_ids = [r["id"] for r in first.to_pylist()]
         for batch in gen:
             out_ids.extend(r["id"] for r in batch.to_pylist())
@@ -206,8 +166,6 @@ def test_conn_lock_acquirable_while_to_batches_suspended_mid_stream(tmp_path):
             "(row skipped or duplicated across the snapshot boundary)"
         )
         assert len(set(out_ids)) == _N_SEED, "duplicate ids across batches"
-        # the RO-snapshot scan may return a valid different row order than a
-        # fully-drained scan; loss/duplication is the bug, not ordering
         assert set(out_ids) == set(ref_ids), (
             "to_batches row set diverged from the reference scan "
             "(row lost or a foreign row introduced across the snapshot boundary)"

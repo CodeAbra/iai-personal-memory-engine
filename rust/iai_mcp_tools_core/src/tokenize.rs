@@ -1,8 +1,3 @@
-//! Whole-file token scan: hand-rolled ASCII tokenizer (no regex) plus a
-//! deterministic feature-id hash, mirroring rank_core's tokenizer shape.
-
-/// `[A-Za-z_][A-Za-z0-9_]{1,}|[0-9]{3,}` scanned by hand -- no regex crate.
-/// Alpha/underscore runs need length >= 2 to emit; digit runs need >= 3.
 fn find_raw_tokens(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -43,8 +38,6 @@ fn find_raw_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// Split before an upper following a lower/digit, and before the last
-/// upper of an acronym run.
 fn camel_split(raw: &str) -> Vec<String> {
     let chars: Vec<char> = raw.chars().collect();
     let n = chars.len();
@@ -71,9 +64,6 @@ fn camel_split(raw: &str) -> Vec<String> {
     parts
 }
 
-/// Whole-token plus snake/camel parts, lowercased -- the lowercased whole
-/// token always; snake parts only when more than one survives the length
-/// filter; camel parts only when more than one survives.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in find_raw_tokens(text) {
@@ -97,10 +87,6 @@ pub fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
-/// Whole raw tokens only, lowercased -- no snake/camel decomposition.
-/// Callers needing an EXACT identifier match (never a sub-token standing in
-/// for the whole name) must use this instead of `tokenize()`, whose
-/// decomposed parts exist only to feed a fuzzy sub-token match.
 pub fn tokenize_whole(text: &str) -> Vec<String> {
     find_raw_tokens(text)
         .into_iter()
@@ -108,8 +94,6 @@ pub fn tokenize_whole(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// FNV-1a 32-bit -- deterministic token -> feature_id. Persisted postings
-/// carry only this id, never the raw token string.
 pub fn feature_id(token: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for b in token.as_bytes() {
@@ -144,9 +128,6 @@ mod tests {
         assert!(toks.contains(&"ccc".to_string()));
     }
 
-    /// Asserts directly against tokenize()'s current output -- never
-    /// reconstruct a shadow predicate here, the two length filters interact
-    /// with the enclosing parts-length gate in ways a local copy would miss.
     #[test]
     fn short_token_retune_is_additive_across_identifier_shapes() {
         let cases: &[(&str, &[&str])] = &[
@@ -170,8 +151,6 @@ mod tests {
         }
     }
 
-    /// Fixed sample, fixed expected sum -- catches a tokenizer change that
-    /// emits wildly more or fewer tokens than the current shape.
     #[test]
     fn absolute_token_count_regression_anchor() {
         const REPRESENTATIVE_LINES: &[&str] = &[

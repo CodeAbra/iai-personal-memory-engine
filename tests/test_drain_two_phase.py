@@ -1,24 +1,3 @@
-"""Two-phase deferred-capture drain: the resident-memory bound proof.
-
-The in-daemon backlog drain is decoupled from embedding. Phase one writes every
-genuinely-new turn as a pending (un-embedded) row — a sequence of cheap SQLite
-writes whose resident-memory cost does not grow with the backlog size, so a large
-backlog can no longer climb the resident set through one long synchronous embed
-run. Phase two fills the real vectors in a bounded, resident-set-gated pass.
-
-These tests pin that contract:
-  (a) the drain writes N pending rows and never calls the embedder;
-  (b) each pending row is recall-findable by its verbatim text immediately,
-      before any embedding lands (the recency pending-union path);
-  (c) the duplicate dedup/reinforce behaviour survives the decoupling — a
-      re-seen turn reinforces the pre-existing record and does not double-insert;
-  (d) the deferred-embed pass embeds the pending rows in bounded windows and
-      yields early when the resident set crosses an injected soft cap, leaving
-      the remaining rows pending for the next cycle.
-
-Revert-proof: a synchronous drain that embeds during the run would trip the
-embedder spy in (a).
-"""
 from __future__ import annotations
 
 import json
@@ -101,11 +80,6 @@ def _count_pending(store) -> int:
         ).fetchone()[0]
 
 
-# ---------------------------------------------------------------------------
-# (a) the drain writes N pending rows and never embeds
-# ---------------------------------------------------------------------------
-
-
 def test_drain_writes_pending_rows_without_embedding(iai_home, monkeypatch):
     from iai_mcp.capture import drain_deferred_captures
     from iai_mcp.embed import Embedder
@@ -140,12 +114,10 @@ def test_drain_writes_pending_rows_without_embedding(iai_home, monkeypatch):
         f"{len(seen)} embed calls. counts={counts!r}"
     )
     assert _count_pending(store) == n, (
-        f"all {n} genuinely-new turns must land as pending rows; "
+        f"all {n} new turns must land as pending rows; "
         f"pending={_count_pending(store)}"
     )
 
-    # Every pending row carries the zero-vector placeholder, never a fabricated
-    # real embedding.
     with store.db._conn_lock:
         blobs = store.db._conn.execute(
             "SELECT embedding FROM records WHERE COALESCE(embedding_pending,0)=1"
@@ -156,18 +128,12 @@ def test_drain_writes_pending_rows_without_embedding(iai_home, monkeypatch):
         assert np.all(vec == 0.0), "pending row must hold a zero-vector placeholder"
 
 
-# ---------------------------------------------------------------------------
-# (b) pending rows are recall-findable by verbatim text immediately
-# ---------------------------------------------------------------------------
-
-
 def test_pending_rows_recall_findable_before_embedding(iai_home, monkeypatch):
     from iai_mcp.capture import drain_deferred_captures
     from iai_mcp.embed import Embedder
 
     store = _open_store()
 
-    # A handful of normal embedded filler rows so the corpus is non-trivial.
     rng = np.random.default_rng(7)
     for i in range(8):
         v = rng.random(EMBED_DIM).astype(np.float32)
@@ -178,8 +144,6 @@ def test_pending_rows_recall_findable_before_embedding(iai_home, monkeypatch):
     probe_ts = "2026-07-04T01:00:00Z"
     _write_backlog(iai_home, [_make_event(probe_text, ts=probe_ts, source_uuid=probe_uuid)])
 
-    # The embedder must not be touched by the drain — recall of the pending row
-    # is embedding-independent.
     seen: list[str] = []
     real_embed = Embedder.embed
     monkeypatch.setattr(
@@ -192,15 +156,12 @@ def test_pending_rows_recall_findable_before_embedding(iai_home, monkeypatch):
     assert seen == [], f"drain must not embed; saw {seen!r}"
     assert _count_pending(store) == 1, _count_pending(store)
 
-    # The pending row is recall-findable verbatim via the recency pending-union
-    # path the recall pipeline uses — embedding-independent.
     markers = store.recent_pending_markers(n=50)
     surfaces = [m.literal_surface for m in markers]
     assert any(probe_text in (s or "") for s in surfaces), (
         f"pending turn not surfaced by recent_pending_markers; surfaces={surfaces!r}"
     )
 
-    # And it is findable by its idem tag the instant it is written.
     from iai_mcp.capture import _idem_tag, _resolve_ts
     tag = _idem_tag(
         SESSION_ID, "user", _resolve_ts(probe_ts).isoformat(), probe_text,
@@ -209,11 +170,6 @@ def test_pending_rows_recall_findable_before_embedding(iai_home, monkeypatch):
     assert store.find_record_by_tag(tag) is not None, (
         "pending turn must be dedup-findable by idem tag immediately"
     )
-
-
-# ---------------------------------------------------------------------------
-# (c) duplicate dedup/reinforce survives the decoupling
-# ---------------------------------------------------------------------------
 
 
 def test_drain_dedup_reinforces_duplicate_without_double_insert(iai_home):
@@ -267,19 +223,10 @@ def test_drain_dedup_reinforces_duplicate_without_double_insert(iai_home):
         f"the duplicate must not double-insert; before={active_before} "
         f"after={active_after}"
     )
-    # The duplicate's pre-existing record stays embedded (not flipped to pending),
-    # and exactly the one new turn is pending.
     assert _count_pending(store) == 1, _count_pending(store)
 
 
-# ---------------------------------------------------------------------------
-# (d) deferred-embed pass is bounded: windowed + RSS soft cap stops early
-# ---------------------------------------------------------------------------
-
-
 class _SpyEmbedder:
-    """Counts embed calls and returns a deterministic unit vector per text."""
-
     def __init__(self) -> None:
         self.calls: list[str] = []
 
@@ -310,7 +257,6 @@ def test_deferred_embed_pass_is_windowed(iai_home):
     assert _count_pending(store) == n
 
     spy = _SpyEmbedder()
-    # Window of 3, no RSS cap (cap=0 disables): every pending row is embedded.
     embedded = store.db.reembed_pending_rows(spy, batch_size=3, rss_soft_cap_bytes=0)
 
     assert embedded == n, embedded
@@ -337,14 +283,6 @@ def test_deferred_embed_pass_honors_rss_soft_cap(iai_home, monkeypatch):
     drain_deferred_captures(store)
     assert _count_pending(store) == n
 
-    # Window of 3 → three windows. The soft cap is growth-relative: the pass
-    # samples its resident set once at start and the effective ceiling is
-    # max(requested cap, start + growth budget) — an absolute cap below the
-    # process baseline must not starve the pass into doing nothing. The
-    # injected reader returns the baseline on the pass-start sample, then a
-    # value past the budget on every per-window check (which runs before the
-    # second and third windows, never the first), so exactly one window
-    # (3 rows) embeds and the remaining six stay pending.
     from iai_mcp.hippo._db import REEMBED_RSS_GROWTH_BUDGET_BYTES
 
     _rss_calls = {"n": 0}
@@ -370,7 +308,6 @@ def test_deferred_embed_pass_honors_rss_soft_cap(iai_home, monkeypatch):
         f"pending={_count_pending(store)}"
     )
 
-    # A second pass (cap not tripped) drains the remainder — nothing is lost.
     spy2 = _SpyEmbedder()
     embedded2 = store.db.reembed_pending_rows(spy2, batch_size=3, rss_soft_cap_bytes=0)
     assert embedded2 == n - 3, embedded2

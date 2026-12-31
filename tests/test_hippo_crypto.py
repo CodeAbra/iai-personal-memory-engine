@@ -418,9 +418,6 @@ def test_merge_insert_encrypts_records(
 def test_update_id_keyed_with_encrypted_value(
     hippo_with_key: HippoDB, brain_db_path: Path, test_key: bytes
 ) -> None:
-    """literal_surface is write-once: HippoTable.update() only accepts an
-    already-encrypted value (the ciphertext-swap shape every real caller --
-    key rotation, redaction -- submits), never a raw plaintext rewrite."""
     from iai_mcp.crypto import encrypt_field
 
     row = _record_row(literal_surface="original text")
@@ -449,10 +446,6 @@ def test_update_id_keyed_with_encrypted_value(
 def test_update_non_id_keyed_encrypted_column_raises(
     hippo_with_key: HippoDB, test_key: bytes,
 ) -> None:
-    """A non-id-keyed WHERE on an encrypted column is refused for AAD
-    binding, even when the submitted value is already ciphertext-shaped
-    (the write-once literal_surface gate passes first; this asserts the
-    id-keyed-WHERE requirement underneath it)."""
     from iai_mcp.crypto import encrypt_field
 
     row = _record_row(literal_surface="some text")
@@ -472,47 +465,26 @@ def test_update_non_id_keyed_encrypted_column_raises(
 def test_compressed_aead_envelope_survives_store_round_trip_byte_identical(
     hippo_with_key: HippoDB, brain_db_path: Path, test_key: bytes
 ) -> None:
-    """A compressed-encrypted (zstd-in-AEAD) blob must round-trip through the
-    store byte-for-byte.
-
-    The store holds the ciphertext as an opaque value; it must never truncate
-    or alter the zstd frame. This is the verbatim/lossless
-    invariant for the compressed-AEAD envelope: the exact wire bytes written are
-    the exact wire bytes read back, and they still decrypt+decompress to the
-    original plaintext. A highly compressible, multi-kilobyte plaintext is used
-    so the zstd frame is non-trivial and any dropped/added byte would change the
-    decrypted result or fail the AEAD tag.
-    """
     from iai_mcp.crypto import decrypt_field, encrypt_field
 
-    # Large, highly compressible plaintext with embedded control characters and
-    # multi-byte sequences so a single-byte drift is unambiguous.
     plaintext = ("verbatim-block 🧠 " + "A" * 4096 + "\x00\x01\x02 日本語 ") * 8
 
-    # Build the compressed-AEAD envelope exactly as the store's encrypt path does,
-    # keyed by the row uuid (the associated data the store binds per row).
     row_id = str(uuid4())
     aad = row_id.encode("utf-8")
     ciphertext = encrypt_field(plaintext, test_key, associated_data=aad)
     assert ciphertext.startswith("iai:enc:v1:")
 
-    # Store the pre-built ciphertext as the record's literal_surface. The store's
-    # own encrypt path is idempotent on an already-encrypted value, so what lands
-    # on disk is exactly this ciphertext.
     row = _record_row(rid=row_id, literal_surface=ciphertext)
     hippo_with_key.open_table("records").add([row])
 
-    # Read the raw at-rest value back through the driver-aware raw open.
     raw = _raw_records_col(brain_db_path, "literal_surface", row_id)
     assert raw is not None
     raw_str = raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
 
-    # BYTE-IDENTICAL: the stored ciphertext equals the written ciphertext exactly.
     assert raw_str == ciphertext, (
         "compressed-AEAD envelope was altered by the store round-trip — "
         "the verbatim/lossless invariant is violated"
     )
 
-    # And it still decrypts + decompresses back to the exact original plaintext.
     recovered = decrypt_field(raw_str, test_key, associated_data=aad)
     assert recovered == plaintext

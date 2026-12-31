@@ -11,10 +11,6 @@ logger = logging.getLogger(__name__)
 def step_salience_auto_migration(
     self, interrupt_check: Callable[[], bool] | None,
 ) -> tuple[bool, dict[str, Any]]:
-    # Mirrors every sibling step's interrupt contract: the prior step's own
-    # _save_progress already pinned the resume index, so (False, {}) re-enters
-    # only this tail step next cycle -- (True, ...) here would advance the
-    # saved index past this step without having run it.
     if self._check_interrupt(SleepStep.SALIENCE_AUTO_MIGRATION, 0, interrupt_check):
         return False, {}
 
@@ -25,7 +21,7 @@ def step_salience_auto_migration(
 
     try:
         result = run_salience_auto_migration(self._store)
-    except Exception as exc:  # noqa: BLE001 -- must never raise into the pipeline (3-strike quarantine)
+    except Exception as exc:  # noqa: BLE001
         logger.warning("salience auto-migration step failed: %s", exc)
         return True, {"status": "failed", "error": str(exc)}
 

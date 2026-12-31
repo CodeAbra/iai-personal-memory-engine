@@ -1,42 +1,3 @@
-"""Committed child-worker RSS decomposition probe.
-
-Decomposes `runtime_graph_cache_worker._worker_entry`'s compute sequence
-(`MemoryGraph.clear_and_rebuild` -> `detect_communities` ->
-`centrality_for_runtime` -> `rich_club_nodes`) into per-stage RSS deltas,
-answers whether the dominant fixed cost is one-time-per-process or per-call,
-and anchors the in-process staged total against a real spawned child's own
-peak RSS so the decomposition is not measured in a vacuum.
-
-Three arms, each run in its OWN freshly-spawned subprocess (`ru_maxrss` is a
-monotonic per-process high-water mark; a shared-process loop across arms
-would contaminate later readings with earlier peaks):
-
-  staged                -- four `RUSAGE_SELF` checkpoints across the
-                            worker's own compute sequence (build / community
-                            / centrality / rich-club), on a synthetic graph,
-                            no store.
-  one_time_vs_per_call  -- calls `detect_communities` TWICE on the same
-                            graph in one process; the second call's
-                            `RUSAGE_SELF` increment answers whether the
-                            fixed cost is JIT/import residency (near-zero
-                            second call) or per-call allocation.
-  real_spawn            -- builds a real hermetic store, runs the actual
-                            `_rebuild_and_save_rgc` DB->child rebuild, and
-                            reads `RUSAGE_CHILDREN` before/after (macOS
-                            aggregates a reaped child's `ru_maxrss` into the
-                            parent's `RUSAGE_CHILDREN`) -- the anchor the
-                            staged arm is checked against.
-
-Full-scale sweeps (N=15000, N=30000, both arms) run in the background with
-their output redirected to a file; they are not a per-commit gate. Example::
-
-    python tests/rss_rca/child_worker_rss_probe.py --n 15000 30000 \\
-        > bench/results/child-rss-sweep.log 2>&1 &
-
-This is a measurement tool. It changes no production source. The `staged`
-and `one_time_vs_per_call` arms never touch a store; `real_spawn` redirects
-HOME/IAI_MCP_STORE under a tmp root before any `iai_mcp` import.
-"""
 from __future__ import annotations
 
 import argparse
@@ -55,24 +16,14 @@ from uuid import UUID
 
 import numpy as np
 
-# Ensure the repo root is importable so ``tests.rss_rca.*`` resolves whether
-# this script is run as a module or by absolute path.
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 _RESULT_SENTINEL = "CHILD_RSS_PROBE_RESULT_JSON "
 _ARM_NAMES = ("staged", "one_time_vs_per_call", "real_spawn")
-_CLUSTER_SIZE = 10  # records per synthetic cluster (bounded, mirrors corpus edges)
-# Relative divergence between the in-process staged total and the real-spawn
-# child delta above which the decomposition is flagged as unmoored rather
-# than silently reported.
+_CLUSTER_SIZE = 10
 _DIVERGENCE_WARN_FRACTION = 0.5
-
-
-# ---------------------------------------------------------------------------
-# RSS reading -- ru_maxrss is bytes on macOS, KiB on Linux.
-# ---------------------------------------------------------------------------
 
 
 def _ru_maxrss_mib(raw: int) -> float:
@@ -89,13 +40,6 @@ def _children_peak_mib() -> float:
     return _ru_maxrss_mib(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
 
 
-# ---------------------------------------------------------------------------
-# Synthetic graph inputs -- mirrors `_worker_entry`'s node/edge shape without
-# a store, so the `staged` and `one_time_vs_per_call` arms measure the
-# worker's own compute, not store/DB streaming cost.
-# ---------------------------------------------------------------------------
-
-
 def _synthetic_node_id(rng: "np.random.Generator") -> UUID:
     return UUID(bytes=rng.integers(0, 256, size=16, dtype=np.uint8).tobytes())
 
@@ -103,7 +47,6 @@ def _synthetic_node_id(rng: "np.random.Generator") -> UUID:
 def _synthetic_nodes(
     n: int, seed: int, dim: int,
 ) -> list[tuple[UUID, None, "np.ndarray", dict]]:
-    """Node tuples in the exact shape `_worker_entry` accumulates in `nodes_buf`."""
     rng = np.random.default_rng(seed)
     now = datetime.now(timezone.utc).isoformat()
     nodes: list[tuple[UUID, None, np.ndarray, dict]] = []
@@ -119,8 +62,6 @@ def _synthetic_nodes(
 def _synthetic_edges(
     ids: list[UUID], edge_factor: float,
 ) -> list[tuple[UUID, UUID, float, str]]:
-    """Ring + chord edges within bounded clusters (mirrors the corpus harness's
-    bounded-cluster topology without opening a store)."""
     n = len(ids)
     target = int(round(edge_factor * n))
     pairs: list[tuple[UUID, UUID, float, str]] = []
@@ -151,11 +92,6 @@ def _build_synthetic_graph(n: int, seed: int, dim: int, edge_factor: float):
     graph = MemoryGraph()
     graph.clear_and_rebuild(nodes, edges)
     return graph
-
-
-# ---------------------------------------------------------------------------
-# Arm (i): staged in-process decomposition.
-# ---------------------------------------------------------------------------
 
 
 def _arm_staged(n: int, seed: int, dim: int, edge_factor: float) -> dict[str, Any]:
@@ -200,11 +136,6 @@ def _arm_staged(n: int, seed: int, dim: int, edge_factor: float) -> dict[str, An
     }
 
 
-# ---------------------------------------------------------------------------
-# Arm (ii): per-spawn-vs-one-time decider.
-# ---------------------------------------------------------------------------
-
-
 def _arm_one_time_vs_per_call(
     n: int, seed: int, dim: int, edge_factor: float,
 ) -> dict[str, Any]:
@@ -226,18 +157,7 @@ def _arm_one_time_vs_per_call(
     }
 
 
-# ---------------------------------------------------------------------------
-# Arm (iii): real-spawn anchor.
-# ---------------------------------------------------------------------------
-
-
 def _arm_real_spawn(n: int, seed: int, edge_factor: float) -> dict[str, Any]:
-    """Real hermetic store + `_rebuild_and_save_rgc`; `RUSAGE_CHILDREN` delta.
-
-    Redirects HOME/IAI_MCP_STORE under a tmp root BEFORE any `iai_mcp` import
-    (model on `phys_footprint_harness._worker_run`) so this arm never opens
-    the real store.
-    """
     tmp_root = Path(tempfile.mkdtemp(prefix="iai-child-rss-probe-"))
     prev_env = {
         k: os.environ.get(k)
@@ -318,11 +238,6 @@ def _run_worker_arm(
     raise ValueError(f"unknown arm: {arm!r}")
 
 
-# ---------------------------------------------------------------------------
-# Parent -- spawn one fresh subprocess per arm, aggregate, check divergence.
-# ---------------------------------------------------------------------------
-
-
 def _spawn_arm(
     arm: str, n: int, seed: int, dim: int, edge_factor: float, timeout_sec: float,
 ) -> dict[str, Any]:
@@ -362,11 +277,6 @@ def run_all_arms(
     n: int, *, seed: int = 42, dim: int = 384, edge_factor: float = 1.3,
     timeout_sec: float = 280.0,
 ) -> dict[str, Any]:
-    """Spawn all three arms (each its own fresh subprocess) and aggregate.
-
-    Returns each arm's result plus a `divergence` block comparing the staged
-    in-process total against the real-spawn child delta.
-    """
     staged = _spawn_arm("staged", n, seed, dim, edge_factor, timeout_sec)
     one_time = _spawn_arm(
         "one_time_vs_per_call", n, seed, dim, edge_factor, timeout_sec,
@@ -432,7 +342,6 @@ def _main(argv: list[str] | None = None) -> int:
         "--timeout-sec", type=float, default=280.0,
         help="per-arm subprocess timeout in seconds (default 280)",
     )
-    # Worker-mode flag (set by the parent when spawning one arm's subprocess).
     parser.add_argument(
         "--worker-arm", choices=_ARM_NAMES, default=None, help=argparse.SUPPRESS,
     )
@@ -445,7 +354,7 @@ def _main(argv: list[str] | None = None) -> int:
                 args.worker_arm, n, args.seed, args.dim, args.edge_factor,
             )
             result["ok"] = True
-        except Exception as exc:  # noqa: BLE001 -- report failure as a result line
+        except Exception as exc:  # noqa: BLE001
             result = {"arm": args.worker_arm, "n": n, "ok": False, "error": repr(exc)}
         sys.stdout.write(_RESULT_SENTINEL + json.dumps(result, default=str) + "\n")
         sys.stdout.flush()

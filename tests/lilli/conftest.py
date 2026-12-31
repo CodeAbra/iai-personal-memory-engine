@@ -50,7 +50,7 @@ def scan_for_forbidden_imports(source_path: Path) -> list[ForbiddenImport]:
     return hits
 
 def pytest_collection_modifyitems(
-    config: pytest.Config,  # noqa: ARG001 -- required by pytest hook signature
+    config: pytest.Config,  # noqa: ARG001
     items: list[pytest.Item],
 ) -> None:
     this_dir = Path(__file__).resolve().parent

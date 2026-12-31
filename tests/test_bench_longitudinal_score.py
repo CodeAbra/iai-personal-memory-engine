@@ -32,18 +32,13 @@ def test_rescue_at_k_respects_cutoff() -> None:
 
 
 def test_poison_counterfact_above_expects() -> None:
-    # counterfact at rank 2, expects at rank 3 -> poisoned at k>=3
     assert poison_at_k(TEXTS, "2026-06-01", "2026-09-01", 3) == 1
-    # expects above counterfact -> clean
     assert poison_at_k(TEXTS, "2026-09-01", "2026-06-01", 5) == 0
 
 
 def test_poison_when_expects_missing_from_topk() -> None:
-    # counterfact present, expects absent from top-k -> poisoned
     assert poison_at_k(TEXTS, "2026-06-01", "2026-09-01", 2) == 1
-    # neither present in top-k -> clean
     assert poison_at_k(TEXTS, "2026-06-01", "2026-09-01", 1) == 0
-    # counterfact absent entirely -> clean regardless of expects
     assert poison_at_k(TEXTS, "2026-06-01", "absent value", 10) == 0
 
 

@@ -1,28 +1,3 @@
-"""A re-embedded (pending->ready) row must land in the next warm community graph.
-
-A deferred-capture row is written with no embedding (``embedding_pending = 1``),
-excluded from the active corpus count and from the community graph. When its
-embedding later lands (the wake sequence re-embeds the text, or a sidecar
-embedding is ingested) the row becomes an active, index-findable record. Its +1
-corpus delta can stay within the warm graph's drift tolerance and not flip the
-staleness-window cache key, so without an explicit invalidation the next warm
-build reuses the stale node set and the row is absent from community gating and
-centrality until an unrelated over-tolerance rebuild.
-
-These tests prove the data-operation boundary forces the row in:
-
-* after ``pending_embeddings_wake_sequence`` completes a pending->ready
-  transition, the next ``build_runtime_graph`` contains the row;
-* a direct pending->ready UPDATE that bypasses that boundary leaves the row
-  absent under warm reuse (the revert-proof: the fix, not an incidental
-  rebuild, is what includes the row);
-* an ordinary single capture within drift still reuses the warm graph and does
-  not force a rebuild (the drift-tolerance optimization is intact -- the fix is
-  scoped to pending->ready, not "invalidate on everything").
-
-Hermetic: a tmp store path, an in-process deterministic embedder, no daemon, no
-socket, no real home store.
-"""
 from __future__ import annotations
 
 import json
@@ -57,17 +32,12 @@ def _isolated_keyring(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _tight_drift(monkeypatch):
-    # An absolute drift floor of 3 and zero proportional band keeps a single +1
-    # delta inside the tolerance window for these small corpora -- the exact
-    # condition under which the warm graph would otherwise reuse a stale node set.
     monkeypatch.setenv("IAI_MCP_RGC_DRIFT_ABS", "3")
     monkeypatch.setenv("IAI_MCP_RGC_DRIFT_FRAC", "0.0")
     yield
 
 
 class _DeterministicEmbedder:
-    """Maps text to a stable unit vector by content (no model load)."""
-
     def embed(self, text: str) -> list[float]:
         seed = abs(hash(text)) % (2**32)
         rng = np.random.default_rng(seed)
@@ -78,10 +48,6 @@ class _DeterministicEmbedder:
 
 @pytest.fixture
 def store(tmp_path: Path) -> MemoryStore:
-    # Do NOT reassign ``s.root`` to a different path than the db root: in real
-    # construction ``MemoryStore`` builds its ``HippoDB`` with ``self.root``, so
-    # ``store.root`` and ``db._store_root`` are the same directory and the warm
-    # graph cache lives where the storage layer invalidates it.
     return MemoryStore(path=tmp_path / "store")
 
 
@@ -125,7 +91,6 @@ def _insert_pending(store: MemoryStore, surface: str) -> str:
 
 
 def _warm_a_graph(store: MemoryStore) -> int:
-    """Build a centrality-bearing warm graph and assert it is warm; return node count."""
     runtime_graph_cache.invalidate(store)
     graph, _assign, _rc = retrieve.build_runtime_graph(store)
     assert not retrieve._runtime_graph_rebuild_needed(store), (
@@ -135,8 +100,6 @@ def _warm_a_graph(store: MemoryStore) -> int:
 
 
 def test_reembedded_row_included_in_warm_graph_via_wake_sequence(store):
-    """The fix: a pending->ready transition through the wake sequence forces the
-    re-embedded row into the next warm community graph (reembed_in_graph True)."""
     recs = _seed_connected(store, n=16, seed_base=200)
     n0 = _warm_a_graph(store)
     assert n0 == 16
@@ -145,17 +108,12 @@ def test_reembedded_row_included_in_warm_graph_via_wake_sequence(store):
     pid = _insert_pending(store, "pending surface carrying real text")
     assert store.active_records_count() == count0, "pending row must not count active"
 
-    # Drive the REAL data-operation boundary: re-embed the pending row from its
-    # text and rebuild the index. This is where the invalidation now fires -- no
-    # daemon, no orchestration layer involved.
     result = store.db.pending_embeddings_wake_sequence(embedder=_DeterministicEmbedder())
     assert result.get("action") == "wake_sequence", result
     assert result.get("reembed_count") == 1, result
 
     count_after = store.active_records_count()
     assert count_after == count0 + 1, "re-embed must increment active count by 1"
-    # The +1 delta is still within drift tolerance -- the bug's precondition. The
-    # inclusion now comes from the invalidation, not from drift breaching.
     assert retrieve._within_drift_tolerance(count0, count_after), (
         "the +1 reembed delta must still be within drift tolerance; otherwise "
         "this test would pass for the wrong reason (an over-tolerance rebuild)"
@@ -170,9 +128,6 @@ def test_reembedded_row_included_in_warm_graph_via_wake_sequence(store):
 
 
 def test_direct_pending_to_ready_bypass_leaves_row_absent(store):
-    """Revert-proof: a pending->ready UPDATE that bypasses the data-operation
-    boundary (no invalidation) is reused stale -- the row stays absent under warm
-    graph reuse. This is the exact behavior the fix removes from the real path."""
     recs = _seed_connected(store, n=16, seed_base=400)
     n0 = _warm_a_graph(store)
     assert n0 == 16
@@ -181,8 +136,6 @@ def test_direct_pending_to_ready_bypass_leaves_row_absent(store):
     pid = _insert_pending(store, "pending surface carrying real text")
     assert store.active_records_count() == count0
 
-    # Flip embedding_pending 1->0 directly, NOT through the wake sequence -- no
-    # edge added, no invalidation. Mirrors the latent-bug reproduction.
     with store.db._conn_lock:
         rng = np.random.default_rng(999)
         v = rng.random(store.embed_dim).astype(np.float32)
@@ -193,12 +146,6 @@ def test_direct_pending_to_ready_bypass_leaves_row_absent(store):
         )
         store.db._conn.commit()
 
-    # The direct bypass deliberately skips the data-operation invalidation boundary.
-    # The count cache may hold a stale value from before the bypass — clear it
-    # before asserting the SQL count so this check measures the live SQL state,
-    # not whatever the cache holds.  The graph-rebuild decision at line 199 still
-    # returns False because the store cache is repopulated (17) and the drift
-    # comparison (payload=16 vs live=17, delta=1, drift_abs=3) is within tolerance.
     _force_empty_count_cache_reembed_ext(store)
     count_after = store.active_records_count()
     assert count_after == count0 + 1
@@ -210,19 +157,15 @@ def test_direct_pending_to_ready_bypass_leaves_row_absent(store):
     graph2, _assign2, _rc2 = retrieve.build_runtime_graph(store)
     assert not graph2.has_node(UUID(pid)), (
         "without the data-operation invalidation the warm-reuse path excludes "
-        "the row -- this is the latent bug the fix closes at the real path"
+        "the row"
     )
 
 
 def test_ordinary_capture_within_drift_does_not_force_rebuild(store):
-    """Drift-tolerance optimization intact: an ordinary single capture within
-    drift reuses the warm graph and does NOT force a rebuild. The fix is scoped
-    to pending->ready, not 'invalidate on every write'."""
     recs = _seed_connected(store, n=16, seed_base=600)
     _warm_a_graph(store)
     count0 = store.active_records_count()
 
-    # One ordinary capture: a fully-embedded insert, no pending lifecycle.
     rec = _make_rec(700, store)
     store.insert(rec)
     flush_record_buffer(store)
@@ -230,37 +173,12 @@ def test_ordinary_capture_within_drift_does_not_force_rebuild(store):
     count_after = store.active_records_count()
     assert count_after == count0 + 1, "ordinary capture increments active count"
     assert retrieve._within_drift_tolerance(count0, count_after)
-    # The warm cache must still be reused -- no spurious invalidation on the
-    # ordinary capture path.
     assert not retrieve._runtime_graph_rebuild_needed(store), (
-        "an ordinary within-drift capture must NOT force a runtime-graph rebuild; "
-        "the fix must not invalidate on every write"
+        "an ordinary within-drift capture must not force a runtime-graph rebuild"
     )
 
 
-# ---------------------------------------------------------------------------
-# Corpus-count cache — reembed both-count + cache-key change
-#
-# A re-embed flip (embedding_pending 1→0) must change BOTH the active and
-# pending cached counts, and the resulting _cache_key tuple must change so
-# the raw-pending-count rebuild trigger fires (runtime_graph_cache.py:626-630).
-#
-# RED mechanism on HEAD: the count methods today return live SQL values (no
-# persistent cross-read cache), so the counts ARE correct after a reembed.
-# However, the key-change assertion (assert key_before != key_after) is where
-# this test can be RED: if the cached pending count does NOT drop by 1 (because
-# a future implementation fails to invalidate the pending cache on reembed),
-# the keys would remain equal and the assertion fails.
-#
-# On HEAD the test PASSES because the live SQL counts are always exact —
-# there is no stale cache to hold the wrong pending count.  It becomes the
-# meaningful regression gate once the count cache lands: a bug where reembed
-# invalidates only one of {active, pending} would leave one count stale,
-# making the key identical to the pre-reembed key and failing this test.
-# ---------------------------------------------------------------------------
-
 def _force_empty_count_cache_reembed_ext(store) -> None:
-    """Clear the store-level corpus count cache if it is present."""
     cache = getattr(store, "_corpus_count_cache", None)
     if cache is not None and hasattr(cache, "clear"):
         cache.clear()
@@ -271,53 +189,31 @@ def _force_empty_count_cache_reembed_ext(store) -> None:
 
 
 def test_reembed_flip_changes_both_counts_and_cache_key(store):
-    """After a re-embed flip (pending→active), BOTH the active and pending
-    cached counts must change, and the _cache_key tuple must change.
-
-    Both-count guard:
-    - active must increase by the number of rows flipped
-    - pending must decrease by the same number
-    - the on-disk warm-graph cache is GONE after the flip: the key
-      deliberately ignores pending rows (they are never graph nodes, and
-      keying on them re-keyed the bundle on every ambient capture), so the
-      flip's freshness demand travels as an explicit unlink instead
-
-    The existing reembed-inclusion assertions above verify the newly-embedded
-    row lands in the warm graph; this test verifies the count arithmetic and
-    invalidation property independently of graph structure.
-    """
     recs = _seed_connected(store, n=8, seed_base=300)
     pid = _insert_pending(store, "both-count gate pending surface")
 
-    # A real cache file must exist so the unlink assertion below has teeth.
     retrieve.build_runtime_graph(store)
     assert runtime_graph_cache._cache_path(store).exists()
 
-    # Snapshot counts before reembed
     active_before = store.active_records_count()
     pending_before = store.pending_records_count()
 
-    # Clear the count cache (no-op on HEAD, meaningful once the count cache lands)
     _force_empty_count_cache_reembed_ext(store)
 
-    # Drive the reembed (pending 1→0 via the wake sequence)
     result = store.db.pending_embeddings_wake_sequence(embedder=_DeterministicEmbedder())
     assert result.get("action") == "wake_sequence", result
     assert result.get("reembed_count", 0) == 1, (
         "exactly one pending row must have been re-embedded"
     )
 
-    # Counts after reembed
     active_after = store.active_records_count()
     pending_after = store.pending_records_count()
 
-    # (a) active must increase by 1
     assert active_after == active_before + 1, (
         f"reembed must increase active count from {active_before} to "
         f"{active_before + 1}; got {active_after}"
     )
 
-    # (b) pending must decrease by 1
     assert pending_after == pending_before - 1, (
         f"reembed must decrease pending count from {pending_before} to "
         f"{pending_before - 1}; got {pending_after} — "
@@ -325,9 +221,6 @@ def test_reembed_flip_changes_both_counts_and_cache_key(store):
         "will hold the stale higher value and fail here"
     )
 
-    # (c) the flip's freshness demand is an explicit unlink of the warm-graph
-    # cache — a missing file refuses every stale serve, so the next build
-    # re-streams the corpus including the newly-embedded row
     assert not runtime_graph_cache._cache_path(store).exists(), (
         "the wake sequence must unlink the warm-graph cache after a reembed "
         "flip; a surviving cache file lets the next build serve a graph that "

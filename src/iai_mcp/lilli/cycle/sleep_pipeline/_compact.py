@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Callable
+from uuid import UUID
 
 from iai_mcp.lilli.cycle.sleep_pipeline import SleepStep
 
@@ -10,6 +11,7 @@ logger = logging.getLogger(__name__)
 
 _ORPHAN_SWEEP_EDGE_BATCH_SIZE = 2048
 _ORPHAN_SWEEP_DELETE_CHUNK_SIZE = 200
+_RESTORE_CHUNK_SIZE = 400
 
 
 def step_hippo_cleanup_noop(
@@ -31,35 +33,149 @@ def step_hippo_cleanup(
         return False, {}
 
     try:
-        payload = _sweep_orphan_edges(self._store)
-    except Exception as exc:  # noqa: BLE001 -- hygiene must never fail the step
-        logger.warning("orphan_edge_sweep failed: %s", exc, exc_info=True)
+        restored = _restore_hidden_rows(self._store)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("hidden row restore failed: %s", exc, exc_info=True)
         payload = {"action": "orphan_edge_sweep", "error": str(exc)[:200]}
+    else:
         try:
-            _quarantine_on_page_overflow(self._store, exc)
-        except Exception:  # noqa: BLE001 -- forensics must never fail the step
-            logger.debug("overflow quarantine failed", exc_info=True)
+            payload = _sweep_orphan_edges(self._store)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("orphan_edge_sweep failed: %s", exc, exc_info=True)
+            payload = {"action": "orphan_edge_sweep", "error": str(exc)[:200]}
+            try:
+                _quarantine_on_page_overflow(self._store, exc)
+            except Exception:  # noqa: BLE001
+                logger.debug("overflow quarantine failed", exc_info=True)
+        payload["records_restored"] = restored
     try:
         payload["record_tags_repaired"] = _repair_record_tags_index(self._store)
-    except Exception as exc:  # noqa: BLE001 -- hygiene must never fail the step
+    except Exception as exc:  # noqa: BLE001
         logger.warning("record_tags repair failed: %s", exc, exc_info=True)
         payload["record_tags_repair_error"] = str(exc)[:200]
     try:
         payload["mistier_coverage_pruned"] = _prune_mistier_consolidated_edges(
             self._store,
         )
-    except Exception as exc:  # noqa: BLE001 -- hygiene must never fail the step
+    except Exception as exc:  # noqa: BLE001
         logger.warning("mistier coverage prune failed: %s", exc, exc_info=True)
     return True, payload
 
 
-def _prune_mistier_consolidated_edges(store: Any) -> int:
-    """Drop consolidated_from edges with no semantic endpoint.
+def _user_asked_to_forget(rec: Any) -> bool:
+    asked = False
+    for entry in rec.provenance or []:
+        if not isinstance(entry, dict):
+            continue
+        cue = entry.get("cue")
+        if cue == "user-forget-hint":
+            asked = True
+        elif cue == "user-rescue":
+            asked = False
+    return asked
 
-    A coverage edge asserts "this summary consolidated that record" — an
-    edge whose endpoints are both non-semantic (the residue of summaries
-    that dedup-folded into their own episodic members before the gate
-    became tier-aware) asserts nothing and only pollutes the ledger."""
+
+def _decode_hidden(store: Any, window: list[UUID]) -> dict[UUID, Any]:
+    try:
+        return store.get_batch(window)
+    except Exception:  # noqa: BLE001
+        records = {}
+        for rid in window:
+            try:
+                records.update(store.get_batch([rid]))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "hidden row %s cannot be read: %s", rid, type(exc).__name__,
+                )
+        return records
+
+
+def _idem_tag_of(tags_json: str | None) -> str | None:
+    from iai_mcp.hippo._table import _tags_from_json
+
+    return next(
+        (t for t in _tags_from_json(tags_json) if t.startswith("idem:")), None,
+    )
+
+
+def _restore_hidden_rows(store: Any) -> int:
+    from iai_mcp.store import RECORDS_TABLE, _uuid_literal
+
+    with store.db._conn_lock:
+        hidden = store.db._conn.execute(
+            f"SELECT id, tags_json, tombstoned_at FROM {RECORDS_TABLE} "
+            f"WHERE tombstoned_at IS NOT NULL",
+        ).fetchall()
+        if not any(str(r["tombstoned_at"])[10:11] == " " for r in hidden):
+            return 0
+        live = store.db._conn.execute(
+            f"SELECT tags_json FROM {RECORDS_TABLE} WHERE tombstoned_at IS NULL",
+        ).fetchall()
+
+    taken = {_idem_tag_of(r["tags_json"]) for r in live} - {None}
+    ordered = sorted(hidden, key=lambda r: str(r["id"]))
+    ordered.sort(
+        key=lambda r: str(r["tombstoned_at"]).replace("T", " "), reverse=True,
+    )
+    tbl = store.db.open_table(RECORDS_TABLE)
+    restored = 0
+    try:
+        for start in range(0, len(ordered), _RESTORE_CHUNK_SIZE):
+            window = [
+                (
+                    store._maybe_uuid(row["id"]),
+                    _idem_tag_of(row["tags_json"]),
+                    str(row["tombstoned_at"])[10:11] == " ",
+                )
+                for row in ordered[start:start + _RESTORE_CHUNK_SIZE]
+            ]
+            records = _decode_hidden(store, [
+                rid for rid, tag, by_sleep in window if by_sleep and tag not in taken
+            ])
+            keep = []
+            for rid, tag, by_sleep in window:
+                if tag in taken:
+                    continue
+                if by_sleep:
+                    rec = records.get(rid)
+                    asked = rec is not None and _user_asked_to_forget(rec)
+                    if not asked:
+                        # A copy that stays hidden here must not claim
+                        # the turn.
+                        if rec is None or len(rec.embedding or []) != store.embed_dim:
+                            continue
+                        keep.append(rid)
+                if tag is not None:
+                    taken.add(tag)
+            if not keep:
+                continue
+            in_list = ", ".join(f"'{_uuid_literal(rid)}'" for rid in keep)
+            tbl.update(
+                where=f"id IN ({in_list})",
+                values={"tombstoned_at": None, "live": 1},
+            )
+            restored += len(keep)
+    finally:
+        if restored:
+            _announce_restored(store, restored)
+    return restored
+
+
+def _announce_restored(store: Any, count: int) -> None:
+    store._invalidate_corpus_count("active")
+    store.invalidate_exact_index()
+    store.db._rebuild_index_from_sqlite()
+    try:
+        from iai_mcp.events import write_event
+
+        write_event(
+            store, "hidden_records_restored", {"count": count}, severity="info",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("hidden_records_restored event write failed: %s", exc)
+
+
+def _prune_mistier_consolidated_edges(store: Any) -> int:
     from iai_mcp.store import EDGES_TABLE, RECORDS_TABLE
 
     with store.db._conn_lock:
@@ -94,13 +210,6 @@ def _prune_mistier_consolidated_edges(store: Any) -> int:
 
 
 def _repair_record_tags_index(store: Any) -> int:
-    """Re-index records whose tags never reached ``record_tags``.
-
-    The one-time boot backfill stamps itself done when the table is merely
-    NON-EMPTY, so records written before the table existed can stay
-    unindexed forever — and an unindexed record is invisible to the
-    exact-key dedup lookup, which is how duplicate captures were minted.
-    Idempotent upsert, bounded per pass."""
     import json as _json
 
     from iai_mcp.hippo._table import _upsert_record_tags
@@ -138,11 +247,6 @@ _QUARANTINE_KEEP = 1
 
 
 def _quarantine_on_page_overflow(store: Any, exc: Exception) -> None:
-    """Self-collecting forensics for the layout-dependent B-tree delete
-    overflow: the failure is unreproducible after the tree reshapes, so the
-    ONLY reliable capture window is the moment it fires. Copies the store
-    files (under the connection lock for a consistent image) into a bounded
-    quarantine dir; the newest capture wins."""
     import shutil
     import time as _time
     from pathlib import Path
@@ -167,8 +271,8 @@ def _quarantine_on_page_overflow(store: Any, exc: Exception) -> None:
                 shutil.copy2(src, dest / name)
     (dest / "error.txt").write_text(str(exc)[:2000], encoding="utf-8")
     logger.warning(
-        "btree-overflow forensics captured at %s — attach this image to the "
-        "engine delete-path investigation",
+        "btree-overflow forensics captured at %s — attach this image to a "
+        "bug report about the engine delete path",
         dest,
     )
 
@@ -193,12 +297,6 @@ def _sweep_orphan_edges(store: Any) -> dict[str, Any]:
     skipped_unparseable = 0
     scanned_pairs: list[tuple[str, str]] = []
 
-    # Read edges FIRST, live-ids SECOND (TOCTOU-safe order). The edge scan
-    # runs off a read-only snapshot connection opened inside ``to_batches``;
-    # by taking the live-id read AFTER the scan completes, any record (with
-    # its seed/hebbian edges) committed concurrently during SLEEP is either
-    # absent from this edge snapshot (nothing to misjudge) or present in the
-    # later live-id read (so its live edges are never flagged orphan).
     edges_q = (
         store.db.open_table(EDGES_TABLE)
         .search()
@@ -227,18 +325,10 @@ def _sweep_orphan_edges(store: Any) -> dict[str, Any]:
 
     orphan_edges_deleted = 0
     if dead_ids:
-        # Belt-and-suspenders: re-read live ids immediately before deleting
-        # and re-filter, so a record that became live between the first
-        # live-id read and the delete is never swept.
         live_ids_recheck = _read_live_ids(store)
         dead_ids -= live_ids_recheck
 
     if dead_ids:
-        # Delete by dead endpoint id: any edge touching a dead record is
-        # orphan regardless of its other endpoint or edge_type, so IN lists
-        # over dead ids replace per-triple OR chains (each of which forced a
-        # full table scan). Two passes cover the union without double
-        # counting — the dst pass runs after the src pass's rows are gone.
         tbl = store.db.open_table(EDGES_TABLE)
         ordered = sorted(dead_ids)
         for column in ("src", "dst"):
@@ -246,8 +336,6 @@ def _sweep_orphan_edges(store: Any) -> dict[str, Any]:
                 chunk = ordered[chunk_start:chunk_start + _ORPHAN_SWEEP_DELETE_CHUNK_SIZE]
                 in_list = ", ".join(f"'{d}'" for d in chunk)
                 where = f"{column} IN ({in_list})"
-                # Count the rows this predicate actually matches so the metric
-                # reflects real deletions, not the number of ids submitted.
                 with store.db._conn_lock:
                     matched = store.db._conn.execute(
                         f"SELECT COUNT(*) FROM {EDGES_TABLE} WHERE {where}",
@@ -270,7 +358,7 @@ def _sweep_orphan_edges(store: Any) -> dict[str, Any]:
             from iai_mcp.events import write_event
 
             write_event(store, "orphan_edge_sweep", payload, severity="info")
-        except Exception as exc:  # noqa: BLE001 -- event write must not fail the step
+        except Exception as exc:  # noqa: BLE001
             logger.debug("orphan_edge_sweep event write failed: %s", exc)
 
     return payload

@@ -1,8 +1,3 @@
-"""Pure-function unit coverage for `_payload_created_at`'s unknown-input
-branches, `_age_penalty`'s None-guard, and `matches_mentions`'s existing
-None handling. Touches no store -- driver-agnostic, must not skip when
-`iai_mcp_native` is absent.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -46,9 +41,6 @@ def test_age_penalty_none_returns_zero():
 
 
 def test_age_penalty_real_distinctly_past_datetime_unchanged():
-    # AGE_HALF_LIFE_DAYS=30.0, W_AGE applied elsewhere -- a date roughly one
-    # half-life old lands near 0.5, numerically distinguishable from the
-    # None-branch's 0.0.
     now = datetime.now(timezone.utc)
     half_life_ago = now - timedelta(days=AGE_HALF_LIFE_DAYS / 2)
     penalty = _age_penalty(half_life_ago)

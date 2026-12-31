@@ -1,11 +1,3 @@
-"""Working tier under concurrent sessions: focal task + bounded park.
-
-A turn from a non-focal session is an explicit task switch — the focal task
-is parked (durables written through), the arriving session's task is
-restored or opened fresh. A parked task is never fed, never injected into
-another session, and its snapshot file is its own. The per-turn hook reads
-only its own session's snapshot.
-"""
 from __future__ import annotations
 
 import os
@@ -270,14 +262,6 @@ def test_hook_fails_open_and_renders_when_sidecar_absent(tmp_path):
 
 
 def test_hook_never_double_fires_working_tier_and_live_state_fallback(tmp_path):
-    # emit_working_tier fires unconditionally on a fresh per-session
-    # snapshot (its own next_action content does not matter to it) and sets
-    # _WORKING_TIER_EMITTED. With next_action still "(none)" on the SAME
-    # per-session file, emit_live_state_fallback's own "(none)" short-circuit
-    # does not trip -- only the shared _WORKING_TIER_EMITTED gate can stop
-    # it from also serving the shared continuity cache's substantive
-    # same-session block underneath. Same-session sidecar so the
-    # session-scope guard fails open and never masks this gate.
     (tmp_path / ".working-tier.sess-a.cached.md").write_text(
         "# Working tier — active task\n"
         "session: sess-a\n"
@@ -304,9 +288,6 @@ def test_hook_never_double_fires_working_tier_and_live_state_fallback(tmp_path):
 
 
 def test_unknown_session_write_clears_sidecar_via_real_producer_path(tmp_path):
-    # Exercises the REAL producer path (open_task/update_task), not a
-    # hand-written sidecar fixture -- entry.session_id defaults to "-" and
-    # is routinely stamped there whenever a capture omits session_id.
     store = _FakeStoreRoot(tmp_path)
 
     wt.open_task("session A goal", session_id="sess-a")
@@ -319,8 +300,6 @@ def test_unknown_session_write_clears_sidecar_via_real_producer_path(tmp_path):
     assert state_path.is_file()
     assert "sess-a" in state_path.read_text(encoding="utf-8")
 
-    # A capture with no known session_id (the "-" sentinel) becomes the new
-    # global focal task and changes the shared cache body.
     wt.open_task("unknown-session goal", session_id="-")
     wt.update_task(
         next_action="unknown-session's substantive next action",
@@ -337,16 +316,11 @@ def test_unknown_session_write_clears_sidecar_via_real_producer_path(tmp_path):
     assert "unknown-session's substantive next action" in out, (
         "a body-changing write from the unknown-session sentinel must clear "
         "the sidecar, not leave it pointing at the prior real owner -- a "
-        "genuinely unrelated session must still see the current live state"
+        "unrelated session must still see the current live state"
     )
 
 
 def test_agent_registry_write_with_no_session_id_preserves_other_sidecar(tmp_path):
-    # Mirrors the exact call shape used when an agent is spawned/completed:
-    # write_continuity_cache(store) with no session_id at all. Unlike the
-    # "-" sentinel above, an absent session_id is not an assertion of "no
-    # owner" -- it is the caller having no session opinion, and must never
-    # clobber an unrelated real session's still-accurate sidecar.
     from iai_mcp import daemon_state, session
 
     store = _FakeStoreRoot(tmp_path)
@@ -377,7 +351,7 @@ def test_agent_registry_write_with_no_session_id_preserves_other_sidecar(tmp_pat
 
     out = _run_hook(tmp_path, '{"prompt": "hi", "session_id": "sess-b-real"}')
     assert "session A's substantive next action" not in out, (
-        "an unrelated real session must still be suppressed on a genuine "
+        "an unrelated real session must still be suppressed on a real "
         "cross-session mismatch -- an agent-registry-only write must not "
         "reopen the cross-session live-state leak"
     )
@@ -395,8 +369,6 @@ def test_hook_ignores_stale_per_session_snapshot(tmp_path):
     assert "<iai-mcp-working-tier>" not in out, (
         "emit_working_tier's freshness gate must suppress a stale snapshot"
     )
-    # The gate-free live-state emitter is deliberately unaffected by
-    # snapshot age -- it reads the same file with no freshness check.
     assert "<iai-mcp-live-state>" in out
     assert "yesterday's task" in out
 
@@ -426,11 +398,6 @@ def _drift_vec_for(_store: object, goal: str) -> list[float]:
 def test_concurrent_sessions_drift_reanchors_only_the_drifting_session(
     tmp_path, monkeypatch,
 ):
-    """A sustained drift re-anchor on session A must never bleed into
-    session B's cached goal file or its live entry. Uses a real tmp
-    store so the per-session sidecar path is exercised end to end; the
-    embedder stays monkeypatched via the _goal_embedding seam so cosine is
-    deterministic."""
     monkeypatch.setattr(wt, "_goal_embedding", _drift_vec_for)
     store = MemoryStore(path=tmp_path / "store")
     try:
@@ -438,7 +405,7 @@ def test_concurrent_sessions_drift_reanchors_only_the_drifting_session(
             _make(_DRIFT_TOPIC_A_TEXT, "sess-a", embedding=_DRIFT_TOPIC_A_VEC),
             store=store,
         )
-        for _ in range(4):  # cooldown 2..5
+        for _ in range(4):
             wt.update_from_record(
                 _make(
                     f"{_DRIFT_TOPIC_A_TEXT} continuing", "sess-a",
@@ -447,7 +414,6 @@ def test_concurrent_sessions_drift_reanchors_only_the_drifting_session(
                 store=store,
             )
 
-        # Interleave a session B turn -- an explicit task switch that parks A.
         wt.update_from_record(
             _make(_DRIFT_SESSION_B_TEXT, "sess-b", embedding=_DRIFT_SESSION_B_VEC),
             store=store,
@@ -457,7 +423,6 @@ def test_concurrent_sessions_drift_reanchors_only_the_drifting_session(
         b_snapshot_before = file_b.read_bytes()
         b_goal_before = wt.read_task(session_id="sess-b").goal
 
-        # Sustained pivot on session A -- each turn restores A, re-parks B.
         for _ in range(3):
             wt.update_from_record(
                 _make(_DRIFT_PIVOT_TEXT, "sess-a", embedding=_DRIFT_PIVOT_VEC),

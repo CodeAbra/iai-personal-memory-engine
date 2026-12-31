@@ -204,7 +204,7 @@ def test_run_heavy_consolidation_creates_consolidated_from_edges(tmp_path):
     cf = edges_df[edges_df["edge_type"] == "consolidated_from"]
     assert len(cf) >= 3
 
-def test_run_heavy_consolidation_mem01_preserves_sources(tmp_path):
+def test_run_heavy_consolidation_preserves_sources(tmp_path):
     from iai_mcp.guard import BudgetLedger, RateLimitLedger
     from iai_mcp.sleep import SleepConfig, run_heavy_consolidation
     from iai_mcp.store import MemoryStore

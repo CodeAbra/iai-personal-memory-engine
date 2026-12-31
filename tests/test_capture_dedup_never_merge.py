@@ -1,18 +1,3 @@
-"""RED test for the capture-time half of the never_merge hard lock: it must
-hold at the capture-time cosine gate, not just the write-time gate.
-
-Confirmed live gap (capture.py, the cosine loop below the exact-key branch):
-the capture-time gate's cosine loop calls ``store.reinforce_record(record.id)``
-unconditionally on any ``score >= DEDUP_COS_THRESHOLD`` hit, with NO
-``never_merge`` check on the existing neighbour — a pinned record can be
-silently reinforced.
-
-Ground truth for the neighbour's cosine score is controlled by monkeypatching
-``store.query_similar`` directly (never depending on the real embedder's
-actual similarity output — mirrors the eval fixture's synthetic-cosine
-discipline), so this test is deterministic regardless of embedder behaviour.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -99,14 +84,6 @@ def _make_record(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_pinned_neighbour_never_reinforced_by_capture_turn(driver, store, monkeypatch):
-    """A never_merge=True existing neighbour at cos >= DEDUP_COS_THRESHOLD is
-    NEVER reinforced by capture_turn — the turn falls through to a normal
-    insert instead.
-
-    RED today: capture.py's cosine loop (~lines 390-402) calls
-    store.reinforce_record(record.id) unconditionally on any qualifying
-    cosine hit, with no never_merge guard.
-    """
     _select_driver(driver, monkeypatch)
 
     pinned_id = uuid4()
@@ -127,8 +104,6 @@ def test_pinned_neighbour_never_reinforced_by_capture_turn(driver, store, monkey
 
     monkeypatch.setattr(store, "reinforce_record", _spy_reinforce)
 
-    # Deterministic neighbour score at/above DEDUP_COS_THRESHOLD, independent
-    # of the real embedder's actual cosine output.
     def _fake_query_similar(embedding, k=3, tier=None):
         return [(pinned_record, DEDUP_COS_THRESHOLD + 0.01)]
 
@@ -152,10 +127,6 @@ def test_pinned_neighbour_never_reinforced_by_capture_turn(driver, store, monkey
         f"a pinned neighbour; got {result}"
     )
 
-    # The pinned record's hebbian self-loop edge weight must be unchanged —
-    # reinforce_record was never invoked, so no edge-weight mutation occurred.
-    # The turn must fall through to a normal insert (which the write-time
-    # gate then independently protects).
     rows = list(store.iter_records())
     surfaces = [r.literal_surface for r in rows]
     assert "alice identity anchor — never merge" in surfaces, (
@@ -171,10 +142,6 @@ def test_pinned_neighbour_never_reinforced_by_capture_turn(driver, store, monkey
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_non_pinned_neighbour_still_reinforced_regression(driver, store, monkeypatch):
-    """Regression guard: a NON-pinned neighbour at cos >= DEDUP_COS_THRESHOLD
-    is still reinforced and 'reinforced' is returned — unchanged behaviour.
-    This must stay GREEN before and after the never_merge guard lands.
-    """
     _select_driver(driver, monkeypatch)
 
     existing_id = uuid4()
@@ -224,10 +191,6 @@ def _random_vec(seed: int) -> list[float]:
 
 
 def test_salience_correction_recoverable(tmp_path):
-    """A wrongly-set salience_level is recoverable: correcting it back to
-    unflagged removes the rank boost on the next recall, with never_merge and
-    pinned untouched throughout the correction.
-    """
     store = MemoryStore(path=tmp_path / "salience-correction-store")
     embedder = Embedder()
     target_vec = list(embedder.embed("a decision worth remembering clearly"))
@@ -294,9 +257,6 @@ def test_salience_correction_recoverable(tmp_path):
 
 
 def test_salience_wrong_record_isolated_from_others(tmp_path):
-    """A salience_level set on the wrong record never alters, merges, or
-    drops any OTHER record -- neither its stored row nor its recall score.
-    """
     store = MemoryStore(path=tmp_path / "salience-isolation-store")
     embedder = Embedder()
 
@@ -371,9 +331,6 @@ def test_salience_wrong_record_isolated_from_others(tmp_path):
 
 
 def test_salience_correction_writes_only_salience_column(tmp_path):
-    """salience_direct writes ONLY the salience_level column -- every other
-    field, specifically pinned and never_merge, is unchanged.
-    """
     store = MemoryStore(path=tmp_path / "salience-column-scope-store")
     rid = uuid4()
     record = _make_record(rid, "a record with everything set to a non-default baseline")
@@ -392,9 +349,6 @@ def test_salience_correction_writes_only_salience_column(tmp_path):
     after = store.get(rid)
     assert after.salience_level == "critical"
 
-    # provenance is expected to change: salience_direct best-effort appends a
-    # traceability entry, mirroring pin_direct -- it is not part of the
-    # `values={"salience_level": level}` UPDATE dict itself.
     changed_fields = [
         f for f in (
             "literal_surface", "tier", "embedding", "community_id", "centrality",

@@ -1,10 +1,3 @@
-"""Read-only characterizer of `memory_recall` `tool_result.content` shapes.
-
-Walks transcript `.jsonl` files, pairs each `memory_recall` tool_use with its
-tool_result, and classifies the result's `content` into a stable shape key.
-Opens no store, imports no embedder, writes nothing back to any transcript --
-the histogram this emits is the evidence gate for the parser's coverage set.
-"""
 from __future__ import annotations
 
 import argparse

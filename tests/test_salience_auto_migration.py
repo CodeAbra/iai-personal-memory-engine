@@ -1,6 +1,3 @@
-"""One-time, marker-gated activation of ``backfill_salience`` from the sleep
-pipeline. Hermetic only -- no live store is ever opened by this file.
-"""
 from __future__ import annotations
 
 import argparse
@@ -34,9 +31,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _make_pipeline(store, tmp_path: Path) -> SleepPipeline:
-    """Every construction is scoped to tmp_path -- a pipeline built with the
-    default (real) lifecycle-state path would read/write the actual
-    ~/.iai-mcp/lifecycle_state.json, which no test may touch."""
     return SleepPipeline(
         store=store,
         lifecycle_state_path=tmp_path / "lifecycle_state.json",
@@ -88,15 +82,6 @@ def _delete_native_stamp(store: MemoryStore) -> None:
 
 
 def _seed_legacy_corpus(store: MemoryStore) -> list[MemoryRecord]:
-    """A pre-producer corpus: every row landed as ``unflagged`` with no
-    entity/AAAK coverage, as if captured before salience classification and
-    the native stamp both existed. One directive row must be promotable by
-    the composite.
-
-    The store's own construction stamps it native (zero live records at
-    open) before any row is inserted here -- deleting that stamp after
-    seeding is what makes the store genuinely legacy-shaped: content
-    present, no provenance stamp, no done marker."""
     rows = [
         _rec(0, text="deploy the release before the end of the day", directive=True),
         _rec(1, text="alice prefers tea over coffee"),
@@ -105,9 +90,6 @@ def _seed_legacy_corpus(store: MemoryStore) -> list[MemoryRecord]:
     for r in rows:
         store.insert(r)
     flush_record_buffer(store)
-    # Force the legacy shape explicitly: clear any capture-time salience/
-    # entity signal a fresh insert might already have earned, simulating a
-    # corpus that predates classify_salience.
     with store.db._conn_lock:
         placeholders = ",".join("?" for _ in rows)
         store.db._conn.execute(
@@ -129,13 +111,6 @@ def _marker_row(store: MemoryStore, key: str):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_fresh_store_takes_zero_backfill(driver, tmp_path, monkeypatch):
-    """The load-bearing acceptance test: a store born under a
-    salience-aware binary (native stamp written at zero-live-record
-    construction) whose captured records are ALL legitimately unflagged
-    must take zero pre-write snapshot and zero backfill sweep on its first
-    sleep cycle. Fails red against a gate keyed on the classification value,
-    which cannot tell a never-migrated legacy row from a legitimately
-    unflagged modern one."""
     _select_driver(driver, monkeypatch)
     store_root = tmp_path / "store"
     store = MemoryStore(path=store_root)
@@ -176,13 +151,6 @@ def test_fresh_store_takes_zero_backfill(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_stamp_native_refrains_on_content_store(driver, tmp_path, monkeypatch):
-    """The inverse of the acceptance test, and the only test that exercises
-    the branch that keeps real legacy stores migrating: a store carrying
-    live records with neither marker present must NOT be stamped native by
-    a direct call. A wrong refrain branch would stamp every content-bearing
-    store native, silently no-op every real legacy store, and the
-    fresh-store test above would still pass (it fabricates its own
-    precondition)."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / "store")
     _seed_legacy_corpus(store)
@@ -199,14 +167,6 @@ def test_stamp_native_refrains_on_content_store(driver, tmp_path, monkeypatch):
 def test_stamp_native_refrains_on_store_with_only_tombstoned_rows(
     driver, tmp_path, monkeypatch,
 ):
-    """A store whose only rows are tombstoned (zero LIVE rows, but content
-    physically present in ``records``) must NOT be stamped native. The
-    probe checks for ANY row, not just live ones: a tombstoned row can
-    later be restored (e.g. ``compact_hippo``'s pinned/never-decay
-    untombstone), so a live-only probe re-sampled on every store open could
-    land in a transient zero-live-row window, wrongly stamp the store
-    native, and the later-restored row would then never take the one-time
-    backfill."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / "store")
     rows = _seed_legacy_corpus(store)
@@ -245,8 +205,6 @@ def test_auto_migration_runs_once_on_legacy_corpus(driver, tmp_path, monkeypatch
 
     pipeline = _make_pipeline(store, tmp_path)
 
-    # interrupt_check=None short-circuits _check_interrupt before any state
-    # I/O, so this exercises exactly the migration gate + backfill call.
     done, payload = pipeline._step_salience_auto_migration(None)
 
     assert done is True
@@ -265,8 +223,6 @@ def test_auto_migration_runs_once_on_legacy_corpus(driver, tmp_path, monkeypatch
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_gate_short_circuits_before_any_backfill_call(driver, tmp_path, monkeypatch):
-    """Marker-present path never calls backfill_salience -- proven by
-    patching it to raise if invoked."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / "store")
     _seed_legacy_corpus(store)
@@ -292,20 +248,6 @@ def test_gate_short_circuits_before_any_backfill_call(driver, tmp_path, monkeypa
 
 
 def test_gate_never_probes_salience_level_value():
-    """The gate consults only provenance markers -- never the classification
-    value, which cannot distinguish a never-migrated row from a
-    legitimately-unflagged modern one (the defect this redesign closes).
-
-    Walks the AST rather than substring-matching the source text: a plain
-    substring check only catches one exact spelling of the defective
-    predicate and would pass right past 'salience_level=?' or an IN(...)
-    variant. String literals inside docstrings/comments are not AST string
-    constants in executable positions the same way SQL literals are, but to
-    stay unambiguous this scans every string constant in the module and
-    fails on ANY occurrence of the identifier -- so the invariant is "the
-    identifier never appears in code the interpreter evaluates as data",
-    which is what a SQL predicate is and a docstring's prose is not (prose
-    lives in the docstring's own leading string, extracted separately)."""
     import ast
     import inspect
 
@@ -357,10 +299,6 @@ def test_sleep_step_present_in_all_five_structures(tmp_path):
 
 
 def test_interrupt_returns_false_empty_payload(tmp_path):
-    """An interrupt at step entry mirrors every sibling step's contract:
-    (False, {}) leaves the resume index at the prior step, which already
-    saved its own progress -- so the next cycle re-enters only this tail
-    step without skipping or losing any earlier work."""
     pipeline = _make_pipeline(None, tmp_path)
     done, payload = pipeline._step_salience_auto_migration(lambda: True)
     assert done is False
@@ -376,10 +314,6 @@ def test_no_store_never_raises(tmp_path):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_manual_apply_sets_done_marker(driver, tmp_path, monkeypatch):
-    """Manual and auto migration converge on one marker: a successful
-    operator --apply run sets the same done marker the sleep-step gate
-    reads, so neither path re-triggers the other's backfill. A dry-run
-    must never write it."""
     from iai_mcp.cli._maintenance import cmd_salience_backfill
 
     _select_driver(driver, monkeypatch)
@@ -412,10 +346,6 @@ def test_manual_apply_sets_done_marker(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_manual_apply_on_native_store_never_sets_done_marker(driver, tmp_path, monkeypatch):
-    """The done and native markers are mutually exclusive: an operator
-    running --apply against a store that is already born-native must not
-    end up with both markers set. The doctor must then still report the
-    native state, not a done-and-hidden run."""
     from iai_mcp.cli._maintenance import cmd_salience_backfill
 
     _select_driver(driver, monkeypatch)
@@ -445,8 +375,6 @@ def test_manual_apply_on_native_store_never_sets_done_marker(driver, tmp_path, m
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_second_run_after_success_is_zero_mutation_noop(driver, tmp_path, monkeypatch):
-    """After a successful migration, a second run performs zero record
-    mutations and never calls backfill_salience again."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / "store")
     _seed_legacy_corpus(store)
@@ -469,9 +397,6 @@ def test_second_run_after_success_is_zero_mutation_noop(driver, tmp_path, monkey
 def test_fault_injected_failure_never_blocks_recall_or_quarantines(
     driver, tmp_path, monkeypatch,
 ):
-    """A fault-injected backfill failure never raises into the sleep
-    pipeline (no 3-strike quarantine), leaves the done marker UNSET, and
-    the store still answers recall while the migration is incomplete."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / "store")
     rows = _seed_legacy_corpus(store)
@@ -495,8 +420,6 @@ def test_fault_injected_failure_never_blocks_recall_or_quarantines(
         "a failed attempt must leave the done marker unset"
     )
 
-    # Recall stays daemon-independent: the store answers reads correctly
-    # while the migration is incomplete.
     still_there = store.get(rows[0].id)
     assert still_there is not None
     assert still_there.literal_surface == rows[0].literal_surface
@@ -504,9 +427,6 @@ def test_fault_injected_failure_never_blocks_recall_or_quarantines(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_literal_surface_decrypted_plaintext_unchanged(driver, tmp_path, monkeypatch):
-    """Every record's decrypted literal_surface is byte-identical
-    before and after the migration -- metadata-only, never touching the
-    encrypted plaintext field."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / "store")
     rows = _seed_legacy_corpus(store)
@@ -527,11 +447,6 @@ def test_literal_surface_decrypted_plaintext_unchanged(driver, tmp_path, monkeyp
 def test_bounded_give_up_after_max_attempts_with_crash_order_proof(
     driver, tmp_path, monkeypatch,
 ):
-    """A persistently-failing store stops auto-retrying after MAX_ATTEMPTS
-    (no further backfill call, no further snapshot). The attempts counter
-    is proven committed BEFORE each backfill call -- the raiser reads it
-    back from _hippo_meta at call time and must already see the
-    incremented value, proving the counter survives a hard crash mid-call."""
     from iai_mcp.migrate._salience_auto_migration import _ATTEMPTS_KEY, MAX_ATTEMPTS
 
     _select_driver(driver, monkeypatch)
@@ -575,9 +490,6 @@ def test_bounded_give_up_after_max_attempts_with_crash_order_proof(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_failed_attempt_removes_only_its_own_snapshot(driver, tmp_path, monkeypatch):
-    """Each failed attempt cleans up the pre-write snapshot it itself
-    created; across MAX_ATTEMPTS failures the store accumulates zero
-    leftover auto-migration snapshots."""
     from iai_mcp.migrate._salience_auto_migration import MAX_ATTEMPTS
 
     _select_driver(driver, monkeypatch)
@@ -612,8 +524,6 @@ def test_failed_attempt_removes_only_its_own_snapshot(driver, tmp_path, monkeypa
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_pre_existing_snapshot_survives_a_failed_attempt(driver, tmp_path, monkeypatch):
-    """A pre-existing (manual) snapshot dir present before a failing attempt
-    is left untouched by that attempt's cleanup."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / "store")
     _seed_legacy_corpus(store)
@@ -639,11 +549,6 @@ def test_pre_existing_snapshot_survives_a_failed_attempt(driver, tmp_path, monke
 def test_pre_run_enumeration_oserror_disables_cleanup_fail_closed(
     driver, tmp_path, monkeypatch,
 ):
-    """A transient OSError enumerating pre-existing snapshot dirs before a
-    failing attempt must disable that attempt's cleanup entirely, never
-    fall back to treating "unknown" as "empty" -- an empty-set fallback
-    would make the failed attempt's cleanup treat every existing snapshot,
-    including a pre-existing manual one, as newly created and delete it."""
     from iai_mcp.migrate import _salience_auto_migration as mod
 
     _select_driver(driver, monkeypatch)
@@ -653,12 +558,6 @@ def test_pre_run_enumeration_oserror_disables_cleanup_fail_closed(
     manual_snap = Path(store.root) / "hippo-pre-salience-backfill-manual-20260101T000000Z"
     manual_snap.mkdir()
 
-    # Raise ONLY on the pre-run ("before") call, then delegate to the real
-    # enumeration for any later call -- a patch that raises unconditionally
-    # would make _cleanup_new_snapshot_dirs's own inner `except OSError:
-    # return` swallow the raise on ITS "after" enumeration too, so the test
-    # would pass even with the fail-open bug restored (before=set()) and
-    # prove nothing about the fail-closed sentinel.
     real_list_snapshot_dirs = mod._list_snapshot_dirs
     calls = {"n": 0}
 
@@ -705,12 +604,6 @@ def test_pre_run_enumeration_oserror_disables_cleanup_fail_closed(
 def test_partial_backfill_errors_block_done_marker_and_keep_attempts(
     driver, tmp_path, monkeypatch,
 ):
-    """A backfill that returns normally with a non-empty per-record
-    ``errors`` list must not be treated as fully done: the done marker
-    stays unset and the attempts counter (already incremented before the
-    call) stays incremented, so a persistently-failing record eventually
-    reaches the bounded gave_up state via retry instead of silently
-    vanishing into a false "done" state."""
     from iai_mcp.migrate._salience_auto_migration import _ATTEMPTS_KEY
 
     _select_driver(driver, monkeypatch)
@@ -753,11 +646,6 @@ def test_partial_backfill_errors_block_done_marker_and_keep_attempts(
 def test_entity_backfill_errors_block_done_marker_on_auto_path(
     driver, tmp_path, monkeypatch,
 ):
-    """A backfill whose top-level ``errors`` is empty but whose embedded
-    ``entity_backfill["errors"]`` is non-empty must gate the done marker
-    exactly like a top-level salience error: the auto (nightly) path must
-    not diverge from the manual ``--apply`` path on which error signal it
-    trusts."""
     from iai_mcp.migrate._salience_auto_migration import _ATTEMPTS_KEY
 
     _select_driver(driver, monkeypatch)
@@ -800,11 +688,6 @@ def test_entity_backfill_errors_block_done_marker_on_auto_path(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_snapshot_survives_a_post_backfill_failure(driver, tmp_path, monkeypatch):
-    """If backfill_salience SUCCEEDS but a subsequent step (the done-marker
-    write) raises, the snapshot must be KEPT -- that run already mutated
-    the store, so its snapshot is the load-bearing rollback point. Cleanup
-    is scoped strictly to the backfill call's own failure, never to steps
-    after it."""
     from iai_mcp.migrate import _salience_auto_migration as mod
 
     _select_driver(driver, monkeypatch)
@@ -828,9 +711,6 @@ def test_snapshot_survives_a_post_backfill_failure(driver, tmp_path, monkeypatch
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_stale_attempts_and_last_error_cleared_on_success(driver, tmp_path, monkeypatch):
-    """Attempts and last-error metadata from prior failed attempts are
-    cleared once a run finally succeeds -- a fresh nightly cycle after
-    recovery starts from a clean slate, not a stale failure count."""
     from iai_mcp.migrate._salience_auto_migration import _ATTEMPTS_KEY, _LAST_ERROR_KEY
 
     _select_driver(driver, monkeypatch)
@@ -848,7 +728,7 @@ def test_stale_attempts_and_last_error_cleared_on_success(driver, tmp_path, monk
     assert _marker_row(store, _ATTEMPTS_KEY) is not None
     assert _marker_row(store, _LAST_ERROR_KEY) is not None
 
-    monkeypatch.undo()  # restore the real backfill_salience
+    monkeypatch.undo()
     succeeded = run_salience_auto_migration(store)
     assert succeeded["status"] == "migrated"
 

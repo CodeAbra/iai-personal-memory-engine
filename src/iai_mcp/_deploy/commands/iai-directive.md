@@ -33,7 +33,7 @@ and report its output verbatim.
 ## Remove a standing order by id
 
 If `$ARGUMENTS` is `remove <id>`, do not run any command and do not send
-the removal marker yourself -- only a genuine turn the user themselves
+the removal marker yourself -- only a turn the user themselves
 types can retire a directive. Instead, tell the user to type (or paste)
 the following line as their own next message, substituting the given
 `<id>`:

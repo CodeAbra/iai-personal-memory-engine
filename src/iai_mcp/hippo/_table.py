@@ -1,5 +1,3 @@
-"""Table-level CRUD, query, and merge-insert classes for the Hippo storage backend."""
-
 from __future__ import annotations
 
 import contextlib
@@ -19,10 +17,6 @@ from iai_mcp.hippo import _schema
 
 _log = logging.getLogger(__name__)
 
-#: Column identifiers are interpolated into generated SQL (add / update /
-#: merge_insert). Values are always parameterized and table names validated, but
-#: column names come from caller-supplied row dicts, so they are validated to the
-#: same identifier grammar as a defense-in-depth guard against injection.
 _COLUMN_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -34,9 +28,6 @@ def _validate_columns(cols: "list[str]") -> "list[str]":
             )
     return cols
 
-#: Bound on snapshot reopen attempts when a concurrent WAL checkpoint fences a
-#: streaming scan mid-drain. Mirrors the RO-pool's borrow()-level bound; a real
-#: fence resolves on one reopen, the bound only stops a pathological flap.
 _MAX_DRAIN_FENCE_ATTEMPTS = 8
 
 
@@ -204,12 +195,6 @@ _DDL_EVENTS_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_events_kind    ON events(kind)",
     "CREATE INDEX IF NOT EXISTS idx_events_ts      ON events(ts)",
     "CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id)",
-    # Composite index serving `WHERE kind = ? ORDER BY ts DESC LIMIT ?`
-    # (query_events). On the stdlib driver this removes the ORDER BY
-    # filesort. On the native engine, multi-column CREATE INDEX captures
-    # only the leading column in its catalog, so this degrades to a
-    # leading-column (kind) index there -- a no-harm add, not a filesort
-    # removal on that driver.
     "CREATE INDEX IF NOT EXISTS idx_events_kind_ts ON events(kind, ts)",
 ]
 
@@ -350,13 +335,6 @@ def _encode_embedding(vec: list[float] | np.ndarray | None) -> bytes | None:
     return np.array(vec, dtype=np.float32).tobytes()
 
 
-#: Buffer types a stored BLOB cell may arrive as across drivers. The stdlib
-#: sqlite3 driver returns BLOBs as ``bytes``; the projected-scan zero-copy path
-#: of the engine driver returns them as ``memoryview`` slices into the mapped
-#: page. ``np.frombuffer`` reads all three losslessly, so the embedding decode
-#: must accept the whole set — otherwise a memoryview falls through the decode
-#: gate and is consumed downstream as a raw byte sequence (a 384-float vector
-#: mis-read as its 1536 raw bytes), corrupting the recall cosine math.
 _BLOB_TYPES = (bytes, bytearray, memoryview)
 
 
@@ -364,9 +342,6 @@ def _decode_embedding(blob: "bytes | bytearray | memoryview | None") -> list[flo
     if blob is None:
         return None
     if isinstance(blob, memoryview) and (blob.format not in ("B", "b", "c") or blob.itemsize != 1):
-        # Non-byte-format or strided memoryview: cast to a flat byte view so any
-        # future typed/strided view raises loudly (TypeError/ValueError from cast)
-        # rather than silently mis-decoding. Zero cost on the real format-'B' path.
         blob = blob.cast("B")
     return np.frombuffer(blob, dtype=np.float32).tolist()
 
@@ -379,12 +354,6 @@ def _encode_row_for_insert(row: dict) -> dict:
 
 
 def _tags_from_json(tags_json: "str | None") -> list[str]:
-    """Parse a ``tags_json`` cell into a list of tag strings.
-
-    Malformed or empty input yields an empty list rather than raising, so a
-    write-seam tag-index maintenance call never aborts the record write it is
-    attached to.
-    """
     if not tags_json:
         return []
     import json as _json
@@ -402,22 +371,7 @@ def _upsert_record_tags(
     record_id: str,
     tags_json: "str | None",
 ) -> None:
-    """Upsert ``record_tags`` rows for one record's tag list.
-
-    Must be called while the caller already holds ``_conn_lock`` (and, for the
-    ``records`` insert path, ``_hnsw_lock``) and is inside the same logical
-    write transaction as the record write it accompanies — this function does
-    not acquire any lock itself and does not commit. Uses
-    ``ON CONFLICT (record_id, tag) DO NOTHING`` (the record_tags table is
-    all-key columns, so there is nothing to update on a conflict) — never a
-    plain ``INSERT`` that would raise on a duplicate.
-
-    Failures are swallowed: a tag-index maintenance fault must not abort the
-    record write it accompanies. ``find_record_by_tag`` degrades to the
-    LIKE-scan fallback if the index ever falls out of sync (differential
-    tested), so a missed upsert here is a bounded correctness risk, not a
-    crash.
-    """
+    """Failures are swallowed: a tag-index maintenance fault must not abort the record write it accompanies."""
     tags = _tags_from_json(tags_json)
     if not tags:
         return
@@ -427,25 +381,14 @@ def _upsert_record_tags(
             " ON CONFLICT (record_id, tag) DO NOTHING",
             [(record_id, tag) for tag in tags],
         )
-    except Exception:  # noqa: BLE001 -- tag-index maintenance must not abort the write
+    except Exception:  # noqa: BLE001
         _log.debug("record_tags upsert failed for record_id=%s", record_id, exc_info=True)
 
 
 def _delete_record_tags(conn: Any, record_id: str) -> None:
-    """Delete every ``record_tags`` row for ``record_id``.
-
-    Called only from a HARD delete of the record itself (``HippoTable.delete``
-    on the ``records`` table) — never from a soft tombstone, which does not
-    remove the row from ``records`` and must not remove it from the tag index
-    either (matches the pre-existing ``find_record_by_tag`` LIKE-scan, which
-    never filtered on ``tombstoned_at``). Must be called while the caller
-    already holds ``_conn_lock`` and is inside the same transaction as the
-    record delete. Failures are swallowed for the same reason as
-    ``_upsert_record_tags``.
-    """
     try:
         conn.execute("DELETE FROM record_tags WHERE record_id = ?", (record_id,))
-    except Exception:  # noqa: BLE001 -- tag-index maintenance must not abort the delete
+    except Exception:  # noqa: BLE001
         _log.debug("record_tags delete failed for record_id=%s", record_id, exc_info=True)
 
 
@@ -459,12 +402,6 @@ def _decode_df_embedding(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _decode_raw_row_embedding(row: dict) -> dict:
-    """Row-dict twin of ``_decode_df_embedding`` for a plain dict fetch (no
-    DataFrame). ``_from_row`` does not decode the embedding BLOB itself
-    (it does ``list(row["embedding"])``), so any row-dict fed to it must
-    arrive with the embedding column already turned into a plain float list —
-    otherwise a 384-d vector is mis-read as its 1536 raw bytes.
-    """
     emb_raw = row.get("embedding")
     if isinstance(emb_raw, _BLOB_TYPES):
         decoded = _decode_embedding(emb_raw)
@@ -478,26 +415,11 @@ def _rows_to_df(
     cursor: Any,
     rows: "list",
 ) -> pd.DataFrame:
-    """Build a DataFrame from a raw cursor fetch without pandas' SQL introspection.
-
-    ``pd.read_sql_query`` re-issues type discovery and emits a DBAPI-compat
-    warning on every call; on the recall hot path that per-call materialization
-    is the dominant cost. Constructing the frame directly from the cursor
-    description + fetched rows yields the same columns (in select order) and the
-    same row values, while skipping the introspection round-trip. The embedding
-    BLOB is decoded by ``_decode_df_embedding`` exactly as on the read_sql path.
-    """
     if cursor.description is None:
         return pd.DataFrame()
     columns = [d[0] for d in cursor.description]
     if not rows:
         return pd.DataFrame(columns=columns)
-    # Materialise each row as a positional value tuple. Both row factories
-    # (stdlib ``sqlite3.Row`` and the engine's ``LilliBrainRow``) iterate as
-    # values in column-declaration order, so ``tuple(r)`` is the column-aligned
-    # value sequence. Going through tuples (rather than handing dict-subclass
-    # rows to ``from_records``) keeps the column projection identical on both
-    # drivers regardless of pandas' record-vs-mapping detection.
     df = pd.DataFrame.from_records([tuple(r) for r in rows], columns=columns)
     return _decode_df_embedding(df)
 
@@ -531,8 +453,6 @@ def _normalize_to_row_list(data: Any) -> list[dict]:
         return data
     if isinstance(data, pd.DataFrame):
         return data.to_dict(orient="records")
-    # Duck-typed row carrier: our own Table/RecordBatch and any external
-    # columnar table alike expose to_pylist() -> list[dict].
     to_pylist = getattr(data, "to_pylist", None)
     if callable(to_pylist):
         return to_pylist()
@@ -698,11 +618,6 @@ class HippoTable:
                                 emb_vec = np.array(emb_raw, dtype=np.float32).reshape(1, -1)
                                 db._hnsw.add_items(emb_vec, np.array([vec_label], dtype=np.int64))
                                 if db._ann_journal is not None:
-                                    # A rebuild is between snapshot and swap:
-                                    # journal this add so the swapped-in buffer
-                                    # AND its label map replay it (else the
-                                    # record vanishes from ANN until the next
-                                    # rebuild).
                                     db._ann_journal.append(
                                         ("add", emb_vec, vec_label, str(r["id"]))
                                     )
@@ -711,11 +626,6 @@ class HippoTable:
                             db._maybe_resize()
                             _upsert_record_tags(self._conn, str(r["id"]), r.get("tags_json"))
                 if db._write_counter > 0 and db._write_counter % HNSW_SAVE_INTERVAL == 0:
-                    # Time-throttled: the save serializes the WHOLE index under
-                    # _hnsw_lock, so a large drain hitting the count interval
-                    # every 200 rows would stall concurrent recalls repeatedly.
-                    # The disk file is a boot accelerator, not the source of
-                    # truth — five-minute granularity loses nothing durable.
                     import time as _t
                     _last = getattr(db, "_last_periodic_save_mono", 0.0)
                     if (_t.monotonic() - _last) >= 300.0:
@@ -734,15 +644,6 @@ class HippoTable:
         from iai_mcp.hippo import _txn, _ENCRYPTED_RECORD_COLUMNS, _ENCRYPTED_EVENTS_COLUMNS
         if not values:
             return
-        # Primary enforcement: values arrive here as a column-name-keyed
-        # mapping, so this check is precise with zero SQL-parsing fragility.
-        # events content is write-once except the encryption envelope
-        # column (key-rotation / redaction ciphertext swap); an unknown
-        # column fails closed, so a new content column stays protected
-        # until deliberately added to _ENCRYPTED_EVENTS_COLUMNS. The
-        # connection-layer regex in hippo/_db.py is a best-effort backstop
-        # for raw _conn.execute paths that bypass this class entirely -- it
-        # does not claim completeness.
         if self._name == "events":
             mutable_cols = set(_ENCRYPTED_EVENTS_COLUMNS)
             forbidden_cols = set(values) - mutable_cols
@@ -755,20 +656,6 @@ class HippoTable:
                     "mutable events column, extend _ENCRYPTED_EVENTS_COLUMNS "
                     "in hippo/__init__.py deliberately."
                 )
-        # literal_surface is write-once by CONTENT, not by ciphertext
-        # encoding: key rotation / redaction legitimately rewrites it as a
-        # ciphertext swap (encrypt_field(same plaintext, new key)). The
-        # discriminator is the shape of the value the CALLER submitted --
-        # every legitimate writer in this codebase pre-encrypts before
-        # calling update() (or accepts an idempotent pass-through encrypt
-        # below), so an un-encrypted submitted value is unambiguously a
-        # content rewrite attempt. is_encrypted() only proves the value
-        # went through encrypt_field, NOT that it decrypts to the same
-        # plaintext already stored -- a caller that encrypts genuinely new
-        # content passes this check too. Checked on the RAW submitted
-        # value, before the pass-through-or-encrypt step below, or a
-        # plaintext value would silently become "encrypted" and defeat
-        # this check.
         if "literal_surface" in values:
             from iai_mcp.crypto import is_encrypted
             if not is_encrypted(values["literal_surface"]):
@@ -822,26 +709,6 @@ class HippoTable:
                 self._conn.execute(stmt, list(encoded_values.values()))
 
     def update_many_by_id(self, rows: "list[tuple[str, dict[str, Any]]]") -> int:
-        """Update many rows by id under ONE durable commit.
-
-        Every statement is `... WHERE id = ?` because each row carries a
-        distinct SET payload (heterogeneous per-row values), which no
-        set-based UPDATE can express; the id-keyed statement rides the
-        engine's id-index point lookup, and the single wrapping transaction
-        pays one fsync for the whole batch instead of one per statement.
-        Encryption semantics match
-        update(): encrypted columns are AAD-bound to the row id. Column
-        names are validated against the table's real column set BEFORE the
-        transaction opens — the engine silently accepts an unknown SET
-        column, and at bulk scale that would be a silently-empty batch
-        reporting full success. `embedding` is refused: this seam performs
-        no ANN index maintenance, and a bulk write through it would desync
-        the vector index.
-
-        Returns the sum of engine-reported matched-row counts; a driver
-        without a usable rowcount degrades the sum to a per-statement
-        upper bound.
-        """
         from iai_mcp.hippo import _txn, _ENCRYPTED_RECORD_COLUMNS, _ENCRYPTED_EVENTS_COLUMNS
         if not rows:
             return 0
@@ -926,10 +793,6 @@ class HippoTable:
 
     def delete(self, where: str) -> None:
         from iai_mcp.hippo import _txn
-        # Primary enforcement: no legitimate path deletes events rows --
-        # tombstone instead. Unlike update(), DELETE has no column concept
-        # to allow-list; the ban is unconditional. See update()'s guard
-        # above for the column-precise events content rule.
         if self._name == "events":
             raise errors.CanonicalSourceViolation(
                 "events table is append-only: HippoTable.delete() refused"
@@ -952,9 +815,6 @@ class HippoTable:
                     except RuntimeError:
                         pass
                     if db._ann_journal is not None:
-                        # Journal the delete so an in-flight rebuild's snapshot
-                        # (which may still contain this row) does not resurrect
-                        # it in the swapped-in buffer or label map.
                         db._ann_journal.append(("del", None, label, str(row["id"])))
                     db._label_map.pop(str(row["id"]), None)
             return
@@ -1048,28 +908,14 @@ class HippoTable:
             existing.discard(col)
 
 
-#: Per-statement id ceiling for the chunked vec_label resolution below:
-#: bounds each IN (...) list under the lilli engine's MAX_IN_LIST_SIZE=1000
-#: parser cap. Defined locally — hippo is the lower layer, so this does not
-#: import store/_store.py's _GET_BATCH_CHUNK.
 _IN_LIST_CHUNK = 400
 
-#: Columns the rank-tier decode (_from_row_rank_view in store/_store.py)
-#: never reads. Dropping them from the rank-tier vec_label IN(...) fetch is a
-#: no-op on the decoded output; full-decode callers keep every column.
 _ANN_RANK_VIEW_EXCLUDED_COLUMNS = frozenset(
     {"profile_modulation_gain_json", "provenance_json"}
 )
 
 
 def _resolve_rank_view_projection_sql(db: Any, conn: Any, table_name: str) -> str:
-    """Column list for the rank-tier vec_label IN(...) fetch.
-
-    Resolved from the live schema (PRAGMA table_info), never a hardcoded
-    column literal — a store that has not migrated onto a newer column is
-    never asked to SELECT one it does not have. Cached on *db* per table
-    name: one PRAGMA per HippoDB instance lifetime, not per fetch.
-    """
     cache = getattr(db, "_ann_rank_view_projection_cache", None)
     if cache is None:
         cache = {}
@@ -1116,9 +962,6 @@ class HippoQuery:
         return self
 
     def select_rank_view(self) -> "HippoQuery":
-        """Narrow the ANN vec_label IN(...) fetch to the rank-tier column
-        set (see _ANN_RANK_VIEW_EXCLUDED_COLUMNS). Only _ann_knn_fetch_core
-        reads this flag; a no-op on any non-ANN query."""
         self._rank_view_projection = True
         return self
 
@@ -1164,19 +1007,6 @@ class HippoQuery:
         self,
         substage_timings: "dict | None" = None,
     ) -> "tuple[Any, list, dict[int, float]] | None":
-        """Run the knn_query + vec_label row fetch shared by every ANN output
-        shape (DataFrame or row-dict). Returns ``None`` on every "no
-        neighbours" outcome (empty index, RuntimeError, empty label result),
-        matching ``_ann_to_pandas``'s empty-DataFrame returns exactly so both
-        output shapes degrade identically.
-
-        *substage_timings*, when given, accumulates
-        ``escalation_knn_query_ms`` (the native vector-index scan) and
-        ``escalation_inlist_fetch_ms`` (the chunked SQL vec_label
-        resolution) as additive milliseconds. Opt-in caller-owned dict
-        (currently only the confidence-escalation widen supplies one);
-        zero overhead when None.
-        """
         db = self._ann_db
         k = self._limit_val if self._limit_val is not None else 10
 
@@ -1184,18 +1014,10 @@ class HippoQuery:
             active_count = len(db._label_map)
             if active_count == 0:
                 return None
-            # Clamp k to the live index count, not just the label_map count —
-            # the two can diverge briefly during boot/rebuild, and asking an
-            # index for more neighbors than it holds is an error condition on
-            # some backends.
             hnsw_count = db._hnsw.get_current_count()
             k_clamped = min(k, active_count, hnsw_count)
             if k_clamped == 0:
                 return None
-            # ef handling survives from the ANN era: the exact index accepts
-            # and ignores set_ef, so this block is a no-op there, but the
-            # restore-after-query pairing stays (same lock block = atomic) in
-            # case a graph-ANN backend ever returns at larger corpus scale.
             try:
                 _cur_ef = int(getattr(db._hnsw, "ef", 0))
             except (AttributeError, TypeError, ValueError):
@@ -1212,13 +1034,6 @@ class HippoQuery:
                 distances = None
                 _k_try = k_clamped
                 _last_exc: "RuntimeError | None" = None
-                # Degrade k instead of dying: on a delete-churned index the
-                # graph can be too fragmented to reach k neighbors ("Cannot
-                # return the results in a contiguous 2D array") even with
-                # ef >= k. Half the requested neighbors beat an EMPTY lane —
-                # an empty return silently drops ANN from recall (both the
-                # ranking quality and the escalation paths) until the next
-                # full rebuild.
                 _knn_t0 = time.perf_counter() if substage_timings is not None else 0.0
                 while _k_try >= 1:
                     try:
@@ -1235,9 +1050,6 @@ class HippoQuery:
                         + (time.perf_counter() - _knn_t0) * 1000.0
                     )
                 if labels is None:
-                    # Defensive: treat a query raise as "no neighbors found"
-                    # so the insert path's pattern-separation gate can
-                    # proceed instead of failing the whole capture.
                     _log.warning(
                         "vector-index knn_query failed at every k down from "
                         "%d (index_count=%d, active_count=%d); returning "
@@ -1254,17 +1066,11 @@ class HippoQuery:
                 if _ef_was_set:
                     try:
                         from iai_mcp.hippo import RECALL_INDEX_EF
-                        # Always restore once we raised ef. When the prior value
-                        # was unreadable, fall back to a known-safe default rather
-                        # than leaving the shared index at the elevated big-k ef,
-                        # which would slow every later recall until the next rebuild.
                         db._hnsw.set_ef(_cur_ef if _cur_ef > 0 else RECALL_INDEX_EF)
                     except (AttributeError, RuntimeError):
                         pass
 
         flat_labels: list[int] = labels[0].tolist()
-        # Clamp cosine distance to its mathematical range — the BLAS backend
-        # can produce sub-epsilon negatives on Linux.
         flat_distances: list[float] = [
             max(0.0, min(2.0, float(d))) for d in distances[0]
         ]
@@ -1276,32 +1082,6 @@ class HippoQuery:
         if self._where_clauses:
             where_suffix = " AND " + " AND ".join(f"({c})" for c in self._where_clauses)
 
-        # This vec_label IN lookup runs through db.ro_conn() — a pooled
-        # lock-free reader on the lilli driver (never touches _conn_lock), or
-        # the shared self._conn under _conn_lock as a fallback (stdlib driver,
-        # kill-switch, or any pool-acquisition failure) — NOT the
-        # _open_snapshot_conn path (only to_batches uses that). When the
-        # daemon is up self._conn is the read-write writer that already ran
-        # _ensure_tables (index present); when the store is opened read-only
-        # (daemon down / reader process) self._conn is the read-only engine
-        # connection that gets the index via meta.replay.
-        #
-        # Chunked at _IN_LIST_CHUNK, all chunks on ONE borrowed connection
-        # (mirrors get_batch's single-borrow / several-statements shape).
-        # Description is captured as VALUES via SimpleNamespace below, never
-        # a live chunked cursor — chunk cursors are not stable once a later
-        # statement executes on a shared lilli connection.
-        #
-        # Deduplicated before chunking: the pre-chunking single `IN (...)`
-        # query matched per-row, so a repeated label resolved once even if
-        # duplicated in the list. Independent per-chunk queries lose that —
-        # dedup restores it (mirrors get_batch's seen_ids/uniq pattern).
-        #
-        # `db` is guaranteed non-None here: this function already
-        # dereferences `db._hnsw_lock` unconditionally above, and `db` is
-        # only ever populated from a `self._db is not None` check in
-        # `search()` — so a single `db.ro_conn()` borrow is the only
-        # reachable path.
         _seen_labels: set[int] = set()
         dedup_labels = [
             lbl for lbl in flat_labels if not (lbl in _seen_labels or _seen_labels.add(lbl))
@@ -1332,9 +1112,6 @@ class HippoQuery:
                 + (time.perf_counter() - _inlist_t0) * 1000.0
             )
         cur = types.SimpleNamespace(description=_first_description)
-        # Best-effort operator signal: on a read-only open whose engine meta
-        # lacks the vec_label index (un-upgraded store, no read-write boot yet),
-        # this lookup full-scans — correct but slow. Log once, never disrupt.
         if db is not None:
             _emit_gap = getattr(db, "_debug_log_readonly_index_gap", None)
             if _emit_gap is not None:
@@ -1359,34 +1136,11 @@ class HippoQuery:
             return df
 
         df["_distance"] = df["vec_label"].apply(lambda lbl: dist_map.get(int(lbl), float("nan")))
-        # kind="stable" (mergesort) preserves fetch order among tied distances
-        # and matches the row-dict twin's stable Python sort exactly — the
-        # default quicksort permutes tied blocks arbitrarily, which would make
-        # the kill-switch / per-call fail-safe return a different record set
-        # than the fast path for the identical cue whenever a tie straddles
-        # the k boundary.
         df = df.sort_values("_distance", kind="stable").reset_index(drop=True)
         return df
 
     def to_row_dicts(self, substage_timings: "dict | None" = None) -> "list[dict]":
-        """Row-dict twin of ``_ann_to_pandas`` — same knn_query + vec_label
-        fetch + distance mapping + ascending-distance sort, without building a
-        pandas DataFrame. Each dict carries the embedding BLOB already decoded
-        to a plain float list (mirroring ``_rows_to_df``'s
-        ``_decode_df_embedding`` step) so it is a drop-in feed for
-        ``MemoryStore._from_row``, which does not decode the BLOB itself.
-
-        Only defined for the ANN branch (``self._ann_vector`` set) — the
-        query_similar fast-decode caller is the sole consumer.
-
-        *substage_timings*, forwarded to ``_ann_knn_fetch_core`` and also
-        accumulating ``escalation_decode_ms`` (the row-dict build + sort
-        below) — see that method's docstring. Zero overhead when None.
-        """
         if self._ann_vector is None or self._ann_db is None:
-            # Mirrors ``to_pandas``'s ANN-branch guard: a non-ANN query has no
-            # hnsw index to knn_query against. Degrade to an empty result
-            # instead of an AttributeError on ``None._hnsw_lock``.
             return []
         core = (
             self._ann_knn_fetch_core(substage_timings=substage_timings)
@@ -1410,14 +1164,6 @@ class HippoQuery:
             row["_distance"] = dist_map.get(int(vec_label), float("nan")) if vec_label is not None else float("nan")
             rows.append(row)
 
-        # Python's list.sort() key comparisons treat NaN as neither less-than
-        # nor greater-than anything, so a NaN key never moves during a stable
-        # sort — it stays wherever it happened to land in fetch order. pandas'
-        # sort_values (the DataFrame path this mirrors) explicitly places NaN
-        # last (na_position="last" is its default). Sorting on
-        # (is_nan, distance) reproduces that ordering exactly: every non-NaN
-        # row sorts by its true distance first, and all NaN rows land after
-        # them, in their original relative (stable) order.
         rows.sort(key=lambda r: (r["_distance"] != r["_distance"], r["_distance"]))
         if substage_timings is not None:
             substage_timings["escalation_decode_ms"] = (
@@ -1445,38 +1191,18 @@ class HippoQuery:
         db = self._db
         db_path = getattr(db, "_db_path", None) if db is not None else None
         if db_path is not None:
-            # Bounded-hold discipline: a full-corpus scan must NEVER hold the
-            # shared ``_conn_lock`` across the consumer's per-batch work, or it
-            # starves every concurrent writer / index rebuild for the whole scan.
-            # Stream from a dedicated read-only snapshot connection on the same
-            # WAL file instead — it observes the committed snapshot, holds NO
-            # shared lock, and is closed when this generator is exhausted or
-            # closed. This preserves lazy streaming (one fetch per yielded batch,
-            # bounded memory) while restoring the bounded-hold invariant. The
-            # snapshot sees ciphertext ``literal_surface`` BLOBs exactly as the
-            # shared connection would; decryption stays above this layer.
+            # Bounded-hold discipline: a full-corpus scan must NEVER hold the shared
+            # ``_conn_lock`` across the consumer's per-batch work, or it starves
+            # every concurrent writer / index rebuild for the whole scan.
             yield from self._drain_snapshot_with_fence_recovery(
                 sql, batch_size, db_path
             )
         else:
-            # Detached / pre-construction table (no HippoDB, no shared
-            # connection to starve): drain the local cursor directly, unlocked.
             yield from self._drain_to_batches(sql, batch_size)
 
     def _drain_snapshot_with_fence_recovery(
         self, sql: str, batch_size: int, db_path: str
     ) -> Iterator[_schema.RecordBatch]:
-        """Stream a snapshot scan, surviving checkpoint fences mid-drain.
-
-        A concurrent WAL checkpoint invalidates an open read-only snapshot on
-        the engine driver ("read-only snapshot invalidated"). Recovery reopens
-        a fresh snapshot and re-executes the same statement; rows already
-        yielded are skipped by their ``id`` so the consumer sees each row at
-        most once. Recovery therefore requires ``id`` among the selected
-        columns UNLESS nothing was yielded yet (a clean restart). A scan
-        without ``id`` that fenced mid-drain re-raises — silently re-yielding
-        rows would be worse than failing loud.
-        """
         from iai_mcp.hippo._ro_pool import _is_snapshot_fence
 
         yielded_ids: set = set()
@@ -1522,13 +1248,6 @@ class HippoQuery:
                     conn.close()
 
     def _open_snapshot_conn(self, db_path: str) -> Any:
-        """Open a short-lived read-only connection for a lock-free scan.
-
-        Mirrors the audited daemon-down direct-access pattern: driver-aware
-        open (engine raw connection on the lilli driver, else the stdlib
-        driver), read-only, name-keyed row access. Holds no shared
-        ``_conn_lock``.
-        """
         from iai_mcp.hippo._raw_open import open_store_conn
         conn = open_store_conn(db_path, read_only=True)
         if conn is None:
@@ -1567,8 +1286,6 @@ class HippoQuery:
                     ]
                 yield _schema.record_batch(data)
         finally:
-            # A fenced snapshot can refuse even close(); never let that mask
-            # the in-flight error the recovery wrapper needs to see.
             with contextlib.suppress(Exception):
                 cursor.close()
 

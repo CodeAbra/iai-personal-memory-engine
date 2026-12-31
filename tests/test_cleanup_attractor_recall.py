@@ -1,17 +1,3 @@
-"""SC-2 exercise for the cleanup-attractor with rejection threshold (plan 04,
-Task 2).
-
-``_cleanup_if_confident`` (``lilli/ops/cleanup.py``) wraps the existing
-``cleanup()`` primitive with a Hamming-distance rejection threshold
-(``max_hamming_frac=0.15``): snap a noisy structural HV to its nearest
-codebook entry only when the match is close enough, otherwise return the
-noisy HV unchanged (HIPPEA: an ambiguous match is a prediction error, not
-something to smooth over — research Pattern 3).
-
-``_recall_core`` calls it, bounded to a <=200-entry shortlist derived from
-``reachable_indices``, inside the structural-similarity block guarded by
-``structural_weight > 0``.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -53,7 +39,6 @@ def _make_record(text="x", **overrides):
 
 
 def _flip_bits(hv: bytes, frac: float, seed: int = 0) -> bytes:
-    """Return hv with `frac` of its bits flipped (deterministic, seeded)."""
     arr = np.frombuffer(hv, dtype=np.uint8).copy()
     unpacked = np.unpackbits(arr)
     n_bits = len(unpacked)
@@ -97,10 +82,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _build_scene(tmp_path, driver, monkeypatch, *, target_structure_hv: bytes, other_structure_hv: bytes):
-    """Build a minimal store + graph + assignment with a target + one other
-    record, both carrying a structure_hv, wired for a direct
-    recall_for_response() call (bypasses dispatch's global profile_state so
-    structural_weight can be set explicitly per the plan's Task-2 wiring)."""
     from iai_mcp.community import CommunityAssignment
     from iai_mcp.graph import MemoryGraph
     from iai_mcp.store import MemoryStore
@@ -137,9 +118,6 @@ class _StaticEmbedder:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_close_noisy_hv_is_snapped(tmp_path, driver, monkeypatch):
-    """When structural_weight > 0 and the target's structure_hv differs from
-    the nearest codebook entry by LESS than 15% of bit-width, the cleanup
-    snap is applied (verified via a spy on cleanup() itself)."""
     from iai_mcp import tem
     from iai_mcp.pipeline import recall_for_response
     import iai_mcp.lilli.ops.cleanup as _cleanup_mod
@@ -169,8 +147,6 @@ def test_close_noisy_hv_is_snapped(tmp_path, driver, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_far_noisy_hv_is_rejected(tmp_path, driver, monkeypatch):
-    """When the difference exceeds 15% of bit-width, _cleanup_if_confident
-    must return the ORIGINAL noisy HV unchanged (rejection path)."""
     from iai_mcp import tem
     from iai_mcp.lilli.ops.cleanup import _cleanup_if_confident
     from iai_mcp.lilli.core import similarity as sim
@@ -186,8 +162,6 @@ def test_far_noisy_hv_is_rejected(tmp_path, driver, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_structural_weight_zero_never_calls_cleanup(tmp_path, driver, monkeypatch):
-    """When structural_weight == 0 (the default for most callers), cleanup()
-    must NEVER be called — branch pruning verified."""
     from iai_mcp import tem
     from iai_mcp.pipeline import recall_for_response
     import iai_mcp.lilli.ops.cleanup as _cleanup_mod
@@ -217,8 +191,6 @@ def test_structural_weight_zero_never_calls_cleanup(tmp_path, driver, monkeypatc
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_shortlist_codebook_bounded_to_200(tmp_path, driver, monkeypatch):
-    """The codebook passed into _cleanup_if_confident must never exceed 200
-    entries, regardless of corpus size."""
     from iai_mcp import tem
     from iai_mcp.community import CommunityAssignment
     from iai_mcp.graph import MemoryGraph
@@ -257,8 +229,6 @@ def test_shortlist_codebook_bounded_to_200(tmp_path, driver, monkeypatch):
     monkeypatch.setattr(
         "iai_mcp.pipeline._cleanup_if_confident", _spy_cleanup_if_confident, raising=False,
     )
-    # The call site imports _cleanup_if_confident locally inside _recall_core;
-    # patch the source module so the local import picks up the spy.
     monkeypatch.setattr(_cleanup_mod, "_cleanup_if_confident", _spy_cleanup_if_confident)
 
     recall_for_response(

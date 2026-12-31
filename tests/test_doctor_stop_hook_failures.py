@@ -1,6 +1,3 @@
-"""(kk) stop-hook failure marker doctor check: PASS when the marker is
-absent or holds only failures outside the recent window; WARN/FAIL on
-recent failures; a malformed line is skipped without crashing the check."""
 from __future__ import annotations
 
 import json

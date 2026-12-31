@@ -1,4 +1,3 @@
-
 import { spawn, type SpawnOptions } from "node:child_process";
 
 const DOCTOR_PROBE_TIMEOUT_MS = 5_000;

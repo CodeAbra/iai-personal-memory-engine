@@ -1,16 +1,3 @@
-"""End-to-end coverage for the `literal` code_search lane: a byte-for-byte
-exact-substring scan over the currently-indexed file set that can PROVE a
-literal's absence, unlike the tokenizing lanes' honest "unknown".
-
-`code_search`/`iai-tools` resolve their default store under
-`Path.home()`, bound at IMPORT time -- an in-process `store_root=`
-override cannot reach that path. Every test here runs the real CLI (or
-the built MCP server) as a subprocess with `HOME` pointed at a fresh
-temp directory, mirroring tests/test_tools_absence_contract.py's
-hermetic pattern. The literal lane never embeds, so no Hugging Face
-cache passthrough is needed here.
-"""
-
 from __future__ import annotations
 
 import json
@@ -25,11 +12,6 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 WRAPPER = REPO / "mcp-wrapper"
-
-
-# --------------------------------------------------------------------------
-# CLI subprocess helpers (mirrors test_tools_absence_contract.py)
-# --------------------------------------------------------------------------
 
 
 def _cli_env(home_dir: Path) -> dict:
@@ -68,11 +50,6 @@ def _new_home_and_corpus(tmp_path: Path) -> "tuple[Path, Path]":
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     return home_dir, corpus
-
-
-# --------------------------------------------------------------------------
-# MCP server subprocess helpers (mirrors test_tools_absence_contract.py)
-# --------------------------------------------------------------------------
 
 
 def _wrapper_dist() -> Path:
@@ -179,11 +156,6 @@ def _terminate(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-# --------------------------------------------------------------------------
-# Present literal, end to end (CLI --json)
-# --------------------------------------------------------------------------
-
-
 def test_present_literal_is_found_end_to_end(tmp_path: Path) -> None:
     home_dir, corpus = _new_home_and_corpus(tmp_path)
     (corpus / "alpha.py").write_text(
@@ -215,8 +187,6 @@ def test_case_variant_literal_returns_zero_hits(tmp_path: Path) -> None:
 
 
 def test_search_literal_accepts_and_ignores_k(tmp_path: Path) -> None:
-    # The generic runCodeSearch handler always appends --k for every lane;
-    # search-literal must accept it without erroring, never using it.
     home_dir, corpus = _new_home_and_corpus(tmp_path)
     (corpus / "alpha.py").write_text("ignoredkliteralmarker\n")
     _index_whole_file(home_dir, corpus)
@@ -250,10 +220,6 @@ def test_plain_text_mode_absent_prints_files_scanned_keyed_claim(tmp_path: Path)
 
 
 def test_empty_literal_is_rejected_not_a_zero_bucket_response(tmp_path: Path) -> None:
-    # An empty needle would otherwise short-circuit the scan loop entirely,
-    # leaving files_scanned == 0 while n_files > 0 -- indistinguishable from
-    # a genuine "scanned everything, found nothing" absence proof. Must be
-    # a clean rejection, not a zero-bucket JSON or plain-text response.
     home_dir, corpus = _new_home_and_corpus(tmp_path)
     (corpus / "alpha.py").write_text("anything at all\n")
     _index_whole_file(home_dir, corpus)
@@ -267,12 +233,6 @@ def test_empty_literal_is_rejected_not_a_zero_bucket_response(tmp_path: Path) ->
     assert proc_json.returncode != 0
     assert "must not be empty" in proc_json.stderr
     assert proc_json.stdout == ""
-
-
-# --------------------------------------------------------------------------
-# Proof of absence: files_scanned-keyed denominator, deleted-file and
-# truncated-tail exclusion, bucket-sum invariant, read-cap fence
-# --------------------------------------------------------------------------
 
 
 def test_absent_literal_is_proven_absent_over_files_scanned(tmp_path: Path) -> None:
@@ -357,8 +317,6 @@ def test_bucket_counts_sum_to_n_files(tmp_path: Path) -> None:
 
 
 def test_read_cap_covers_the_admission_cap_live(tmp_path: Path) -> None:
-    # The ONLY guard that fires if someone raises the admission cap past
-    # the read cap -- both values imported live, never mirrored constants.
     import iai_mcp_tools_core as _native
     from iai_mcp.study import STUDY_DIR_MAX_FILE_BYTES
 
@@ -366,10 +324,6 @@ def test_read_cap_covers_the_admission_cap_live(tmp_path: Path) -> None:
 
 
 def test_literal_at_admission_cap_boundary_is_found(tmp_path: Path) -> None:
-    # A file just UNDER the admission cap (so it is actually indexed) with
-    # the unique literal in its LAST bytes (well under the read cap) must
-    # still be found -- nothing is truncated out of the scan at the real
-    # boundary the corpus can actually produce.
     home_dir, corpus = _new_home_and_corpus(tmp_path)
     target = corpus / "nearcap.py"
     admission_cap = 2 * 1024 * 1024
@@ -388,15 +342,6 @@ def test_literal_at_admission_cap_boundary_is_found(tmp_path: Path) -> None:
     assert payload["files_scanned"] == 1
     assert "files_truncated" not in payload
 
-
-# --------------------------------------------------------------------------
-# The literal lane's OWN response-shape guard -- a DISTINCT allowed/required
-# split from test_tools_absence_contract.py's shared {hits, unknown} loop
-# (files_unreadable/files_truncated are allowed but not required, since
-# each is omitted when zero). Deliberately NOT folded into that shared
-# loop -- the literal lane's third status value must never leak into the
-# four unrelated lanes' assertions there.
-# --------------------------------------------------------------------------
 
 _LITERAL_LANE_ALLOWED_KEYS = {
     "query",
@@ -448,11 +393,6 @@ def test_literal_lane_response_shape_guard(tmp_path: Path) -> None:
     assert miss_payload["status"] == "absent"
 
 
-# --------------------------------------------------------------------------
-# MCP structuredContent
-# --------------------------------------------------------------------------
-
-
 def test_mcp_code_search_literal_lane_present_and_absent(
     built_wrapper: Path, tmp_path: Path
 ) -> None:
@@ -489,16 +429,6 @@ def test_mcp_code_search_literal_lane_present_and_absent(
         _terminate(proc)
 
 
-# --------------------------------------------------------------------------
-# Source hygiene: this plan's own touched source must carry no
-# planning-process identifier (phase/plan/task/wave/decision code, internal
-# doc ref, "Constitutional" framing) in any comment/string/name. Native
-# grep/rg/find are hard-blocked -- implemented with plain Python string/regex
-# matching instead. Filters out this guard's own defining lines rather than
-# gating a raw match count at zero, so the pattern's own definition never
-# self-trips the scan.
-# --------------------------------------------------------------------------
-
 _PLANNING_MARKER_RE = re.compile(
     r"\bLSCAN-\d+\b"
     r"|\bPhase\s+\d+\b"
@@ -521,9 +451,6 @@ _TOUCHED_SOURCE_FILES = [
 
 
 def test_touched_source_carries_no_planning_process_identifiers() -> None:
-    # Scoped to the production surfaces this plan modified -- NOT this test
-    # module itself, whose own meta-commentary about the check necessarily
-    # names the very substrings the check looks for.
     offenders: list[str] = []
     for path in _TOUCHED_SOURCE_FILES:
         text = path.read_text()

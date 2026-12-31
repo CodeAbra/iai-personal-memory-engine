@@ -100,7 +100,7 @@ def test_embedding_remains_plaintext_on_disk(tmp_path):
 def test_language_remains_plaintext_on_disk(tmp_path):
     from iai_mcp.store import MemoryStore, RECORDS_TABLE
     store = MemoryStore(path=tmp_path)
-    rec = _make(language="ru", text="Привет")  # non-English fixture data: ru round-trip under test
+    rec = _make(language="ru", text="Привет")
     store.insert(rec)
 
     tbl = store.db.open_table(RECORDS_TABLE)
@@ -213,12 +213,6 @@ def test_get_passes_through_plaintext_rows(tmp_path):
     rec = _make(text="plaintext-legacy")
     store.insert(rec)
 
-    # Staging a legacy-format (never-encrypted) row is not a sanctioned
-    # HippoTable.update() path -- literal_surface is write-once there by
-    # design. Use the raw at-rest seam other legacy-row fixtures use
-    # (test_migrate_encryption.py::_write_plaintext_row) instead of the
-    # table API, since this is simulating pre-existing on-disk state, not
-    # a live rewrite.
     db_path = store.root / "hippo" / "brain.sqlite3"
     conn = open_store_raw(db_path)
     try:
@@ -286,24 +280,11 @@ def test_reopen_store_with_same_keyring_decrypts(tmp_path):
     assert got.literal_surface == "persistent secret"
 
 
-# --------------------------------------------------------------------------- #
-# Envelope contract — store-level integration tests for the compression       #
-# codec that lives inside the AES-GCM envelope on the 3 record columns.       #
-#                                                                             #
-# These tests fail RED on the current tree (no codec, _decrypt_for_record     #
-# still inlines AESGCM and bypasses the canonical decrypt primitive) and      #
-# turn GREEN once the codec lands and _decrypt_for_record delegates.          #
-# --------------------------------------------------------------------------- #
-
 ENVELOPE_VERSION_UNCOMPRESSED: int = 0x00
 ENVELOPE_VERSION_ZSTD: int = 0x01
 
 
 def _wrap_payload_as_ciphertext(payload: bytes, key: bytes, ad: bytes) -> str:
-    """AEAD-encrypt a hand-built envelope payload (version byte + body) and
-    return the wire form. Mirrors the codec write-side AEAD step, used to
-    inject hand-crafted legacy 0x00 rows and AEAD-valid-but-body-corrupt
-    0x01 rows directly into the on-disk records table."""
     import base64
     import secrets
 
@@ -315,8 +296,6 @@ def _wrap_payload_as_ciphertext(payload: bytes, key: bytes, ad: bytes) -> str:
 
 
 def _aead_plaintext_of(ciphertext_b64: str, key: bytes, ad: bytes) -> bytes:
-    """Decrypt the AEAD layer directly and return the raw envelope payload
-    (version byte + body). Used to inspect on-disk wire after a write."""
     import base64
 
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -329,9 +308,6 @@ def _aead_plaintext_of(ciphertext_b64: str, key: bytes, ad: bytes) -> bytes:
 
 
 def _direct_sql_update(store, table: str, record_id, column: str, value: str) -> None:
-    """Write a column on a specific row by going straight to the SQLite
-    connection. Bypasses the encrypt-on-write chokepoint, which is exactly
-    what we need to seed a legacy 0x00 row or to inject corruption."""
     rid = str(record_id).lower()
     with store.db._conn_lock:
         store.db._conn.execute(
@@ -341,10 +317,6 @@ def _direct_sql_update(store, table: str, record_id, column: str, value: str) ->
 
 
 def test_decrypt_for_record_delegates_to_crypto_decrypt_field(tmp_path, monkeypatch):
-    """The store-level decrypt wrapper must route through the canonical
-    crypto.decrypt_field primitive so a 0x01 record column reads correctly.
-    On the current tree the wrapper inlines AESGCM and bypasses the codec —
-    so the spy never fires and a 0x01 row would UnicodeDecodeError on read."""
     from iai_mcp import crypto as crypto_mod
     from iai_mcp.store import MemoryStore, _store as store_mod
 
@@ -355,9 +327,6 @@ def test_decrypt_for_record_delegates_to_crypto_decrypt_field(tmp_path, monkeypa
         calls.append(str(value)[:25])
         return real_decrypt(value, key, associated_data=associated_data)
 
-    # Patch BOTH the crypto module attribute and the store-module-local name
-    # so the spy catches the call regardless of how the codec delegate imports
-    # the primitive after refactor.
     monkeypatch.setattr(crypto_mod, "decrypt_field", spy)
     monkeypatch.setattr(store_mod, "decrypt_field", spy, raising=False)
 
@@ -374,9 +343,6 @@ def test_decrypt_for_record_delegates_to_crypto_decrypt_field(tmp_path, monkeypa
 
 
 def test_no_double_encryption_via_is_encrypted_guard(tmp_path):
-    """Feeding an already-encrypted value through the encrypt wrapper must
-    short-circuit (is_encrypted guard). Encrypt-of-ciphertext on a write
-    cascade would silently corrupt verbatim recall."""
     from uuid import uuid4
 
     from iai_mcp.crypto import encrypt_field
@@ -396,10 +362,6 @@ def test_no_double_encryption_via_is_encrypted_guard(tmp_path):
 
 
 def test_record_corrupt_zstd_frame_raises_hippo_integrity_error(tmp_path):
-    """A record column carrying an AEAD-valid envelope whose body fails to
-    decompress is on-disk corruption of authenticated content. Record reads
-    must fail-loud (HippoIntegrityError or HippoDecryptError), never silently
-    degrade or return garbage."""
     import pytest
 
     from iai_mcp.hippo import HippoDecryptError, HippoIntegrityError
@@ -409,9 +371,6 @@ def test_record_corrupt_zstd_frame_raises_hippo_integrity_error(tmp_path):
     rec = _make(text="record we will corrupt")
     store.insert(rec)
 
-    # AEAD-valid wire whose plaintext is a 0x01 envelope with a body that
-    # carries the zstd magic prefix but garbage afterwards — passes the AEAD
-    # tag check, fails the codec decompress step.
     bad_body = b"\x28\xb5\x2f\xfd" + b"\x00" * 16 + b"garbage-not-a-real-zstd-frame"
     bad_payload = bytes([ENVELOPE_VERSION_ZSTD]) + bad_body
     ad = str(rec.id).lower().encode("ascii")
@@ -424,21 +383,10 @@ def test_record_corrupt_zstd_frame_raises_hippo_integrity_error(tmp_path):
 
 
 def test_mixed_corpus_legacy_and_new_read_identically(tmp_path):
-    """A pre-97 legacy row (raw utf-8, no version byte) and a newly-written
-    0x01 zstd row must both round-trip identically through the store read path.
-    Mixed corpus is the permanent steady-state during organic migration.
-
-    Legacy rows have NO version prefix — the AEAD plaintext is the raw utf-8
-    content.  This is the actual on-disk shape from the old writer; a synthetic
-    0x00-prefixed envelope is NOT a real legacy row (the old writer never
-    emitted 0x00).
-    """
     from iai_mcp.store import MemoryStore, RECORDS_TABLE
 
     store = MemoryStore(path=tmp_path)
 
-    # Seed a legacy row: AEAD plaintext = raw utf-8, no version prefix.
-    # This mirrors exactly what the old pre-97 writer produced.
     legacy = _make(text="placeholder for legacy row")
     store.insert(legacy)
     legacy_text = "legacy value — no version byte prefix"
@@ -465,17 +413,12 @@ def test_mixed_corpus_legacy_and_new_read_identically(tmp_path):
 
 
 def test_natural_rewrite_legacy_0x00_upgrades_to_0x01_on_update(tmp_path):
-    """A legacy 0x00 row, when re-encrypted via store.update, must emit a
-    fresh 0x01 envelope. Natural-rewrite migration relies on this exact
-    promotion happening transparently at every write entry point."""
     from iai_mcp.store import MemoryStore, RECORDS_TABLE
 
     store = MemoryStore(path=tmp_path)
     rec = _make(text="will be rewritten")
     store.insert(rec)
 
-    # Replace the on-disk literal_surface with a hand-crafted 0x00 envelope
-    # so the next plaintext re-encryption is observable as a real promotion.
     legacy_payload = bytes([ENVELOPE_VERSION_UNCOMPRESSED]) + b"legacy literal"
     ad = str(rec.id).lower().encode("ascii")
     legacy_wire = _wrap_payload_as_ciphertext(legacy_payload, store._key(), ad=ad)
@@ -497,9 +440,6 @@ def test_natural_rewrite_legacy_0x00_upgrades_to_0x01_on_update(tmp_path):
 
 
 def test_natural_rewrite_legacy_0x00_upgrades_to_0x01_on_append_provenance(tmp_path):
-    """append_provenance is the second main natural-rewrite trigger. A 0x00
-    provenance column must promote to 0x01 the moment a new provenance entry
-    is appended (which re-encrypts the JSON list)."""
     import json
 
     from iai_mcp.store import MemoryStore, RECORDS_TABLE
@@ -530,18 +470,7 @@ def test_natural_rewrite_legacy_0x00_upgrades_to_0x01_on_append_provenance(tmp_p
     )
 
 
-# --------------------------------------------------------------------------- #
-# Adversarial legacy store round-trip — WR-01 regression guards.              #
-#                                                                             #
-# These tests seed literal_surface values as true legacy rows (raw utf-8,    #
-# no version prefix, the way the old pre-97 writer actually wrote them) and  #
-# verify that store.get returns the content byte-identical.  The four cases   #
-# are the exact shapes that broke under the naive byte-0 heuristic.           #
-# --------------------------------------------------------------------------- #
-
 def _seed_legacy_literal(store, rec, text: str) -> None:
-    """Inject a literal_surface value as a true legacy row: AEAD plaintext is
-    raw utf-8 with no version prefix, mirroring the old writer."""
     from iai_mcp.store import RECORDS_TABLE
 
     raw_utf8 = text.encode("utf-8")
@@ -551,9 +480,6 @@ def _seed_legacy_literal(store, rec, text: str) -> None:
 
 
 def test_store_legacy_nul_leading_literal_surface_roundtrip(tmp_path):
-    """Legacy literal_surface beginning with U+0000 (NUL) must round-trip
-    byte-identical.  The old codec mis-routes this as ENVELOPE_VERSION_UNCOMPRESSED
-    and silently drops the first character on read."""
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path)
@@ -572,10 +498,6 @@ def test_store_legacy_nul_leading_literal_surface_roundtrip(tmp_path):
 
 
 def test_store_legacy_soh_leading_literal_surface_roundtrip(tmp_path):
-    """Legacy literal_surface beginning with U+0001 (SOH) must round-trip
-    byte-identical.  The old codec mis-routes this as ENVELOPE_VERSION_ZSTD and
-    raises ZstdError → HippoIntegrityError, making the record permanently
-    unreadable."""
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path)
@@ -594,10 +516,6 @@ def test_store_legacy_soh_leading_literal_surface_roundtrip(tmp_path):
 
 
 def test_store_legacy_soh_zstd_magic_lookalike_literal_surface_roundtrip(tmp_path):
-    """Legacy literal_surface beginning with SOH + zstd-magic bytes must
-    round-trip byte-identical.  This is the most adversarial pattern: the
-    byte sequence looks like a genuine zstd frame to the naive heuristic, but
-    it is raw user text written before the codec existed."""
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path)
@@ -615,9 +533,6 @@ def test_store_legacy_soh_zstd_magic_lookalike_literal_surface_roundtrip(tmp_pat
 
 
 def test_store_new_write_nul_and_soh_leading_roundtrip(tmp_path):
-    """New-write path (store.insert) must also round-trip content beginning
-    with NUL or SOH byte-identical.  These are written as genuine 0x01+zstd
-    envelopes and decoded correctly on the read side."""
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path)

@@ -1,35 +1,3 @@
-"""Store-equality verifier for the SQLite -> lilli verbatim migration.
-
-The verifier is the gate that stands between an operator and silent memory
-loss.  It returns GREEN only when a migrated lilli store is byte-equal to its
-SQLite source across every table and every parity dimension.  A weak gate that
-greenlights a lossy migration is the single worst failure mode of this work, so
-the gate exercises REAL recall (not just row counts) and decrypt parity, and it
-is the strict AND of six independent dimensions.
-
-Six dimensions:
-  A  per-table row-count parity for every store table (fixed six-table allow-list)
-  B  ciphertext + embedding byte-equality over EVERY row (bulk ordered co-scan)
-  C  decrypt parity over EVERY encrypted record (same key + AAD -> identical plaintext)
-  D  recall hit-id + score parity via MemoryStore.query_similar (a stored embedding
-     is the cue) -- so a stale/empty ANN index RED-flags (recall=0 is not parity)
-  E  temporal-recall parity via MemoryStore.query_similar_temporal (datetime path)
-  F  V5 codec metadata round-trip (hv_tier + structure_hv_payload byte-identical)
-
-The encryption key is handled ONLY here, above the engine seam, for dimension C;
-the engine itself stays crypto-blind (it stores ciphertext BLOBs verbatim).
-
-Performance model -- NO per-id point lookups on the engine.  The lilli engine has
-a B+tree id-index on ``records`` but NOT on ``events``, so a ``WHERE id = ?`` probe
-on ``events`` (255k+ rows) degrades to a full sequential scan; one probe per sample
-turned the verifier into O(samples x rows) and timed it out at scale.  Instead each
-compared table is read ONCE per store with a single ordered scan: the destination is
-co-indexed into a column-projected ``id -> row`` map (built from that one scan), and
-the source is streamed row-by-row and looked up in that map.  This is O(rows) per
-table (two scans, no per-id queries) and -- because every source row is compared, not
-a strided sample -- it strictly INCREASES coverage while removing the timeout.
-"""
-
 from __future__ import annotations
 
 import math
@@ -47,8 +15,6 @@ import numpy as np
 from iai_mcp.crypto import decrypt_field
 
 
-# The fixed store-table allow-list.  No table name is ever accepted from outside
-# the verifier -- the six canonical Hippo tables only.
 _ALL_TABLES: tuple[str, ...] = (
     "records",
     "edges",
@@ -58,7 +24,6 @@ _ALL_TABLES: tuple[str, ...] = (
     "_hippo_meta",
 )
 
-# Encrypted columns (carry self-contained ciphertext strings + AAD = record id).
 _ENCRYPTED_RECORD_COLUMNS: tuple[str, ...] = (
     "literal_surface",
     "provenance_json",
@@ -66,7 +31,6 @@ _ENCRYPTED_RECORD_COLUMNS: tuple[str, ...] = (
 )
 _ENCRYPTED_EVENTS_COLUMNS: tuple[str, ...] = ("data_json",)
 
-# Columns compared byte-for-byte in dimension B for the records table.
 _RECORD_BYTE_COLUMNS: tuple[str, ...] = (
     "literal_surface",
     "provenance_json",
@@ -74,17 +38,13 @@ _RECORD_BYTE_COLUMNS: tuple[str, ...] = (
     "embedding",
 )
 
-# V5 codec metadata columns (dimension F).
 _CODEC_COLUMNS: tuple[str, ...] = ("hv_tier", "structure_hv_payload")
 
-# Score tolerance for dimension D/E float comparison.
 _SCORE_TOL = 1e-4
 
 
 @dataclass
 class DimensionResult:
-    """One parity dimension's outcome."""
-
     ok: bool
     reason: str
     counts: dict[str, int] = field(default_factory=dict)
@@ -92,28 +52,16 @@ class DimensionResult:
 
 @dataclass
 class VerifyReport:
-    """The full verifier outcome.  ``ok`` is the strict AND of every dimension."""
-
     ok: bool
     dimensions: dict[str, DimensionResult]
     sampled_n: int
 
 
 def _dst_db_path(dst_root: str | Path) -> Path:
-    """The dst store's backing file path (``<root>/hippo/brain.sqlite3``).
-
-    Note: the dst is lilli-FORMAT (``DB_MAGIC = b"LILLI storage 1\\x00"``), so it
-    is read through the lilli engine connection, NOT the stdlib sqlite3 driver.
-    """
     return Path(dst_root) / "hippo" / "brain.sqlite3"
 
 
 def _open_ro(db_path: str | Path) -> Any:
-    """Open a genuine SQLite-format file read-only with the stdlib driver.
-
-    Used only for the SOURCE store, which is genuine SQLite.  The destination is
-    lilli-format and must be read via the lilli engine instead (see _open_dst).
-    """
     conn = _sqlite_stdlib.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = _sqlite_stdlib.Row
     return conn
@@ -128,14 +76,10 @@ def _count(conn: Any, table: str) -> int:
     return int(row["n"]) if row is not None else 0
 
 
-# Stream batch size for the source ordered scan (RSS-bounded fetchmany).
 _SCAN_BATCH = 1000
 
 
 def _fetch_row(conn: Any, table: str, rid: str) -> Optional[Any]:
-    """Single-row lookup by id -- used ONLY on the source (genuine SQLite, which
-    has a rowid/PK index), and never inside a per-sample loop on the engine.
-    """
     return conn.execute(f"SELECT * FROM {table} WHERE id = ?", (rid,)).fetchone()
 
 
@@ -144,14 +88,6 @@ def _bulk_map_by_id(
     table: str,
     columns: tuple[str, ...],
 ) -> dict[str, dict]:
-    """Index a table into ``{id -> {col: value}}`` from a SINGLE ordered scan.
-
-    Only ``columns`` (plus ``id``) are retained, so the resident map carries just
-    the cells a dimension compares -- never the whole 34-column record row.  Works
-    against both the stdlib source connection and the lilli engine connection (both
-    expose ``execute(...).fetchmany`` and ``row[col]`` access); the engine performs
-    one materialised scan here instead of a full sequential scan per sampled id.
-    """
     proj = ("id",) + tuple(c for c in columns if c != "id")
     col_list = ", ".join(proj)
     cur = conn.execute(f"SELECT {col_list} FROM {table} ORDER BY id")
@@ -166,7 +102,6 @@ def _bulk_map_by_id(
 
 
 def _all_ids_ordered(conn, table: str) -> list[str]:
-    """Every id in ``table`` in id order, from a single ordered scan."""
     cur = conn.execute(f"SELECT id FROM {table} ORDER BY id")
     ids: list[str] = []
     while True:
@@ -183,8 +118,6 @@ def _as_bytes(value) -> bytes:
     if isinstance(value, bytes):
         return value
     if isinstance(value, (memoryview, bytearray)):
-        # The engine's projected-scan path returns BLOB cells as memoryview;
-        # materialise to bytes so byte-equality compares the buffer, not a repr.
         return bytes(value)
     if isinstance(value, str):
         return value.encode("utf-8")
@@ -194,13 +127,11 @@ def _as_bytes(value) -> bytes:
 def _verify_counts(
     src: Any, dst: Any
 ) -> DimensionResult:
-    """Dimension A -- per-table row count parity for every store table."""
     counts: dict[str, int] = {}
     for table in _ALL_TABLES:
         src_cols = _table_columns(src, table)
         dst_cols = _table_columns(dst, table)
         if not src_cols or not dst_cols:
-            # A table missing on one side but present on the other is a mismatch.
             if bool(src_cols) != bool(dst_cols):
                 return DimensionResult(
                     ok=False,
@@ -228,13 +159,6 @@ def _co_scan_bytes(
     table: str,
     columns: tuple[str, ...],
 ) -> Optional[DimensionResult]:
-    """Byte-compare ``columns`` over EVERY row of ``table`` via a bulk co-scan.
-
-    The destination is indexed once into a column-projected ``id -> row`` map; the
-    source is streamed in id order and each row is looked up in that map.  Returns
-    a RED ``DimensionResult`` on the first mismatch (missing row, surplus row, or a
-    byte difference) or ``None`` when every row is byte-equal.
-    """
     dst_map = _bulk_map_by_id(dst, table, columns)
     seen = 0
     cur = src.execute(
@@ -279,13 +203,6 @@ def _verify_bytes(
     src: Any,
     dst,
 ) -> tuple[DimensionResult, list[str]]:
-    """Dimension B -- ciphertext + embedding byte-equality over EVERY row.
-
-    Compares the records byte-columns and the events ciphertext column across all
-    rows via the bulk co-scan, then returns the dimension result AND the full
-    id-ordered record-id list so dimensions C/F co-scan the same rows and D/E pick
-    bounded probe cues from it.
-    """
     record_ids = _all_ids_ordered(src, "records")
 
     rec_fail = _co_scan_bytes(src, dst, "records", _RECORD_BYTE_COLUMNS)
@@ -312,11 +229,6 @@ def _verify_decrypt(
     dst,
     crypto_key: bytes,
 ) -> DimensionResult:
-    """Dimension C -- decrypt parity (same key + AAD -> identical plaintext).
-
-    Co-scans EVERY record: the dst encrypted columns are indexed once into an
-    ``id -> row`` map and the src is streamed, so no per-id engine lookup runs.
-    """
     dst_map = _bulk_map_by_id(dst, "records", _ENCRYPTED_RECORD_COLUMNS)
     checked = 0
     cur = src.execute(
@@ -339,8 +251,6 @@ def _verify_decrypt(
                 s_ct = s_row[col]
                 d_ct = d_row[col]
                 if not isinstance(s_ct, str) or not s_ct.startswith("iai:enc:"):
-                    # Column not encrypted on this row (e.g. legacy/plaintext) --
-                    # require it match verbatim and skip the decrypt.
                     if _as_bytes(s_ct) != _as_bytes(d_ct):
                         return DimensionResult(
                             ok=False,
@@ -350,7 +260,7 @@ def _verify_decrypt(
                 try:
                     s_pt = decrypt_field(s_ct, crypto_key, associated_data=ad)
                     d_pt = decrypt_field(d_ct, crypto_key, associated_data=ad)
-                except Exception as exc:  # noqa: BLE001 -- a decrypt failure is RED
+                except Exception as exc:  # noqa: BLE001
                     return DimensionResult(
                         ok=False,
                         reason=f"id={rid} {col} decrypt failed: {exc}",
@@ -373,18 +283,6 @@ def _decode_embedding(blob) -> list[float]:
 
 
 def _open_memory_store(root: str | Path, *, lilli: bool, saved_env: dict):
-    """Open a MemoryStore at ``root``, pointing the env override at it first.
-
-    ``saved_env`` accumulates the prior env values once so the caller restores
-    them in a single finally block.
-
-    The ANN index is read exactly as the store serves it on open -- the verifier
-    does NOT force a rebuild.  Forcing a rebuild would mask a migrator that left a
-    stale/empty ``records.hnsw`` on disk (the recall=0 false-pass): the boot path
-    loads that empty index and the SQLite-vs-SQLite integrity check passes, so no
-    rebuild fires and recall returns 0.  Dimension D exists to catch exactly that,
-    so it must observe the store's real on-open recall behaviour.
-    """
     from iai_mcp.store import MemoryStore
 
     if "IAI_MCP_STORE" not in saved_env:
@@ -412,19 +310,9 @@ def _restore_env(saved_env: dict) -> None:
 def _plant_keys_for_recall(
     crypto_key: bytes, roots: list[str | Path | None]
 ) -> list[Path]:
-    """Write ``crypto_key`` as the store key file in each root that lacks one.
-
-    Returns the list of key-file paths this call created (so they can be removed
-    afterwards).  A root that already has a key file is left untouched -- only the
-    keyless migrated dst / bare copy get a transient key planted so recall resolves
-    the verifier's key (which encrypted the verbatim ciphertext) rather than a
-    passphrase-derived mismatch.  The key file is 0o600, owner-only.
-    """
     from iai_mcp.crypto import _KEY_FILE_NAME, KEY_BYTES
 
     if len(crypto_key) != KEY_BYTES:
-        # The verifier's key is not a raw 32-byte key (passphrase mode) -- nothing
-        # to plant; recall falls back to the store's own resolution.
         return []
 
     created: list[Path] = []
@@ -449,9 +337,6 @@ def _plant_keys_for_recall(
 
 
 def _restrict_windows_acl(path: Path) -> None:
-    # Key material must never sit under default ACLs: strip inheritance and
-    # grant only the current user. A failed restriction is a loud warning —
-    # a warning is posture, silence is a hole.
     import subprocess
 
     user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
@@ -463,7 +348,7 @@ def _restrict_windows_acl(path: Path) -> None:
             stderr=subprocess.DEVNULL,
             timeout=15,
         )
-    except Exception as exc:  # noqa: BLE001 -- the warning IS the handling
+    except Exception as exc:  # noqa: BLE001
         print(
             f"WARNING: could not restrict ACL on key file {path}: {exc} — "
             "the file may be readable by other accounts",
@@ -472,7 +357,6 @@ def _restrict_windows_acl(path: Path) -> None:
 
 
 def _unplant_keys(created: list[Path]) -> None:
-    """Remove the transient key files planted for the recall dimensions."""
     for path in created:
         try:
             path.unlink()
@@ -481,24 +365,6 @@ def _unplant_keys(created: list[Path]) -> None:
 
 
 def _snapshot_store_root(src_root: str | Path) -> Path:
-    """Copy the source store's ``hippo`` dir into a throwaway temp root.
-
-    The verifier runs every dimension against this snapshot rather than opening the
-    caller's source store, so the live source is only ever READ (a one-time file
-    copy) and never opened by the verifier.  Every source-dir write the verifier
-    would otherwise make lands in the throwaway copy and is discarded:
-
-      * the stdlib RO open of a WAL-mode ``brain.sqlite3`` (dimensions A/B/C/F)
-        creates ``-wal``/``-shm`` sidecars in the store dir even with ``?mode=ro``;
-      * the recall/temporal re-open (D/E) is a WRITABLE MemoryStore -- the ANN index
-        must serve real neighbors for a true recall parity check -- which acquires
-        the ``.lock``, may rewrite ``records.hnsw`` via a boot-integrity rebuild, and
-        in passphrase mode briefly plants ``.crypto.key``.
-
-    Every file in the source ``hippo`` dir is copied (including any ``-wal``/``-shm``
-    sidecars), so the snapshot's reads reflect the same committed state the migrator
-    reads (``?mode=ro``) and the gate stays a TRUE full-data parity check.
-    """
     src_hippo = Path(src_root) / "hippo"
     snap_root = Path(tempfile.mkdtemp(prefix="iai-verify-src-")) / "src"
     snap_hippo = snap_root / "hippo"
@@ -526,10 +392,8 @@ def _verify_recall(
     *,
     k: int,
 ) -> DimensionResult:
-    """Dimension D -- recall hit-id + score parity through MemoryStore.query_similar."""
     src_conn = _open_ro(src_db_path)
     try:
-        # Pick a few deterministic probe cues from the sample's stored embeddings.
         probe_ids = sample[:: max(1, len(sample) // 5)][:5] if sample else []
         cues: list[list[float]] = []
         for rid in probe_ids:
@@ -551,7 +415,7 @@ def _verify_recall(
         try:
             try:
                 dst_hits = [dst.query_similar(cue, k) for cue in cues]
-            except Exception as exc:  # noqa: BLE001 -- recall blew up on dst => RED
+            except Exception as exc:  # noqa: BLE001
                 return DimensionResult(
                     ok=False,
                     reason=f"dst recall raised {type(exc).__name__}: {exc}",
@@ -615,7 +479,6 @@ def _verify_temporal(
     *,
     k: int,
 ) -> DimensionResult:
-    """Dimension E -- temporal-recall parity through query_similar_temporal."""
     src_conn = _open_ro(src_db_path)
     try:
         probe_ids = sample[:: max(1, len(sample) // 3)][:3] if sample else []
@@ -645,7 +508,7 @@ def _verify_temporal(
                     dst.query_similar_temporal(cue, as_of=as_of, k=k)
                     for cue, as_of in probes
                 ]
-            except Exception as exc:  # noqa: BLE001 -- temporal recall blew up => RED
+            except Exception as exc:  # noqa: BLE001
                 return DimensionResult(
                     ok=False,
                     reason=f"dst temporal recall raised {type(exc).__name__}: {exc}",
@@ -686,13 +549,8 @@ def _verify_codec(
     src: Any,
     dst,
 ) -> DimensionResult:
-    """Dimension F -- V5 codec metadata round-trip (hv_tier + structure_hv_payload).
-
-    Co-scans EVERY record (bulk dst map + streamed src), no per-id engine lookup.
-    """
     fail = _co_scan_bytes(src, dst, "records", _CODEC_COLUMNS)
     if fail is not None:
-        # Re-label the generic co-scan reason for this dimension.
         return DimensionResult(
             ok=False, reason=fail.reason.replace("byte mismatch", "codec metadata mismatch")
         )
@@ -714,53 +572,16 @@ def verify_store_equality(
     src_root: str | Path | None = None,
     src_is_lilli: bool = False,
 ) -> VerifyReport:
-    """Return GREEN only when src (SQLite) and dst (lilli) are byte-equal.
-
-    ``src_db_path`` is the source store's ``brain.sqlite3`` file (opened RO with
-    the stdlib driver).  ``dst_root`` is the migrated lilli store root.  The
-    encryption key is handled ONLY in this function (dimension C) -- the engine
-    never sees plaintext or the key.
-
-    ``src_root`` defaults to the parent of the ``hippo`` directory holding
-    ``src_db_path`` (so the source can be re-opened as a MemoryStore for the
-    recall/temporal dimensions).  ``src_is_lilli`` selects the source driver for
-    those re-opens (the source is stdlib in production; True only when the source
-    is itself a lilli store, e.g. a self-equality test).
-
-    ``sample_n`` is retained for API compatibility but no longer bounds the byte /
-    decrypt / codec dimensions -- those now co-scan EVERY row.  It is unused; the
-    recall/temporal probe count is fixed (a handful of cues), already bounded.
-    """
     src_db_path = Path(src_db_path)
     if src_root is None:
-        # <root>/hippo/brain.sqlite3 -> <root>
         src_root = src_db_path.parent.parent
 
     dimensions: dict[str, DimensionResult] = {}
     sample: list[str] = []
 
-    # Snapshot the SOURCE store into a throwaway temp root, and run EVERY dimension
-    # against the snapshot -- the verifier never opens the caller's source store
-    # itself, only the one-time file copy.  Two source-dir write surfaces are closed
-    # this way:
-    #   * the stdlib RO open of a WAL-mode brain.sqlite3 (dimensions A/B/C/F) still
-    #     creates -wal/-shm sidecars in the store dir, even with ``?mode=ro``;
-    #   * the recall/temporal re-open (D/E) is a WRITABLE MemoryStore (the ANN index
-    #     must serve real neighbors for a true recall parity check), which acquires
-    #     the ``.lock``, can fire a boot-integrity rebuild that rewrites
-    #     ``records.hnsw``, and -- in passphrase mode -- briefly plants
-    #     ``.crypto.key``.
-    # Both land in the throwaway copy and are discarded; the live source's
-    # brain.sqlite3 (+ -wal/-shm sidecars) is only ever READ (file copy), never
-    # opened.  The copy carries the same brain.sqlite3 + sidecars, so the gate stays
-    # a TRUE full-data parity check.  The dst is freshly built by the migrator and is
-    # fine to open normally.
     src_snap_root = _snapshot_store_root(src_root)
     src_snap_db = src_snap_root / "hippo" / "brain.sqlite3"
     try:
-        # The source is genuine SQLite (stdlib RO); the destination is lilli-format
-        # and must be read through the lilli engine connection.  Open the dst as a
-        # HippoDB under its env override, then restore the env in a finally block.
         src = _open_ro(src_snap_db)
         saved_table_env: dict = {}
         try:
@@ -772,8 +593,6 @@ def verify_store_equality(
             os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
             dst_db = HippoDB(dst_root)
             try:
-                # Every dst read is wrapped under the shared-connection re-entrant
-                # lock (Hippo thread-safety invariant).
                 with dst_db._conn_lock:
                     dst = dst_db._conn
                     dimensions["A_counts"] = _verify_counts(src, dst)
@@ -787,20 +606,6 @@ def verify_store_equality(
             src.close()
             _restore_env(saved_table_env)
 
-        # Dimensions D/E re-open both stores as MemoryStore (own RO sqlite handles
-        # internally), so they run after the stdlib handles above are closed.
-        #
-        # Recall decrypts each returned record's fields with the store's OWN key, so
-        # the re-opened src/dst stores must resolve the SAME key the verbatim
-        # ciphertext was encrypted with -- the key this verifier already holds.  A
-        # migrated dst (and the source snapshot) carries no key file, and a stray
-        # IAI_MCP_CRYPTO_PASSPHRASE would otherwise derive a DIFFERENT key and fail
-        # recall decrypt with InvalidTag.  Plant the verifier's key as the store key
-        # file (the file-backed key wins over the passphrase in
-        # CryptoKey.get_or_create) for the duration of D/E, then remove any key file
-        # this verifier created.  The source key is planted on the SNAPSHOT, never the
-        # real source root.  The key stays above the engine -- the engine still only
-        # ever sees ciphertext.
         planted = _plant_keys_for_recall(crypto_key, [src_snap_root, dst_root])
         try:
             dimensions["D_recall"] = _verify_recall(

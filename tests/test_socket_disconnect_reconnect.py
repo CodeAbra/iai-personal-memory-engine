@@ -282,7 +282,7 @@ def test_call_during_socket_death_resolves_after_reconnect(
         )
         err_str_2 = json.dumps(r2)
         assert "daemon_unreachable" not in err_str_2, (
-            f"V3-05 race not closed: {r2}"
+            f"reconnect race not closed: {r2}"
         )
     finally:
         try:

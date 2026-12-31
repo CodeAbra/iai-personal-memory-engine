@@ -1,13 +1,7 @@
-"""Brain-view server: loopback dashboard over the awake hippocampus.
-
-Daemon-independent by construction (store reads via ro_conn/get_batch,
-writes through the shared capture spine). There is deliberately NO delete
-surface — the only destructive-looking verb is a forget HINT that feeds the
-existing decay/erasure funnel and leaves the record intact.
-"""
 from __future__ import annotations
 
 import json
+import os
 import threading
 import urllib.request
 from pathlib import Path
@@ -15,9 +9,12 @@ from uuid import UUID
 
 import pytest
 
-from iai_mcp.brainview import make_server
-from iai_mcp.capture import capture_turn
-from iai_mcp.store import MemoryStore, flush_record_buffer
+from iai_mcp import working_tier
+from iai_mcp.brainview import BrainView, make_server
+from iai_mcp.capture import MAX_CAPTURE_LEN, capture_turn, write_deferred_event
+from iai_mcp.core import dispatch
+from iai_mcp.session import render_live_state_segment
+from iai_mcp.store import MemoryStore, flush_edge_buffer, flush_record_buffer
 
 
 def _select_driver(driver: str, monkeypatch) -> None:
@@ -66,6 +63,34 @@ def _seed(store: MemoryStore, text: str, session: str = "s") -> str:
     return result["record_id"]
 
 
+def _open_on(driver: str, tmp_path, monkeypatch) -> MemoryStore:
+    monkeypatch.setenv("LILLI_STORAGE_DRIVER", driver)
+    store = MemoryStore(path=tmp_path)
+    assert store.db.storage_driver == driver
+    return store
+
+
+def _recalled(store: MemoryStore, cue: str) -> set:
+    response = dispatch(
+        store, "memory_recall",
+        {"cue": cue, "session_id": "s1", "budget_tokens": 4000},
+    )
+    return {hit["record_id"] for hit in response["hits"]}
+
+
+def _searched(store: MemoryStore, query: str) -> set:
+    response = dispatch(store, "memory_search", {"query": query, "k": 24})
+    return {hit["record_id"] for hit in response["hits"]}
+
+
+def _row_state(store: MemoryStore, rid: str) -> tuple:
+    with store.db._conn_lock:
+        row = store.db._conn.execute(
+            "SELECT tombstoned_at, live FROM records WHERE id = ?", [rid],
+        ).fetchone()
+    return None if row is None else (row["tombstoned_at"], row["live"])
+
+
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_page_and_overview(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
@@ -88,9 +113,6 @@ def test_page_and_overview(driver, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_overview_reports_knowledge_coverage(driver, tmp_path, monkeypatch):
-    """counts.coverage = share of live episodic records consolidated into a
-    live semantic summary via consolidated_from edges — NOT the summary/
-    moment count ratio."""
     from uuid import UUID
 
     _select_driver(driver, monkeypatch)
@@ -148,8 +170,6 @@ def test_graph_serves_verbatim_decrypted_surfaces(driver, tmp_path, monkeypatch)
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_capture_goes_through_dedup_gated_spine(driver, tmp_path, monkeypatch):
     _select_driver(driver, monkeypatch)
-    # A dashboard capture is a NOTE, not a spoken turn: its identity is
-    # content-bound (same text -> exact-key reinforce), matching uploads.
     store = MemoryStore(path=tmp_path)
     server = make_server(store, port=0)
     port = server.server_address[1]
@@ -169,33 +189,52 @@ def test_capture_goes_through_dedup_gated_spine(driver, tmp_path, monkeypatch):
         server.shutdown()
 
 
+@pytest.mark.parametrize("linked", [True, False])
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_forget_hint_feeds_decay_never_deletes(driver, tmp_path, monkeypatch):
-    _select_driver(driver, monkeypatch)
-    store = MemoryStore(path=tmp_path)
-    rid = _seed(store, "An obsolete fact the user wants to fade out.")
+def test_forget_hides_at_once_and_never_deletes(
+    driver, linked, tmp_path, monkeypatch,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    text = "An obsolete fact about where alice stores the spare boathouse key."
+    other_text = "Alice orders the rye loaf from the bakery every Friday morning."
+    rid = _seed(store, text)
+    other = _seed(store, other_text)
+    if linked:
+        store.boost_edges([(UUID(rid), UUID(other))], delta=1.0)
+        flush_edge_buffer(store)
     server = make_server(store, port=0)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
+        assert rid in _recalled(store, text)
+        assert rid in _searched(store, text)
+
         result = _post(port, "/api/forget", {"id": rid})
-        assert result["status"] == "queued_for_forgetting", result
+
+        assert rid not in _recalled(store, text), f"[{driver}] still recalled"
+        assert result["status"] == "hidden", result
+        assert rid not in _searched(store, text), f"[{driver}] still searchable"
+        assert rid not in _recalled(store, other_text)
+        assert other in _recalled(store, other_text)
+        assert other in _searched(store, other_text)
+
         rec = store.get(UUID(rid))
-        assert rec is not None, f"[{driver}] hint must NEVER delete the record"
-        assert rec.literal_surface == "An obsolete fact the user wants to fade out."
+        assert rec is not None, f"[{driver}] hiding must NEVER delete the record"
+        assert rec.literal_surface == text
         assert float(rec.centrality or 0.0) == 0.0
         assert rec.never_decay is False
+        stamp, live = _row_state(store, rid)
+        assert (str(stamp)[10], live) == ("T", 0)
         assert any(
             p.get("cue") == "user-forget-hint" for p in (rec.provenance or [])
-        ), "the hint must be traceable in provenance"
+        ), "the click must be traceable in provenance"
     finally:
         server.shutdown()
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_forget_hint_refuses_pinned(driver, tmp_path, monkeypatch):
-    _select_driver(driver, monkeypatch)
-    store = MemoryStore(path=tmp_path)
+    store = _open_on(driver, tmp_path, monkeypatch)
     rid = _seed(store, "A pinned foundational fact.")
     from iai_mcp.store import RECORDS_TABLE
 
@@ -210,6 +249,7 @@ def test_forget_hint_refuses_pinned(driver, tmp_path, monkeypatch):
         assert result["status"] == "refused", result
         rec = store.get(UUID(rid))
         assert rec is not None and rec.pinned
+        assert _row_state(store, rid) == (None, 1)
     finally:
         server.shutdown()
 
@@ -266,8 +306,6 @@ def test_teach_endpoint_studies_uploaded_file(driver, tmp_path, monkeypatch):
 
 
 def test_page_teaches_by_file_not_by_text(served):
-    """Words belong to the chat; iai learns from FILES. The page must offer a
-    file dropzone and no free-text capture input."""
     _store, port = served
     _status, body = _get(port, "/")
     assert b"the brain will study it" in body
@@ -295,49 +333,41 @@ def test_search_finds_memory_semantically(driver, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_rescue_cancels_fading_and_untombstones(driver, tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-
-    _select_driver(driver, monkeypatch)
-    store = MemoryStore(path=tmp_path)
-    rid = _seed(store, "A memory the user first faded, then changed their mind about.")
+def test_rescue_brings_a_hidden_record_back(driver, tmp_path, monkeypatch):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    text = "A memory the user first hid, then changed their mind about."
+    rid = _seed(store, text)
     server = make_server(store, port=0)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        assert _post(port, "/api/forget", {"id": rid})["status"] == "queued_for_forgetting"
-        # Simulate the sleep pipeline having tombstoned it since.
-        from iai_mcp.store import RECORDS_TABLE
-
-        store.db.open_table(RECORDS_TABLE).update(
-            where=f"id = '{rid}'",
-            values={"tombstoned_at": datetime.now(timezone.utc), "live": 0},
-        )
+        assert rid in _recalled(store, text)
+        _post(port, "/api/forget", {"id": rid})
         _status, body = _get(port, "/api/graph")
         ghosts = [n for n in json.loads(body)["nodes"] if n.get("ghost")]
         assert ghosts and ghosts[0]["id"] == rid, (
-            f"[{driver}] a tombstoned-but-not-erased memory must be visible as a ghost"
+            f"[{driver}] a hidden memory must be visible as a ghost"
         )
+        store.db._rebuild_index_from_sqlite()
+        assert rid not in _recalled(store, text)
 
         assert _post(port, "/api/rescue", {"id": rid})["status"] == "rescued"
         rec = store.get(UUID(rid))
         assert rec is not None
         assert rec.last_reviewed is not None, "rescue must stamp a fresh review"
         assert float(rec.centrality) == 1.0
-        with store.db._conn_lock:
-            row = store.db._conn.execute(
-                "SELECT tombstoned_at FROM records WHERE id = ?", [rid]
-            ).fetchone()
-        assert row[0] is None, f"[{driver}] rescue must un-tombstone"
+        stamp, live = _row_state(store, rid)
+        assert stamp is None, f"[{driver}] rescue must un-hide"
+        assert live == 1
         assert any(
             p.get("cue") == "user-rescue" for p in (rec.provenance or [])
         ), "rescue must be traceable in provenance"
+        assert rid in _recalled(store, text), f"[{driver}] not recalled again"
     finally:
         server.shutdown()
 
 
 def test_daemon_action_is_bypass_safe(served):
-    """No daemon socket -> an honest daemon_down answer, never an error page."""
     _store, port = served
     res = _post(port, "/api/daemon", {"action": "sleep"})
     assert res["status"] == "daemon_down", res
@@ -360,7 +390,6 @@ def _lifecycle_view(tmp_path):
 
 
 def test_daemon_lifecycle_start_uses_service_manager(tmp_path, monkeypatch):
-    """start/restart reach the platform service manager, never the socket."""
     import subprocess
 
     view = _lifecycle_view(tmp_path)
@@ -479,10 +508,6 @@ def test_only_persisting_handle_writes_hnsw(driver, tmp_path, monkeypatch):
     persisting.close()
     mtime_after_owner = hnsw_path_excl.stat().st_mtime_ns
 
-    # A distinct fresh path avoids reopening excl_root: the lilli engine's
-    # OS-level advisory file lock is not guaranteed released synchronously by
-    # close() within one process (a pre-existing engine constraint unrelated
-    # to persist_index), so this rail sticks to open-once-per-path.
     reader_root = tmp_path / "reader"
     reader = MemoryStore(
         path=reader_root, access_mode=AccessMode.SHARED, persist_index=False,
@@ -518,15 +543,9 @@ def test_cross_process_shared_coexists_exclusive_conflicts(tmp_path, monkeypatch
     from iai_mcp.hippo import AccessMode, HippoLockHeldError
 
     monkeypatch.delenv("IAI_MCP_STORE", raising=False)
-    # Exercises HippoDB's own flock (access_mode), which is driver-independent
-    # architecture — pinned to stdlib in BOTH processes: the lilli engine holds
-    # its own single-process OS lock below this flock (no two processes can
-    # hold engine connections at once), so a lilli-driver run would fail at
-    # the engine layer before ever reaching the flock under test. Engine
-    # semantics are covered by test_hippo_multiprocess.
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
     child_env = dict(_os.environ)
-    child = subprocess.Popen(  # noqa: S603 -- argv list, no shell
+    child = subprocess.Popen(  # noqa: S603
         [_sys.executable, "-c", _CHILD_SHARED_HOLDER, str(tmp_path)],
         env=child_env,
         stdin=subprocess.PIPE,
@@ -557,8 +576,6 @@ def test_cross_process_shared_coexists_exclusive_conflicts(tmp_path, monkeypatch
 
 
 def _fake_daemon_socket(sock_path, response_result):
-    """Minimal JSON-RPC unix server: answers every request with the given
-    result. Returns (thread, stop_fn)."""
     import socket as _socket
     import threading as _threading
 
@@ -595,14 +612,11 @@ def _fake_daemon_socket(sock_path, response_result):
 
 
 def test_view_relays_to_live_daemon_socket():
-    """Socket present -> every data verb goes to the daemon (single writer);
-    the HTTP process opens no store at all."""
     import shutil
     import tempfile
 
     from iai_mcp.brainview import BrainView
 
-    # AF_UNIX sun_path is ~104 bytes on macOS; pytest tmp_path is too deep.
     root = Path(tempfile.mkdtemp(prefix="bv", dir="/tmp"))
     seen = []
 
@@ -625,8 +639,6 @@ def test_view_relays_to_live_daemon_socket():
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_view_reads_daemon_free_without_holding_the_writer(driver, tmp_path, monkeypatch):
-    """No socket -> reads serve off the RO snapshot; the writable store is
-    never opened for a read (a polling window must not block a daemon boot)."""
     from iai_mcp.brainview import BrainView
 
     _select_driver(driver, monkeypatch)
@@ -641,8 +653,6 @@ def test_view_reads_daemon_free_without_holding_the_writer(driver, tmp_path, mon
 
 
 def test_stale_socket_cooldown_then_direct(tmp_path):
-    """A socket FILE with no listener must not wedge the view in relay mode:
-    one failed relay buys a cooldown, the next call serves direct."""
     import shutil
     import socket as _socket
     import tempfile
@@ -654,7 +664,7 @@ def test_stale_socket_cooldown_then_direct(tmp_path):
     sock_path = tmp_path / ".daemon.sock"
     holder = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
     holder.bind(str(sock_path))
-    holder.close()  # path stays on disk as a dead socket file
+    holder.close()
 
     seed_store = MemoryStore(path=tmp_path)
     _seed(seed_store, "Cooldown flips a dead relay to direct service.")
@@ -676,8 +686,6 @@ def test_stale_socket_cooldown_then_direct(tmp_path):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_core_brain_view_verb_serves_daemon_side(driver, tmp_path, monkeypatch):
-    """The daemon-side half of the relay: core dispatch runs the view verbs
-    against the live store, with a hard verb whitelist."""
     from iai_mcp.core import dispatch
 
     _select_driver(driver, monkeypatch)
@@ -687,8 +695,6 @@ def test_core_brain_view_verb_serves_daemon_side(driver, tmp_path, monkeypatch):
     assert out["counts"]["episodic"] == 1
     bad = dispatch(store, "brain_view", {"verb": "shutdown", "kwargs": {}})
     assert bad["status"] == "error" and "unknown brain verb" in bad["reason"]
-    # the server-side view is pinned direct: it must never try to relay to
-    # its own socket
     from iai_mcp.brainview import view_for_store
 
     assert view_for_store(store)._pinned_direct is True
@@ -699,9 +705,6 @@ def test_core_brain_view_verb_serves_daemon_side(driver, tmp_path, monkeypatch):
 def test_ro_snapshot_fallback_serves_reads_when_writer_fenced(
     driver, tmp_path, monkeypatch
 ):
-    """The brain stays visible through its own consolidation: when neither the
-    relay nor a writable open is available, read verbs serve from a lock-free
-    RO snapshot — counts, decrypted surfaces, ghosts, economy."""
     from iai_mcp.brainview import BrainView
 
     _select_driver(driver, monkeypatch)
@@ -710,7 +713,6 @@ def test_ro_snapshot_fallback_serves_reads_when_writer_fenced(
     seed_store.close()
 
     view = BrainView(store_root=tmp_path)
-    # Force the fenced-writer situation: writable open refused, no socket.
     def refuse_open():
         raise RuntimeError("writable open fenced for the test")
 
@@ -727,14 +729,11 @@ def test_ro_snapshot_fallback_serves_reads_when_writer_fenced(
     assert "packs_served" in eco and "agent_searches" in eco
     ev = view.events()
     assert isinstance(ev, list)
-    # writes stay honest — no silent RO write path
     res = view.capture("must not be silently swallowed")
     assert res.get("status") == "memory_busy", res
 
 
 def test_socket_observation_does_not_reset_activity(tmp_path):
-    """brain_view READ verbs are observation: they must not bump the
-    activity timestamp that defers the sleep pipeline."""
     import asyncio
 
     from iai_mcp.socket_server import SocketServer
@@ -775,9 +774,6 @@ def test_socket_observation_does_not_reset_activity(tmp_path):
     })
     assert ts_after_read == 1000.0, "observation must not reset activity"
 
-    # browse is the folder-explorer poll (every 90s) — it MUST be observation,
-    # or an open dashboard starves consolidation forever (the regression this
-    # locks against).
     ts_after_browse = run({
         "jsonrpc": "2.0", "id": 3, "method": "brain_view",
         "params": {"verb": "browse", "kwargs": {}},
@@ -793,9 +789,6 @@ def test_socket_observation_does_not_reset_activity(tmp_path):
 
 
 def test_idle_view_releases_the_writer(tmp_path, monkeypatch):
-    """An unwatched dashboard must yield the store: the engine admits one
-    writer per file, and a daemon rebooting overnight must not crash against
-    a viewer nobody is looking at."""
     import time as _time
 
     from iai_mcp.brainview import BrainView
@@ -819,16 +812,12 @@ def test_idle_view_releases_the_writer(tmp_path, monkeypatch):
     while view.store is not None and _time.time() < deadline:
         _time.sleep(0.5)
     assert view.store is None, "idle janitor must release the writer after writes stop"
-    # reads keep answering off the RO snapshot the whole time
     again = view.overview()
     assert again["counts"]["episodic"] == 2
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_browse_folders_reflect_the_brains_own_groupings(driver, tmp_path, monkeypatch):
-    """The explorer invents no taxonomy: time buckets, communities, studied
-    documents, sessions and curation state — all read from what the brain
-    already tracks."""
     from iai_mcp.brainview import BrainView
     from iai_mcp.store import RECORDS_TABLE
 
@@ -898,9 +887,6 @@ def test_browse_page_ships_explorer(served):
 
 
 def test_foreign_origin_and_host_are_rejected(served):
-    """Loopback is not browser-proof: a hostile web page can POST at
-    127.0.0.1 (CSRF) and DNS-rebinding can alias a foreign Host here.
-    Both must bounce with 403; local no-Origin clients keep working."""
     import urllib.error
 
     _store, port = served
@@ -922,16 +908,12 @@ def test_foreign_origin_and_host_are_rejected(served):
     code, _ = req("/api/overview", method="GET",
                   headers={"Host": "attacker.example"})
     assert code == 403
-    # leg
 
 def test_http_hardening_content_length_and_methods(served):
-    """DoS + error-shape hardening: bad Content-Length is a JSON 400 (not a
-    hung thread), and unsupported methods are JSON 405 (not an HTML 501)."""
     import http.client
 
     _store, port = served
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    # negative content length -> 400 JSON, promptly
     conn.putrequest("POST", "/api/capture")
     conn.putheader("Content-Length", "-1")
     conn.putheader("Content-Type", "application/json")
@@ -942,7 +924,6 @@ def test_http_hardening_content_length_and_methods(served):
     body = json.loads(r.read())
     assert body["status"] == "error"
     conn.close()
-    # unsupported method -> 405 JSON
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     conn.request("DELETE", "/api/forget", body=b"{}")
     r = conn.getresponse()
@@ -959,8 +940,6 @@ def test_browse_rejects_non_dict_folder(served):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_teach_accepts_code_suffix_and_wrapped_base64(driver, tmp_path, monkeypatch):
-    """The dashboard teach must accept what the CLI accepts (code files) and
-    tolerate line-wrapped base64 (the Unix `base64` default)."""
     import base64 as _b64
 
     from iai_mcp.brainview import BrainView
@@ -969,13 +948,12 @@ def test_teach_accepts_code_suffix_and_wrapped_base64(driver, tmp_path, monkeypa
     store = MemoryStore(path=tmp_path)
     view = BrainView(store)
     body = b"def homeostat():\n    return 'regulates essential variables'\n"
-    wrapped = _b64.encodebytes(body).decode("ascii")  # 76-col wrapped, has \n
+    wrapped = _b64.encodebytes(body).decode("ascii")
     res = view.teach("regulator.py", wrapped)
     assert res.get("status") == "studied", res
 
 
 def test_ro_read_fresh_install_returns_empty_shell(tmp_path):
-    """A brand-new install (no store file) shows an empty brain, not busy."""
     from iai_mcp.brainview import BrainView
 
     fresh = tmp_path / "never-booted"
@@ -987,8 +965,6 @@ def test_ro_read_fresh_install_returns_empty_shell(tmp_path):
 
 
 def test_janitor_never_closes_store_mid_write(tmp_path, monkeypatch):
-    """The idle janitor must not release a store a direct write is still
-    using: a long teach (> idle window) must complete against a live store."""
     import threading
     import time as _time
 
@@ -1000,12 +976,11 @@ def test_janitor_never_closes_store_mid_write(tmp_path, monkeypatch):
     seed.close()
 
     view = BrainView(store_root=tmp_path)
-    view.overview()  # opens a direct store
+    view.overview()
 
     observed_none = {"hit": False}
 
     def slow_capture_direct(text):
-        # simulate a long write: sleep past the idle window while "active"
         _time.sleep(1.0)
         if view.store is None:
             observed_none["hit"] = True
@@ -1021,14 +996,11 @@ def test_janitor_never_closes_store_mid_write(tmp_path, monkeypatch):
         done.set()
 
     threading.Thread(target=run, daemon=True).start()
-    # give the janitor multiple ticks to (wrongly) fire during the write
     assert done.wait(5.0), "capture did not finish"
     assert not observed_none["hit"], "janitor closed the store mid-write"
 
 
 def test_daemon_action_uses_control_protocol(tmp_path, monkeypatch):
-    """sleep/wake/consolidate are CONTROL messages (type-protocol). A fake
-    daemon socket must receive `type`, not a JSON-RPC `method`."""
     import shutil
     import socket as _socket
     import tempfile
@@ -1079,8 +1051,6 @@ def test_consolidate_button_in_page(served):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_pin_toggle_protects_and_releases(driver, tmp_path, monkeypatch):
-    """Pin protects (erasure gate + lossy merges refuse); unpin releases;
-    both leave a provenance trace."""
     from iai_mcp.brainview import BrainView
 
     _select_driver(driver, monkeypatch)
@@ -1121,3 +1091,375 @@ def test_pin_copy_buttons_in_page(served):
     page = body.decode("utf-8")
     assert "btn-pin" in page and "btn-copy" in page
     assert "/api/pin" in page and "/api/surface" in page
+
+
+def _hidden_folder(view: BrainView) -> tuple:
+    [entry] = [
+        e for e in view.browse()["folders"]["special"] if e["key"] == "hidden"
+    ]
+    listed = view.browse({"kind": "special", "key": "hidden"})["items"]
+    return entry["n"], [item["id"] for item in listed]
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hidden_folder_counts_and_lists_a_hidden_record(
+    driver, tmp_path, monkeypatch, caplog,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    rid = _seed(store, "alice keeps the allotment key in the green tin")
+    _seed(store, "alice waters the tomatoes before breakfast")
+    view = BrainView(store)
+    assert _hidden_folder(view) == (0, [])
+
+    assert view.forget_hint(rid)["status"] == "hidden"
+
+    assert _hidden_folder(view) == (1, [rid])
+    assert "not removed" not in caplog.text, "an absent prompt file is no fault"
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_failing_index_sync_still_answers_the_click(
+    driver, tmp_path, monkeypatch, caplog,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    rid = _seed(store, "alice returns the library books on Thursday")
+    view = BrainView(store)
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("index unavailable")
+
+    pack = store.root / ".next-turn-pack.cached.md"
+    pack.write_text("alice returns the library books", encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "invalidate_exact_index", unavailable)
+        assert view.forget_hint(rid)["status"] == "hidden"
+    stamp, live = _row_state(store, rid)
+    assert stamp is not None and live == 0
+    assert not pack.exists(), "a failed index sync kept the prepared text"
+    assert "recall index sync failed" in caplog.text
+
+    caplog.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(store.db, "_rebuild_index_from_sqlite", unavailable)
+        assert view.rescue(rid)["status"] == "rescued"
+    assert _row_state(store, rid) == (None, 1)
+    assert "recall index sync failed" in caplog.text
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hidden_directive_leaves_the_prompt_cache_until_brought_back(
+    driver, tmp_path, monkeypatch,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    cache = store.root / ".directives.cached.md"
+    ordinary = _seed(store, "alice parks the bicycle behind the shed")
+    view = BrainView(store)
+    assert view.forget_hint(ordinary)["status"] == "hidden"
+    assert view.rescue(ordinary)["status"] == "rescued"
+    assert not cache.exists(), "a record that is no directive rewrote the cache"
+
+    result = capture_turn(
+        store, cue="", text="standing directive: alice wants answers in metric units",
+        tier="episodic", session_id="s", role="user", directive_marker_allowed=True,
+    )
+    flush_record_buffer(store)
+    rid = result["record_id"]
+    assert "metric units" in cache.read_text(encoding="utf-8")
+
+    assert view.forget_hint(rid)["status"] == "hidden"
+    assert "metric units" not in cache.read_text(encoding="utf-8")
+
+    assert view.rescue(rid)["status"] == "rescued"
+    assert "metric units" in cache.read_text(encoding="utf-8")
+
+
+def _prepared_prompts(store: MemoryStore, tmp_path, monkeypatch) -> tuple:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    (home / ".iai-mcp").mkdir(parents=True, exist_ok=True)
+    quoting = [
+        home / ".iai-mcp" / ".session-start-payload.cached.md",
+        store.root / ".next-turn-pack.cached.md",
+        store.root / ".next-turn-pack.alice-chat.cached.md",
+    ]
+    served = [
+        store.root / ".next-turn-pack.state.json",
+        store.root / ".next-turn-pack.alice-chat.state.json",
+    ]
+    return quoting, served
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hide_removes_the_prepared_prompt_texts(driver, tmp_path, monkeypatch):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    rid = _seed(store, "alice stores the spare fuse in the blue drawer")
+    pinned = _seed(store, "alice feeds the neighbour's cat on Sundays")
+    quoting, served = _prepared_prompts(store, tmp_path, monkeypatch)
+
+    def write_all() -> None:
+        for path in quoting + served:
+            path.write_text("alice stores the spare fuse", encoding="utf-8")
+
+    view = BrainView(store)
+    view.pin(pinned)
+    write_all()
+    assert view.forget_hint(pinned)["status"] == "refused"
+    assert all(path.is_file() for path in quoting)
+
+    assert view.forget_hint(rid)["status"] == "hidden"
+    assert [path.exists() for path in quoting] == [False] * len(quoting)
+    assert all(path.is_file() for path in served)
+
+    write_all()
+    assert view.rescue(rid)["status"] == "rescued"
+    assert all(path.is_file() for path in quoting + served)
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_prompt_text_that_cannot_be_removed_does_not_fail_the_hide(
+    driver, tmp_path, monkeypatch,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    rid = _seed(store, "alice sharpens the shears every spring")
+    quoting, _served = _prepared_prompts(store, tmp_path, monkeypatch)
+    payload, *packs = quoting
+    payload.mkdir()
+    packs[0].mkdir()
+    packs[1].write_text("alice sharpens the shears", encoding="utf-8")
+
+    assert BrainView(store).forget_hint(rid)["status"] == "hidden"
+
+    assert not packs[1].exists()
+
+
+LAMP = "alice hid the spare lantern\r\nbehind the blue door"
+OIL = "alice asks which oil the lantern burns"
+KITE = "alice repairs the red kite on the pier"
+LONG = LAMP + ", then trims the wick" * 40
+CONTINUITY = ".session-continuity.cached.md"
+
+
+def _quoting(store: MemoryStore, text: str) -> set:
+    flat = " ".join(text.split())
+    return {
+        path.name
+        for pattern in (".working-tier.*.cached.md", CONTINUITY)
+        for path in store.root.glob(pattern)
+        if path.is_file()
+        and flat in " ".join(path.read_text(encoding="utf-8", errors="replace").split())
+    }
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hidden_text_leaves_the_live_task(driver, tmp_path, monkeypatch):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    rid = _seed(store, LAMP, session="harbour")
+    _seed(store, OIL, session="harbour")
+    working_tier.update_task(
+        focus=LAMP, next_action=LAMP, session_id="harbour", store=store,
+    )
+    entry = working_tier.read_task(session_id="harbour")
+    assert entry.goal_embedding is not None and entry.goal_drift_cooldown > 0
+    entry.goal_drift_run = 2
+    assert _quoting(store, LAMP) == {".working-tier.harbour.cached.md", CONTINUITY}
+    when_prompts_go = []
+    monkeypatch.setattr(
+        "iai_mcp.brainview._drop_prepared_prompts",
+        lambda opened: when_prompts_go.append(_quoting(opened, LAMP)),
+    )
+
+    assert BrainView(store).forget_hint(rid)["status"] == "hidden"
+
+    assert when_prompts_go == [set()], "a session start prepared now would quote it"
+    assert _quoting(store, LAMP) == set()
+    assert _quoting(store, OIL) == {".working-tier.harbour.cached.md"}
+    assert render_live_state_segment() == ""
+
+    measured = []
+    monkeypatch.setattr(
+        working_tier, "_goal_embedding",
+        lambda _store, goal: measured.append(goal) or [1.0] * store.embed_dim,
+    )
+    later = KITE + " and checks every knot" * 40
+    _seed(store, later, session="harbour")
+    goal = later[:working_tier.WORKING_TIER_MAX_GOAL_CHARS]
+    assert entry.goal == goal, "the next turn seeds the goal the hide left blank"
+    assert measured == [goal], "the drift gate still measures against the hidden goal"
+    assert (entry.goal_drift_run, entry.goal_drift_cooldown) == (0, 1)
+    assert entry.raw_sensory == [OIL, later]
+    assert _quoting(store, LAMP) == set()
+
+
+@pytest.mark.parametrize("held_as", ["goal", "turn", "evicted turn"])
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hidden_text_leaves_a_task_that_holds_it_once(
+    driver, tmp_path, monkeypatch, held_as,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    order = (LONG, OIL) if held_as == "goal" else (OIL, LONG)
+    rids = {text: _seed(store, text, session="harbour") for text in order}
+    entry = working_tier.read_task(session_id="harbour")
+    if held_as != "turn":
+        at = entry.raw_sensory.index(LONG)
+        del entry.raw_sensory[at], entry.raw_sensory_models[at]
+    if held_as == "goal":
+        working_tier._persist_entry(store, entry)
+    assert ".working-tier.harbour.cached.md" in _quoting(store, LAMP)
+
+    assert BrainView(store).forget_hint(rids[LONG])["status"] == "hidden"
+
+    assert _quoting(store, LAMP) == set()
+    assert entry.raw_sensory == [OIL]
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hidden_text_leaves_a_task_waiting_for_its_chat(driver, tmp_path, monkeypatch):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    rid = _seed(store, LAMP, session="harbour")
+    working_tier.update_task(
+        focus="lantern repair", next_action="buy the oil",
+        session_id="harbour", store=store,
+    )
+    _seed(store, KITE, session="attic")
+    _seed(store, f"alice reads aloud: {LAMP}", session="pier")
+    harbour = {".working-tier.harbour.cached.md", CONTINUITY}
+    assert _quoting(store, f"goal: {LAMP}") == harbour
+    attic = store.root / ".working-tier.attic.cached.md"
+    untouched = attic.stat().st_mtime_ns
+
+    assert BrainView(store).forget_hint(rid)["status"] == "hidden"
+
+    assert _quoting(store, LAMP) == {".working-tier.pier.cached.md"}, (
+        "only another memory still quotes it"
+    )
+    assert _quoting(store, "focus: lantern repair") == harbour
+    assert _quoting(store, "next action: buy the oil") == harbour
+    assert attic.stat().st_mtime_ns == untouched
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hidden_text_leaves_the_live_state_with_its_chat(driver, tmp_path, monkeypatch):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    _seed(store, KITE, session="harbour")
+    rid = _seed(store, LAMP, session="harbour")
+    working_tier.update_task(focus=LAMP, session_id="harbour", store=store)
+    _seed(store, OIL, session="pier")
+    assert CONTINUITY in _quoting(store, f"goal: {KITE} focus: {LAMP}")
+
+    assert BrainView(store).forget_hint(rid)["status"] == "hidden"
+
+    assert _quoting(store, LAMP) == set()
+    assert CONTINUITY in _quoting(store, f"goal: {KITE}")
+    assert _quoting(store, OIL) == {".working-tier.pier.cached.md"}
+    owner = (store.root / ".session-continuity.state.json").read_text(encoding="utf-8")
+    assert json.loads(owner) == {"session_id": "harbour"}
+
+
+@pytest.mark.parametrize(
+    "shared_file, continuity_is", [(False, "whole"), (True, "missing"), (False, "torn")],
+)
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hidden_text_leaves_the_files_of_a_stopped_service(
+    driver, tmp_path, monkeypatch, caplog, shared_file, continuity_is,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    snapshot = store.root / ".working-tier.harbour.cached.md"
+    if shared_file:
+        snapshot = tmp_path / "one-file-for-every-chat.md"
+        monkeypatch.setenv(working_tier.WORKING_TIER_CACHE_ENV, str(snapshot))
+    rid = _seed(store, LAMP, session="harbour")
+    assert "spare lantern" in snapshot.read_text(encoding="utf-8")
+    working_tier._reset()
+    kept = store.root / ".working-tier.pier.cached.md"
+    kept.write_text(f"goal: {KITE}\n", encoding="utf-8")
+    (store.root / ".working-tier.odd.cached.md").mkdir()
+    torn = store.root / ".working-tier.torn.cached.md"
+    torn.write_bytes(b"goal: \xff\n- " + LAMP.encode())
+    continuity = store.root / CONTINUITY
+    if continuity_is == "missing":
+        continuity.unlink()
+    elif continuity_is == "torn":
+        continuity.write_bytes(b"goal: \xff\n" + continuity.read_bytes())
+    else:
+        os.utime(continuity, (1_700_000_000, 1_700_000_000))
+
+    assert BrainView(store).forget_hint(rid)["status"] == "hidden"
+
+    assert not snapshot.exists() and not torn.exists()
+    assert _quoting(store, LAMP) == set()
+    assert "continuity file not cleaned" not in caplog.text
+    if continuity_is == "whole":
+        assert continuity.stat().st_mtime == 1_700_000_000, "stale lines look fresh"
+        inode = continuity.stat().st_ino
+        working_tier.hide_text(store, " ")
+        assert continuity.stat().st_ino == inode, "rewritten with nothing to drop"
+    working_tier.hide_text(store, " ")
+    assert kept.is_file()
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_turn_still_in_the_spool_does_not_bring_hidden_text_back(
+    driver, tmp_path, monkeypatch,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    typed = "\n  " + LONG + ", then trims it again" * 400 + "  \n"
+    stored = typed.strip()[:MAX_CAPTURE_LEN]
+    assert len(typed.strip()) > MAX_CAPTURE_LEN
+    rid = _seed(store, typed, session="harbour")
+    _seed(store, OIL, session="harbour")
+    _seed(store, LONG, session="harbour")
+    write_deferred_event("harbour", "user", typed)
+    entry = working_tier.read_task(session_id="harbour")
+    assert entry.raw_sensory == [stored, OIL, LONG, typed]
+    assert CONTINUITY in _quoting(store, LAMP)
+    view = BrainView(store)
+
+    assert view.forget_hint(rid)["status"] == "hidden"
+    assert entry.goal == ""
+    assert CONTINUITY not in _quoting(store, LAMP)
+    left = [OIL, LONG]
+    assert working_tier.read_task(session_id="harbour").raw_sensory == left
+
+    assert view.rescue(rid)["status"] == "rescued"
+    assert working_tier.read_task(session_id="harbour").raw_sensory == [*left, typed]
+    entry.raw_sensory_models[:] = ["model-of-oil", "model-of-long", "model-of-typed"]
+    assert view.forget_hint(rid)["status"] == "hidden"
+    assert entry.raw_sensory_models == ["model-of-oil", "model-of-long"]
+    working_tier._reset()
+    assert working_tier._HIDDEN == set()
+
+
+@pytest.mark.parametrize("driver", ["stdlib", "lilli"])
+def test_hidden_text_that_stays_in_a_file_does_not_fail_the_hide(
+    driver, tmp_path, monkeypatch, caplog,
+):
+    store = _open_on(driver, tmp_path, monkeypatch)
+    rid = _seed(store, LAMP, session="harbour")
+    working_tier._reset()
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError("read-only")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("iai_mcp.session._replace_private", refused)
+        patch.setattr(Path, "unlink", refused)
+        assert BrainView(store).forget_hint(rid)["status"] == "hidden"
+
+    assert "continuity file not cleaned" in caplog.text
+    assert ".working-tier.harbour.cached.md still holds" in caplog.text
+
+
+def test_page_handles_hidden_records(served):
+    _store, port = served
+    status, body = _get(port, "/")
+    page = body.decode("utf-8")
+    assert status == 200
+    assert 'r.status === "hidden"' in page
+    assert 'r.status === "rescued"' in page
+    assert 'hidden_records_restored: "brought hidden memories back"' in page
+    assert (
+        'queued_for_forgetting: "the background service is an older version that '
+        'still erases — restart it: iai-mcp daemon restart"'
+    ) in page
+    assert 'pBtn.style.display = n.ghost ? "none" : "";' in page
+    assert "erased for good" not in page

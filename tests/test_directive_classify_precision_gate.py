@@ -1,19 +1,7 @@
-"""Precision-over-recall bar for the directive classifier, run before the
-classifier is wired live.
-
-A false positive plants a phantom standing order that unconditionally
-injects into every future session, while a conservative miss just leaves a
-sentence as ordinary memory. The scoped always/never form is the noisiest of
-the four owner-named signals, so it gets its own strict proof below in
-addition to the overall precision bar.
-"""
-
 from __future__ import annotations
 
 from iai_mcp.directive_classify import classify_is_directive
 
-# Pre-committed BEFORE measurement. Do not adjust to make a run pass --
-# narrow the classifier's patterns instead.
 DIRECTIVE_PRECISION_BAR = 0.95
 
 MIN_TOTAL_ITEMS = 40
@@ -22,24 +10,13 @@ MIN_ADVERSARIAL_NEGATIVE_ITEMS = 10
 MIN_PREDICTED_POSITIVE_ITEMS = 10
 MIN_RECALL_ON_TRUE_POSITIVE = 0.6
 
-# (text, is_directive, adversarial)
-# adversarial=True marks bare-descriptive always/never sentences engineered
-# to bait a naive `\balways\b`/`\bnever\b` classifier into a false positive:
-# conjugated verb forms of the exact verbs the scoped pattern whitelists
-# ("uses" vs "use", "checks" vs "check", "forgets" vs "forget", "runs" vs
-# "run"), and non-adjacent policy words ("never got a reply"). Composed
-# independently of directive_classify.py's own pattern strings.
 LABELLED_SAMPLE: "list[tuple[str, bool, bool]]" = [
-    # -- from now on (3) --
     ("from now on reply in English", True, False),
     ("from now on always confirm before deleting files", True, False),
     ("please, from now on use tabs not spaces", True, False),
-    # -- across all sessions (2) --
     ("across all sessions, prefer concise answers", True, False),
     ("remember this across all sessions: I go by Alex", True, False),
-    # -- save this for all sessions (1, literal) --
     ("save this for all sessions", True, False),
-    # -- scoped always/never, policy-shaped (12) --
     ("always reply in English", True, False),
     ("always confirm before deleting a record", True, False),
     ("never use markdown in commit messages", True, False),
@@ -52,7 +29,6 @@ LABELLED_SAMPLE: "list[tuple[str, bool, bool]]" = [
     ("never expose internal file paths in responses", True, False),
     ("always verify before claiming something is done", True, False),
     ("never assume the user wants a global change", True, False),
-    # -- adversarial negatives: bare descriptive always/never (12) --
     ("the build always takes twenty minutes", False, True),
     ("she never uses the staging branch", False, True),
     ("that test always flakes on arm", False, True),
@@ -65,7 +41,6 @@ LABELLED_SAMPLE: "list[tuple[str, bool, bool]]" = [
     ("I never got the confirmation email", False, True),
     ("the migration always takes longer than expected", False, True),
     ("she always forgets to update the changelog", False, True),
-    # -- plain negatives, no signal (10) --
     ("the weather is nice today", False, False),
     ("the meeting is scheduled for next Monday", False, False),
     ("I like the new dashboard layout", False, False),
@@ -80,8 +55,6 @@ LABELLED_SAMPLE: "list[tuple[str, bool, bool]]" = [
 
 
 def test_labelled_sample_composition_is_non_vacuous():
-    """Fixture must offer real false-positive opportunities before the
-    precision number below means anything."""
     assert len(LABELLED_SAMPLE) >= MIN_TOTAL_ITEMS, len(LABELLED_SAMPLE)
 
     true_positive_count = sum(1 for _, label, _ in LABELLED_SAMPLE if label)
@@ -121,9 +94,6 @@ def test_classifier_precision_bar_holds():
 
 
 def test_scoped_always_never_fires_on_policy_shape_not_on_descriptive():
-    """The always/never form is proven separately and strictly: every
-    policy-shaped positive in the sample must fire, and every adversarial
-    descriptive negative that contains always/never must not."""
     always_never_positives = [
         text for text, label, _ in LABELLED_SAMPLE
         if label and ("always" in text.lower() or "never" in text.lower())

@@ -1,34 +1,3 @@
-"""Hermetic subprocess RSS soak over the Python-resident rank caches.
-
-Builds the synthetic production-shaped corpus (``tests/_synthetic_cue_corpus``)
-in a throwaway subprocess, warms the recall path, then samples macOS
-``phys_footprint`` across repeated warm-recall cycles until the reading
-plateaus (mirrors ``test_generational_cache_rss.py``'s plateau-detection
-shape). Never touches the live daemon.
-
-Three of the five original caches are retired (memo-drop):
-``graph._collected_pool``, ``graph._normalized_pool``,
-``graph._degree_map_cache`` never populate on the graph anymore. Two are
-kept (documented live readers -- see the rank-cache-retirement guard test):
-``graph._records_view_cache`` and ``LexicalIndex._postings``.
-
-The worker is a plain function driven by a ``--worker`` CLI flag on this same
-file, matching ``tests/rss_rca/phys_footprint_harness.py``'s parent/worker
-split. Reused unmodified for the post-retirement measurement -- only the
-``--label``/``--scale-records`` values passed at invocation change; the soak
-logic stays the same regardless of which caches are actually resident on the
-tree it runs against.
-
-The committed pytest test runs the 64-record base corpus only -- enough to
-prove the harness methodology and confirm cache residency, NOT enough to
-resolve the two retired pool matrices' own delta (at 64 records that delta is
-~200 KB, smaller than one cycle's own sampling noise here). A
-production-representative measurement needs ``--scale-records N`` at real
-scale, matching the accepted arithmetic-lower-bound RSS baseline this
-retirement was scoped against; this replicates the base corpus's records
-(fresh ids, reused embeddings -- no extra embedder cost) rather than
-re-embedding N real sentences.
-"""
 from __future__ import annotations
 
 import argparse
@@ -50,9 +19,6 @@ _RUSAGE_INFO_V2 = 2
 
 
 def _phys_footprint_bytes(pid: "int | None" = None) -> "int | None":
-    """macOS charged-memory reader, vendored from
-    ``tests/rss_rca/phys_footprint_harness.py`` so the worker subprocess
-    stays self-contained (no pytest conftest active outside a pytest run)."""
     if sys.platform != "darwin":
         return None
     try:
@@ -89,15 +55,11 @@ def _phys_footprint_bytes(pid: "int | None" = None) -> "int | None":
             return None
         footprint = int(info.ri_phys_footprint)
         return footprint if footprint > 0 else None
-    except Exception:  # noqa: BLE001 -- unreadable footprint must never crash
+    except Exception:  # noqa: BLE001
         return None
 
 
 def _scale_records(records: list, target_n: int, seed: int = 0) -> list:
-    """Replicate the base corpus up to ``target_n`` records for a
-    production-representative RSS measurement, reusing each source record's
-    real embedding (no extra embedder cost) with a fresh id and a small
-    created_at jitter."""
     import dataclasses
     import random
     from datetime import timedelta
@@ -118,7 +80,6 @@ def _scale_records(records: list, target_n: int, seed: int = 0) -> list:
 
 
 def _worker_main(label: str, scale_records: int = 0) -> dict:
-    """In-process measurement, run inside the isolated worker subprocess."""
     tmp_root = Path(tempfile.mkdtemp(prefix="rank-index-rss-soak-"))
     fake_home = tmp_root / "home"
     fake_home.mkdir(parents=True, exist_ok=True)
@@ -162,9 +123,6 @@ def _worker_main(label: str, scale_records: int = 0) -> dict:
 
     cues = flatten_cues(build_cue_set(seed=0))
 
-    # Warm the resident lexical postings the way the real scoped-search /
-    # nightly warm-up surface does -- the recall path itself only ever reads
-    # a warm index (`lexical_query_warm`), never builds one.
     store.lexical_search(cues[0].text, k=10)
 
     def _run_cycle() -> None:
@@ -239,10 +197,6 @@ def _run_soak_subprocess(label: str, scale_records: int = 0) -> dict:
     )
 
 
-# Three of five caches are retired (memo-drop): collected_pool,
-# normalized_pool, degree_map_cache. records_view_cache and lexical_postings
-# are kept (documented live readers -- see the rank-cache-retirement guard
-# test).
 _RETIRED_CACHE_KEYS = ("collected_pool", "normalized_pool", "degree_map_cache")
 _KEPT_CACHE_KEYS = ("records_view_cache", "lexical_postings")
 
@@ -251,10 +205,6 @@ _KEPT_CACHE_KEYS = ("records_view_cache", "lexical_postings")
 @pytest.mark.skipif(sys.platform != "darwin", reason="phys_footprint is macOS-only")
 @pytest.mark.timeout(1200)
 def test_rank_cache_steady_state_rss_plateau() -> None:
-    # Base corpus only (see module docstring): proves the harness and cache
-    # residency, not the pool-matrix delta -- that needs --scale-records at
-    # production scale, run manually against the RSS baseline this
-    # retirement was scoped against.
     result = _run_soak_subprocess("after")
     assert result.get("ok"), f"rss soak worker failed: {result}"
 
@@ -292,7 +242,7 @@ def _cli_main() -> int:
         return 0
     try:
         result = _worker_main(args.label, scale_records=args.scale_records)
-    except Exception as exc:  # noqa: BLE001 -- report failure as a result line
+    except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "error": repr(exc)}
     sys.stdout.write(_RESULT_SENTINEL + json.dumps(result, default=str) + "\n")
     sys.stdout.flush()

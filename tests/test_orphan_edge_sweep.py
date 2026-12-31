@@ -99,9 +99,9 @@ class TestOrphanEdgeSweep:
         orphan_dst_id = str(uuid.uuid4())
 
         _insert_edges(store, [
-            _edge_row(src=str(rec_a.id), dst=str(rec_b.id)),  # live-live
-            _edge_row(src=orphan_src_id, dst=str(rec_b.id)),  # orphan src
-            _edge_row(src=str(rec_a.id), dst=orphan_dst_id),  # orphan dst
+            _edge_row(src=str(rec_a.id), dst=str(rec_b.id)),
+            _edge_row(src=orphan_src_id, dst=str(rec_b.id)),
+            _edge_row(src=str(rec_a.id), dst=orphan_dst_id),
         ])
 
         pipeline = _make_pipeline(store, tmp_path)
@@ -200,19 +200,12 @@ class TestOrphanEdgeSweep:
     def test_live_edge_appearing_mid_sweep_not_deleted(
         self, tmp_path: Path,
     ) -> None:
-        # TOCTOU regression: a record + its edge committed concurrently
-        # during the sweep must NOT be swept as orphan. The sweep reads the
-        # edge scan FIRST and live-ids SECOND, so a record made live between
-        # the edge snapshot and the live-id read is present in that read and
-        # its edge survives.
         store = _make_store(tmp_path)
         embed_dim = store._embed_dim
 
         rec_a = _make_record(embed_dim=embed_dim, literal_surface="record a")
         store.insert(rec_a)
 
-        # This record + edge already exist in the edge snapshot, but the
-        # record only becomes live partway through the sweep.
         rec_late = _make_record(embed_dim=embed_dim, literal_surface="late arrival")
         _insert_edges(store, [
             _edge_row(src=str(rec_a.id), dst=str(rec_late.id)),
@@ -226,9 +219,6 @@ class TestOrphanEdgeSweep:
         inserted = {"done": False}
 
         def _read_live_ids_with_race(store_arg):
-            # First call is the post-edge-scan live-id read; simulate the
-            # concurrent commit landing right before it so the late record is
-            # now live. With the correct ordering its edge must survive.
             if not inserted["done"]:
                 store_arg.insert(rec_late)
                 inserted["done"] = True
@@ -249,8 +239,6 @@ class TestOrphanEdgeSweep:
     def test_orphan_count_reflects_actual_deletions(
         self, tmp_path: Path,
     ) -> None:
-        # IN-06: the metric must count rows actually deleted, not triples
-        # submitted. A duplicate-src orphan edge produces exactly one row.
         store = _make_store(tmp_path)
         embed_dim = store._embed_dim
 
@@ -292,9 +280,6 @@ class TestOrphanEdgeSweep:
 
 class TestRecordTagsRepair:
     def test_unindexed_record_reindexed_and_findable(self, tmp_path: Path) -> None:
-        """A record whose tags never reached record_tags (pre-table history,
-        stamped-over backfill) must be re-indexed by the cleanup repair so the
-        exact-key dedup lookup sees it again."""
         from iai_mcp.lilli.cycle.sleep_pipeline._compact import (
             _repair_record_tags_index,
         )

@@ -1,11 +1,3 @@
-"""The ambient in-session `memory_capture` RPC route enables the cosine
-near-dup gate: paraphrased corrections of the same standing rule fold into
-one reinforced, salience-raised record instead of accumulating as separate
-rows. The never_merge/directive carve-out (capture.py's existing fold
-branch) is preserved, and no other capture_turn caller's default behavior
-changes.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -42,10 +34,6 @@ def store(tmp_path: Path) -> MemoryStore:
 def _seed_matching_neighbor(
     store: MemoryStore, text: str, *, never_merge: bool = False,
 ) -> MemoryRecord:
-    """Insert a record whose embedding exactly matches what capture_turn
-    will compute for `text` -- a deterministic stand-in for a paraphrase
-    that lands at cos >= the dedup floor, without depending on
-    embedder-specific paraphrase similarity."""
     from iai_mcp.embed import embedder_for_store
 
     embedding = list(embedder_for_store(store).embed(text))
@@ -124,11 +112,6 @@ def test_ambient_rpc_route_never_folds_a_pinned_neighbor(driver, store, monkeypa
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_ambient_route_directive_never_folds_into_neighbor(driver, store, monkeypatch):
-    """The memory_capture RPC is structurally incapable of minting a
-    directive, so this exercises capture_turn directly with the same
-    live_turn + near_dup_gate composition the ambient route now uses --
-    proving the directive carve-out survives when both flags are set
-    together."""
     _select_driver(driver, monkeypatch)
     text = "always answer in a formal tone from now on"
     neighbor = _seed_matching_neighbor(store, text)
@@ -148,10 +131,6 @@ def test_ambient_route_directive_never_folds_into_neighbor(driver, store, monkey
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_non_ambient_capture_turn_default_unaffected(driver, store, monkeypatch):
-    """A capture_turn caller that does not opt into near_dup_gate (replay,
-    bulk ingest, transcript drain) must keep inserting its own row --
-    capture_turn's near-dup gate is enabled only at the ambient RPC call
-    site, never as a global default."""
     _select_driver(driver, monkeypatch)
     text = "the deploy checklist requires a green gate before cutting a release"
     neighbor = _seed_matching_neighbor(store, text)

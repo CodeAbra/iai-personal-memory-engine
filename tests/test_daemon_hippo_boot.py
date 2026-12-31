@@ -25,8 +25,6 @@ _STALE_MISSING = 50
 
 @pytest.fixture
 def _small_embed_dim(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use a small embedding dimension so the stale-index case never loads the
-    real embedder (raw float32 vectors are written directly)."""
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(_STALE_DIM))
 
 
@@ -61,12 +59,6 @@ def _stale_record(vec: np.ndarray) -> MemoryRecord:
 
 
 def _seed_then_write_stale_index(tmp_path: Path, keep: int) -> None:
-    """Seed a healthy store, then leave a stale on-disk index in its place.
-
-    The store's ``close()`` always persists its in-memory (healthy) index, so the
-    stale file is written AFTER the store is closed — the index holds only the
-    first ``keep`` rows while SQLite keeps all of them (the undersized skew).
-    """
     rng = np.random.default_rng(7)
     store = MemoryStore(path=tmp_path)
     try:
@@ -175,11 +167,6 @@ def test_health_check_uses_label_map_for_action_verdict() -> None:
 
 
 def test_health_check_flags_stale_hnsw(tmp_path: Path, _small_embed_dim) -> None:
-    """After a store whose on-disk index was stale is opened, the boot-integrity
-    check rebuilds the index before the health check runs.  The health check
-    therefore sees a consistent, fully-rebuilt store and reports 'ok', with all
-    three counts (sqlite, label_map, hnsw) equal.  The hnsw_raw_count field is
-    always present in the result so callers can compare it against sqlite_count."""
     _seed_then_write_stale_index(tmp_path, keep=_STALE_N - _STALE_MISSING)
 
     store = _make_store(tmp_path)

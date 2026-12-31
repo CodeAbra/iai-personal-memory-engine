@@ -1,10 +1,3 @@
-"""File NAMES are a shipped surface too. The content guard let 22
-phase-coded test filenames survive every release; downstream the public
-tree grew coded/clean duplicate pairs where a sync updates one copy and
-the other goes silently stale. A name is forbidden when it carries a
-planning code — a phase/wave/task/milestone number, a requirement id, or
-governance framing — rather than what the module tests.
-"""
 from __future__ import annotations
 
 import re
@@ -14,16 +7,15 @@ from pathlib import Path
 _REPO = Path(__file__).resolve().parents[1]
 
 _FORBIDDEN_NAME_PATTERNS = (
-    re.compile(r"(?:^|_)(?:phase|wave|task|plan|milestone)_?\d", re.IGNORECASE),
-    re.compile(r"(?:^|_)mem_?\d{2}", re.IGNORECASE),
+    re.compile(r"(?:^|_)(?:phase|wave|task|plan|milestone)_?v?\d", re.IGNORECASE),
+    re.compile(r"(?:^|_)(?:mem|ops|tok|dir|dmn|lat|pkg)_?\d{2}", re.IGNORECASE),
+    re.compile(r"^test_\d{2}_\d{2}_"),
     re.compile(r"constitutional", re.IGNORECASE),
     re.compile(r"(?:^|_)[dr]\d{2}(?:_|\.)", re.IGNORECASE),
 )
 
 _SCANNED_ROOTS = ("src", "tests", "bench", "scripts", "mcp-wrapper/src")
 
-# Code surfaces only: archived result records under bench/results/ keep
-# their historical names by design.
 _SOURCE_SUFFIXES = (".py", ".ts", ".js", ".sh", ".rs")
 
 

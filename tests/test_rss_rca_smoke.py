@@ -1,13 +1,3 @@
-"""Smoke wrapper for the RSS attribution harness.
-
-Drives the harness at N=200 records × 1 cycle to gate the import shape, the
-corpus builder, the one-cycle end-to-end path (including the rendered
-RCA-FINDINGS.md), and the hermeticity contract. The heavy N=22000 × 3-cycle
-run is invoked manually via ``python tests/rss_rca/harness.py``.
-
-Single-file pytest target: ``pytest tests/test_rss_rca_smoke.py -x``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -20,7 +10,6 @@ from tests.rss_rca.harness import _real_store_signature  # type: ignore[attr-def
 
 
 def test_harness_imports() -> None:
-    """The module surface MUST be importable independent of order."""
     assert hasattr(harness, "run")
     assert hasattr(corpus, "build_corpus")
     assert hasattr(corpus, "make_record")
@@ -31,8 +20,6 @@ def test_harness_imports() -> None:
 
 
 def test_corpus_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``build_corpus(store, n=200)`` inserts 200 records into a tmp store."""
-    # Hermetic env: HOME and IAI_MCP_STORE under the pytest tmp_path.
     monkeypatch.setenv("HOME", str(tmp_path))
     store_root = tmp_path / ".iai-mcp" / "hippo"
     store_root.mkdir(parents=True)
@@ -59,7 +46,6 @@ def test_corpus_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_one_cycle_runs(tmp_path: Path) -> None:
-    """``harness.run(n=200, cycles=1)`` writes a populated RCA-FINDINGS.md."""
     out = tmp_path / "out"
     out.mkdir()
 
@@ -74,11 +60,9 @@ def test_one_cycle_runs(tmp_path: Path) -> None:
     assert "## Threshold Suggestion" in body
     assert "## Sources of Per-Cycle Data" in body
 
-    # All 9 surface rows appear in the per-surface table.
     for i in range(1, 10):
         assert f"| {i} |" in body, f"surface {i} missing from findings table"
 
-    # rca-log.jsonl has exactly one cycle record.
     log = out / "rca-log.jsonl"
     assert log.exists(), f"rca-log.jsonl missing at {log}"
     cycle_records = []
@@ -97,7 +81,6 @@ def test_one_cycle_runs(tmp_path: Path) -> None:
 
 
 def test_hermeticity(tmp_path: Path) -> None:
-    """The harness MUST NOT touch the real ``~/.iai-mcp/``."""
     out = tmp_path / "out"
     out.mkdir()
     sig_before = _real_store_signature()

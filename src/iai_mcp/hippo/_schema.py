@@ -1,33 +1,13 @@
-"""Column-schema and row-batch plumbing for the Hippo storage shim.
-
-Replaces the columnar-library objects the shim used for interchange: a
-schema here is a typed column list, a batch is a dict of equal-length
-columns, and a table is rows. Nothing in this module touches storage —
-encode/decode and SQL stay in the table layer.
-
-Dtypes are interned string tokens (``"string"``, ``"int64"``,
-``"list<float32:384>"`` …). Token equality IS dtype equality, and the
-``is_*`` predicates parse the token prefix.
-"""
-
 from __future__ import annotations
 
 from typing import Any, Iterable, Iterator
 
 
-# ---------------------------------------------------------------------------
-# Dtype tokens
-# ---------------------------------------------------------------------------
-
 class _Token(str):
-    """Dtype token: a string whose equality IS dtype equality, plus the
-    ``equals`` method callers ported from the columnar library still use."""
-
     def equals(self, other: object) -> bool:
         return str(self) == str(other)
 
 
-#: Dtypes ARE their tokens; the alias keeps annotations readable.
 DataType = str
 
 
@@ -62,9 +42,6 @@ def timestamp(unit: str = "us", tz: str | None = None) -> _Token:
 
 
 class _ListToken(_Token):
-    """List dtype token that also answers the structural attribute reads the
-    columnar library supported (``.list_size``, ``.value_type``)."""
-
     list_size: int
     value_type: str
 
@@ -108,11 +85,6 @@ class types:
     @staticmethod
     def is_timestamp(t: str) -> bool:
         return t.startswith("timestamp")
-
-
-# ---------------------------------------------------------------------------
-# Schema
-# ---------------------------------------------------------------------------
 
 
 class Field:
@@ -172,7 +144,6 @@ class Schema:
         return Schema(fields)
 
     def __repr__(self) -> str:
-        # Stable content-derived repr: schema-identity assertions compare it.
         cols = ", ".join(f"{f.name}:{f.type}" for f in self._fields)
         return f"Schema({cols})"
 
@@ -182,11 +153,6 @@ class Schema:
 
 def schema(fields: Iterable[Field]) -> Schema:
     return Schema(fields)
-
-
-# ---------------------------------------------------------------------------
-# Batches and tables
-# ---------------------------------------------------------------------------
 
 
 class _Column:
@@ -201,8 +167,6 @@ class _Column:
 
 
 class RecordBatch:
-    """Equal-length named columns; rows are materialized on demand."""
-
     def __init__(self, columns: dict[str, list]) -> None:
         self._columns = {k: list(v) for k, v in columns.items()}
         lengths = {len(v) for v in self._columns.values()}
@@ -246,7 +210,7 @@ class Table(RecordBatch):
 
     @staticmethod
     def from_pylist(rows: list[dict[str, Any]], schema: "Schema | None" = None) -> "Table":
-        del schema  # rows are untyped carriers; encode happens in the table layer
+        del schema
         if not rows:
             return Table({})
         names: list[str] = []

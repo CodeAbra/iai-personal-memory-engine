@@ -1,5 +1,3 @@
-"""Per-turn directive block emission, no staleness gate, safe when the
-cache file is absent."""
 from __future__ import annotations
 
 import os

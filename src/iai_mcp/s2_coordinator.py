@@ -126,7 +126,7 @@ class S2Coordinator:
                         cas_body,
                         severity="info",
                     )
-                except Exception:  # noqa: BLE001 -- event emit must never crash FSM  # noqa: BLE001 -- event-store failure must never shadow FSM
+                except Exception:  # noqa: BLE001
                     pass
                 raise S2OscillationConflict(
                     actual_state=actual_state,
@@ -165,7 +165,7 @@ class S2Coordinator:
                         block_body,
                         severity="warning",
                     )
-                except Exception:  # noqa: BLE001 -- event emit must never crash FSM
+                except Exception:  # noqa: BLE001
                     pass
 
                 if not self._dry_run:
@@ -185,7 +185,7 @@ class S2Coordinator:
                             block_attempt_body,
                             severity="info",
                         )
-                    except Exception:  # noqa: BLE001 -- event emit must never crash FSM
+                    except Exception:  # noqa: BLE001
                         pass
                     raise S2OscillationBlocked(
                         first_transition=oscillation_first,
@@ -201,7 +201,7 @@ class S2Coordinator:
                 try:
                     from iai_mcp.fsm_reconcile import _auto_correct_legacy
                     _auto_correct_legacy(self._legacy_path, to_state.value)
-                except Exception:  # noqa: BLE001 -- mirror write is best-effort
+                except Exception:  # noqa: BLE001
                     pass
 
             self._ring_buffer.append(
@@ -231,7 +231,7 @@ class S2Coordinator:
                     success_body,
                     severity="info",
                 )
-            except Exception:  # noqa: BLE001 -- event emit must never crash FSM
+            except Exception:  # noqa: BLE001
                 pass
 
             return to_state

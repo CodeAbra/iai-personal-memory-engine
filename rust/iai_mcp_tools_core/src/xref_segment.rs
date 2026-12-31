@@ -1,30 +1,3 @@
-//! LXRFIDX1 xref edge segment: sibling of symbol_segment.rs's LSYMIDX1
-//! format, mirrored by copy for the magic+CRC32+atomic-rename discipline
-//! only -- never imports symbol_segment.rs's format-specific types.
-//!
-//! Payload is frozen at v1, no further layout changes without a version
-//! bump: version byte, file table (path + content hash + mtime + size) +
-//! path arena (identical shape to symbol_segment.rs's own file table),
-//! then an edge table (from_slot, to_slot-or-sentinel, kind byte,
-//! name-arena offset+len) + a separate name arena for the raw imported
-//! name. Edges are keyed by FROM-slot -- a search caller holding a
-//! referencing file's path looks up its own slot's edges directly; the
-//! bidirectional (from-symbol/to-symbol) lookup lives one layer up, in
-//! xref_index.rs, built fresh from every loaded segment's edges. An edge
-//! whose target never resolved to a confirmed definition is stored with
-//! `to_slot = None` (the Unresolved kind) rather than dropped, so the
-//! name and its referencing file stay round-trippable. `Call` edges
-//! resolve against their own file's def index first (`to_slot =
-//! from_slot`), then fall back to that same file's own already-resolved
-//! `Import` targets -- reachable only through a same-file import, never
-//! an arbitrary cross-file symbol lookup; an attribute-style call
-//! (`module.fn()`) stays out of scope either way.
-//!
-//! Fail-closed gate mirrors symbol_segment.rs's shape: magic + CRC +
-//! version, a bounds-before-allocate `need()` check ahead of every
-//! `Vec::with_capacity`, and a range check on every decoded
-//! cross-reference (edge from_slot/to_slot against the file table).
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
@@ -47,11 +20,6 @@ const TO_SLOT_SENTINEL: u32 = u32::MAX;
 #[cfg(test)]
 const XREF_SEGMENT_FILE: &str = "xref.lxidx";
 
-// Test-only counter on the segment-read path: incremented once per
-// `XrefSegment::load` call, so a test can assert an incremental append
-// never opens a prior segment's file. Thread-local, not a shared global --
-// mirrors segment.rs's own counter, since `cargo test` runs test functions
-// concurrently on separate threads.
 #[cfg(test)]
 thread_local! {
     static XREF_SEGMENT_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -77,7 +45,7 @@ pub enum XrefSegmentError {
 
 pub(crate) struct XrefFileMeta {
     pub(crate) path: String,
-    #[allow(dead_code)] // round-tripped for parity with the symbol lane; no current consumer reads it
+    #[allow(dead_code)]
     pub(crate) content_hash: u64,
     #[allow(dead_code)]
     pub(crate) mtime: u64,
@@ -97,18 +65,8 @@ pub(crate) struct XrefSegment {
     pub(crate) edges: Vec<XrefEdge>,
 }
 
-/// Reserved sentinel meaning "no real content hash was ever computed"
-/// (the file was unreadable) -- `content_hash64` never returns this value
-/// for actual content, so a stored `0` is unambiguous: it was never a
-/// coincidental real hash. Consulted by `build_incremental`'s
-/// unchanged/changed comparison against `prior_index`.
 const NO_HASH_SENTINEL: u64 = 0;
 
-/// FNV-1a 64-bit over raw file bytes -- copied from symbol_segment.rs's
-/// own content-identity check (never a cryptographic digest). Guaranteed
-/// non-zero: a genuine all-zero output is remapped to `1`, reserving `0`
-/// exclusively as `NO_HASH_SENTINEL` so the two meanings never collide in
-/// the same u64 domain.
 fn content_hash64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -141,13 +99,6 @@ fn byte_to_kind(b: u8) -> Result<XrefKind, XrefSegmentError> {
     }
 }
 
-/// True when `path`'s file stem (the name with its extension stripped)
-/// equals `module` once any leading `.` characters (relative-import
-/// dots) are stripped from `module`. Legacy fallback for a module path
-/// `resolve_relative_module` reports as `NotRelative` (an absolute
-/// dotted Python module, a bare Rust path, or a bare TS/JS package
-/// specifier) -- no directory marker to resolve against, so the batch is
-/// searched by stem alone.
 fn stem_matches_module(path: &Path, module: &str) -> bool {
     let module_tail = module.trim_start_matches('.');
     path.file_stem()
@@ -155,10 +106,6 @@ fn stem_matches_module(path: &Path, module: &str) -> bool {
         .is_some_and(|stem| stem == module_tail)
 }
 
-/// True when `to_path`, minus its extension, equals `target_stem`
-/// exactly -- directory-aware (unlike `stem_matches_module`, which
-/// compares only the leaf file name), and only for an extension the
-/// scanner recognizes for `lang`.
 fn path_matches_resolved_stem(to_path: &Path, target_stem: &Path, lang: Language) -> bool {
     let Some(ext) = to_path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -169,14 +116,6 @@ fn path_matches_resolved_stem(to_path: &Path, target_stem: &Path, lang: Language
     to_path.with_extension("") == *target_stem
 }
 
-/// Extension -> scan language, deliberately narrower than
-/// symbol_segment.rs's own mapper (which defaults every unrecognized
-/// extension to Python): an xref candidate carries cross-file resolution
-/// weight, so scanning an unrelated text file under Python's import
-/// grammar risks manufacturing edges from coincidental syntax. `None`
-/// means "not a source file this lane scans" -- the path still gets a
-/// file-table slot (a valid resolution TARGET), it is just never a
-/// resolution SOURCE.
 fn language_for_path(path: &Path) -> Option<Language> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("py") => Some(Language::Python),
@@ -188,13 +127,6 @@ fn language_for_path(path: &Path) -> Option<Language> {
     }
 }
 
-/// Builds the file-level exact-name Def tier ONCE (feature_id of the
-/// lowercased name -> strongest kind seen): the SAME shape symbol lane's
-/// own per-file map uses, reused here as the confirmation target for
-/// BOTH within-file call resolution and cross-file import resolution --
-/// never a second, separately-maintained exact-match index, and never a
-/// rescan per candidate (an O(1) hash hit replaces the old
-/// scan-per-candidate `confirms_def`).
 fn build_def_index(text: &str, lang: Language) -> HashMap<u32, SymbolKind> {
     let mut index: HashMap<u32, SymbolKind> = HashMap::new();
     for cand in scan_symbol_candidates(text, lang) {
@@ -207,16 +139,6 @@ fn build_def_index(text: &str, lang: Language) -> HashMap<u32, SymbolKind> {
     index
 }
 
-/// Shared two-pass candidate resolution for one file at `from_slot`,
-/// called by BOTH `XrefSegment::build` and `build_incremental` -- the
-/// single point where a future resolution-logic change lands once,
-/// never as two independently-maintained copies. Pass 1 resolves every
-/// `Import` candidate ONCE (never re-run in pass 2) and folds a resolved
-/// one into a local, THIS-FILE-ONLY `name -> to_slot` map; pass 2 emits
-/// edges, letting a `Call` fall back to that map when the file's own
-/// def-index misses -- own-file def still wins first, matching the
-/// pre-existing within-file semantics. `paths`/`def_indexes` are the
-/// caller's own full (or kept) batch, indexed by slot.
 fn resolve_file_candidates(
     from_slot: usize,
     text: &str,
@@ -242,9 +164,6 @@ fn resolve_file_candidates(
             def_indexes[to_slot].get(&target_fid) == Some(&SymbolKind::Def)
         };
         let resolved = match resolve_relative_module(module, lang, &paths[from_slot], corpus_root) {
-            // An escaping module path is kept unresolved outright --
-            // never falls back to a different resolution mechanism for
-            // the same candidate.
             RelativeResolution::Escaped => None,
             RelativeResolution::Resolved(target_stem) => {
                 paths.iter().enumerate().find_map(|(to_slot, to_path)| {
@@ -284,8 +203,6 @@ fn resolve_file_candidates(
                 let to_slot = if own_file_def {
                     Some(from_slot as u32)
                 } else {
-                    // Cross-file fallback through an already-resolved
-                    // same-file Import.
                     import_map.get(&fid).copied()
                 };
                 edges.push(XrefEdge {
@@ -300,8 +217,6 @@ fn resolve_file_candidates(
                 });
             }
             XrefKind::Import => {
-                // Reuses pass 1's stored resolution -- never re-runs
-                // resolve_relative_module here.
                 let to_slot = import_resolutions[idx];
                 edges.push(XrefEdge {
                     from_slot: from_slot as u32,
@@ -320,23 +235,6 @@ fn resolve_file_candidates(
 }
 
 impl XrefSegment {
-    /// Reads each given path's bytes ONCE, scans every recognized source
-    /// extension (Python/Rust/TS-JS) for imports and call sites, and
-    /// resolves each candidate: an `Import` first tries
-    /// `resolve_relative_module`'s directory-aware, corpus-root-guarded
-    /// resolution (Python relative dots, Rust `self`/`super`/`crate`,
-    /// TS/JS `./`/`../`) against the OTHER paths in this same batch, then
-    /// an O(1) Def-tier confirmation against the target file's own def
-    /// index; a module path with no directory-relative marker (an
-    /// absolute Python module, a bare Rust/TS-JS path) falls back to the
-    /// legacy whole-batch stem match. A path whose relative markers would
-    /// climb above `corpus_root` is kept `Unresolved` outright -- never
-    /// falls back, never resolved outside the corpus. A `Call` resolves
-    /// against its own file's def index first, falling back to that
-    /// file's own already-resolved `Import` targets when the def index
-    /// misses -- never an arbitrary cross-file lookup. Pure -- performs
-    /// no disk writes, never opens a prior segment's file, never reads
-    /// any store outside this batch.
     pub(crate) fn build(
         paths: &[PathBuf],
         corpus_root: &Path,
@@ -418,9 +316,6 @@ impl XrefSegment {
         Ok(XrefSegment { files, edges })
     }
 
-    /// Each file's (path, content_hash), in file-slot order -- lets an
-    /// append populate the manifest's path index from the segment it just
-    /// built in memory, without ever reopening the segment from disk.
     pub(crate) fn file_hashes(&self) -> Vec<(String, u64)> {
         self.files
             .iter()
@@ -428,20 +323,6 @@ impl XrefSegment {
             .collect()
     }
 
-    /// Builds a new xref segment from `paths`, skipping any path whose
-    /// content hash matches `prior_index` (unchanged -- the append-time
-    /// no-op) and returning the prior (segment_id, file_id) of any path
-    /// whose hash differs, for the caller to tombstone. Reads each path's
-    /// bytes ONCE; resolution (imports/calls) runs only against the
-    /// surviving (kept) subset -- an unchanged sibling that is a
-    /// resolution target for some other changed file in the same batch is
-    /// not re-included here, matching the pre-existing same-batch-only
-    /// resolution scope this lane has always had (a candidate never
-    /// resolves against a file absent from the batch it was given). A
-    /// read failure on a path with a prior entry is treated as
-    /// transient, never as a content change -- the prior entry (and its
-    /// edges) is left untouched rather than tombstoned, matching
-    /// segment.rs/symbol_segment.rs's own read-failure handling.
     pub(crate) fn build_incremental(
         paths: &[PathBuf],
         corpus_root: &Path,
@@ -464,21 +345,8 @@ impl XrefSegment {
                         p.display()
                     );
                     if prior_index.contains_key(&path_str) {
-                        // A read failure says nothing about whether the
-                        // file's content actually changed -- unlike
-                        // segment.rs/symbol_segment.rs, this lane cannot
-                        // just skip the whole file (a resolution target
-                        // still needs a file-table slot), but it must
-                        // never tombstone the prior entry on a failure
-                        // that may be purely transient. Leave the prior
-                        // (segment_id, file_id) and its edges untouched.
                         continue;
                     }
-                    // First-ever sighting of this path and it is
-                    // unreadable -- keep an edge-less placeholder row so
-                    // the path still gets a file-table slot (a valid
-                    // resolution TARGET), matching `build`'s own
-                    // placeholder-row behavior.
                     kept_paths.push(p.clone());
                     files.push(XrefFileMeta {
                         path: path_str,
@@ -498,7 +366,7 @@ impl XrefSegment {
                 prior_index.get(&path_str)
             {
                 if prior_hash == content_hash {
-                    continue; // unchanged -- no slot, no tombstone
+                    continue;
                 }
                 tombstones.push((prior_segment_id, prior_file_id));
             }
@@ -788,10 +656,6 @@ impl XrefSegment {
             ));
         }
 
-        // Referential integrity: every decoded cross-reference must stay
-        // in-bounds relative to the file table it indexes into, checked
-        // here so a corrupt-but-CRC-valid file fails closed on load
-        // rather than panicking downstream in search.
         if edges.iter().any(|e| e.from_slot as usize >= n) {
             return Err(XrefSegmentError::Corrupt(
                 "edge from_slot out of range".into(),
@@ -805,10 +669,6 @@ impl XrefSegment {
                 "edge to_slot out of range".into(),
             ));
         }
-        // Kind and slot must agree -- a corrupt-but-CRC-valid file
-        // claiming a resolved kind (Import/Call) with no to_slot, or
-        // Unresolved with one, is caught here rather than
-        // misinterpreted downstream.
         if edges
             .iter()
             .any(|e| (e.kind == XrefKind::Unresolved) == e.to_slot.is_some())
@@ -1062,9 +922,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lxrfidx-ownfilewins-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // importer_file both imports AND defines a name of the same
-        // spelling as the imported one -- the bare call must resolve to
-        // its OWN file's definition, never the cross-file import target.
         let other_file = dir.join("other_file.py");
         std::fs::write(&other_file, "def zebracornshadowed():\n    return 1\n").unwrap();
         let importer_file = dir.join("importer_file.py");
@@ -1095,10 +952,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lxrfidx-attrcall-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // The scanner's own `!preceded_by_dot` guard means `mod.helper()`
-        // never emits a matching Call candidate at all -- this shape is
-        // out of scope for the cross-file fallback, not silently expected
-        // to resolve.
         let def_file = dir.join("mod.py");
         std::fs::write(&def_file, "def helper():\n    return 1\n").unwrap();
         let importer_file = dir.join("importer_file.py");
@@ -1262,7 +1115,7 @@ mod tests {
         segment.save(&good).unwrap();
 
         let mut raw = std::fs::read(&good).unwrap();
-        raw[12] = 2; // payload's first byte, right after magic(8)+crc(4)
+        raw[12] = 2;
         let payload = raw[12..].to_vec();
         let new_crc = crc32fast::hash(&payload);
         raw[8..12].copy_from_slice(&new_crc.to_le_bytes());
@@ -1310,8 +1163,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lxrfidx-truncated-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("truncated.lxidx");
-        // Shorter than magic(8) + crc(4) -- must fail on the length check,
-        // never index into a slice that does not exist.
         std::fs::write(&path, MAGIC).unwrap();
         assert!(
             XrefSegment::load(&path).is_err(),
@@ -1325,9 +1176,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lxrfidx-oversized-edges-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // A hand-built minimal payload (empty file table, so no arena
-        // bytes) isolates the edge-count bounds check from the file-table
-        // one already covered above -- version(1) + n=0(4) + edge_count(4).
         let mut payload: Vec<u8> = Vec::new();
         payload.push(VERSION);
         payload.extend_from_slice(&0u32.to_le_bytes());
@@ -1444,9 +1292,6 @@ mod tests {
         let sub = dir.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
 
-        // A file sitting OUTSIDE the corpus root (`sub`, not `dir`) --
-        // present on disk to prove the guard rejects the escaping
-        // directory reference itself, before any candidate search.
         let outside_secret = dir.join("secret_module.py");
         std::fs::write(&outside_secret, "def leaked_helper():\n    return 1\n").unwrap();
 
@@ -1457,8 +1302,6 @@ mod tests {
         )
         .unwrap();
 
-        // corpus_root is `sub` itself -- the import's single climb level
-        // (".." = one level up) lands at `dir`, outside `sub`.
         let segment = XrefSegment::build(&[importer_file.clone()], &sub).unwrap();
         assert_eq!(segment.edges.len(), 1);
         let edge = &segment.edges[0];
@@ -1504,10 +1347,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Regression gate: a transient read failure (permission race, editor
-    /// lock, concurrent rename) on a path that already has a prior entry
-    /// must never be treated as a content change -- it must leave that
-    /// prior entry (and its edges) untouched, never tombstoned.
     #[test]
     fn build_incremental_leaves_prior_entry_untouched_on_a_transient_read_failure() {
         use std::os::unix::fs::PermissionsExt;
@@ -1543,8 +1382,6 @@ mod tests {
             prior_index.insert(path, (1, slot as u32, hash));
         }
 
-        // Simulate a transient read failure on importer_file -- its
-        // on-disk content is unchanged, only the read itself fails.
         let original_perms = std::fs::metadata(&importer_file).unwrap().permissions();
         let mut unreadable = original_perms.clone();
         unreadable.set_mode(0o000);
@@ -1552,8 +1389,6 @@ mod tests {
 
         let result = XrefSegment::build_incremental(&[importer_file.clone()], &dir, &prior_index);
 
-        // Restore permissions before any assertion below can panic and
-        // skip cleanup.
         std::fs::set_permissions(&importer_file, original_perms).unwrap();
 
         let (segment2, tombstones2) = result.unwrap();

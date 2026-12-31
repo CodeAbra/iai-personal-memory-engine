@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import time
@@ -44,39 +45,17 @@ from bench.fhrr_verdict_recall_delta import (  # noqa: E402
 )
 
 _SMOKE_WALL_CLOCK_BUDGET_SEC = 180.0
-"""Target wall-clock ceiling for one full baseline pass in CI -- the bar
-the smoke run's recommended full N is sized against. This is a bench
-(opt-in) pipeline, never the default fast lane, so the budget is a few
-minutes rather than seconds."""
 
 _RESPONSE_K = 10
-"""Final response top-K checked for the served/rank and
-in_budget_topk determination -- independent of the ANN candidate
-window (``K_CANDIDATES``)."""
 
 
 def _warm_synthetic_store(store: Any, embedder: Any) -> None:
-    """Force both in-RAM recall indexes warm on a freshly built synthetic
-    store -- a cold index degrades to empty rather than rebuilding on the
-    recall path, so an unwarmed store would manufacture misses production
-    never serves."""
     store.lexical_search("warm", k=1)
     warm_vec = embedder.embed("warm")
     store.exact_top_k(list(warm_vec), k=1, build_if_cold=True)
 
 
 def _compute_lexical_context(store: Any, cue_text: str, gold_id: UUID) -> dict:
-    """Derive ``lexical_only_rescue``/``lexical_contributed`` from OBSERVED
-    dispatch-adjacent state -- never a fixture-declared intent field.
-
-    ``lexical_only_rescue`` mirrors the exact production gate
-    (``pipeline._cue_identifier_grade``): the lexical lane only ever fires
-    for an identifier-shaped cue, so a miss's lexical rescue path is only
-    "structurally possible" when the cue itself clears that gate.
-    ``lexical_contributed`` is a direct, real store query: whether the
-    gold id appears in the same warm-BM25 lookup production's fusion lane
-    calls, at the same k/min_idf production uses.
-    """
     from iai_mcp.pipeline import LEX_FUSION_K, LEX_FUSION_MIN_IDF, _cue_identifier_grade
 
     lexical_only_rescue = bool(_cue_identifier_grade(cue_text))
@@ -116,9 +95,6 @@ def run_baseline_pass(
     k: int = _RESPONSE_K,
     session_id: str = "recall_quality_harness",
 ) -> "list[dict]":
-    """Dispatch every cue once through the production path and classify
-    every miss. Returns one row per cue: served/rank plus, for a miss,
-    the classified cause."""
     adjacency = build_edge_adjacency(store)
     rows: "list[dict]" = []
     with _inject_embedder_into_dispatch(shim):
@@ -215,9 +191,6 @@ def _run_smoke() -> int:
         mean_ms = sum(per_cue_ms) / len(per_cue_ms) if per_cue_ms else 0.0
         total_ms = sum(per_cue_ms)
 
-        # Each fixture cue costs ~2 dispatches once missed (baseline +
-        # membership capture); a full baseline pass plus one A/A replay
-        # pass costs roughly 2x this per-cue average per cue.
         per_cue_budgeted_cost_ms = mean_ms * 2.0
         recommended_n = int(
             (_SMOKE_WALL_CLOCK_BUDGET_SEC * 1000.0) / max(per_cue_budgeted_cost_ms, 1.0)
@@ -245,10 +218,6 @@ def _run_smoke() -> int:
 _NULL_ARM_FILLER_SEED_OFFSET_A = 9001
 _NULL_ARM_FILLER_SEED_OFFSET_B = 9002
 _NULL_ARM_NOISE_DECOYS = 6
-"""Nuisance-only noise decoys inserted at the served cues' own cosine
-range in EACH A/A replica (different per replica via filler_seed) -- the
-source of genuine seed-to-seed rank variance the null arm measures.
-See build_full_fixture_corpus's filler_seed/n_filler_noise_decoys."""
 
 
 def _git_sha(repo_root: Path) -> str:
@@ -280,10 +249,6 @@ def _split_block(rows: "list[dict]") -> dict:
 
 
 def _compute_null_arm(seed: int, cues: "list[dict]") -> dict:
-    """Two intact replays -- identical gold/cue set (``seed``), a
-    different nuisance filler seed each -- paired into a signed per-cue
-    delta. NEVER a self-pairing identity: each replica is dispatched
-    independently through the real production path."""
     from bench.recall_quality_fixture import build_full_fixture_corpus
 
     def _dispatch_replica(filler_seed: int) -> "list[dict]":
@@ -325,11 +290,6 @@ def _compute_null_arm(seed: int, cues: "list[dict]") -> dict:
 
 
 def run_full_fixture(fixture_path: "Path | str", out_path: "Path | str") -> dict:
-    """Load the committed fixture, rebuild the synthetic store
-    deterministically from its seed, dispatch every cue, and report
-    dev/holdout recall SEPARATELY plus a genuine two-intact-replay A/A
-    null. Writes the JSON to ``out_path`` before returning (and before
-    raising on a vacuous null, so the diagnostic is never lost)."""
     from bench.recall_quality_fixture import build_full_fixture_corpus
 
     payload = _load_fixture(fixture_path)
@@ -345,7 +305,7 @@ def run_full_fixture(fixture_path: "Path | str", out_path: "Path | str") -> dict
                 "rebuilding the synthetic store from the fixture's own seed "
                 "produced a different cue-to-gold-record mapping than the "
                 "committed fixture -- regenerate "
-                "bench/results/v28/recall_quality_fixture.json"
+                "bench/results/recall_quality_fixture.json"
             )
         _warm_synthetic_store(corpus.store, corpus.embedder)
         rows = run_baseline_pass(corpus.store, corpus.shim, cues)
@@ -391,6 +351,7 @@ def main(argv: "list[str] | None" = None) -> int:
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    os.environ.pop("IAI_MCP_STORE", None)
 
     if args.smoke:
         return _run_smoke()

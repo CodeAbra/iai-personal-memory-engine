@@ -1,12 +1,3 @@
-"""Antigravity hook wiring (the `agy` CLI; the IDE shares the config dir).
-
-Registration lives in `~/.gemini/config/hooks.json` as named groups:
-`{"iai-pme": {"enabled": true, "<Event>": [{"hooks": [{"type": "command",
-"command": ..., "timeout": N}]}]}}`. Only five events exist and none is a
-session start, so the recall wrapper multiplexes on the invocation
-counter; capture rides Stop through a key-translating wrapper that also
-swaps in `transcript_full.jsonl` (the short transcript truncates fields).
-"""
 from __future__ import annotations
 
 import json
@@ -28,9 +19,6 @@ _CMD_PREFIX = (
 )
 _quote = quote_powershell if _IS_WIN else quote_posix
 
-# POSIX installs the Antigravity pair PLUS the Claude-Code trio they
-# delegate to; the PowerShell pair is self-contained and Windows instead
-# needs the Task Scheduler scanner script.
 _POSIX_HOOK_SCRIPTS = (
     "iai-mcp-session-capture",
     "iai-mcp-session-recall",
@@ -64,8 +52,7 @@ def _antigravity_paths() -> "tuple[Path, Path]":
 
 
 def _load_hooks_json(path: Path) -> "dict | None":
-    """None means the file exists but is unreadable/unparseable — callers
-    must refuse to rewrite it, or foreign groups would be silently lost."""
+    """None means the file exists but is unreadable/unparseable — callers must refuse to rewrite it, or foreign groups would be silently lost."""
     if not path.exists():
         return {}
     try:
@@ -84,12 +71,6 @@ def _entry_matches_exact(entry: dict, exact_command: str) -> bool:
 
 
 def _find_hook_with_marker(entries: list, marker: str) -> "dict | None":
-    """Return the first hook dict whose command contains marker, or None.
-
-    Substring match on the script filename -- the same shape as the
-    capture-hooks install path -- so a stale command is found (and can be
-    healed) instead of exact-matched away.
-    """
     for entry in entries:
         for h in (entry.get("hooks") or []):
             if isinstance(h, dict) and marker in (h.get("command") or ""):
@@ -154,9 +135,6 @@ def install_antigravity_hooks() -> int:
         print("\nSetting up auto-scan for Antigravity GUI (Desktop App) users...")
         scan_script = hooks_dir / "iai-mcp-auto-scan-antigravity.ps1"
         if not scan_script.exists():
-            # The copy loop above places it; reaching here means the install
-            # is broken and the user must know — a silent skip would report
-            # a scheduled scanner that does not exist.
             print(f"ERROR: scanner script missing after install: {scan_script}")
             return 1
         import subprocess
@@ -169,10 +147,6 @@ def install_antigravity_hooks() -> int:
 
         text = tmpl.read_text(encoding="utf-8")
         text = text.replace("{SCAN_SCRIPT}", str(scan_script))
-        # Deliberately NOT caught below: a resolution failure here must
-        # raise uncaught (mirrors the daemon install path), before xml_out
-        # is written or schtasks runs — a prior unscoped task must never be
-        # left registered under an easily-ignored WARNING+rc=0.
         text = _scope_logon_trigger_to_user(text)
 
         xml_out = Path.home() / ".iai-mcp" / "iai-mcp-antigravity-scan.task.xml"
@@ -189,7 +163,7 @@ def install_antigravity_hooks() -> int:
                 "status: ACTIVE — Antigravity GUI auto-scanner scheduled in "
                 "Windows Task Scheduler (runs every 30m)."
             )
-        except Exception as e:  # noqa: BLE001 -- scheduler absence must not fail install
+        except Exception as e:  # noqa: BLE001
             print(f"WARNING: failed to create scheduled task: {e}")
 
     print(
@@ -221,7 +195,7 @@ def uninstall_antigravity_hooks() -> int:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             print("removed scheduled task: IaiMcpAntigravityAutoScan")
-        except Exception:  # noqa: BLE001 -- absent task is a clean uninstall
+        except Exception:  # noqa: BLE001
             pass
 
     if not hooks_json.exists():

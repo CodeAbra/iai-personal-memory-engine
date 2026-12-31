@@ -35,14 +35,10 @@ def from_embedding_fhrr(emb: list[float]) -> bytes:
     norm = float(np.linalg.norm(arr))
     if norm <= 0.0:
         raise ValueError("from_embedding_fhrr: zero-norm embedding")
-    arr = arr / norm                       # unconditional L2 normalize — CONTRACT, not an
-                                           # optimization: the phase encoding's scale-free
-                                           # cosine relationship requires unit norm. Do NOT
-                                           # delete even if the embedder appears to normalize.
-    projected = arr @ P                    # raw radians — NEVER rescale (rescaling collapses
-                                           # real cosine sims into the FHRR noise floor)
+    arr = arr / norm
+    projected = arr @ P
     phase = np.mod(np.round(projected / _TWO_PI * 256.0), 256).astype(np.uint8)
-    return phase.tobytes()                 # 10000 bytes, matches fhrr TIER_INFO bytes_per_hv
+    return phase.tobytes()
 
 
 def from_embedding(emb: list[float]) -> bytes:
@@ -54,14 +50,6 @@ def from_embedding(emb: list[float]) -> bytes:
         )
     if not np.all(np.isfinite(arr)):
         raise ValueError("from_embedding: embedding contains non-finite values")
-    # Projection always runs on numpy, in BOTH backends. `emb @ P` dispatches to
-    # the platform BLAS sgemv, which is memory-bandwidth-bound and already at the
-    # physical ceiling — a scalar native matmul is slower AND it is the bit-parity
-    # reference. So this is the deliberate hybrid exception: the hot-path ops
-    # (similarity/hamming, majority-vote bundle) route to the native backend under
-    # IAI_MCP_HD_BACKEND=rust, but projection stays on numpy regardless. The native
-    # projection kernel is kept (and proven byte-identical on 100 frozen
-    # embeddings) but production projection is never routed through it.
     projected = arr @ P
     bits = (projected >= 0).astype(np.uint8)
     return np.packbits(bits).tobytes()
@@ -101,7 +89,7 @@ def from_embedding_batch(
                 severity="warning",
                 domain="lilli.crossmodal.embed_to_hv",
             )
-    except Exception:  # noqa: BLE001 — telemetry must never crash batch path
+    except Exception:  # noqa: BLE001
         log.warning(
             "rank_deficiency telemetry emit failed (non-fatal)", exc_info=True
         )

@@ -1,7 +1,3 @@
-"""Claude Code host registration for the iai-tools server: idempotent
-add/remove of the `iai-tools` key in ~/.claude.json, mirroring the
-existing memory-server (`iai-mcp`) patcher without touching it.
-"""
 from __future__ import annotations
 
 import json

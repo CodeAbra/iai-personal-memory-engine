@@ -1,17 +1,3 @@
-"""Lazy stdlib-SQLite access: the only module allowed to import sqlite3.
-
-The native engine is the default storage driver; the stdlib driver serves
-legacy-format stores and dev-only oracle checks. Importing this module does
-NOT import sqlite3 — the import happens on first `connect()` / attribute
-access, so a runtime that never opens a legacy store never loads sqlite3.
-
-Every connection returned by `connect()` is wrapped so sqlite3 exceptions
-surface as the `iai_mcp.errors` hierarchy — callers match ONE hierarchy
-regardless of driver. Corruption (`sqlite3.DatabaseError` proper) maps to
-the bare `DatabaseError`, never a subclass, so `except OperationalError`
-cannot swallow disk damage.
-"""
-
 from __future__ import annotations
 
 import importlib
@@ -43,11 +29,6 @@ def is_stdlib_connection(obj: object) -> bool:
 
 
 def translate_error(exc: BaseException) -> BaseException | None:
-    """The `iai_mcp.errors` equivalent for a stdlib sqlite3 exception, else None.
-
-    Most-derived classes first; `sqlite3.DatabaseError` proper stays the bare
-    `DatabaseError` so operational handlers never swallow corruption.
-    """
     sqlite3 = _mod()
     mapping = (
         (sqlite3.OperationalError, errors.OperationalError),

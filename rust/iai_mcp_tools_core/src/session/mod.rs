@@ -1,15 +1,9 @@
-//! Own append-only per-session event pipeline: capture -> store -> query ->
-//! snapshot. Fully independent of the brain (no capture.py/Hippo/lilli/embedder
-//! coupling anywhere in this module tree).
-
 pub mod extract;
 pub mod snapshot;
 pub mod store;
 
 use serde::{Deserialize, Serialize};
 
-/// One captured event. `data_hash` is recorded metadata only in this slice --
-/// append does not suppress or dedup on it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEvent {
     pub seq: u64,
@@ -24,8 +18,6 @@ pub struct SessionEvent {
     pub data_hash: String,
 }
 
-/// Current UTC time as RFC3339 (`YYYY-MM-DDTHH:MM:SSZ`), computed from
-/// `SystemTime` with no external time crate.
 fn rfc3339_now() -> String {
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -40,7 +32,6 @@ fn rfc3339_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
-/// Hinnant civil_from_days: days-since-unix-epoch -> proleptic-Gregorian (year, month, day).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -55,7 +46,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-/// Lowercase hex CRC32 of `data` -- not a cryptographic hash, recorded metadata only.
 fn data_hash(data: &str) -> String {
     format!("{:08x}", crc32fast::hash(data.as_bytes()))
 }
@@ -142,14 +132,9 @@ mod tests {
 
     #[test]
     fn distinct_raw_ids_can_never_collide_on_one_file() {
-        // Traversal-shaped id vs. a plain id that looks similar once stripped:
-        // `foo/bar` must be rejected outright, never coerced into `foobar`.
         assert_eq!(store::validate_session_id("foo/bar"), None);
         assert_eq!(store::validate_session_id("foobar"), Some("foobar"));
 
-        // Two ids sharing a 64-char prefix but differing after it: the longer
-        // one is over the length allowlist and is rejected, so it can never
-        // land on the same file as the 64-char prefix id.
         let prefix = "b".repeat(64);
         let longer = format!("{prefix}c");
         assert_eq!(store::validate_session_id(&prefix), Some(prefix.as_str()));

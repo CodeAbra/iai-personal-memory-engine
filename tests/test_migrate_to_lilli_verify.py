@@ -1,16 +1,3 @@
-"""Unit suite for the store-equality verifier.
-
-Each parity dimension is proven to RED on a deliberate single-point corruption
-and GREEN on byte-equality.  The recall dimension (D) is proven to catch the
-recall=0 false-pass: an empty/stale ANN index on the destination flips D to RED
-even when every row count matches.
-
-The synthetic source store is built on the stdlib driver; a minimal inline
-verbatim raw-copy (NOT the production migrator -- that lands separately) feeds
-the verifier.  Fixtures use ``alice``; everything is hermetic (tmp HOME + tmp
-store + the test passphrase, single process).
-"""
-
 from __future__ import annotations
 
 import os
@@ -62,10 +49,6 @@ def _make_record(i: int, vec: list[float], *, created_at: datetime):
 
 
 def _build_source_store(root: Path, n: int = 30) -> tuple[str, list[list[float]]]:
-    """Build a synthetic stdlib store with ``n`` records + edges + events.
-
-    Returns the source db path + the list of stored embedding vectors.
-    """
     os.environ["LILLI_STORAGE_DRIVER"] = "stdlib"
     os.environ["IAI_MCP_STORE"] = str(root)
     from iai_mcp.store import MemoryStore, flush_record_buffer, flush_edge_buffer
@@ -93,12 +76,6 @@ def _build_source_store(root: Path, n: int = 30) -> tuple[str, list[list[float]]
 
 
 def _verbatim_copy(src_db: str, dst_root: Path, *, rebuild: bool = True) -> None:
-    """Minimal inline verbatim raw-copy into a fresh lilli store.
-
-    This is intentionally NOT the production migrator -- just enough to feed the
-    verifier.  When ``rebuild`` is False the dst ANN is left empty/stale (used to
-    prove the recall=0 false-pass is caught).
-    """
     src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
     src.row_factory = sqlite3.Row
     os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
@@ -151,14 +128,12 @@ def _dst_db(dst_root: Path) -> str:
 
 @pytest.fixture
 def migrated_pair(tmp_path: Path):
-    """A GREEN-verified (source-root, dst-root, key) triple."""
     src_root = tmp_path / "src"
     dst_root = tmp_path / "dst"
     src_root.mkdir()
     src_db, _vecs = _build_source_store(src_root, n=30)
     _verbatim_copy(src_db, dst_root, rebuild=True)
     key = _crypto_key(src_root)
-    # restore env so the verifier owns its own env juggling
     os.environ["IAI_MCP_STORE"] = str(src_root)
     os.environ["LILLI_STORAGE_DRIVER"] = "stdlib"
     return src_db, src_root, dst_root, key
@@ -175,7 +150,6 @@ def test_green_on_identical(migrated_pair):
 
 def test_counts_red_on_dropped_row(migrated_pair):
     src_db, src_root, dst_root, key = migrated_pair
-    # Delete ONE record from the dst lilli store.
     os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
     os.environ["IAI_MCP_STORE"] = str(dst_root)
     from iai_mcp.hippo import HippoDB
@@ -199,7 +173,6 @@ def test_counts_red_on_dropped_row(migrated_pair):
 
 def test_ciphertext_red_on_mutation(migrated_pair):
     src_db, src_root, dst_root, key = migrated_pair
-    # Flip one byte of a literal_surface ciphertext in dst.
     os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
     os.environ["IAI_MCP_STORE"] = str(dst_root)
     from iai_mcp.hippo import HippoDB
@@ -211,7 +184,6 @@ def test_ciphertext_red_on_mutation(migrated_pair):
                 "SELECT id, literal_surface FROM records LIMIT 1"
             ).fetchone()
             rid, ct = row["id"], row["literal_surface"]
-            # mutate one character of the ciphertext string
             mutated = ct[:14] + ("A" if ct[14] != "A" else "B") + ct[15:]
             dst._conn.execute(
                 "UPDATE records SET literal_surface = ? WHERE id = ?", (mutated, rid)
@@ -229,12 +201,6 @@ def test_ciphertext_red_on_mutation(migrated_pair):
 
 
 def _save_empty_hnsw(dst_root: Path) -> int:
-    """Write a provably-EMPTY records.hnsw to the dst hippo dir.
-
-    Returns the index element count at plant time (asserted 0 by the caller), so
-    the recovery test proves the planted index genuinely held zero elements before
-    open -- making the post-open recall-parity assertion non-trivial.
-    """
     from iai_mcp.hippo import _vecindex as hnswlib
 
     idx = hnswlib.Index(space="cosine", dim=384)
@@ -245,26 +211,11 @@ def _save_empty_hnsw(dst_root: Path) -> int:
 
 
 def test_recall_recovers_from_empty_index(tmp_path: Path):
-    """A planted-empty records.hnsw self-heals on open; recall parity is restored.
-
-    The boot-integrity rebuild compares the actually-loaded hnsw element count
-    against the live SQLite count and rebuilds a stale/undersized on-disk index on
-    open, for both storage drivers.  An empty-but-valid index file is therefore NOT
-    a silent recall=0 false-pass: the store rebuilds it and full recall coverage is
-    restored.  This is the resilience the double-buffered ANN guarantees.
-
-    The test plants a PROVABLY-empty index (count 0 at plant time), then asserts the
-    verifier reaches GREEN on the recall dimension -- which is only possible if the
-    self-heal actually fired and recall returned the same hit-set as the source.  A
-    regression that disabled the boot-integrity rebuild would leave recall at 0 and
-    flip D_recall back to RED, so this stays a real guard, not a trivial pass.
-    """
     src_root = tmp_path / "src"
     dst_root = tmp_path / "dst"
     src_root.mkdir()
     src_db, _vecs = _build_source_store(src_root, n=30)
     _verbatim_copy(src_db, dst_root, rebuild=True)
-    # Overwrite the live index with a provably-empty one (count 0 at plant time).
     planted_count = _save_empty_hnsw(dst_root)
     assert planted_count == 0, "planted index must be empty for the recovery to be meaningful"
     key = _crypto_key(src_root)
@@ -272,17 +223,14 @@ def test_recall_recovers_from_empty_index(tmp_path: Path):
     os.environ["LILLI_STORAGE_DRIVER"] = "stdlib"
 
     report = verify_store_equality(src_db, dst_root, key, src_root=src_root)
-    # Counts/bytes match (the data is intact -- only the ANN file was stale).
     assert report.dimensions["A_counts"].ok is True
     assert report.dimensions["B_bytes"].ok is True
-    # The boot-integrity rebuild self-healed the empty ANN: recall parity restored.
     assert report.dimensions["D_recall"].ok is True, report.dimensions["D_recall"].reason
     assert report.dimensions["D_recall"].counts.get("probes", 0) > 0
     assert report.ok is True, {k: v.reason for k, v in report.dimensions.items()}
 
 
 def _hippo_dir_snapshot(root: Path) -> dict[str, tuple[int, int]]:
-    """Map every file in ``<root>/hippo`` to its (mtime_ns, size)."""
     hippo = root / "hippo"
     return {
         p.name: (p.stat().st_mtime_ns, p.stat().st_size)
@@ -292,35 +240,21 @@ def _hippo_dir_snapshot(root: Path) -> dict[str, tuple[int, int]]:
 
 
 def test_source_dir_unchanged_after_verify(migrated_pair):
-    """The verifier must never open the SOURCE store writable.
-
-    A GREEN verify re-opens the source for the recall/temporal dimensions, but it
-    must do so against a throwaway snapshot, not the live source root.  Assert the
-    source ``hippo`` dir is byte-identical before and after a verify: no sidecar
-    mtime/size change (no WAL/SHM, no records.hnsw rebuild, no .lock churn) and no
-    new file (no transient .crypto.key planted on the source).  Mirrors the
-    dry-run's live-store mtime-unchanged invariant, but for the source dir.
-    """
     src_db, src_root, dst_root, key = migrated_pair
 
     before = _hippo_dir_snapshot(src_root)
-    # A bare source store carries no -wal/.crypto.key; capture the file set so a
-    # newly-created sidecar is caught, not just a mutation of an existing one.
     before_names = set(before)
 
     report = verify_store_equality(src_db, dst_root, key, src_root=src_root)
     assert report.ok is True, {k: v.reason for k, v in report.dimensions.items()}
-    # The recall dimension genuinely ran (a real full-data gate, not skipped).
     assert report.dimensions["D_recall"].ok is True
     assert report.dimensions["D_recall"].counts.get("probes", 0) > 0
 
     after = _hippo_dir_snapshot(src_root)
     after_names = set(after)
 
-    # No new sidecar file appeared in the source dir (no WAL/SHM/.crypto.key).
     new_files = after_names - before_names
     assert not new_files, f"verifier created files in the SOURCE dir: {new_files}"
-    # No existing source file was mutated (no records.hnsw rebuild, no .lock churn).
     assert after == before, (
         "verifier mutated SOURCE dir files: "
         f"{[n for n in after if after.get(n) != before.get(n)]}"
@@ -329,9 +263,6 @@ def test_source_dir_unchanged_after_verify(migrated_pair):
 
 def test_temporal_red_on_window_divergence(migrated_pair):
     src_db, src_root, dst_root, key = migrated_pair
-    # Corrupt the dst created_at on a record so a time-filtered probe diverges:
-    # push every dst created_at far into the future, so as_of cutoffs derived
-    # from the (unchanged) src timestamps exclude rows on dst that src includes.
     os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
     os.environ["IAI_MCP_STORE"] = str(dst_root)
     from iai_mcp.hippo import HippoDB
@@ -351,6 +282,4 @@ def test_temporal_red_on_window_divergence(migrated_pair):
 
     report = verify_store_equality(src_db, dst_root, key, src_root=src_root)
     assert report.ok is False
-    # The byte dimension also flags created_at? No -- created_at is not in the
-    # byte-compared columns, so this isolates the temporal dimension.
     assert report.dimensions["E_temporal"].ok is False

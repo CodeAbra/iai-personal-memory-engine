@@ -1,18 +1,3 @@
-"""Interactive labelling: mine cues from a read-only COPY of the owner's Hippo,
-auto-suggest relevant memories via exact_top_k, confirm per cue, write a
-LOCAL-only JSON fixture. NEVER commits.
-
-The default output path is outside the repository tree
-(``~/.iai-mcp/eval-fixtures/labelled_real_thread_cues.json``); the write
-step refuses to write inside the repo tree unless ``--force-in-repo`` is
-passed, and ``.gitignore`` is the final catch even then.
-
-No LLM-assisted labelling: the only automation here is
-``store.exact_top_k`` — the owner confirms or rejects every suggestion in
-the terminal, and every suggestion is displayed verbatim (first-N-chars,
-never paraphrased).
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -65,7 +50,6 @@ def _present_and_confirm(cue_record, store, embedder, index: int) -> dict | None
     notes = ""
     accept = decision.lower() == "y"
     if not accept and decision.lower().startswith("y"):
-        # "y notes: ..." form
         accept = True
         if ":" in decision:
             notes = decision.split(":", 1)[1].strip()

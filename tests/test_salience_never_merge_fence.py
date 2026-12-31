@@ -1,9 +1,3 @@
-"""Structural proof that salience_level never gates a merge, drop, or
-pattern-separation decision, and never drives NT-style rewriting or
-decay-resistance coupling. AST-based rather than a text grep -- line numbers
-and surrounding prose drift, an AST walk does not.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -79,9 +73,6 @@ def test_salience_level_never_gates_the_near_dup_dedup_loop():
     tree = _parse(_SRC_ROOT / "capture.py")
     loop = _find_near_dup_dedup_loop(tree)
 
-    # salience_level (via the raise_salience_level_if_higher call) MUST
-    # appear in the loop -- proving the monotone-raise wiring is present,
-    # not just structurally absent by accident.
     all_hits = _references_field(loop)
     assert all_hits, (
         "expected salience_level to appear in the near-dup dedup loop as a "
@@ -145,11 +136,6 @@ def test_salience_level_absent_from_paraphrase_smooth_empathy_functions():
 
 
 def test_salience_level_absent_from_merge_dedup_collapse_separation_functions():
-    """Repo-wide fence: any function whose name suggests it decides which
-    record to merge/dedup/collapse/separate must never reference
-    salience_level. Named-function tests above cover the two functions
-    already fenced explicitly -- this sweep catches a future merge path
-    added anywhere else in the tree."""
     terms = ("merge", "dedup", "collapse", "separat")
     offenders = []
     walked_matches = 0

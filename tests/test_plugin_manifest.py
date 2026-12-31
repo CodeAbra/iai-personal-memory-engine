@@ -1,10 +1,3 @@
-"""The shipped Claude Code plugin must stay consistent with the package.
-
-The plugin carries its own copies of the hook scripts (a plugin has to be
-self-contained), so byte-identity with the packaged originals is pinned here:
-a fix applied to one copy and not the other is the class of drift these
-assertions exist to catch.
-"""
 from __future__ import annotations
 
 import json

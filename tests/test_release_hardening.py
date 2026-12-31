@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
+import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -45,31 +48,23 @@ def test_notice_exists_and_lists_runtime_deps() -> None:
         notice_path.stat().st_size > 2048
     ), f"NOTICE.md too small ({notice_path.stat().st_size} bytes); expected > 2 KiB"
 
-    python_runtime_deps = (
-        "lancedb",
-        "pyarrow",
-        "numpy",
-        "pydantic",
-        "structlog",
-        "networkx",
-        "numba",
-        "anthropic",
-        "tiktoken",
-        "cryptography",
-        "keyring",
-        "cachetools",
-        "psutil",
-    )
+    project = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    python_runtime_deps = [
+        re.split(r"[<>=!~;\[ ]", spec, maxsplit=1)[0] for spec in project["dependencies"]
+    ]
+    assert python_runtime_deps, "no runtime dependencies found in pyproject.toml"
     for dep in python_runtime_deps:
-        assert dep in content, f"NOTICE.md missing Python runtime dep: {dep!r}"
+        assert f"| {dep} |" in content, f"NOTICE.md missing Python runtime dep: {dep!r}"
 
-    npm_runtime_deps = ("@modelcontextprotocol/sdk", "zod")
-    for dep in npm_runtime_deps:
-        assert dep in content, f"NOTICE.md missing npm runtime dep: {dep!r}"
+    package = json.loads(
+        (_REPO_ROOT / "mcp-wrapper" / "package.json").read_text(encoding="utf-8")
+    )
+    for dep in package["dependencies"]:
+        assert f"| {dep} |" in content, f"NOTICE.md missing npm runtime dep: {dep!r}"
 
 @pytest.mark.skipif(
     _planning_is_tracked(_REPO_ROOT),
-    reason="private repo tracks .planning/ by design; the gitignore convention is a public-release check",
+    reason="only meaningful where .planning/ is ignored",
 )
 def test_planning_dir_is_gitignored() -> None:
     result = subprocess.run(
@@ -98,17 +93,5 @@ def test_scrub_dev_paths_exits_clean_on_full_tree() -> None:
     )
     assert result.returncode == 0, (
         f"scrub_dev_paths.py exited {result.returncode}.\n"
-        f"stderr (violations):\n{result.stderr}"
-    )
-
-def test_scrub_internal_markers_exits_clean_on_full_tree() -> None:
-    result = subprocess.run(
-        [sys.executable, "scripts/scrub_internal_markers.py"],
-        cwd=_REPO_ROOT,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, (
-        f"scrub_internal_markers.py exited {result.returncode}.\n"
         f"stderr (violations):\n{result.stderr}"
     )

@@ -1,35 +1,3 @@
-"""Offline builder for a live-daemon priming fixture: a fully-committed lilli
-store on disk, planted BEFORE any daemon process starts (the priming-cache
-loader memoizes per store-instance, so a freshly spawned daemon subprocess
-reads whatever is already on disk).
-
-The fixture plants a seed record whose literal surface equals the frozen cue
-text (a guaranteed recall seed), a pool of filler records sized into the
-hundreds so the widening cost this fixture exists to expose actually fires,
-and a candidate target record built as a cue-orthogonal blend at a chosen
-cosine -- never a frozen literal string, since a target sharing the cue's
-wording inherits lexical-match bonuses that make it served in every arm
-regardless of priming and defeats set-exclusivity by construction.
-
-Two independent builder flags compose:
-  - ``require_band``: False plants a single fixed-cosine target (the pool
-    widening this exposes does not depend on the target ever being served);
-    True sweeps a small cosine ladder and accepts the first candidate whose
-    OBSERVED two-arm serving outcome satisfies the acceptance predicate below,
-    raising loudly if none does, rather than silently persisting a candidate
-    that would make the ON/OFF comparison vacuous.
-  - ``plant``: whether the winning target actually gets wired into the
-    priming cache before the store closes. False builds a byte-identical
-    corpus with an empty priming cache, so the same measurement machinery can
-    demonstrate its own negative result on an unplanted copy.
-
-Acceptance predicate for a band-verified candidate (all three required):
-  1. absent from the served set with priming off,
-  2. present in the served set with priming on (default nudge),
-  3. absent again with priming on but the nudge multiplier neutralized to
-     1.0 -- isolating that the SPECIFIC score nudge, not mere pool widening,
-     is what puts the candidate over the served-set line.
-"""
 from __future__ import annotations
 
 import os
@@ -48,7 +16,7 @@ from iai_mcp.store import MemoryStore
 from iai_mcp.types import MemoryRecord
 
 from tests._synthetic_cue_corpus import insert_corpus
-from tests._warm_recall_repro_support import _assert_not_prod_path
+from tests._isolated_daemon import _assert_not_prod_path
 
 CUE = "how does the archive cleanup job handle stale sessions this month"
 
@@ -61,7 +29,7 @@ _DRIVER = "lilli"
 
 
 class BandSearchExhaustedError(RuntimeError):
-    """No candidate in the alpha ladder satisfied the three-arm predicate."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -198,17 +166,6 @@ def _select_band_verified_dst(
 def build_fixture(
     root: Path, *, plant: bool = True, require_band: bool = False, driver: str = _DRIVER,
 ) -> BuiltFixture:
-    """Build a fully-committed store at ``root`` (must not already exist).
-
-    ``plant`` controls whether the winning target's chunk is left wired into
-    the on-disk priming cache; ``require_band`` controls whether the target
-    is a single fixed-cosine plant (widening-only) or a band-verified pick
-    from the acceptance-predicate ladder (set-exclusivity, attributable to
-    the priming nudge specifically). ``driver`` selects the storage backend
-    the fixture is built and reopened against -- the live-daemon p95 gate
-    itself stays on the default (lilli) driver; the parameter exists for a
-    store-round-trip parity check across both supported drivers.
-    """
     _assert_not_prod_path(root)
     if root.exists():
         raise ValueError(f"fixture root must be fresh (absent): {root}")
@@ -246,12 +203,6 @@ def build_fixture(
                     f"built pool count {pool_count} is below the required floor of {_POOL_FLOOR}"
                 )
 
-            # Persist a warm runtime-graph cache to disk as part of the offline
-            # build, exactly as a real capture-then-consolidate cycle would
-            # leave the store -- a freshly spawned daemon booting against a
-            # store with no persisted cache pays a cold structural rebuild on
-            # its first calls, which the require_band search below already
-            # triggers as a side effect but the single-target path would not.
             from iai_mcp.retrieve import build_runtime_graph
 
             graph, assignment, rich_club = build_runtime_graph(store)

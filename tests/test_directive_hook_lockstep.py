@@ -1,5 +1,3 @@
-"""Hook<->daemon lockstep: an edited hook reports stale, a freshly installed
-hook reports clean."""
 from __future__ import annotations
 
 import argparse
@@ -49,14 +47,10 @@ def test_hook_lockstep_detects_stale_install(fake_home, capsys):
         "absent"
     )
 
-    # A freshly installed hook matches the packaged template byte-for-byte.
     cli_mod.cmd_capture_hooks_status(argparse.Namespace())
     clean_out = capsys.readouterr().out
     assert "STALE" not in _per_turn_status_line(clean_out), clean_out
 
-    # Simulate an installed hook that predates a template edit -- the
-    # hash-diff detector must flag it, proving an old hook can never
-    # silently keep reading a cache shape the daemon no longer writes.
     original = pt_dst.read_bytes()
     pt_dst.write_bytes(original + b"\n# stale installed copy\n")
 
@@ -64,7 +58,6 @@ def test_hook_lockstep_detects_stale_install(fake_home, capsys):
     stale_out = capsys.readouterr().out
     assert "STALE" in _per_turn_status_line(stale_out), stale_out
 
-    # Reinstall restores lockstep.
     rc = cli_mod.cmd_capture_hooks_install(argparse.Namespace())
     assert rc == 0
     capsys.readouterr()

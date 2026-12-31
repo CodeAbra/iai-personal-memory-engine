@@ -1,14 +1,3 @@
-"""Regression guard: `_rebuild_and_save_rgc` must not wipe the persisted
-centrality cache.
-
-Previously, `_rebuild_and_save_rgc`'s `save_with_generation()` call carried
-no `node_payload`, so `save()` unconditionally wrote an EMPTY centrality map
-and a `payload_record_count` of 0 -- silently defeating the
-`cache_results_fresh` warm path on every DROWSY/WAKE cycle (and the boot
-path) until the next full `build_runtime_graph()` self-healed it. This module
-pins the fix: the worker's already-computed centrality map now streams back
-and survives the save.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -74,8 +63,6 @@ def _make_rec(seed: int, store: MemoryStore) -> MemoryRecord:
 
 
 def _seed_connected(store: MemoryStore, n: int, seed_base: int = 0) -> list:
-    """Chain n records into a path graph so interior nodes carry non-zero
-    betweenness centrality."""
     recs = [_make_rec(seed_base + i, store) for i in range(n)]
     for rec in recs:
         store.insert(rec)
@@ -87,10 +74,6 @@ def _seed_connected(store: MemoryStore, n: int, seed_base: int = 0) -> list:
 
 
 def test_rebuild_and_save_rgc_writes_nonempty_centrality(store: MemoryStore):
-    """A `_rebuild_and_save_rgc` call on a seeded store writes a NON-empty
-    `data["centrality"]` map and `payload_record_count` == the streamed node
-    count -- was `{}` / 0 when `node_payload` was omitted from the save
-    call."""
     _seed_connected(store, n=14, seed_base=4200)
 
     result = runtime_graph_cache._rebuild_and_save_rgc(store)
@@ -110,18 +93,14 @@ def test_rebuild_and_save_rgc_writes_nonempty_centrality(store: MemoryStore):
 def test_rebuild_and_save_rgc_does_not_wipe_prior_good_centrality(
     store: MemoryStore,
 ):
-    """A prior good centrality cache written by a full `build_runtime_graph`
-    is NOT zeroed by a subsequent `_rebuild_and_save_rgc` call."""
     _seed_connected(store, n=14, seed_base=4300)
 
-    # Full rebuild: writes node_payload + centrality via the retrieve.py path.
     retrieve.build_runtime_graph(store)
     before = runtime_graph_cache.try_load_cache_results(store)
     assert before is not None
     centrality_before, _count_before = before
     assert len(centrality_before) > 0
 
-    # A DROWSY/WAKE-shaped (or boot-shaped) rebuild must not wipe it.
     result = runtime_graph_cache._rebuild_and_save_rgc(store, force=True)
     assert result.get("saved") is True
 
@@ -137,9 +116,6 @@ def test_rebuild_and_save_rgc_does_not_wipe_prior_good_centrality(
 def test_centrality_survives_whole_boot_sequence_no_second_save(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """After `_rebuild_and_save_rgc` then `build_runtime_graph`, the
-    retrieve.py re-save guard is False -- no second `save()` clobbers or
-    double-bumps the generation the boot rebuild just committed."""
     _seed_connected(store, n=14, seed_base=4400)
 
     runtime_graph_cache._rebuild_and_save_rgc(store)
@@ -152,9 +128,6 @@ def test_centrality_survives_whole_boot_sequence_no_second_save(
         save_calls["n"] += 1
         return real_save(*a, **kw)
 
-    # retrieve.py calls runtime_graph_cache.save(...) via the module
-    # attribute (no local alias), so patching the module attribute intercepts
-    # it.
     monkeypatch.setattr(runtime_graph_cache, "save", _counting_save)
 
     graph, assignment, _rc = retrieve.build_runtime_graph(store)
@@ -170,25 +143,8 @@ def test_centrality_survives_whole_boot_sequence_no_second_save(
 def test_boot_restart_repopulates_wiped_centrality_not_skipped(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """A decodable, structurally-warm on-disk cache with an
-    EMPTY centrality map (the standing legacy state a `save_with_generation`
-    call with no `node_payload`/`centrality` writes) must not be inherited
-    silently across a daemon restart. The unforced skip gate must also
-    require populated centrality, not just structural decodability -- the
-    dirty counter alone cannot catch this because it resets to 0 on every
-    process start.
-
-    This drives the exact boot call sequence (`_rebuild_and_save_rgc(store)`
-    with the default `force=False`, then `build_runtime_graph(store)`) rather
-    than passing `force=True` itself, so the test exercises the real restart
-    path the boot preload takes.
-    """
     _seed_connected(store, n=14, seed_base=4600)
 
-    # Establish a real community assignment, then persist it via the LEGACY
-    # call shape (no node_payload, no centrality) -- reproducing the standing
-    # pre-existing state a `_rebuild_and_save_rgc` call made before the
-    # worker-centrality stream landed.
     _graph, assignment, rc = retrieve.build_runtime_graph(store)
     saved = runtime_graph_cache.save_with_generation(
         store, assignment, rc, max_degree=0, node_degrees={},
@@ -202,12 +158,10 @@ def test_boot_restart_repopulates_wiped_centrality_not_skipped(
     )
     fixture_source = runtime_graph_cache.load_recall_structural(store)[3]
     assert fixture_source in ("overlay", "normal"), (
-        "fixture must be structurally warm, not cold -- the fix's "
-        "discriminator is a WARM-but-wiped cache, not a cold one"
+        "fixture must be structurally warm, not cold: the "
+        "case under test is a WARM-but-wiped cache"
     )
 
-    # Simulate a daemon restart: the dirty counter has no snapshot-restore
-    # and always starts at 0, regardless of what the disk cache holds.
     runtime_graph_cache.reset_dirty_counter()
 
     centrality_child_calls = {"n": 0}
@@ -228,7 +182,6 @@ def test_boot_restart_repopulates_wiped_centrality_not_skipped(
     )
     monkeypatch.setattr(retrieve, "_detect_communities_isolated", _counting_detect)
 
-    # The exact boot sequence, unforced.
     result = runtime_graph_cache._rebuild_and_save_rgc(store)
     assert result.get("rebuilt") is True, (
         f"boot's unforced rebuild must not skip a centrality-empty cache: {result}"
@@ -253,8 +206,6 @@ def test_boot_restart_repopulates_wiped_centrality_not_skipped(
 def test_boot_rebuild_reconstruct_is_child_free(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """After a boot rebuild, `cache_results_fresh` is True and no detection /
-    centrality child is spawned on the reconstruct."""
     _seed_connected(store, n=14, seed_base=4500)
 
     runtime_graph_cache._rebuild_and_save_rgc(store)

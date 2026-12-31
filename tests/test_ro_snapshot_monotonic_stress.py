@@ -1,13 +1,3 @@
-"""Read-only snapshot monotonicity under sustained concurrent writes.
-
-A pooled read-only reader samples ``count_rows()`` while a single writer only
-ever ADDS rows. Any sample below the committed floor, or below an earlier
-sample, means a reader was handed a torn or regressed snapshot — the class
-where a raced WAL-overlay capture silently truncated a reader's view to an
-older prefix and served committed rows as absent.
-
-Slow lane: sustained-load stress, opt-in via --runslow.
-"""
 from __future__ import annotations
 
 import threading

@@ -1,16 +1,7 @@
-//! Terminal run-state classification for a watched command.
-
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 
-/// A run's terminal-or-ownership state. `Running`/`Exited`/`Killed`/`TimedOut`
-/// come from `watcher::watch`'s own reap of the child; `Detached` is set only
-/// by the daemon's registry, never by the watcher, when the requesting
-/// connection stops watching a still-running background run -- ownership was
-/// already with the daemon's worker thread, this only records that nobody is
-/// watching anymore. Liveness is always this explicit field, never inferred
-/// from an artifact file's mtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunState {
     Running,
@@ -21,10 +12,6 @@ pub enum RunState {
 }
 
 impl RunState {
-    /// Classifies an already-reaped `ExitStatus`: a normal exit yields
-    /// `Exited(code)`; a signal death yields `Killed(signal)` where the
-    /// platform has POSIX signals. A code-less exit with no signal
-    /// concept falls through to `Exited(-1)`.
     pub fn from_exit_status(status: ExitStatus) -> RunState {
         if let Some(code) = status.code() {
             return RunState::Exited(code);

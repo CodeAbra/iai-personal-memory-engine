@@ -1,22 +1,3 @@
-"""Rust-vs-Python valence-multiplier parity.
-
-Proves the Rust primary scoring path (`use_rust_scorer=True`) and the Python
-fallback path (`use_rust_scorer=False`) return the SAME fused score for a
-record whose valence is above zero. `0.5` is used for the parity assertion
-because it is exactly representable in both the f32 resident column (Rust)
-and the f64 reference (Python fallback) -- exact equality then isolates the
-multiplier-restoration proof from the pre-existing f32-resident/f64-reference
-dtype boundary that affects every scalar column (stability, centrality,
-valence), rather than conflating the two.
-
-The fixture is deliberately minimal (two records, no edges, no community, no
-structural/spread terms) so every non-valence scoring term is either exactly
-zero or exactly representable in both f32 and f64 -- a corpus with realistic
-degree/community/stability variance carries its OWN pre-existing float32-
-resident/float64-reference noise unrelated to valence (see
-`test_rust_python_valence_parity_zero_baseline`, which pins this at
-valence=0.0 with the fix inert).
-"""
 from __future__ import annotations
 
 import sys
@@ -39,10 +20,6 @@ from iai_mcp.store import MemoryStore  # noqa: E402
 from iai_mcp.types import MemoryRecord  # noqa: E402
 
 _NEUTRAL_CUE = "an unrelated grocery list cue phrase"
-# Ten years back: (now - created_at) / AGE_HALF_LIFE_DAYS is far past 1.0 on
-# both sides regardless of the few milliseconds of wall-clock drift between
-# the two recall calls below -- age_penalty's min(1.0, ...) clamp then makes
-# the age term an identical constant on both paths, not a source of noise.
 _ANCIENT_DAYS = 3650
 
 
@@ -137,7 +114,7 @@ def test_rust_python_valence_parity_f32_exact(tmp_path, monkeypatch):
     assert len(rust_calls) == 1, (
         "Rust scorer did not fire exactly once -- _t11_t12_flags entry count "
         f"was {len(rust_calls)}, which would make this a Python-vs-Python "
-        "comparison (also fails loudly against a stale pre-fix .so, which "
+        "comparison (a stale extension build also fails here: it "
         "never applies the valence multiplier)"
     )
 
@@ -159,9 +136,6 @@ def test_rust_python_valence_parity_f32_exact(tmp_path, monkeypatch):
 
 
 def test_rust_python_valence_parity_zero_baseline(tmp_path, monkeypatch):
-    """valence=0.0 baseline: the two paths already agree without the fix
-    (the multiplier never fires) -- guards against a test that would pass
-    regardless of whether the fix is present."""
     _freeze_age_penalty(monkeypatch)
     store, target, embedder, graph, assignment, rich_club = _build_store(
         tmp_path, monkeypatch, target_valence=0.0,

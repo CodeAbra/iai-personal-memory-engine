@@ -1,30 +1,18 @@
-//! Full-term-set fused-scan timing over the columnar `Inner` at a
-//! production-shaped corpus. Disposable fixture harness, no production
-//! surface: `harness = false`, run directly by `cargo bench`. Walks every
-//! resident slot computing cosine, aaak overlap, degree norm, age penalty,
-//! and HD-hypervector Hamming, then runs a sparse BM25 posting-lookup pass
-//! over a fixed query token set. `structure_hv` is synthesized locally at
-//! its BSC-episodic width (D=4096, 512 packed bytes, confirmed from
-//! `src/iai_mcp/types.py` / `iai_mcp.lilli.tiers.bsc`) — the columnar
-//! `Inner` carries no such column.
-
 use std::collections::HashSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use iai_mcp_rank_core::{tokenize, Inner, BM25_B, BM25_K1, MAX_QUERY_TOKENS};
 
 const DIM: usize = 384;
-const N_RECORDS: usize = 14_489; // grounded live-store count (264-RESEARCH-DURABLE item 1)
-const TOTAL_ADJACENCY: usize = 60_062; // grounded symmetrized resident adjacency count
-const VOCAB_SIZE: u32 = 21_192; // grounded unique-token vocabulary
-const TOTAL_POSTINGS: usize = 387_583; // grounded sum(unique tokens per doc)
-const TOTAL_TOKEN_OCCURRENCES: usize = 603_694; // grounded sum(tokenize(surface).len())
-const HD_BITS: usize = 4096; // BSC episodic tier width (LILLI_BSC_DEFAULT_DIM)
-const HD_WORDS: usize = HD_BITS / 64; // popcount over u64 words
+const N_RECORDS: usize = 14_489;
+const TOTAL_ADJACENCY: usize = 60_062;
+const VOCAB_SIZE: u32 = 21_192;
+const TOTAL_POSTINGS: usize = 387_583;
+const TOTAL_TOKEN_OCCURRENCES: usize = 603_694;
+const HD_BITS: usize = 4096;
+const HD_WORDS: usize = HD_BITS / 64;
 const WARM_ITERS: usize = 5;
 
-/// Deterministic xorshift32 -- a disposable fixture generator has no
-/// business pulling in an RNG crate dependency.
 fn xorshift32(state: &mut u32) -> u32 {
     let mut x = *state;
     x ^= x << 13;
@@ -40,11 +28,6 @@ fn synthetic_vector(rng: &mut u32) -> Vec<f32> {
         .collect()
 }
 
-/// Builds the fixed VOCAB_SIZE word pool once: `w` + zero-padded id (6
-/// chars) + a 6-char lowercase filler derived from the id, so the same
-/// vocabulary id always renders to the identical token string wherever it
-/// is drawn (a per-occurrence random filler would fragment one vocabulary
-/// entry into many distinct tokens and blow the grounded token count).
 fn build_vocab(size: u32, seed: u32) -> Vec<String> {
     (0..size)
         .map(|id| {
@@ -69,9 +52,6 @@ fn pick_distinct_ids(rng: &mut u32, vocab_size: u32, count: usize, forced: &[u32
     out
 }
 
-/// Expands the doc's distinct-token ids into the full occurrence list
-/// (unique ids plus repeats of the first few, mimicking the real corpus's
-/// per-doc repeat rate of ~1.56x unique-token count).
 fn expand_occurrences(rng: &mut u32, unique_ids: &[u32], total_count: usize) -> Vec<u32> {
     let mut out = unique_ids.to_vec();
     let repeat_pool_len = unique_ids.len().min(5).max(1);
@@ -98,29 +78,17 @@ struct Corpus {
     record_hvs: Vec<[u64; HD_WORDS]>,
 }
 
-/// Builds the columnar `Inner` at the grounded 14,489-record scale, with
-/// per-doc unique/total token counts exactly summing to the grounded
-/// postings (387,583) and total-occurrence (603,694) targets, and
-/// per-record adjacency exactly summing to the grounded 60,062 count.
-/// `structure_hv` is synthesized in parallel, off the columnar struct
-/// entirely -- `Inner` has no such column to populate.
 fn build_corpus() -> Corpus {
     let mut rng: u32 = 0x1234_5678;
     let vocab = build_vocab(VOCAB_SIZE, 0x9E37_79B9);
     let aaak_vocab = build_vocab(200, 0x517C_C1B7);
 
-    // Exact-sum adjacency split: base 4 edges/record, remainder records get
-    // one extra edge, summing to TOTAL_ADJACENCY exactly.
     let base_edges = TOTAL_ADJACENCY / N_RECORDS;
     let extra_edge_records = TOTAL_ADJACENCY - base_edges * N_RECORDS;
 
-    // Exact-sum postings split: base unique tokens/doc, remainder records
-    // get one extra unique token, summing to TOTAL_POSTINGS exactly.
     let base_unique = TOTAL_POSTINGS / N_RECORDS;
     let extra_unique_records = TOTAL_POSTINGS - base_unique * N_RECORDS;
 
-    // Exact-sum occurrence split: base total tokens/doc, remainder records
-    // get one extra occurrence, summing to TOTAL_TOKEN_OCCURRENCES exactly.
     let base_total = TOTAL_TOKEN_OCCURRENCES / N_RECORDS;
     let extra_total_records = TOTAL_TOKEN_OCCURRENCES - base_total * N_RECORDS;
 
@@ -145,9 +113,6 @@ fn build_corpus() -> Corpus {
     let mut record_hvs = Vec::with_capacity(N_RECORDS);
 
     let query_hv = synthetic_hv(&mut rng);
-    // The MAX_QUERY_TOKENS query tokens the BM25 pass looks up must be
-    // resident; slot 0 forces vocabulary ids [0, MAX_QUERY_TOKENS) into its
-    // unique set so the sparse lookup never silently misses.
     let forced_query_ids: Vec<u32> = (0..MAX_QUERY_TOKENS as u32).collect();
 
     for i in 0..N_RECORDS {
@@ -178,7 +143,6 @@ fn build_corpus() -> Corpus {
             .join(" ");
         surfaces.push(surface);
 
-        // Grounded ratio: ~5,325 / 14,489 records carry non-empty aaak_index.
         if i < 5_325 {
             let aaak_ids = pick_distinct_ids(&mut rng, 200, 5, &[]);
             let text = aaak_ids
@@ -258,14 +222,6 @@ fn report(label: &str, samples: &[f64]) -> f64 {
     med
 }
 
-/// One full fused-scan pass: dense per-slot terms (cosine, aaak overlap,
-/// degree norm, age penalty, HD Hamming) over every resident record, then a
-/// sparse BM25 posting-lookup pass over `MAX_QUERY_TOKENS` query tokens.
-/// `record_norms` is precomputed once outside the timed loop (a repeated
-/// scan against a persistent index would not re-derive vector norms on
-/// every query). Representative per-term arithmetic to size the scan --
-/// not the real scorer: no summation-order or tie-break fidelity is
-/// claimed.
 fn fused_scan(
     corpus: &Corpus,
     query_vector: &[f32],
@@ -321,9 +277,6 @@ fn fused_scan(
             + salience as f64 * 0.01;
     }
 
-    // Sparse BM25 pass: posting-lookup over the fixed query token set,
-    // ported constants (BM25_K1/BM25_B) from the crate's own postings
-    // builder so the term cost matches the production formula shape.
     let n_docs = inner.n_docs() as f64;
     let avg_len = inner.avg_len();
     for word in QUERY_WORDS.get_or_init(build_query_words).iter() {
@@ -347,10 +300,6 @@ fn fused_scan(
 
 static QUERY_WORDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
-/// Resolves the `MAX_QUERY_TOKENS` query words from the same vocab table
-/// slot 0 was forced to contain, by re-deriving them the same way
-/// `build_vocab` does (deterministic given the same seed/id, independent of
-/// the vocab size passed in).
 fn build_query_words() -> Vec<String> {
     build_vocab(MAX_QUERY_TOKENS as u32, 0x9E37_79B9)
 }
@@ -382,8 +331,6 @@ fn main() {
         })
         .collect();
 
-    // Warm-up pass, discarded -- first pass pays allocator/cache warm-up
-    // the repeated warm iterations below should not be charged for.
     std::hint::black_box(fused_scan(&corpus, &query_vector, &record_norms, &query_aaak, now));
 
     let mut samples = Vec::with_capacity(WARM_ITERS);

@@ -1,8 +1,3 @@
-//! Spawns the real `iai_tools_execd` binary as an independent OS process
-//! and proves the socket contract end-to-end: cold start (nothing is
-//! running until this test execs the binary), a `tool_run`/`result_fetch`
-//! round trip, and idle self-termination on a short injected window.
-
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -51,8 +46,6 @@ fn send_line(stream: &mut UnixStream, value: &serde_json::Value) -> serde_json::
     stream
         .write_all((value.to_string() + "\n").as_bytes())
         .unwrap();
-    // Scoped so the cloned read fd is dropped with this call, not held
-    // for the life of the connection.
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -85,8 +78,6 @@ fn lazy_start_tool_run_then_result_fetch_over_the_socket() {
             "params": {"run_id": run_id},
         }),
     );
-    // The artifact was already fully served by tool_run's own initial
-    // fetch -- a re-serve returns no NEW bytes, proving no re-run.
     assert_eq!(
         fetch_resp["result"]["bounded_tail"]["stdout"]
             .as_str()

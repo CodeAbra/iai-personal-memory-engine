@@ -1,15 +1,3 @@
-"""Permanent guards for the served-order relocation: an unflagged corpus
-must be a byte-identical no-op with the reserve lane at its new position,
-and a flagged record that also clears the primary admission window must be
-served exactly once, rendered by the reserve lane, within the per-turn
-ceiling.
-
-Deviation from a literal before/after UUID comparison: capture_turn mints a
-random id per record, so two independently constructed corpora can never
-share literal record ids -- byte-identity is proved here on a SINGLE shared
-store queried under two distinct session ids instead, which makes the two
-arms' packed_ids directly and meaningfully comparable.
-"""
 from __future__ import annotations
 
 import json
@@ -38,10 +26,6 @@ from tests.test_value_signal_astra_probe import _MappedEmbedder, _mix, _unit
 def test_unflagged_corpus_is_byte_identical_with_reserve_lane_relocated(
     driver, tmp_path, monkeypatch,
 ):
-    """On a single shared, unflagged corpus the relocated reserve lane's
-    indexed discovery finds no salience/directive-tagged rows, so its new
-    earlier position must not perturb the pack: the served ids are the same
-    whether the lane is on (default) or forced off."""
     monkeypatch.setenv("HOME", str(tmp_path))
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path / f"fence-unflagged-{driver}")
@@ -53,7 +37,7 @@ def test_unflagged_corpus_is_byte_identical_with_reserve_lane_relocated(
             where="salience_level != 'unflagged' AND tombstoned_at IS NULL",
         ))
         assert not flagged_rows, (
-            f"[{driver}] this fixture must be genuinely unflagged for the "
+            f"[{driver}] this fixture must be unflagged for the "
             f"no-op proof to mean anything: {flagged_rows}"
         )
 
@@ -122,11 +106,6 @@ def _flagged_rec(
 def test_flagged_in_window_record_served_once_with_reserve_marker(
     driver, tmp_path, monkeypatch,
 ):
-    """A directive/salience-flagged record that ALSO clears the primary
-    admission window must not be rendered twice: the reserve lane (now
-    first) renders it with its own marker, and the primary lane's
-    seen_surfaces dedup skips the later duplicate -- within the per-turn
-    ceiling."""
     monkeypatch.setenv("HOME", str(tmp_path))
     _select_driver(driver, monkeypatch)
 

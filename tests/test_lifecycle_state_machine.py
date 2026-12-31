@@ -12,7 +12,7 @@ import pytest
 
 
 from iai_mcp.lifecycle import (
-    DEFAULT_LOCK_PATH,  # noqa: F401  -- import sanity
+    DEFAULT_LOCK_PATH,  # noqa: F401
     LifecycleEvent,
     LifecycleState,
     LifecycleStateMachine,

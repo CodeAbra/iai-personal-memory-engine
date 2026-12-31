@@ -316,17 +316,12 @@ def test_sleep_eligible_unknown_platform_has_no_secondary_signal() -> None:
     assert result is False
 
 
-# ---------------------------------------------------------------------------
-# Linux: systemd-logind IdleHint / IdleSinceHint
-# ---------------------------------------------------------------------------
-
 _OWN_UID = os.getuid() if hasattr(os, "getuid") else 1000
 
 
 def _busctl_list_sessions_json(
     sessions: list[tuple[str, int, str, str, str]],
 ) -> str:
-    # Real shape: {"type":"a(susso)","data":[[[id,uid,user,seat,path], ...]]}
     return json.dumps({"type": "a(susso)", "data": [[list(s) for s in sessions]]})
 
 
@@ -346,9 +341,6 @@ def test_logind_session_paths_picks_own_uid_seat_session() -> None:
 
 
 def test_logind_session_paths_skips_other_uid_and_seatless_session_without_signal() -> None:
-    # Another user's graphical session and our own seatless (no-seat) session
-    # with neither a non-empty TTY nor Type=="tty" must both stay excluded,
-    # in favor of our own seat-attached session.
     fake_sessions = _completed_process(
         stdout=_busctl_list_sessions_json(
             [
@@ -387,7 +379,6 @@ def test_logind_session_paths_includes_seatless_session_with_nonempty_tty() -> N
     ) as run_mock:
         result = IdleDetector()._logind_session_paths()
     assert result == ["/org/freedesktop/login1/session/c3"]
-    # Non-empty TTY short-circuits before any Type lookup.
     assert run_mock.call_count == 2
 
 
@@ -427,9 +418,6 @@ def test_logind_session_paths_excludes_seatless_session_with_neither_signal() ->
 
 
 def test_logind_session_paths_seat_attached_fires_no_extra_property_calls() -> None:
-    # Regression: the seatless TTY/Type fallback must never trigger a
-    # property lookup for a seat-attached entry, even when a seatless entry
-    # in the same batch does trigger one.
     fake_sessions = _completed_process(
         stdout=_busctl_list_sessions_json(
             [
@@ -466,9 +454,6 @@ def test_logind_session_paths_seat_attached_fires_no_extra_property_calls() -> N
 
 
 def test_logind_session_paths_returns_all_matching_seats() -> None:
-    # Real multi-seat hardware: two seat-attached sessions for the same
-    # user. Both must be returned -- picking only one risks reading the
-    # wrong seat's idle state while the other is actively in use.
     fake = _completed_process(
         stdout=_busctl_list_sessions_json(
             [
@@ -547,10 +532,6 @@ def test_logind_aggregate_idle_returns_none_for_empty_session_list() -> None:
 
 
 def test_logind_aggregate_idle_not_idle_if_any_seat_is_active() -> None:
-    # Two seat-attached sessions: seat0 has been idle for a long time, but
-    # seat1 is actively in use. Overall must report "not idle" -- a single
-    # active seat means the user isn't idle, no matter how long the other
-    # seat has sat untouched.
     idle_since_usec = int(
         (datetime.now(timezone.utc) - timedelta(seconds=7200)).timestamp() * 1_000_000
     )
@@ -573,8 +554,6 @@ def test_logind_aggregate_idle_not_idle_if_any_seat_is_active() -> None:
 
 
 def test_logind_aggregate_idle_takes_min_across_idle_seats() -> None:
-    # Both seats idle, but for different durations -- the aggregate must be
-    # the shorter (more conservative) of the two, not the longer.
     seat0_since = int(
         (datetime.now(timezone.utc) - timedelta(seconds=7200)).timestamp() * 1_000_000
     )
@@ -758,7 +737,6 @@ def test_sleep_eligible_logind_not_idle_has_no_pmset_fallback() -> None:
     ) as run_mock:
         result = IdleDetector().sleep_eligible(heartbeat_idle_30min=False)
     assert result is False
-    # Only the logind calls -- no attempt to shell out to pmset on Linux.
     assert run_mock.call_count == 2
 
 

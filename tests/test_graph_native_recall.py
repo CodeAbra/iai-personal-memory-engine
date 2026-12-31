@@ -85,7 +85,7 @@ def seeded_store(tmp_path: Path) -> tuple[MemoryStore, _DetEmbedder, list[Memory
     return store, emb, recs
 
 
-def test_A1_build_runtime_graph_attaches_node_payload(seeded_store):
+def test_build_runtime_graph_attaches_node_payload(seeded_store):
     store, _emb, recs = seeded_store
     graph, _assignment, _rc = retrieve.build_runtime_graph(store)
 
@@ -105,7 +105,7 @@ def test_A1_build_runtime_graph_attaches_node_payload(seeded_store):
         assert payload["tier"] == rec.tier
 
 
-def test_A2_seed_stage_reads_from_graph_not_store(seeded_store):
+def test_seed_stage_reads_from_graph_not_store(seeded_store):
     store, emb, _recs = seeded_store
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
 
@@ -137,7 +137,7 @@ def test_A2_seed_stage_reads_from_graph_not_store(seeded_store):
     assert len(resp.hits) >= 1
 
 
-def test_A3_spread_stage_reads_from_graph_not_store(seeded_store):
+def test_spread_stage_reads_from_graph_not_store(seeded_store):
     store, emb, _recs = seeded_store
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
 
@@ -167,7 +167,7 @@ def test_A3_spread_stage_reads_from_graph_not_store(seeded_store):
     assert isinstance(resp.hits, list)
 
 
-def test_A4_verbatim_l0_fast_path_still_calls_store_get(seeded_store):
+def test_verbatim_l0_fast_path_still_calls_store_get(seeded_store):
     store, emb, _recs = seeded_store
     from uuid import UUID
     l0_id = UUID("00000000-0000-0000-0000-000000000001")
@@ -213,7 +213,7 @@ def test_A4_verbatim_l0_fast_path_still_calls_store_get(seeded_store):
     assert spy.call_count >= 1
 
 
-def test_A5_missing_node_attr_falls_back_to_store_get(seeded_store):
+def test_missing_node_attr_falls_back_to_store_get(seeded_store):
     store, emb, recs = seeded_store
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
     victims = [str(r.id) for r in recs[:6]]
@@ -236,7 +236,7 @@ def test_A5_missing_node_attr_falls_back_to_store_get(seeded_store):
     assert len(resp.hits) >= 1
 
 
-def test_A6_m04_correctness_no_regression(seeded_store):
+def test_correctness_no_regression(seeded_store):
     store, emb, recs = seeded_store
     graph, assignment, rich_club = retrieve.build_runtime_graph(store)
 

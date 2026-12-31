@@ -1,35 +1,7 @@
-"""Spawn-context worker for the OPTIMIZE_HIPPO hnswlib index rebuild.
-
-Receives the SQLite db path and build parameters from the parent over a Pipe,
-reads all active embedding rows via its own read-only connection, builds a
-fresh hnswlib index in the child's address space, saves it to the designated
-temp path, and reports completion.  The OS reclaims the worker's address space
-on exit so the numpy/hnswlib allocation never touches the daemon's resident set.
-
-AES-key fence: the embedding column in the records table is stored as raw
-float32 BLOB (not AES-encrypted).  The worker opens only a read-only SQLite
-connection using the plain file path — no HippoDB, no crypto module, no key
-material crosses the process boundary.
-
-Top-level import surface: only `from __future__ import annotations`.  All
-compute-side imports are inside the worker function body so the spawn-context
-child's import does not trigger daemon-side modules at module-level.
-"""
-
 from __future__ import annotations
 
 
 def _worker_entry(conn) -> None:  # noqa: ANN001
-    """Build hnswlib index from SQLite and save to temp path.
-
-    Protocol:
-      Parent sends:  ("params", {"db_path": str, "tmp_path": str,
-                                  "embed_dim": int, "hnsw_m": int,
-                                  "ef_construction": int, "ef": int,
-                                  "capacity": int})
-      Worker sends:  ("done", {"rebuilt_count": int}) on success
-                     ("error", str) on failure
-    """
     from iai_mcp import _sqlite_stdlib
     import struct
     import sys
@@ -43,7 +15,7 @@ def _worker_entry(conn) -> None:  # noqa: ANN001
             conn.send(("error", f"expected 'params', got {kind!r}"))
             return
     except (BrokenPipeError, EOFError) as exc:
-        return  # parent died before sending params — exit silently
+        return
 
     db_path: str = payload["db_path"]
     tmp_path: str = payload["tmp_path"]

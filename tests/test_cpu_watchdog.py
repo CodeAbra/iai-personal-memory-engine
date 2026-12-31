@@ -163,6 +163,6 @@ async def _event_cooldown_body(monkeypatch):
 
     overload_events = [e for e in captured_events if e[0] == "daemon_cpu_overload"]
     assert len(overload_events) == 1, (
-        f"D7.2-20 cooldown failed: expected 1 event under persistent "
+        f"cooldown failed: expected 1 event under persistent "
         f"overload; got {len(overload_events)}"
     )

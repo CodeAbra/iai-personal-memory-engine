@@ -4,118 +4,6 @@ import os
 from dataclasses import dataclass
 
 
-_ERASURE_DEFAULT_CENTRALITY_THRESHOLD: float = 0.02
-_ERASURE_DEFAULT_AGE_DAYS: int = 30
-_ERASURE_DEFAULT_RETRIEVAL_WINDOW_DAYS: int = 30
-_ERASURE_DEFAULT_TOMBSTONE_TTL_SEC: int = 604800
-
-_ERASURE_DRY_RUN_TRUE_VALUES: frozenset[str] = frozenset({"true", "1", "yes", "on"})
-_ERASURE_DRY_RUN_FALSE_VALUES: frozenset[str] = frozenset({"false", "0", "no", "off", ""})
-
-
-@dataclass(frozen=True)
-class ErasureConfig:
-
-    centrality_threshold: float
-    age_days: int
-    retrieval_window_days: int
-    tombstone_ttl_sec: int
-    dry_run: bool
-
-
-def _load_erasure_config() -> ErasureConfig:
-    raw_centrality = os.environ.get(
-        "IAI_MCP_ERASURE_CENTRALITY_THRESHOLD",
-        str(_ERASURE_DEFAULT_CENTRALITY_THRESHOLD),
-    )
-    try:
-        centrality_threshold = float(raw_centrality)
-    except (TypeError, ValueError):
-        raise ValueError(
-            f"IAI_MCP_ERASURE_CENTRALITY_THRESHOLD: invalid value "
-            f"{raw_centrality!r}, expected float"
-        )
-    if not (0.0 <= centrality_threshold <= 1.0):
-        raise ValueError(
-            f"IAI_MCP_ERASURE_CENTRALITY_THRESHOLD: invalid value "
-            f"{raw_centrality!r}, expected float in [0.0, 1.0]"
-        )
-
-    raw_age_days = os.environ.get(
-        "IAI_MCP_ERASURE_AGE_DAYS", str(_ERASURE_DEFAULT_AGE_DAYS)
-    )
-    try:
-        age_days = int(raw_age_days)
-    except (TypeError, ValueError):
-        raise ValueError(
-            f"IAI_MCP_ERASURE_AGE_DAYS: invalid value {raw_age_days!r}, "
-            f"expected int"
-        )
-    if age_days <= 0:
-        raise ValueError(
-            f"IAI_MCP_ERASURE_AGE_DAYS: invalid value {raw_age_days!r}, "
-            f"expected int > 0"
-        )
-
-    raw_retrieval_window = os.environ.get(
-        "IAI_MCP_ERASURE_RETRIEVAL_WINDOW_DAYS",
-        str(_ERASURE_DEFAULT_RETRIEVAL_WINDOW_DAYS),
-    )
-    try:
-        retrieval_window_days = int(raw_retrieval_window)
-    except (TypeError, ValueError):
-        raise ValueError(
-            f"IAI_MCP_ERASURE_RETRIEVAL_WINDOW_DAYS: invalid value "
-            f"{raw_retrieval_window!r}, expected int"
-        )
-    if retrieval_window_days <= 0:
-        raise ValueError(
-            f"IAI_MCP_ERASURE_RETRIEVAL_WINDOW_DAYS: invalid value "
-            f"{raw_retrieval_window!r}, expected int > 0"
-        )
-
-    raw_tombstone_ttl = os.environ.get(
-        "IAI_MCP_ERASURE_TOMBSTONE_TTL_SEC",
-        str(_ERASURE_DEFAULT_TOMBSTONE_TTL_SEC),
-    )
-    try:
-        tombstone_ttl_sec = int(raw_tombstone_ttl)
-    except (TypeError, ValueError):
-        raise ValueError(
-            f"IAI_MCP_ERASURE_TOMBSTONE_TTL_SEC: invalid value "
-            f"{raw_tombstone_ttl!r}, expected int"
-        )
-    if tombstone_ttl_sec <= 0:
-        raise ValueError(
-            f"IAI_MCP_ERASURE_TOMBSTONE_TTL_SEC: invalid value "
-            f"{raw_tombstone_ttl!r}, expected int > 0"
-        )
-
-    raw_dry_run = os.environ.get("IAI_MCP_ERASURE_DRY_RUN")
-    if raw_dry_run is None:
-        dry_run = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-    else:
-        normalized = raw_dry_run.strip().lower()
-        if normalized in _ERASURE_DRY_RUN_TRUE_VALUES:
-            dry_run = True
-        elif normalized in _ERASURE_DRY_RUN_FALSE_VALUES:
-            dry_run = False
-        else:
-            raise ValueError(
-                f"IAI_MCP_ERASURE_DRY_RUN: invalid value {raw_dry_run!r}, "
-                f"expected one of "
-                f"{sorted(_ERASURE_DRY_RUN_TRUE_VALUES | _ERASURE_DRY_RUN_FALSE_VALUES)}"
-            )
-
-    return ErasureConfig(
-        centrality_threshold=centrality_threshold,
-        age_days=age_days,
-        retrieval_window_days=retrieval_window_days,
-        tombstone_ttl_sec=tombstone_ttl_sec,
-        dry_run=dry_run,
-    )
-
-
 _PATSEP_DEFAULT_NEAR_DUP_THRESHOLD: float = 0.92
 _PATSEP_DEFAULT_LINK_THRESHOLD: float = 0.70
 _PATSEP_DEFAULT_LINK_INITIAL_WEIGHT: float = 0.10
@@ -680,8 +568,6 @@ class ReconsolidationValenceConfig:
 
 
 def _load_reconsolidation_valence_config() -> ReconsolidationValenceConfig:
-    # Same kill-switch store.raise_valence already honors -- one env var,
-    # one meaning, checked in both places.
     return ReconsolidationValenceConfig(
         enabled=os.environ.get("IAI_MCP_VALENCE_WRITE_OFF") != "1",
     )

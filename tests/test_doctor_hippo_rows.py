@@ -8,12 +8,6 @@ import pytest
 
 from iai_mcp.hippo._db import DEFAULT_STORAGE_DRIVER
 
-# The tests below seed a fresh SQLite file directly (not through HippoDB),
-# so the on-disk header is always genuine SQLite regardless of the ambient
-# driver value; the production doctor checks they call resolve their
-# connection from that header (open_store_conn -> _resolve_effective_driver),
-# so these tests need no driver override of their own.
-
 
 def test_row_f_hippo_readable_clean_store(tmp_path, monkeypatch):
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -36,8 +30,6 @@ def test_row_f_hippo_readable_clean_store(tmp_path, monkeypatch):
 def test_row_f_hippo_readable_missing_file_warns_without_creating(
     tmp_path, monkeypatch
 ):
-    """An absent store is a fresh-host condition, not a failure — and the
-    diagnostic must never mint the store file it looks for."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     from iai_mcp.doctor import check_f_hippo_readable
 
@@ -252,11 +244,6 @@ def test_row_s_db_absent_pass(tmp_path, monkeypatch):
 
 
 def test_row_t_hippo_compaction_fresh_pass(tmp_path, monkeypatch):
-    """Regression witness for the fromisoformat-on-datetime fix: a real
-    store event carries a real ``datetime`` ``ts`` (``query_events`` never
-    returns a string). Before the fix this TypeErrors and always degrades
-    to WARN "timestamp unparseable"; after the fix it PASSes with the age
-    string in the detail."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     monkeypatch.setenv("IAI_DAEMON_SOCKET_PATH", str(tmp_path / "no.sock"))
 
@@ -278,10 +265,6 @@ def test_row_t_hippo_compaction_fresh_pass(tmp_path, monkeypatch):
 
 
 def test_row_t_hippo_compaction_stale_warn(tmp_path, monkeypatch):
-    """Backdates a real event via a direct row insert (``write_event`` always
-    stamps ``now()``) and asserts the age-string detail — not status alone,
-    since the empty-events branch also WARNs and would false-green a
-    status-only assertion."""
     from datetime import datetime, timedelta, timezone
     import json
     from uuid import uuid4
@@ -328,7 +311,6 @@ def test_doctor_total_row_count(tmp_path, monkeypatch):
 
 
 def _build_records_table(db_path: Path) -> None:
-    """Create a minimal records table for timestamp-collapse tests."""
     conn = sqlite3.connect(str(db_path))
     conn.execute(
         "CREATE TABLE IF NOT EXISTS records "
@@ -339,7 +321,6 @@ def _build_records_table(db_path: Path) -> None:
 
 
 def test_check_x_collapsed_timestamps_warns(tmp_path, monkeypatch):
-    """A store with >=5 episodic records sharing one created_at yields WARN."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     hippo = tmp_path / "hippo"
     hippo.mkdir()
@@ -366,7 +347,6 @@ def test_check_x_collapsed_timestamps_warns(tmp_path, monkeypatch):
 
 
 def test_check_x_collapsed_timestamps_ignores_tombstoned(tmp_path, monkeypatch):
-    """Tombstoned duplicates must not count toward the >=5 collapsed-group threshold."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     hippo = tmp_path / "hippo"
     hippo.mkdir()
@@ -392,7 +372,6 @@ def test_check_x_collapsed_timestamps_ignores_tombstoned(tmp_path, monkeypatch):
 
 
 def test_check_x_collapsed_timestamps_pass(tmp_path, monkeypatch):
-    """A store with episodic records each having a distinct created_at yields PASS."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     hippo = tmp_path / "hippo"
     hippo.mkdir()
@@ -438,7 +417,6 @@ _lilli_driver = os.environ.get("LILLI_STORAGE_DRIVER", DEFAULT_STORAGE_DRIVER).l
     reason="proves doctor checks on a real lilli store — requires LILLI_STORAGE_DRIVER=lilli",
 )
 def test_doctor_checks_on_lilli_store(tmp_path, monkeypatch):
-    """Doctor (s) PASSes and (x) WARN-degrades on a real lilli store."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "lilli")
     os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
@@ -476,21 +454,12 @@ def test_doctor_checks_on_lilli_store(tmp_path, monkeypatch):
         f"(x) expected WARN or PASS on lilli (engine ParseError degrades to WARN), "
         f"got {rx.status}: {rx.detail}"
     )
-    # Must not raise — if we get here the except broadening worked correctly.
-
 
 @pytest.mark.skipif(
     not _lilli_driver,
     reason="proves HAVING COUNT(*) >= 5 actually detects collapsed timestamps on lilli",
 )
 def test_check_x_collapsed_timestamps_detects_on_lilli(tmp_path, monkeypatch):
-    """After MR-02 fix: the doctor (x) check actually detects >=5 rows at one
-    timestamp on the lilli driver (not just a WARN-skip for ParseError).
-
-    Seeds 7 episodic records at the same created_at on a real HippoDB, then
-    asserts check_x_no_collapsed_timestamps returns passed=False / status=WARN
-    with the count in the detail (not 'check skipped').
-    """
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "lilli")
     os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
@@ -526,7 +495,6 @@ def test_check_x_collapsed_timestamps_detects_on_lilli(tmp_path, monkeypatch):
     assert "7" in result.detail, (
         f"expected count 7 in detail but got: {result.detail!r}"
     )
-    # Confirm this is not a 'check skipped' degradation.
     assert "check skipped" not in result.detail, (
         f"check still degrading to skip instead of detecting: {result.detail!r}"
     )

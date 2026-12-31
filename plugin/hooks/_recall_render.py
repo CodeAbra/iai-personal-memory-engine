@@ -1,19 +1,3 @@
-"""Stdlib-only renderer for the per-turn ``<iai-mcp-recall>`` hook block.
-
-Daemon-independent by construction: no ``iai_mcp`` import. Consumes the
-parsed ``memory_recall`` socket result (``hits``, optionally ``anti_hits``)
-and renders the injected block, adding a dated staleness marker for any
-superseded hit (``valid_to`` in the past) and a "supersedes prior version
-dated ..." line when a corrector is available -- so a superseded record
-can never silently outrank an unhedged stale claim already in context.
-
-Kept inside the pre-existing 3-hit / [:400]-char budget: no session-start
-or per-turn byte-count regression.
-
-Also renders a positive-allow-list availability marker: a healthy result
-(`_source` unset and `_structural_source` full-quality) renders unchanged,
-any other signal renders a visibly distinct ``DEGRADED (...)`` line.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -31,7 +15,6 @@ _DEGRADE_REASONS = {
 
 
 def _availability_marker(result: dict) -> "str | None":
-    """HEALTHY is a positive allow-list; any other signal renders visibly."""
     source = result.get("_source")
     structural_source = result.get("_structural_source")
     if source is None and structural_source in _FULL_QUALITY_STRUCTURAL_SOURCES:
@@ -45,7 +28,6 @@ def _availability_marker(result: dict) -> "str | None":
 
 
 def _escape_field(value: object, limit: int) -> str:
-    """Bound text and neutralize markup so it cannot open a tag in the envelope."""
     if not isinstance(value, str):
         return ""
     value = value[:limit]
@@ -115,7 +97,6 @@ def _corrector_line(anti_hits: list, *, now: "datetime | None" = None) -> "str |
 
 
 def render_recall_block(result: dict, *, now: "datetime | None" = None) -> str:
-    """Pure function: parsed socket result -> rendered block text (or "")."""
     if not isinstance(result, dict):
         return ""
     raw_hits = result.get("hits")

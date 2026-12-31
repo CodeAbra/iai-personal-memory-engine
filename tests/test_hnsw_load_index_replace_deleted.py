@@ -1,19 +1,3 @@
-"""Pin the vector-index load/add contract around deleted labels.
-
-The previous ANN library gated slot reuse behind a fragile flag pairing:
-``load_index`` silently reset ``allow_replace_deleted`` unless the kwarg was
-re-passed, and a later ``add_items(..., replace_deleted=True)`` then raised —
-a whole class of load-site hazards this project had to pin test-by-test.
-
-The exact index eliminates the class: adds never depend on load flags, an
-existing label (deleted or not) updates its slot in place and revives it, and
-a NEW label appends regardless of any flag. These tests pin THAT contract so
-a future backend swap cannot silently reintroduce flag-gated adds.
-
-Hermetic: uses ``tmp_path`` only, never touches the project store or the
-live daemon.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -36,9 +20,6 @@ def _build_and_save(tmp_path) -> str:
 
 
 def test_bare_load_never_gates_adds(tmp_path):
-    """A load WITHOUT any flag must leave the index fully writable — the
-    old library's silent flag reset on bare loads is the hazard this pins
-    out of existence."""
     path = _build_and_save(tmp_path)
     loaded = _vecindex.Index(space="cosine", dim=_DIM)
     loaded.load_index(path)
@@ -75,17 +56,12 @@ def test_new_label_appends_regardless_of_replace_flag(tmp_path):
     loaded.add_items(fresh, np.array([200], dtype=np.int64), replace_deleted=True)
     assert loaded.get_current_count() == _N_INITIAL + 1
     assert 200 in loaded.get_ids_list()
-    # The deleted label stays deleted — a new label must never cannibalize
-    # a tombstoned slot's identity.
     q = np.eye(_DIM, dtype=np.float32)[2]
     labels, _ = loaded.knn_query(q, k=_N_INITIAL + 1)
     assert 2 not in labels[0].tolist()
 
 
 def test_standby_pattern_load_then_refill(tmp_path):
-    """The double-buffer standby loads a snapshot and is refilled by the
-    rebuild: survivors update in place, stale labels mark deleted, new
-    labels append — all without any load-time capability flag."""
     path = _build_and_save(tmp_path)
     standby = _vecindex.Index(space="cosine", dim=_DIM)
     standby.load_index(path, max_elements=64)

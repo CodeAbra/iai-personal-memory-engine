@@ -1,11 +1,4 @@
-"""Thin socket client for the `iai_tools_execd` executor daemon.
-
-Both `tools_cli.py` (the `iai-tools` console script) and `cli/_tools.py`
-(the `iai-mcp tools` operator CLI) import this module for their
-`run`/`fetch`/`batch-run` subcommands. Mirrors `_ipc.py`'s connect/retry
-shape by STRUCTURE only -- must never import iai_mcp.hippo, iai_mcp.store,
-iai_mcp.lilli, iai_mcp.capture, or iai_mcp_native. Stdlib only.
-"""
+"""Mirrors `_ipc.py`'s connect/retry shape by STRUCTURE only -- must never import iai_mcp.hippo, iai_mcp.store, iai_mcp.lilli, iai_mcp.capture, or iai_mcp_native."""
 
 from __future__ import annotations
 
@@ -30,7 +23,7 @@ IS_WINDOWS: bool = platform.system() == "Windows"
 
 
 class ToolExecError(RuntimeError):
-    """Raised when the daemon returns a JSON-RPC error response."""
+    pass
 
 
 def _tools_root() -> Path:
@@ -48,14 +41,10 @@ def _socket_path() -> Path:
 
 
 def _port_file_path() -> Path:
-    """`<socket-path>.port` -- the file the Rust daemon writes on Windows,
-    strictly after the token file, so its presence is a valid readiness edge."""
     return Path(f"{_socket_path()}.port")
 
 
 def _token_file_path() -> Path:
-    """`<socket-path>.token` -- the file the Rust daemon writes on Windows,
-    strictly before the port file."""
     return Path(f"{_socket_path()}.token")
 
 
@@ -78,12 +67,6 @@ def _repo_root() -> Path:
 
 
 def _resolve_execd_bin() -> str:
-    """Resolves the `iai_tools_execd` binary path.
-
-    `IAI_TOOLS_EXECD_BIN` is the explicit override tests always set (pytest
-    has no `CARGO_BIN_EXE_*`). PATH lookup and the cargo target-dir guess
-    below are a convenience for interactive/dev use, never load-bearing.
-    """
     env = os.environ.get("IAI_TOOLS_EXECD_BIN")
     if env:
         return env
@@ -102,15 +85,10 @@ def _resolve_execd_bin() -> str:
 
 
 def _execd_log_path() -> Path:
-    """Where a spawned daemon's stderr is captured."""
     return _tools_root() / "execd-stderr.log"
 
 
 def _clear_stale_transport_files() -> None:
-    """Removes a stale `<socket-path>.port`/`.token` pair left by a crashed
-    prior daemon, before spawning a fresh one -- mirrors the Unix arm
-    unlinking a stale socket file, and restores the port file appearing as
-    a valid fresh-daemon readiness edge for the connect retry loop."""
     for path in (_port_file_path(), _token_file_path()):
         try:
             path.unlink()
@@ -126,10 +104,6 @@ def _spawn_daemon() -> None:
         _clear_stale_transport_files()
         env["IAI_TOOLS_TOKEN"] = secrets.token_hex(32)
     log_path = _execd_log_path()
-    # O_CREAT's mode applies at creation time, closing the window a
-    # create-then-chmod sequence would leave the file briefly world-readable
-    # under. The chmod below additionally self-heals a log file left behind
-    # by a build predating this restriction.
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         os.chmod(log_path, 0o600)
@@ -151,9 +125,6 @@ _RETRY_ATTEMPT_CAP_SECS = 0.5
 
 
 def _send_token_or_raise(sock: socket.socket) -> None:
-    """Sends the on-disk auth token as the mandatory first line of a Windows
-    connection. Never a bare-TCP fallback: if the token cannot be read, the
-    socket is closed and the failure raises without sending a single byte."""
     token = _read_token()
     if token is None:
         sock.close()
@@ -164,9 +135,7 @@ def _send_token_or_raise(sock: socket.socket) -> None:
 
 
 def _tcp_connect_only(port: int, timeout: float | None) -> socket.socket | None:
-    """Opens a TCP-loopback connection with no token handshake. Returns
-    `None` on a retryable connect failure so callers can distinguish that
-    from a token failure, which must never be treated as retryable."""
+    """Returns `None` on a retryable connect failure so callers can distinguish that from a token failure, which must never be treated as retryable."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     if timeout is not None:
         sock.settimeout(timeout)
@@ -189,9 +158,6 @@ def _connect_windows(timeout: float) -> socket.socket:
 
     _spawn_daemon()
 
-    # The port file is the readiness edge: the daemon writes the (fully
-    # ACL-tightened) token file strictly before the port file, so a port
-    # file that exists implies the token file is already complete.
     deadline = time.monotonic() + timeout
     last_err: OSError | None = None
     while time.monotonic() < deadline:
@@ -225,8 +191,6 @@ def _connect(timeout: float = _CONNECT_TIMEOUT_SECS) -> socket.socket:
 
     _spawn_daemon()
 
-    # connect() is the only real accept-readiness test -- path.exists() is
-    # true for both a bind-before-listen gap and a stale unlinked socket.
     deadline = time.monotonic() + timeout
     last_err: OSError | None = None
     while time.monotonic() < deadline:
@@ -275,7 +239,6 @@ def run(
     timeout: float | None = None,
     background: bool = False,
 ) -> dict[str, Any]:
-    """Runs `command` via the daemon; returns {run_id, state, bounded_tail}."""
     params: dict[str, Any] = {
         "command": command,
         "args": list(args or []),
@@ -287,12 +250,6 @@ def run(
 
 
 def fetch(run_id: str, *, bound: int | None = None) -> dict[str, Any]:
-    """Re-serves a prior run's next bounded output window without re-running it.
-
-    `bound`, when given, overrides the daemon's default byte cap per stream
-    for this fetch only; the persisted offset still advances by exactly what
-    was served, so a later fetch continues from there.
-    """
     params: dict[str, Any] = {"run_id": run_id}
     if bound is not None:
         params["bound"] = bound
@@ -305,10 +262,6 @@ def batch_run(
     concurrency: int = 1,
     timeout_ms: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Runs a list of `{"command": ..., "args": [...]}` dicts via the daemon.
-
-    Returns a list aligned 1:1 with `commands` in input order.
-    """
     params: dict[str, Any] = {"commands": commands, "concurrency": concurrency}
     if timeout_ms is not None:
         params["timeout_ms"] = timeout_ms

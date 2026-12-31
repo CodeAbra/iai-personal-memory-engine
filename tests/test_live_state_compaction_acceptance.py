@@ -1,9 +1,3 @@
-"""Literal post-compaction acceptance: a real composed session-start payload,
-carrying a live-state block, is served by the packaged session-recall hook
-when Claude Code fires it with source=compact -- and the real $HOME cache is
-never read or written by the test.
-"""
-
 from __future__ import annotations
 
 import json

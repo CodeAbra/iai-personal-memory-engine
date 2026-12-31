@@ -17,13 +17,6 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def drain_env(tmp_path, monkeypatch):
-    """Hermetic drain environment.
-
-    HOME is redirected so the drain reads from a throwaway deferred-captures
-    directory. The per-event pending-row writer, write_event and the post-drain
-    relief helper are stubbed so no embedder, store, or allocator call is
-    exercised — the rails themselves are the unit under test.
-    """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("IAI_MCP_DISABLE_INDAEMON_DRAIN", raising=False)
     monkeypatch.delenv("IAI_MCP_DRAIN_RSS_SOFT_CAP_BYTES", raising=False)
@@ -39,7 +32,6 @@ def drain_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(capture_mod, "_drain_write_pending", fake_write_pending)
 
-    # Stub the bank-recent append + prune so no real store/db is needed.
     import iai_mcp.memory_bank as bank_mod
 
     monkeypatch.setattr(
@@ -49,9 +41,6 @@ def drain_env(tmp_path, monkeypatch):
         bank_mod, "prune_recent_windows", lambda *a, **k: None, raising=False
     )
 
-    # A fake store object: the pre-embed idem path calls store.find_record_by_tag;
-    # returning None forces the "new record" branch so every event flows through
-    # fake_capture_turn deterministically.
     store = SimpleNamespace(
         find_record_by_tag=lambda tag: None,
         reinforce_record=lambda rid: None,
@@ -87,11 +76,6 @@ def _write_file(deferred_dir: Path, session_id: str, n_events: int, ts_suffix: i
     return path
 
 
-# --------------------------------------------------------------------------
-# Rail 1: RSS soft cap stops the drain early, remaining files preserved.
-# --------------------------------------------------------------------------
-
-
 def test_rss_soft_cap_stops_drain_early(drain_env, monkeypatch):
     from iai_mcp import capture as capture_mod
 
@@ -103,9 +87,6 @@ def test_rss_soft_cap_stops_drain_early(drain_env, monkeypatch):
     monkeypatch.setenv("IAI_MCP_DRAIN_RSS_SOFT_CAP_BYTES", "1000")
     monkeypatch.setenv("IAI_MCP_DRAIN_RSS_GROWTH_BUDGET_BYTES", "500")
 
-    # The threshold is baseline-relative: baseline 2000 + budget 500 = 2500.
-    # The first per-file sample reports 9000 — over threshold before any file
-    # is claimed: the drain must stop immediately with zero files processed.
     samples = iter([2000])
     monkeypatch.setattr(
         capture_mod, "_drain_rss_bytes", lambda: next(samples, 9000)
@@ -127,18 +108,15 @@ def test_rss_soft_cap_stops_drain_early(drain_env, monkeypatch):
 
     counts = capture_mod.drain_deferred_captures(drain_env.store)
 
-    # No files were processed (the soft cap tripped before the first claim).
     assert counts["files_drained"] == 0, counts
     assert counts["events_inserted"] == 0, counts
     assert counts.get("rss_soft_cap_hit") == 1, counts
     assert drain_env.processed == [], "no event should have been embedded"
 
-    # All three files are preserved on disk for the next cycle (deferred, not lost).
     remaining = sorted(p.name for p in deferred.glob("*.jsonl"))
     assert remaining == [f1.name, f2.name, f3.name], remaining
     assert list(deferred.glob("*.processing-*.jsonl")) == []
 
-    # Telemetry fired; no relief on a zero-work run.
     kinds = [k for k, _ in events]
     assert "drain_rss_soft_cap" in kinds, events
     assert relief_calls == [], "relief is for runs that did real work"
@@ -155,9 +133,6 @@ def test_rss_soft_cap_partial_then_stop(drain_env, monkeypatch):
     monkeypatch.setenv("IAI_MCP_DRAIN_RSS_SOFT_CAP_BYTES", "1000")
     monkeypatch.setenv("IAI_MCP_DRAIN_RSS_GROWTH_BUDGET_BYTES", "500")
 
-    # Baseline 500 + budget 500 = threshold 1000 (equals the floor). Under it
-    # for the first file, far over afterwards: exactly one file drains, the
-    # rest stay on disk.
     samples = iter([500, 800, 5000, 5000])
     monkeypatch.setattr(capture_mod, "_drain_rss_bytes", lambda: next(samples, 5000))
 
@@ -170,7 +145,6 @@ def test_rss_soft_cap_partial_then_stop(drain_env, monkeypatch):
 
     assert counts["files_drained"] == 1, counts
     assert counts.get("rss_soft_cap_hit") == 1, counts
-    # Two files remain unclaimed and untouched.
     remaining = sorted(p.name for p in deferred.glob("*.jsonl"))
     assert len(remaining) == 2, remaining
 
@@ -181,7 +155,6 @@ def test_rss_soft_cap_zero_disables(drain_env, monkeypatch):
     deferred = _deferred_dir(drain_env.home)
     _write_file(deferred, "sess-a", n_events=2, ts_suffix=1700000001)
 
-    # Soft cap disabled (0) — even a huge RSS reading must not stop the drain.
     monkeypatch.setenv("IAI_MCP_DRAIN_RSS_SOFT_CAP_BYTES", "0")
     monkeypatch.setattr(capture_mod, "_drain_rss_bytes", lambda: 10**12)
     import iai_mcp.lilli.cycle.sleep_pipeline._memory_relief as _relief_mod
@@ -195,11 +168,6 @@ def test_rss_soft_cap_zero_disables(drain_env, monkeypatch):
     assert counts.get("rss_soft_cap_hit") is None, counts
 
 
-# --------------------------------------------------------------------------
-# Rail 2: kill-switch makes the drain a no-op.
-# --------------------------------------------------------------------------
-
-
 def test_kill_switch_makes_drain_noop(drain_env, monkeypatch):
     from iai_mcp import capture as capture_mod
 
@@ -209,7 +177,6 @@ def test_kill_switch_makes_drain_noop(drain_env, monkeypatch):
 
     monkeypatch.setenv("IAI_MCP_DISABLE_INDAEMON_DRAIN", "1")
 
-    # If the kill-switch fails to short-circuit, this RSS sampler would be hit.
     def boom():
         raise AssertionError("drain body ran despite kill-switch")
 
@@ -222,7 +189,6 @@ def test_kill_switch_makes_drain_noop(drain_env, monkeypatch):
     assert counts["events_inserted"] == 0, counts
     assert drain_env.processed == [], "no event embedded when disabled"
 
-    # Both files untouched, no processing marker left behind.
     remaining = sorted(p.name for p in deferred.glob("*.jsonl"))
     assert remaining == [f1.name, f2.name], remaining
     assert list(deferred.glob("*.processing-*.jsonl")) == []
@@ -254,18 +220,11 @@ def test_kill_switch_falsy_values_run_drain(drain_env, monkeypatch, flag):
     assert counts["files_drained"] == 1, (flag, counts)
 
 
-# --------------------------------------------------------------------------
-# Rail 3: single-flight — a second concurrent drain skips.
-# --------------------------------------------------------------------------
-
-
 def test_single_flight_second_caller_skips(drain_env, monkeypatch):
     from iai_mcp import capture as capture_mod
 
     _write_file(_deferred_dir(drain_env.home), "sess-a", n_events=2, ts_suffix=1700000001)
 
-    # Hold the single-flight lock as if a first drain were in progress, then call
-    # drain again on the same thread — the second call must skip immediately.
     acquired = capture_mod._DRAIN_SINGLE_FLIGHT_LOCK.acquire(blocking=False)
     assert acquired
 
@@ -311,20 +270,11 @@ def test_single_flight_concurrent_no_double_processing(drain_env, monkeypatch):
     t2.join(timeout=15)
 
     statuses = [r.get("skipped_single_flight") for r in results.values()]
-    # At least one ran for real; if they happened to serialize, neither skipped
-    # but no file is processed twice either. The invariant we assert is: total
-    # events processed across both calls never exceeds the events on disk.
     total_inserted = sum(r.get("events_inserted", 0) for r in results.values())
     assert total_inserted <= 8, results
-    # The lock is released after both calls return.
     assert capture_mod._DRAIN_SINGLE_FLIGHT_LOCK.acquire(blocking=False)
     capture_mod._DRAIN_SINGLE_FLIGHT_LOCK.release()
     assert len(statuses) == 2
-
-
-# --------------------------------------------------------------------------
-# Rail 4: post-drain relief is invoked after real work.
-# --------------------------------------------------------------------------
 
 
 def test_post_drain_relief_called_on_real_work(drain_env, monkeypatch):
@@ -350,7 +300,6 @@ def test_post_drain_relief_called_on_real_work(drain_env, monkeypatch):
 def test_post_drain_relief_skipped_on_empty(drain_env, monkeypatch):
     from iai_mcp import capture as capture_mod
 
-    # No deferred files at all → zero work → no relief.
     _deferred_dir(drain_env.home).mkdir(parents=True, exist_ok=True)
 
     relief_calls: list[str] = []

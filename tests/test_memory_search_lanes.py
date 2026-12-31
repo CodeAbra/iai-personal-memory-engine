@@ -1,9 +1,3 @@
-"""Hybrid scoped search + the live watch loop.
-
-The lexical lane must find EXACT identifiers embeddings blur; the dispatch
-tool merges both lanes under a hints-not-truth frame; the watch tick keeps
-memory tracking a directory: changed files restudy, deleted files fade.
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -45,7 +39,6 @@ def test_lexical_lane_finds_exact_identifier(driver, tmp_path, monkeypatch):
     assert results, f"[{driver}] exact identifier not found lexically"
     assert str(results[0][0].id) == hit["record_id"]
 
-    # snake_case parts match too
     parts = store.lexical_search("cascade loop")
     assert any(str(r.id) == hit["record_id"] for r, _s in parts)
 
@@ -100,11 +93,9 @@ def test_watch_tick_studies_changes_and_fades_deletions(driver, tmp_path, monkey
     seen, ch = watch_scan_once(store, proj, {})
     assert ch["studied"] == 1 and "notes.md" in seen
 
-    # untouched tree -> quiet tick
     seen, ch = watch_scan_once(store, proj, seen)
     assert ch["studied"] == 0 and ch["faded"] == 0
 
-    # changed file -> restudy + supersede of the vanished chunk
     import os as _os
 
     doc.write_text("Completely different content about coral reefs now.", encoding="utf-8")
@@ -113,7 +104,6 @@ def test_watch_tick_studies_changes_and_fades_deletions(driver, tmp_path, monkey
     assert ch["studied"] == 1
     assert ch["superseded_chunks"] >= 1, ch
 
-    # deleted file -> its chunks fade (never deleted)
     trash = tmp_path / "trash"
     trash.mkdir()
     doc.rename(trash / "notes.md")
@@ -126,12 +116,10 @@ def test_watch_tick_studies_changes_and_fades_deletions(driver, tmp_path, monkey
             " AND tombstoned_at IS NULL",
             ('%"doc:notes.md"%',),
         ).fetchall()
-    assert rows, "faded chunks must still exist"
+    assert rows, "superseded chunks must still exist"
     assert all(float(r[0] or 0) == 0.0 for r in rows)
 
 def test_bm25_ranks_rare_and_concise_over_common_and_verbose():
-    """Pure index-level check: a rare identifier outweighs a ubiquitous
-    token, and a short precise doc outranks a long one repeating the term."""
     from iai_mcp.store._lexical_index import LexicalIndex
 
     idx = LexicalIndex()
@@ -158,7 +146,6 @@ def test_bm25_ranks_rare_and_concise_over_common_and_verbose():
 
 
 def test_cli_search_is_daemon_free(tmp_path, monkeypatch, capsys):
-    """`iai search --json` is the wrapper's daemon-down fallback lane."""
     import argparse
     import json as _json
 
@@ -178,14 +165,10 @@ def test_cli_search_is_daemon_free(tmp_path, monkeypatch, capsys):
 
 
 def test_desktop_crate_spawns_dashboard_daemon_free(tmp_path):
-    """The native desktop app's contract with the CLI: it spawns
-    `iai brain --no-open --port N` and resolves the CLI through the
-    install-time cache. Both halves must exist on the Python side."""
     crate = Path(__file__).resolve().parents[1] / "desktop/src-tauri/src/main.rs"
     src = crate.read_text(encoding="utf-8")
     assert '"brain"' in src and '"--no-open"' in src and '"--port"' in src
     assert ".iai-mcp/.cli-path" in src
-    # the flag the app relies on must stay real
     from iai_mcp.iai_cli import _build_parser
 
     args = _build_parser().parse_args(["brain", "--no-open", "--port", "4477"])

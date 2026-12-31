@@ -1,0 +1,16 @@
+{
+  "n": 10000,
+  "rss_mb_peak": 798.33,
+  "threshold_mb": 2000.0,
+  "passed": true,
+  "iai_mcp_version": "3.3.1",
+  "platform": "darwin",
+  "stage_ms": {
+    "seed": 172261.8,
+    "graph": 2100.82
+  },
+  "seed_n": 10000,
+  "graph_built": true,
+  "dim": 384,
+  "async_writes": false
+}

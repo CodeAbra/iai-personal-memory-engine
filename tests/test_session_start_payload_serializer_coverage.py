@@ -5,9 +5,6 @@ import dataclasses
 from iai_mcp.core._serializers import _payload_to_json
 from iai_mcp.session import SessionStartPayload
 
-# Fields the payload dataclass intentionally leaves out of the serialized dict.
-# Empty by design: every field must round-trip through the wire, or be added
-# here with a stated reason.
 INTENTIONALLY_UNSERIALIZED_FIELDS: frozenset[str] = frozenset()
 
 

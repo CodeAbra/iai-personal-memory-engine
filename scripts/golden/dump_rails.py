@@ -1,11 +1,3 @@
-"""Dump a synthetic 16-byte rails golden that exercises the loader end to end.
-
-Run under the project virtualenv:
-
-    source .venv/bin/activate
-    python scripts/golden/dump_rails.py
-"""
-
 from __future__ import annotations
 
 import sys
@@ -29,9 +21,6 @@ def main() -> None:
         shape=[16],
         byte_order="le",
         subsystem="_rails",
-        # source describes where the DATA came from; this fixture has no upstream
-        # origin (the bytes are a synthetic 0..16 ramp), so "synthetic" is honest.
-        # The generator script is recorded separately in generated_by.
         source="synthetic",
         generated_by=GENERATED_BY,
     )

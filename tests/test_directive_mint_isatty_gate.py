@@ -1,7 +1,3 @@
-"""`iai capture --directive` refuses a non-interactive caller before any
-store open or write -- the invoker (a model on the Bash tool) controls
-every CLI flag it types, so the gate has no self-suppliable override.
-"""
 from __future__ import annotations
 
 import argparse
@@ -33,8 +29,6 @@ def _args(text: str, *, directive: bool = True) -> argparse.Namespace:
 
 @pytest.fixture(autouse=True)
 def _redirect_directive_cache(tmp_path, monkeypatch):
-    """Same redirect as test_directive_cli_channel.py -- the cache write
-    is bound at import time from the real home directory."""
     import iai_mcp.directive_cache as _directive_cache_mod
 
     real_write = _directive_cache_mod.write_directives_cache
@@ -92,8 +86,6 @@ def test_tty_mint_still_works(driver, tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_no_override_flag_defeats_non_tty_refusal(driver, tmp_path, monkeypatch, capsys):
-    """A hypothetical yes/force attribute on args must not be read at all --
-    the handler must not read such a flag."""
     _select_driver(driver, monkeypatch)
     store_root = tmp_path / "store"
     store_root.mkdir()

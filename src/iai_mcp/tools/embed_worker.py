@@ -1,16 +1,3 @@
-"""The ONE sanctioned iai_mcp_native import site in the tools subsystem.
-
-Asymmetry, load-bearing: this module is the only file under
-src/iai_mcp/tools/ (and the console-script modules tools_cli.py,
-cli/_tools.py) permitted to import iai_mcp_native. Every other tools
-module MUST stay brain-free -- test_embed_worker_isolation.py statically
-scans the subsystem's source for this exact invariant.
-
-Run this as a detached subprocess (`python -m iai_mcp.tools.embed_worker`),
-never import it from a hot search/index/exec module -- importing it loads
-the brain's native extension into the caller's process.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -20,8 +7,6 @@ import time
 from pathlib import Path
 from typing import Callable
 
-# 512 is the embedder's own tokenizer window (see rust/iai_mcp_embed_core);
-# whitespace-token count is a proxy for that count, not an exact match.
 _TRUNCATION_TOKEN_PROXY_LIMIT = 512
 
 
@@ -30,11 +15,6 @@ def _token_count_proxy(text: str) -> int:
 
 
 def embed_paths(paths: "list[str]", store_root: "Path | None" = None) -> int:
-    """Encodes each path's whole-file text (unit v1: one vector per file,
-    accepting the embedder's head-truncation bias past the token window)
-    and publishes one vector segment under `store_root`. Returns the
-    count actually indexed (files decodable as UTF-8 text).
-    """
     from iai_mcp_native import embed
 
     import iai_mcp_tools_core as _native
@@ -70,11 +50,6 @@ def embed_query(text: str) -> "list[float]":
 
 
 def _percentiles(samples: "list[float]") -> "dict[str, float]":
-    """Pure nearest-rank median (p50) + p95 over a wall-clock sample list.
-
-    A floor for background-run sizing, never a latency SLA -- nothing is
-    gated on the returned numbers.
-    """
     if not samples:
         raise ValueError("no samples")
     ordered = sorted(samples)
@@ -90,20 +65,6 @@ def _percentiles(samples: "list[float]") -> "dict[str, float]":
 def warm_latency(
     paths: "list[str]", encode: "Callable[[str], object] | None" = None
 ) -> "dict[str, object]":
-    """Corpus-representative WARM per-file embed latency: one discarded
-    cold call, then one timed call per path in `paths`. Returns a floor
-    for background-run sizing (median_ms, p95_ms, n, floor=True) --
-    never a latency SLA, nothing gated on the numbers.
-
-    `encode` is injectable so this sampling STRUCTURE (warm-up discard +
-    per-file timing + percentile emission) is exercisable without loading
-    the brain: a stub returning a fixed vector drives the full path. It
-    defaults to the real embedder's single-text `encode()` call.
-
-    A full-corpus warm run over a real repo belongs in a background job
-    with its full output redirected to a log; an in-test run stays a
-    bounded sample, under 300s.
-    """
     if not paths:
         raise ValueError("no paths")
     if encode is None:
@@ -113,7 +74,7 @@ def warm_latency(
 
     texts = [Path(p).read_text(encoding="utf-8") for p in paths]
 
-    encode(texts[0])  # discarded cold call -- warm-up, never timed
+    encode(texts[0])
 
     samples: "list[float]" = []
     for text in texts:

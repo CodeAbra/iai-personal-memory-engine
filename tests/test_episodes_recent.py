@@ -336,11 +336,6 @@ def test_pending_record_id_not_literal_none(iai_home_60):
     assert suffix, f"record_id must not be bare 'pending:'; got {rid2!r}"
 
 
-# ---------------------------------------------------------------------------
-# O(corpus) regression guard for recent_user_turns (RED on HEAD:
-# recent_user_turns calls self.all_records() -- full-table materialization).
-# ---------------------------------------------------------------------------
-
 def _seed_episodic_role_user_corpus(store: MemoryStore, n: int, *, prefix: str) -> None:
     base_ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
     for i in range(n):
@@ -377,12 +372,6 @@ def _timed_recent_user_turns(store: MemoryStore, *, n: int = 10) -> float:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_recent_user_turns_not_o_corpus(driver, tmp_path, monkeypatch):
-    """recent_user_turns wall-time must not scale linearly with corpus size.
-
-    The cands read issues a bare ORDER BY created_at DESC LIMIT k (no WHERE),
-    riding the ordered-index fast path, with Python-side widening of k until
-    n matches are found -- decoupling read cost from total corpus size.
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -404,7 +393,6 @@ def test_recent_user_turns_not_o_corpus(driver, tmp_path, monkeypatch):
     small_store = MemoryStore(path=small_store_path)
     try:
         _seed_episodic_role_user_corpus(small_store, 50, prefix="small")
-        # Warm-up call excluded from the timed sample (one-time index/open cost).
         _timed_recent_user_turns(small_store, n=10)
         small_time = min(
             _timed_recent_user_turns(small_store, n=10) for _ in range(3)
@@ -432,11 +420,6 @@ def test_recent_user_turns_not_o_corpus(driver, tmp_path, monkeypatch):
         f"O(corpus) full-table scan"
     )
 
-
-# ---------------------------------------------------------------------------
-# Dedup-branch O(corpus) regression guard (RED on HEAD: the pending_live_events
-# branch builds store_idem_set by scanning every episodic record's tags).
-# ---------------------------------------------------------------------------
 
 def _seed_episodic_with_idem_tags(store: MemoryStore, n: int, *, prefix: str) -> None:
     from iai_mcp.capture import _idem_tag
@@ -482,21 +465,8 @@ def _timed_recent_user_turns_dedup(
 
 
 def _fixed_pending_events(prefix: str) -> list:
-    """A small, corpus-size-independent mix of dedup HITs and MISSes.
-
-    HITs match a stored record's idem tag exactly (same session/role/
-    source_uuid triple used by ``_seed_episodic_with_idem_tags`` for
-    indices 0-3 of the *small* corpus's own session name) -- reusing the
-    "small" prefix session/index pairing on purpose so this fixed event
-    list produces real HITs against BOTH the small and large seeded
-    corpora (both corpora are seeded under their own prefix, but the
-    dedup check only depends on whether a matching idem tag exists in
-    *this* store, so HIT/MISS composition is intentionally re-derived
-    per corpus below via the ``prefix`` argument).
-    """
     base_ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
     events = []
-    # 4 events that MATCH stored records (idem HIT -> skipped).
     for i in range(4):
         ca = base_ts + timedelta(seconds=i)
         events.append({
@@ -508,7 +478,6 @@ def _fixed_pending_events(prefix: str) -> list:
             "ts_iso": ca.isoformat(),
             "source_uuid": f"{prefix}-src-{i}",
         })
-    # 4 events that are genuinely NEW (idem MISS -> kept as pending turns).
     for i in range(4):
         ca = base_ts + timedelta(days=1, seconds=i)
         events.append({
@@ -525,16 +494,6 @@ def _fixed_pending_events(prefix: str) -> list:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_recent_user_turns_dedup_not_o_corpus(driver, tmp_path, monkeypatch):
-    """recent_user_turns(pending_live_events=...) dedup wall-time must not
-    scale linearly with corpus size.
-
-    Unlike test_recent_user_turns_not_o_corpus (which never passes
-    pending_live_events, so it only exercises the cands scan), this test
-    drives the dedup branch directly with a small, FIXED-SIZE pending
-    events list at two corpus sizes. The dedup check reuses the existing
-    per-tag point lookup (find_record_by_tag), isolating its cost from the
-    (bounded) pending-events list size rather than the full episodic corpus.
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -558,7 +517,6 @@ def test_recent_user_turns_dedup_not_o_corpus(driver, tmp_path, monkeypatch):
         _seed_episodic_with_idem_tags(small_store, 50, prefix="small")
         small_events = _fixed_pending_events("small")
         assert len(small_events) == 8
-        # Warm-up call excluded from the timed sample (one-time index/open cost).
         _timed_recent_user_turns_dedup(small_store, events=small_events, n=10)
         small_time = min(
             _timed_recent_user_turns_dedup(small_store, events=small_events, n=10)
@@ -591,11 +549,6 @@ def test_recent_user_turns_dedup_not_o_corpus(driver, tmp_path, monkeypatch):
         f"O(corpus) store_idem_set scan"
     )
 
-
-# ---------------------------------------------------------------------------
-# Result/order equivalence anchor (GREEN on HEAD): pins what recent_user_turns
-# returns today so a query rewrite cannot silently change it.
-# ---------------------------------------------------------------------------
 
 def _make_episodic_record(
     *,
@@ -635,13 +588,6 @@ def _make_episodic_record(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_recent_user_turns_equivalence(driver, tmp_path, monkeypatch):
-    """Golden id-set + descending-created_at order anchor for the recent_user_turns path.
-
-    Pins EXACTLY what recent_user_turns returns today (both the plain call
-    and the pending_live_events call) for a fixed, deterministic seed corpus
-    -- including a created_at TIE -- so a future query-shape rewrite is
-    checked against a concrete expected result, not just "same as before".
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -664,20 +610,12 @@ def test_recent_user_turns_equivalence(driver, tmp_path, monkeypatch):
     try:
         base_ts = datetime(2026, 2, 1, tzinfo=timezone.utc)
 
-        # Two user-role episodic records, distinct created_at, newest first.
         rid_user_newest = uuid4()
         rid_user_older = uuid4()
-        # Two records sharing the SAME created_at (a tie) -- one user, one
-        # non-user -- to pin tie-order behavior (stable sort on equal keys).
         rid_tie_user = uuid4()
         rid_tie_other_role = uuid4()
-        # A non-user-role episodic record (must be excluded).
         rid_non_user_role = uuid4()
-        # A non-episodic record (must be excluded).
         rid_non_episodic = uuid4()
-        # An embedding_pending record with no role:user tag (must be
-        # INCLUDED -- recent_user_turns keeps embedding_pending regardless
-        # of role tag, per its current `or r.embedding_pending` branch).
         rid_pending = uuid4()
 
         store.insert(_make_episodic_record(
@@ -711,7 +649,6 @@ def test_recent_user_turns_equivalence(driver, tmp_path, monkeypatch):
             tier="semantic",
         ))
 
-        # --- Call 1: no pending events. ---
         result_plain = store.recent_user_turns(n=10)
         plain_ids = [r.id for r in result_plain]
 
@@ -731,7 +668,6 @@ def test_recent_user_turns_equivalence(driver, tmp_path, monkeypatch):
             f"created_at: {plain_cas}"
         )
 
-        # --- Call 2: with a small pending_live_events list (1 HIT, 1 MISS). ---
         from iai_mcp.capture import _idem_tag
 
         hit_session = "equiv-session"

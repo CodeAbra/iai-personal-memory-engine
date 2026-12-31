@@ -180,8 +180,6 @@ def test_daemon_down_write_deferred_embedding_slo(hermetic_store: Path) -> None:
     conn = open_store_raw(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        # literal_surface is AES-256-GCM encrypted at rest, so a plaintext LIKE
-        # never matches — select the single deferred row by its pending flag.
         row = conn.execute(
             "SELECT embedding, embedding_pending FROM records "
             "WHERE COALESCE(embedding_pending, 0) = 1 "
@@ -216,8 +214,6 @@ def test_daemon_down_write_deferred_embedding_slo(hermetic_store: Path) -> None:
 
     rng = np.random.RandomState(seed=99)
     real_embedding = rng.randn(EMBED_DIM).tolist()
-    # literal_surface is encrypted at rest, so simulate the daemon's re-embed by
-    # targeting the deferred row via its pending flag instead of a plaintext LIKE.
     reembed_blob = struct.pack(f"<{EMBED_DIM}f", *real_embedding)
     conn_re = open_store_raw(db_path)
     try:
@@ -302,7 +298,7 @@ def test_boot_with_pending_row_no_crash_no_churn(hermetic_store: Path) -> None:
         non_pending_count = non_pending_count_row[0]
 
         assert active_label_count == non_pending_count, (
-            f"C2-H2 churn bug: active_label_count={active_label_count} != "
+            f"active_label_count={active_label_count} != "
             f"non_pending_count={non_pending_count}; pending rows must be excluded "
             "from the ANN label map to prevent perpetual rebuild"
         )
@@ -311,7 +307,7 @@ def test_boot_with_pending_row_no_crash_no_churn(hermetic_store: Path) -> None:
         turns = read_recent_user_turns_direct(hermetic_store, n=10)
         surfaces = [t.literal_surface for t in turns]
         assert any("pending row text" in s for s in surfaces), (
-            "C2-H2: pending row must be recency-recallable immediately (embedding-independent)"
+            "pending row must be recency-recallable immediately (embedding-independent)"
         )
 
         from tests._store_raw import simulate_daemon_reembed  # type: ignore[import]
@@ -331,13 +327,6 @@ def test_boot_with_pending_row_no_crash_no_churn(hermetic_store: Path) -> None:
 def test_pre_migration_store_opens_and_reconciles(
     hermetic_store: Path, monkeypatch
 ) -> None:
-    """Fabricates a pre-migration store shape with CREATE TABLE ... AS SELECT
-    (clone-minus-column) + DROP TABLE + RENAME -- a stdlib-sqlite migration
-    mechanism. CTAS is outside the native engine's supported grammar by
-    design; the production V4->V5 reconcile uses ALTER TABLE ADD COLUMN
-    (exercised driver-independently by test_boot_with_pending_row_no_crash_no_churn
-    and _reconcile_columns). This test therefore sets the legacy driver itself
-    before the store is created."""
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
 
     from iai_mcp.store import MemoryStore, flush_record_buffer
@@ -379,7 +368,7 @@ def test_pre_migration_store_opens_and_reconciles(
         with hippo._conn_lock:
             cols_after = {row[1] for row in hippo._conn.execute("PRAGMA table_info(records)")}
         assert "embedding_pending" in cols_after, (
-            "C3-H4: _reconcile_columns must add embedding_pending column to pre-migration store"
+            "_reconcile_columns must add embedding_pending column to pre-migration store"
         )
 
         hippo.close()
@@ -398,17 +387,8 @@ def test_pre_migration_store_opens_and_reconciles(
         hippo.close()
 
 
-# ---------------------------------------------------------------------------
-# MR-01 seam-hardening: typed memoryview decode contract
-# ---------------------------------------------------------------------------
-
 def _make_strided_memoryview() -> "memoryview":
-    """Non-contiguous strided memoryview simulating a hypothetical future
-    projected-scan result with itemsize > 1 and non-unit stride.
-    cast('B') raises TypeError on non-contiguous views, which is the
-    loud failure the seam hardening must produce instead of silent mis-decode."""
     arr = np.arange(768, dtype=np.float32)
-    # Stride-2 slice: 384 elements, stride 8 bytes (non-contiguous)
     strided = arr[::2]
     assert not strided.flags["C_CONTIGUOUS"]
     mv = memoryview(strided)
@@ -417,8 +397,6 @@ def _make_strided_memoryview() -> "memoryview":
 
 
 def test_decode_embedding_strided_memoryview_raises():
-    """A strided/non-contiguous memoryview must raise loudly at _decode_embedding
-    rather than silently mis-decoding. Covers the _table.py seam hardening."""
     from iai_mcp.hippo._table import _decode_embedding
 
     mv = _make_strided_memoryview()
@@ -427,9 +405,6 @@ def test_decode_embedding_strided_memoryview_raises():
 
 
 def test_decode_raw_row_strided_memoryview_raises():
-    """A strided/non-contiguous memoryview must raise loudly at _decode_raw_row
-    rather than silently mis-decoding. Covers the _store.py seam hardening.
-    np.frombuffer raises BufferError on non-contiguous views."""
     from iai_mcp.store._store import MemoryStore
 
     mv = _make_strided_memoryview()
@@ -438,29 +413,24 @@ def test_decode_raw_row_strided_memoryview_raises():
 
 
 def test_decode_embedding_normal_bytes_roundtrip():
-    """Normal format-'B' path decodes to exactly 384 float32 — zero regression."""
     from iai_mcp.hippo._table import _decode_embedding
 
     rng = np.random.RandomState(seed=7)
     vec = rng.randn(384).astype(np.float32)
     blob = vec.tobytes()
 
-    # bytes path
     result_bytes = _decode_embedding(blob)
     assert len(result_bytes) == 384
     np.testing.assert_array_equal(np.array(result_bytes, dtype=np.float32), vec)
 
-    # bytearray path
     result_ba = _decode_embedding(bytearray(blob))
     assert result_ba == result_bytes
 
-    # memoryview format-'B' path (the real engine path)
     result_mv = _decode_embedding(memoryview(blob))
     assert result_mv == result_bytes
 
 
 def test_decode_raw_row_normal_bytes_roundtrip():
-    """Normal bytes/bytearray/format-'B' memoryview path decodes to 384 floats — no regression."""
     from iai_mcp.store._store import MemoryStore
 
     rng = np.random.RandomState(seed=13)

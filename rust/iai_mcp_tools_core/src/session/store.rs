@@ -1,5 +1,3 @@
-//! Own append-only per-session JSONL store under `{root}/sessions/<id>.jsonl`.
-
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -19,10 +17,6 @@ pub enum SessionStoreError {
     Json(#[from] serde_json::Error),
 }
 
-/// Resolves the tools-subsystem root: `IAI_TOOLS_ROOT` env var if set and
-/// non-empty, else `$HOME/.iai-tools` -- same semantics as
-/// `exec::artifact::tools_root()`, kept as a sibling helper so this module
-/// carries no error-type coupling to `exec`.
 pub fn default_root() -> Result<PathBuf, SessionStoreError> {
     if let Ok(v) = std::env::var("IAI_TOOLS_ROOT") {
         if !v.is_empty() {
@@ -38,11 +32,6 @@ pub fn default_root() -> Result<PathBuf, SessionStoreError> {
     Ok(PathBuf::from(home).join(".iai-tools"))
 }
 
-/// Single choke point for turning a raw session id into a store path.
-/// Returns the id VERBATIM only when it already matches
-/// `^[A-Za-z0-9_-]{1,64}$`; otherwise rejects. Never strips, truncates, or
-/// substitutes -- a rewrite would let two distinct raw ids collapse onto one
-/// file and break per-session privacy.
 pub fn validate_session_id(id: &str) -> Option<&str> {
     if id.is_empty() || id.len() > 64 {
         return None;
@@ -57,8 +46,6 @@ pub fn validate_session_id(id: &str) -> Option<&str> {
     }
 }
 
-/// Builds `{root}/sessions/{id}.jsonl` only from a validated verbatim id.
-/// `None` on an invalid id -- callers must treat that as "touch no file".
 fn session_file_path(root: &Path, session_id: &str) -> Option<PathBuf> {
     let id = validate_session_id(session_id)?;
     Some(root.join("sessions").join(format!("{id}.jsonl")))
@@ -80,11 +67,6 @@ fn count_lines(path: &Path) -> std::io::Result<u64> {
     Ok(BufReader::new(f).lines().count() as u64)
 }
 
-/// Advisory exclusive lock on the open file description. Must be held
-/// across both seq computation and the write in `append_event` -- releasing
-/// it between the two steps lets two concurrent appenders stamp the same
-/// seq or interleave partial writes into one corrupt line. Released on
-/// `File` drop.
 #[cfg(unix)]
 fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -107,10 +89,6 @@ fn lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Appends one event to the validated session's file, stamping `seq` from
-/// the file's current line count so append order is chronological order
-/// with no clock dependency. An invalid `session_id` touches no file and
-/// returns `Ok(())` so the caller can exit 0 with a clear message.
 pub fn append_event(
     root: &Path,
     session_id: &str,
@@ -123,7 +101,6 @@ pub fn append_event(
         std::fs::create_dir_all(parent)?;
     }
     let mut file = open_append_0600(&path)?;
-    // Lock spans seq computation AND the write -- see `lock_exclusive`.
     lock_exclusive(&file)?;
     let seq = count_lines(&path)?;
     let mut stamped = event.clone();
@@ -134,10 +111,6 @@ pub fn append_event(
     Ok(())
 }
 
-/// One-linear-pass query filter: every field is optional and AND-combined.
-/// `since`/`until` compare directly against the RFC3339 `ts` string --
-/// lexicographic order matches chronological order for that fixed-width
-/// format, so no date-parsing dependency is needed.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct QueryFilter<'a> {
     pub substring: Option<&'a str>,
@@ -146,13 +119,6 @@ pub struct QueryFilter<'a> {
     pub until: Option<&'a str>,
 }
 
-/// Validates `session_id`, then linear-scans the ONE session file, applying
-/// `filter` in a single pass. Results stay in file/append (timeline) order.
-/// An invalid `session_id` or a missing file both yield an empty result,
-/// never an error and never a read of any other file -- this is the only
-/// read path over session data, so it is also the structural privacy
-/// boundary: there is no way to reach a session other than the one named
-/// by `session_id`.
 pub fn query_events(
     root: &Path,
     session_id: &str,
@@ -175,8 +141,6 @@ pub fn query_events(
     let mut line_no: usize = 0;
     loop {
         raw.clear();
-        // read_until (not lines()) so a torn/non-UTF-8 line is skipped below
-        // instead of erroring the whole read -- a real I/O fault still propagates.
         let read = reader.read_until(b'\n', &mut raw)?;
         if read == 0 {
             break;
@@ -203,17 +167,14 @@ pub fn query_events(
         if line.trim().is_empty() {
             continue;
         }
-        // event.data is the sole membership authority; this prefilter only skips
-        // deserialize work. Escape-unsafe needles must fall through here, or a
-        // needle hidden by JSON escaping would produce a false negative.
         if let Some(sl) = &sub_lower {
             if sub_escape_safe && !line.to_ascii_lowercase().contains(sl.as_str()) {
                 continue;
             }
         }
-        // One corrupt line (partial write, disk fault) must not brick the
-        // rest of the session's history -- skip it, but never silently: a
-        // stderr signal keeps this fail-loud rather than a quiet data drop.
+        // One corrupt line (partial write, disk fault) must not brick the rest of the
+        // session's history -- skip it, but never silently: a stderr signal keeps this
+        // fail-loud rather than a quiet data drop.
         let event: SessionEvent = match serde_json::from_str(line) {
             Ok(e) => e,
             Err(err) => {
@@ -250,8 +211,6 @@ pub fn query_events(
     Ok(out)
 }
 
-/// Loads every event in the validated session's file, unfiltered -- the
-/// snapshot-load path. Goes through the same choke point as `query_events`.
 pub fn load_all(root: &Path, session_id: &str) -> Result<Vec<SessionEvent>, SessionStoreError> {
     query_events(root, session_id, QueryFilter::default())
 }
@@ -284,7 +243,6 @@ mod tests {
         append_event(root, sid, &event(sid, "2026-01-02T00:00:00Z", "error", "boom")).unwrap();
         append_event(root, sid, &event(sid, "2026-01-03T00:00:00Z", "file", "src/beta.rs")).unwrap();
 
-        // Case-insensitive substring match.
         let by_substring = query_events(
             root,
             sid,
@@ -297,7 +255,6 @@ mod tests {
         assert_eq!(by_substring.len(), 1);
         assert_eq!(by_substring[0].data, "src/Alpha.rs");
 
-        // Exact category match, timeline order preserved across two hits.
         let by_category = query_events(
             root,
             sid,
@@ -311,7 +268,6 @@ mod tests {
         assert_eq!(by_category[0].data, "src/Alpha.rs");
         assert_eq!(by_category[1].data, "src/beta.rs");
 
-        // Time range excludes the first and last event.
         let by_time = query_events(
             root,
             sid,
@@ -521,8 +477,6 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let first_newline = bytes.iter().position(|&b| b == b'\n').unwrap();
         let mut rebuilt = bytes[..=first_newline].to_vec();
-        // A lone continuation byte is invalid UTF-8 on its own -- simulates a
-        // crash-torn line that split a multi-byte codepoint.
         rebuilt.push(0xFF);
         rebuilt.push(b'\n');
         rebuilt.extend_from_slice(&bytes[first_newline + 1..]);
@@ -545,7 +499,6 @@ mod tests {
         let queried = query_events(root, "../../etc/passwd", QueryFilter::default()).unwrap();
         assert!(queried.is_empty());
 
-        // A valid id always resolves under `{root}/sessions/`.
         let valid = session_file_path(root, "sess-valid").unwrap();
         assert_eq!(valid.parent(), Some(root.join("sessions").as_path()));
     }

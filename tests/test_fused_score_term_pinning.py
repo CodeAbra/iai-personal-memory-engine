@@ -1,13 +1,3 @@
-"""Guards the fused-score candidate-ranking term set against silent drift.
-
-The candidate-scoring loop and its post-loop score-replacement step
-accumulate a fixed set of additive/multiplicative terms. This module pins
-that set by stable content anchors (function/constant names, gate
-conditions, and the final sort-key shape) rather than by line number, so a
-future edit that drops a term, renames its symbol, or removes a gate is
-caught here instead of silently.
-"""
-
 from __future__ import annotations
 
 import inspect
@@ -46,11 +36,10 @@ TIE_BREAK_SHAPE = "(-x[0], str(x[1]))"
 
 
 class TermContractViolation(AssertionError):
-    """Raised when source text fails to carry the full frozen term contract."""
+    pass
 
 
 def scan_term_anchors(source_text: str) -> set[str]:
-    """Return the subset of TERM_ANCHORS present verbatim in source_text."""
     return {anchor for anchor in TERM_ANCHORS if anchor in source_text}
 
 
@@ -71,8 +60,6 @@ def _scoring_source() -> str:
 
 
 def test_current_source_carries_the_full_frozen_term_contract():
-    # Non-vacuous: assert the EXPLICIT frozen anchor set, never a count
-    # derived from whatever the scanner happened to find.
     source = _scoring_source()
     found = scan_term_anchors(source)
     assert found == TERM_ANCHORS

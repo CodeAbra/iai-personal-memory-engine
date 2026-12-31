@@ -1,14 +1,3 @@
-"""Synthetic, quotation-backed recall-quality fixture builder.
-
-Builds an isolated, seeded synthetic corpus from pre-computed vectors --
-never a real embed, never the real store -- and deliberately provokes
-each of the four production discovery-miss causes
-(``bench.fhrr_verdict_membership.ALL_CAUSES``) via geometry and edge
-weight, not by hand-labelling. Every cue carries a ``quote`` that is a
-verbatim substring of its gold record's ``literal_surface``: the target
-is unambiguous, never a pinned-cosine guess.
-"""
-
 from __future__ import annotations
 
 import json
@@ -38,21 +27,11 @@ from bench.recall_accuracy import (  # noqa: E402
 REQUIRED_CUE_KEYS = ("cue_id", "cue_text", "gold_record_id", "cluster_id", "quote", "split")
 
 _STRONG_EDGE_DELTA = 6.0
-"""Weight given to the decoy edges that must outrank the engineered miss
-edge in the top-5-per-node spread traversal (``core._incident_edges_warm``,
-sorted descending by weight)."""
 
 _WEAK_EDGE_DELTA = 0.02
-"""Weight of the engineered gold->pool edge -- must lose every weight tie
-against the decoy edges above so 2-hop spread never traverses it, while
-the edge still exists in the raw edges table (``build_edge_adjacency``
-sees it; the top-5 cap is what makes it structurally unreachable)."""
 
 
 def _validate_quotation_backed(cue: dict, gold_literal_surface: str) -> None:
-    """Fail loud when a cue's ``quote`` is not a verbatim substring of its
-    gold record's ``literal_surface`` -- a pinned-cosine or hand-tagged
-    target with no quotation anchor is never an acceptable substitute."""
     quote = cue["quote"]
     if quote not in gold_literal_surface:
         raise ValueError(
@@ -70,14 +49,6 @@ def validate_cue_schema(cue: dict) -> None:
 
 @dataclass
 class FixtureCorpus:
-    """A built synthetic store plus its labelled cue set.
-
-    ``gold_literal_surface`` maps every gold record id to its stored
-    ``literal_surface`` so quotation-verbatim checks never need a store
-    read -- callers that only need schema/quotation integrity can work
-    from this dict alone.
-    """
-
     store: Any
     shim: "_VectorInjectionEmbedder"
     embedder: Any
@@ -103,10 +74,6 @@ def _build_local_pool(
     text_prefix: str,
     extra_tokens: "list[str] | None" = None,
 ) -> "list[UUID]":
-    """Insert ``n_local`` records with cosine 0.3-0.9 to ``cue_vec`` so
-    they anchor a small, cue-specific ANN pool. ``extra_tokens`` are
-    appended verbatim to each filler's ``literal_surface`` so a shared
-    identifier token's in-corpus frequency (hence IDF) can be tuned."""
     ids: "list[UUID]" = []
     dim = cue_vec.shape[0]
     for i in range(n_local):
@@ -131,8 +98,6 @@ def _build_local_pool(
 
 
 def _cosine_vec(rng: "np.random.Generator", ref_vec: np.ndarray, alpha: float, dim: int) -> np.ndarray:
-    """Unit vector at exact cosine ``alpha`` to ``ref_vec`` (a fresh random
-    direction in the orthogonal complement otherwise)."""
     perp = _unit_vec(rng, dim)
     perp = perp - float(np.dot(perp, ref_vec)) * ref_vec
     pn = float(np.linalg.norm(perp))
@@ -149,35 +114,6 @@ def build_minimal_fixture_corpus(
     store_path: "Path | str | None" = None,
     n_hub_filler: int = 230,
 ) -> FixtureCorpus:
-    """Build the smallest synthetic corpus that provokes all four
-    ``ALL_CAUSES`` misses, plus one high-confidence served cue.
-
-    Geometry per cause (verified empirically against the real production
-    dispatch path, not derived analytically):
-
-    - ``rank_budget_dropped``: gold shares the hub cue direction at a
-      cosine comfortably inside the ANN candidate window (survives every
-      per-source cap, becomes a pool node) but ranks behind >=20 stronger
-      decoys sharing the same direction -- past any reasonable final
-      top-K response cutoff.
-    - ``spread_did_not_reach``: gold is near-orthogonal to the hub cue
-      direction (ranks far beyond the ANN candidate window, like every
-      other source) and carries no edge at all into the post-cap pool --
-      the ``EDGE_LESS_ISLAND`` geometry from ``build_eval_set``, adapted
-      to the four-cause taxonomy.
-    - ``discovery_excluded``: gold is near-orthogonal to a cue-local
-      direction (no source returns it) but carries one genuine edge into
-      a pool node -- deliberately given LESS weight than that pool
-      node's five other edges, so the top-5-per-node 2-hop traversal
-      never surfaces it even though the edge is real (confirmed via the
-      raw edges table). The cue is ordinary prose (no identifier-shaped
-      token), so the lexical rescue path never applies either.
-    - ``lexical_cold_or_idf_gated``: gold is near-orthogonal to a
-      cue-local direction (no source returns it) with the same
-      below-top-5-weight edge into a pool node, but its cue carries a
-      single identifier-shaped token that also appears in enough local
-      filler records to be gated below the production minimum IDF.
-    """
     from iai_mcp.store import MemoryStore
     from bench.neural_map import _BenchEmbedder
 
@@ -197,43 +133,32 @@ def build_minimal_fixture_corpus(
     cues: "list[dict]" = []
     gold_literal_surface: "dict[str, str]" = {}
 
-    # ------------------------------------------------------------------
-    # Hub direction: shared by the rank-budget and spread cues, mirroring
-    # build_eval_set's cue-reuse pattern.
-    # ------------------------------------------------------------------
     hub_vec = _unit_vec(rng, dim)
     hub_sentinel = shim.register("hub_cue", hub_vec.tolist())
 
-    # 25 decoys ranked strictly above the rank-budget gold.
     for i in range(25):
         alpha = 0.97 + 0.02 * float(rng.random())
         vec = _cosine_vec(rng, hub_vec, alpha, dim)
         _insert_raw(store, _make_eval_record(vec.tolist(), f"hub decoy record {i}", rng))
 
-    # rank_budget_dropped gold: moderate cosine, ranked behind the 25 decoys.
     rank_vec = _cosine_vec(rng, hub_vec, 0.80, dim)
     rank_gold_text = "quarterly budget review notes for the infrastructure rollout"
     rank_gold = _make_eval_record(rank_vec.tolist(), rank_gold_text, rng)
     _insert_raw(store, rank_gold)
     gold_literal_surface[str(rank_gold.id)] = rank_gold_text
 
-    # served cue: highest-cosine record of all, always ranks first -- the
-    # A/A discordance anchor (rank moves under filler-seed variation).
     served_vec = _cosine_vec(rng, hub_vec, 0.995, dim)
     served_gold_text = "onboarding checklist for a new infrastructure teammate"
     served_gold = _make_eval_record(served_vec.tolist(), served_gold_text, rng)
     _insert_raw(store, served_gold)
     gold_literal_surface[str(served_gold.id)] = served_gold_text
 
-    # Remaining generic hub filler mass -- pushes the corpus past
-    # K_CANDIDATES=200 so an orthogonal target ranks beyond the ANN window.
     n_remaining = max(0, n_hub_filler - 25)
     for i in range(n_remaining):
         alpha = 0.3 + 0.45 * float(rng.random())
         vec = _cosine_vec(rng, hub_vec, alpha, dim)
         _insert_raw(store, _make_eval_record(vec.tolist(), f"hub generic filler {i}", rng))
 
-    # spread_did_not_reach gold: near-orthogonal to the hub direction, no edges.
     spread_raw = _unit_vec(rng, dim)
     spread_raw = spread_raw - float(np.dot(spread_raw, hub_vec)) * hub_vec
     srn = float(np.linalg.norm(spread_raw))
@@ -244,10 +169,6 @@ def build_minimal_fixture_corpus(
     _insert_raw(store, spread_gold)
     gold_literal_surface[str(spread_gold.id)] = spread_gold_text
 
-    # ------------------------------------------------------------------
-    # discovery_excluded: its own cue-local pool + an engineered
-    # below-top-5-weight edge from a pool node to the gold.
-    # ------------------------------------------------------------------
     excluded_cue_text = "how does the archive protocol handle stored records"
     excluded_cue_vec = np.array(wrapped_embedder.embed(excluded_cue_text), dtype=np.float32)
     ecn = float(np.linalg.norm(excluded_cue_vec))
@@ -267,18 +188,7 @@ def build_minimal_fixture_corpus(
     _insert_raw(store, excluded_gold)
     gold_literal_surface[str(excluded_gold.id)] = excluded_gold_text
 
-    # ------------------------------------------------------------------
-    # lexical_cold_or_idf_gated: its own cue-local pool, an identifier
-    # token shared with enough fillers to be IDF-gated, and the same
-    # below-top-5-weight edge trick.
-    # ------------------------------------------------------------------
     lexical_token = "gateway_auth_token_zzqpx"
-    # Every non-identifier word here is drawn from the junk-filler template
-    # below so its own corpus document-frequency is high (~half the
-    # corpus) -- the IDF gate reads the QUERY'S OWN max idf across every
-    # token, so a rare companion word (e.g. "status", "right now") would
-    # keep the gate open regardless of how common the identifier token
-    # itself is.
     lexical_cue_text = f"unrelated background note mentioning {lexical_token} in passing"
     lexical_cue_vec = np.array(wrapped_embedder.embed(lexical_cue_text), dtype=np.float32)
     lcn = float(np.linalg.norm(lexical_cue_vec))
@@ -288,9 +198,6 @@ def build_minimal_fixture_corpus(
         rng, store, lexical_cue_vec, n_local=8, text_prefix="gateway status",
         extra_tokens=[lexical_token],
     )
-    # Extra IDF-suppression fillers: push the token's corpus frequency up
-    # without perturbing the ANN geometry above (scattered on a separate
-    # random direction so they never compete for cosine rank).
     for i in range(260):
         junk_vec = _unit_vec(rng, dim)
         _insert_raw(
@@ -316,7 +223,6 @@ def build_minimal_fixture_corpus(
     flush_record_buffer(store)
     flush_edge_buffer(store)
 
-    # Engineer the below-top-5-weight edges now that every record id exists.
     excluded_pool_node = excluded_pool_ids[0]
     for other in excluded_pool_ids[1:6]:
         _weighted_edge(store, excluded_pool_node, other, _STRONG_EDGE_DELTA)
@@ -389,13 +295,6 @@ def build_minimal_fixture_corpus(
     )
 
 
-# ---------------------------------------------------------------------------
-# Full sized fixture -- reuses the same cause geometry as
-# build_minimal_fixture_corpus, replicated across many independent
-# instances, sized from a measured per-cue wall-clock.
-# ---------------------------------------------------------------------------
-
-
 def _force_lexical_gate_all(
     store: Any,
     rng: "np.random.Generator",
@@ -405,23 +304,6 @@ def _force_lexical_gate_all(
     max_rounds: int = 20,
     batch: int = 60,
 ) -> None:
-    """Insert copies of each cue's own text as unrelated filler content,
-    on fresh random directions, until the production IDF gate
-    (``pipeline.LEX_FUSION_MIN_IDF``) excludes every listed gold id from
-    the warm BM25 lane's own results -- SIMULTANEOUSLY, in lockstep
-    rounds across every lexical cue in ``specs``.
-
-    Gating cues ONE AT A TIME (each fully converged before moving to the
-    next) is unsound: a later cue's own IDF-suppression insertions grow
-    the corpus denominator, which can silently push an EARLIER cue's
-    already-gated query back open (that cue's own token count did not
-    grow, but the corpus it is measured against did). Converging every
-    cue together against a single, monotonically growing corpus is the
-    only construction that is still gated once the corpus stops growing.
-
-    Fails loud if any cue's gate cannot be forced within the round
-    budget: a silent partial-gate would mislabel the cause.
-    """
     from iai_mcp.pipeline import LEX_FUSION_K, LEX_FUSION_MIN_IDF
     from iai_mcp.store import flush_record_buffer
 
@@ -451,7 +333,7 @@ def _force_lexical_gate_all(
     raise RuntimeError(
         "could not force the production IDF gate to exclude gold ids "
         f"{[str(g) for _c, g, _t in pending]} within {max_rounds} rounds -- "
-        "the lexical_cold_or_idf_gated cause cannot be honestly provoked "
+        "the lexical_cold_or_idf_gated cause cannot be provoked "
         "at this corpus size"
     )
 
@@ -471,18 +353,6 @@ def _build_edge_engineered_cue(
     text_prefix: str,
     idf_gate_gold_id: "UUID | None" = None,
 ) -> "tuple[dict, str, UUID]":
-    """Shared construction for ``discovery_excluded`` and
-    ``lexical_cold_or_idf_gated`` cues: a small cue-local ANN pool, a gold
-    record near-orthogonal to the cue (no source discovers it), and one
-    genuine but structurally-unreachable edge from a pool node into gold
-    (weight below the top-5-per-node spread cap, but present in the raw
-    edges table).
-
-    Returns ``(cue_dict, gold_literal_surface, gold_id)`` -- the caller
-    inserts the cue dict into the running cue list and gold_literal_surface
-    map, and (for the lexical cause) may follow up with
-    ``_force_lexical_gate``.
-    """
     cue_vec = np.array(wrapped_embedder.embed(cue_text), dtype=np.float32)
     cn = float(np.linalg.norm(cue_vec))
     if cn > 0.0:
@@ -524,29 +394,6 @@ def build_full_fixture_corpus(
     filler_seed: "int | None" = None,
     n_filler_noise_decoys: int = 0,
 ) -> "tuple[FixtureCorpus, str]":
-    """Build the full sized fixture, replicating
-    ``build_minimal_fixture_corpus``'s validated geometry across many
-    independent cue instances. Returns ``(corpus, n_rationale)``.
-
-    Cluster assignment: hub-sharing cues (rank_budget_dropped, served,
-    spread) are grouped ``cluster_group_size`` at a time since they
-    genuinely share corpus context (the same hub filler mass); every
-    edge-engineered cue (discovery_excluded, lexical_cold_or_idf_gated)
-    gets its own cluster since each is built from its own dedicated local
-    pool -- clusters reflect real shared construction context, never an
-    arbitrary label.
-
-    ``filler_seed`` (default: same as ``seed``) seeds ONLY the
-    ``n_filler_noise_decoys`` records inserted at the same cosine range as
-    the served cues -- every gold vector, cue definition, and edge is
-    drawn from ``seed`` regardless of ``filler_seed``, so two builds with
-    the same ``seed`` and DIFFERENT ``filler_seed`` share an identical
-    gold/cue set and differ ONLY in this nuisance content. Those noise
-    decoys interleave in rank with the served cues, so a different
-    ``filler_seed`` genuinely moves served cues' exact rank position (or
-    occasionally serves/misses a boundary one) without touching any
-    engineered miss cue's cause.
-    """
     from iai_mcp.store import MemoryStore, flush_edge_buffer, flush_record_buffer
     from iai_mcp.retrieve import build_runtime_graph
     from bench.neural_map import _BenchEmbedder
@@ -568,11 +415,6 @@ def build_full_fixture_corpus(
     cues: "list[dict]" = []
     gold_literal_surface: "dict[str, str]" = {}
 
-    # ------------------------------------------------------------------
-    # Shared hub mass: rank_budget_dropped, served, and spread cues all
-    # draw on this one filler pool, replicated with independently varied
-    # gold vectors per cue.
-    # ------------------------------------------------------------------
     hub_vec = _unit_vec(rng, dim)
     hub_sentinel = shim.register("hub_cue", hub_vec.tolist())
 
@@ -614,12 +456,6 @@ def build_full_fixture_corpus(
             "split": "dev",
         })
 
-    # Nuisance-only noise decoys: same cosine range as the served cues, so
-    # they interleave directly with served-cue ranking. Drawn from
-    # ``filler_rng`` (NOT ``rng``) -- the only insertion in this whole
-    # builder whose content depends on ``filler_seed`` rather than
-    # ``seed``, so an A/A replay pair shares every gold vector and cue
-    # definition and differs ONLY here.
     for i in range(n_filler_noise_decoys):
         alpha = 0.990 + 0.008 * float(filler_rng.random())
         vec = _cosine_vec(filler_rng, hub_vec, alpha, dim)
@@ -652,9 +488,6 @@ def build_full_fixture_corpus(
     flush_record_buffer(store)
     flush_edge_buffer(store)
 
-    # ------------------------------------------------------------------
-    # discovery_excluded: each instance is its own dedicated cluster.
-    # ------------------------------------------------------------------
     for i in range(n_excluded_cues):
         cue_text = f"how does the archive protocol handle stored records in bucket {i}"
         gold_text = f"vault decommission log entry {i} sealed for the winter migration"
@@ -672,16 +505,6 @@ def build_full_fixture_corpus(
         gold_literal_surface[str(gold_id)] = gold_text
         flush_edge_buffer(store)
 
-    # ------------------------------------------------------------------
-    # lexical_cold_or_idf_gated: each instance is its own dedicated
-    # cluster with its own identifier token. Every instance's base
-    # geometry is built FIRST, then ALL of them are IDF-gated TOGETHER in
-    # lockstep rounds against the FINAL corpus size -- gating one cue at a
-    # time while later cues keep growing the corpus would silently
-    # re-open an earlier cue's gate (the query's own max-idf rises as the
-    # corpus denominator grows without that cue's specific token growing
-    # with it).
-    # ------------------------------------------------------------------
     lexical_specs: "list[tuple[dict, UUID, str]]" = []
     for i in range(n_lexical_cues):
         token = f"gateway_auth_token_zzq{i:03d}"
@@ -709,14 +532,6 @@ def build_full_fixture_corpus(
     flush_edge_buffer(store)
     build_runtime_graph(store)
 
-    # ------------------------------------------------------------------
-    # Verify against REAL production dispatch, never assume: graph
-    # structure (betweenness-driven rich-club membership in particular)
-    # can occasionally sweep an engineered miss into a different outcome
-    # than the geometry alone predicts. Every kept cue's cue_id prefix is
-    # checked against its ACTUAL classified outcome; a cue whose real
-    # behavior disagrees is dropped rather than shipped mislabeled.
-    # ------------------------------------------------------------------
     from bench.recall_quality_verdict import _warm_synthetic_store, run_baseline_pass
 
     _warm_synthetic_store(store, wrapped_embedder)
@@ -777,9 +592,6 @@ def build_full_fixture_corpus(
 def _assign_cluster_splits(
     cues: "list[dict]", seed: int, dev_fraction: float = 0.7,
 ) -> None:
-    """Assign ``split`` in place at CLUSTER granularity: every cue sharing
-    a ``cluster_id`` gets the SAME split, so a cluster never straddles
-    dev/holdout."""
     cluster_ids = sorted({cue["cluster_id"] for cue in cues})
     rng = np.random.default_rng(seed + 1)
     order = rng.permutation(len(cluster_ids))
@@ -792,10 +604,6 @@ def _assign_cluster_splits(
 
 
 def write_fixture(path: "Path | str", seed: int = 0, **build_kwargs: Any) -> dict:
-    """Build the full fixture, assign the cluster-level dev/holdout split,
-    and write the self-contained committed JSON artifact (gold
-    ``literal_surface`` included per cue so integrity tests never need a
-    store or an embedder)."""
     corpus, n_rationale = build_full_fixture_corpus(seed=seed, **build_kwargs)
     try:
         _assign_cluster_splits(corpus.cues, seed)

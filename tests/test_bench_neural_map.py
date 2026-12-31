@@ -66,7 +66,7 @@ def test_neural_map_bench_reports_passed_flag(tmp_path, monkeypatch):
 
     min_p95 = best_of_n(_one_p95, n=3)
     assert min_p95 < D_SPEED_P95_MS, (
-        f"D-SPEED violated: best-of-3 p95={min_p95:.2f}ms >= {D_SPEED_P95_MS}ms "
+        f"latency budget violated: best-of-3 p95={min_p95:.2f}ms >= {D_SPEED_P95_MS}ms "
         f"at N=100."
     )
 

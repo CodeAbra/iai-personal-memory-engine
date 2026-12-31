@@ -292,5 +292,5 @@ def test_dream_does_not_mutate_literal_surface():
     ).read_text()
     pattern = re.compile(r"\.literal_surface\s*=")
     assert not pattern.search(dream_src), (
-        "C5 violation: dream.py assigns to literal_surface"
+        "dream.py assigns to literal_surface"
     )

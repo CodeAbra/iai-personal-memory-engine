@@ -26,16 +26,6 @@ def built_wrapper() -> Path:
 
 
 def _count_iai_mcp_processes(root_pid: int) -> dict[str, int]:
-    """Count iai_mcp.daemon / iai_mcp.core processes in ``root_pid``'s subtree.
-
-    The invariant under test is that the WRAPPER must not spawn a daemon or core
-    — i.e. no such process may appear beneath the wrapper process. Scoping the
-    scan to the wrapper's own descendants (rather than a system-wide substring
-    match) makes the count immune to unrelated daemons: a prior test's daemon
-    shutting down, or the developer's real daemon, no longer perturbs the delta
-    during the test's baseline→after window. The wrapper pid itself is included
-    so a daemon re-exec'd in place would still be caught.
-    """
     counts = {"core": 0, "daemon": 0}
     try:
         root = psutil.Process(root_pid)
@@ -167,10 +157,6 @@ def test_start_throws_DaemonUnreachableError_when_socket_missing(
     store_dir = sock_dir / "store"
     store_dir.mkdir(parents=True, exist_ok=True)
 
-    # Establish the socket-missing precondition deterministically: clear any
-    # leftover socket so the test never races a stale file (the sock dir name is
-    # derived from pid + id(tmp_path), and CPython can recycle object ids within
-    # one process, so a prior instance could have left a socket here).
     try:
         sock_path.unlink()
     except FileNotFoundError:
@@ -182,8 +168,6 @@ def test_start_throws_DaemonUnreachableError_when_socket_missing(
         "IAI_MCP_STORE": str(store_dir),
     }
     wrapper_proc = _spawn_wrapper(built_wrapper, env_overrides)
-    # Baseline is scoped to the wrapper subtree (freshly spawned -> zero
-    # daemon/core), so unrelated daemons can never perturb the delta.
     baseline = _count_iai_mcp_processes(wrapper_proc.pid)
     daemon_baseline = baseline["daemon"]
     core_baseline = baseline["core"]
@@ -314,9 +298,6 @@ def test_start_succeeds_with_warm_daemon_no_extra_spawn(built_wrapper, tmp_path)
             "IAI_MCP_STORE": str(store_dir),
         }
         wrapper_proc = _spawn_wrapper(built_wrapper, env_overrides)
-        # Scope the count to the wrapper subtree: the warm daemon spawned above
-        # is a sibling, not a wrapper child, so it never enters the count and a
-        # second wrapper-spawned daemon would be the only thing the delta sees.
         baseline = _count_iai_mcp_processes(wrapper_proc.pid)
         daemon_baseline = baseline["daemon"]
         core_baseline = baseline["core"]

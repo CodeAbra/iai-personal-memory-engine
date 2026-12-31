@@ -133,7 +133,7 @@ def test_pending_row_excluded_from_warm_semantic_until_reembed(
         pending_uuid = _UUID(pending_id)
         graph_nodes = set(graph.nodes())
         assert pending_uuid not in graph_nodes, (
-            "C3-H2: pending row (embedding_pending=1) must NOT be a graph node; "
+            "pending row (embedding_pending=1) must NOT be a graph node; "
             "its zero-vector would pollute cosine/graph candidates"
         )
 
@@ -143,21 +143,21 @@ def test_pending_row_excluded_from_warm_semantic_until_reembed(
         similar = store2.query_similar(cue_vec, n=10)
         similar_ids = {str(r.id) for r in similar}
         assert pending_id not in similar_ids, (
-            "C3-H2: pending row must not appear in query_similar results "
+            "pending row must not appear in query_similar results "
             "(zero-vector must be excluded from ANN candidates)"
         )
 
         turns = store2.all_records()
         all_ids = {str(r.id) for r in turns}
         assert pending_id in all_ids, (
-            "CL4-H1: pending row must still be in all_records() — "
+            "pending row must still be in all_records() — "
             "recency is embedding-independent; pending-inclusive"
         )
 
         recent = store2.recent_user_turns(n=20)
         recent_ids = {str(r.id) for r in recent}
         assert pending_id in recent_ids, (
-            "CL4-H1: pending row must appear in recent_user_turns() — "
+            "pending row must appear in recent_user_turns() — "
             "recency must not filter by embedding_pending"
         )
 
@@ -179,12 +179,6 @@ def test_pending_row_excluded_from_warm_semantic_until_reembed(
     finally:
         conn3.close()
 
-    # An out-of-band writer owns its own freshness demand: production flips
-    # travel through the wake sequence, which unlinks the warm-graph cache at
-    # the data-operation boundary — a raw SQL flip must do the same or the
-    # next build may legitimately serve the cached node set (the +1 stays
-    # inside the count bucket). invalidate_at_root exists precisely for
-    # store-handle-free writers like this one.
     from iai_mcp.runtime_graph_cache import invalidate_at_root
     invalidate_at_root(hermetic_store)
 
@@ -195,7 +189,7 @@ def test_pending_row_excluded_from_warm_semantic_until_reembed(
         graph_nodes3 = set(graph3.nodes())
         from uuid import UUID as _UUID2
         assert _UUID2(pending_id) in graph_nodes3, (
-            "C3-H2: after re-embed (embedding_pending=0), row must appear in "
+            "after re-embed (embedding_pending=0), row must appear in "
             "the runtime graph as a warm semantic candidate"
         )
     finally:
@@ -242,9 +236,6 @@ def test_embed_cue_dispatch_warm_stub(hermetic_store: Path) -> None:
         assert isinstance(embedding, list), "embedding must be a list"
         assert len(embedding) == 384, f"embedding must be 384-d, got {len(embedding)}"
 
-        # the process-wide embedder cache must not serve the warm build past
-        # this point, or the fail sub-case below never actually constructs
-        # _FailEmbedder
         import iai_mcp.embed as _embed_mod
         _embed_mod._reset_embedder_singleton()
 

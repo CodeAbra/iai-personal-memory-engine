@@ -1,7 +1,3 @@
-"""The cross-thread double-writer tripwire must key transaction owners on
-the UNWRAPPED connection: two HippoDB proxies over one raw connection would
-otherwise each get their own owner slot and the tripwire silently yields
-instead of raising."""
 from __future__ import annotations
 
 import sqlite3
@@ -25,8 +21,6 @@ def test_second_proxy_same_thread_reenters(tmp_path):
 
     with _txn(p1):
         p1.execute("INSERT INTO t VALUES (1)")
-        # Same thread, different proxy over the SAME raw connection: the
-        # owner check must recognize it and re-enter, not raise.
         with _txn(p2):
             p2.execute("INSERT INTO t VALUES (2)")
     assert raw.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 2
@@ -61,8 +55,6 @@ def test_cross_thread_double_writer_raises(tmp_path):
     t.start()
     assert entered.wait(10)
 
-    # A DIFFERENT thread observing the open transaction through ANOTHER
-    # proxy over the same raw connection must trip the integrity error.
     with pytest.raises(HippoIntegrityError):
         with _txn(p2):
             pass

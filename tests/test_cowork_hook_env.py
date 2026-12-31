@@ -1,10 +1,3 @@
-"""Runs the real packaged hook scripts as subprocesses under a redirected
-CLAUDE_CONFIG_DIR and asserts on the observable Claude-side path-resolution
-outcome (which transcript file the script actually read, or the log line
-it wrote) -- never on an internal script variable. Scripts are resolved
-through importlib.resources against the installed package, the same way
-the plugin materializer resolves them, never by a repository-relative
-path."""
 from __future__ import annotations
 
 import importlib.resources as _res
@@ -35,8 +28,6 @@ def _base_env(home: Path, *, plugin_root: str = None) -> dict:
 
 
 def _field_lines(text: str) -> list:
-    """Lines the script actually appended to its log, excluding the bare
-    "---" separator line, which carries no key=value fields."""
     return [ln for ln in text.splitlines() if ln.strip() and ln.strip() != "---"]
 
 
@@ -103,10 +94,6 @@ def _run_per_turn_recall(home: Path, payload: dict, *, plugin_root=None) -> subp
     )
 
 
-# --- turn-capture.sh: observable outcome is which transcript's lines
-# reached the live spool. ---
-
-
 def test_turn_capture_config_dir_unset_uses_shared_home(tmp_path):
     home = tmp_path / "home"
     sid = "sess-unset"
@@ -159,8 +146,6 @@ def test_turn_capture_config_dir_redirect_uses_alt_transcript(tmp_path):
 
 
 def test_turn_capture_config_dir_with_space_uses_alt_transcript(tmp_path):
-    # A real Cowork agent-session config dir lives under "Application
-    # Support" (a space in the path); the charset guard must accept it.
     home = tmp_path / "home"
     alt = tmp_path / "Application Support" / "alt-config"
     sid = "sess-space"
@@ -244,11 +229,6 @@ def test_turn_capture_iai_side_paths_never_move_with_config_dir(tmp_path):
     assert not (alt / ".iai-mcp").exists()
 
 
-# --- session-capture.sh: observable outcome is the transcript= field on
-# its header log line (the CLI itself is not installed in this harness, so
-# the run degrades to "iai-mcp CLI not found" after the log line fires). ---
-
-
 def test_session_capture_config_dir_unset_uses_shared_home(tmp_path):
     home = tmp_path / "home"
     sid = "sc-unset"
@@ -276,8 +256,6 @@ def test_session_capture_config_dir_redirect_uses_alt_projects(tmp_path):
 
 
 def test_session_capture_config_dir_with_space_uses_alt_projects(tmp_path):
-    # A real Cowork agent-session config dir lives under "Application
-    # Support" (a space in the path); the charset guard must accept it.
     home = tmp_path / "home"
     alt = tmp_path / "Application Support" / "alt-config"
     sid = "sc-space"
@@ -302,12 +280,6 @@ def test_session_capture_config_dir_traversal_refused_and_logged(tmp_path):
     log = _capture_log_text(home)
     assert "/.claude/projects/proj/" in log
     assert "config-dir-refused" in log
-
-
-# --- Channel discriminator: every line a script appends to its daily log
-# carries channel=plugin when CLAUDE_PLUGIN_ROOT is set, channel=settings
-# otherwise, on every path including the early-exit and refusal lines, and
-# without disturbing any pre-existing field. ---
 
 
 def test_turn_capture_channel_is_plugin_when_plugin_root_set(tmp_path):
@@ -348,8 +320,6 @@ def test_turn_capture_channel_present_on_invalid_session_id_early_exit(tmp_path)
 
 
 def test_turn_capture_every_appended_line_carries_channel(tmp_path):
-    # The traversal-refusal scenario appends TWO lines in one run (the
-    # refusal, then the final session/rc line) -- both must carry it.
     home = tmp_path / "home"
     sid = "tc-chan-all"
     _write_jsonl(home / ".claude" / "projects" / "proj" / f"{sid}.jsonl", [_turn_line(_SHARED_MARKER)])
@@ -366,10 +336,6 @@ def test_turn_capture_every_appended_line_carries_channel(tmp_path):
 
 
 def test_turn_capture_grammar_stability(tmp_path):
-    # Frozen field tokens captured from the pre-channel-discriminator output
-    # of this same script (session=, rc= on the normal line; the two
-    # skip-reason strings on the early-exit lines). The channel field must
-    # join them, never replace or reorder them.
     home = tmp_path / "home"
     sid = "tc-grammar"
     _write_jsonl(home / ".claude" / "projects" / "proj" / f"{sid}.jsonl", [_turn_line(_SHARED_MARKER)])
@@ -510,8 +476,6 @@ def test_per_turn_recall_ledger_channel_is_plugin_when_plugin_root_set(tmp_path)
 
 
 def test_channel_env_var_value_never_written_to_a_log(tmp_path):
-    # CLAUDE_PLUGIN_ROOT names an absolute path on the user's machine; only
-    # the fixed "plugin"/"settings" literal belongs in a log line.
     home = tmp_path / "home"
     sid = "sc-no-leak"
     (home / ".claude" / "projects" / "proj").mkdir(parents=True)

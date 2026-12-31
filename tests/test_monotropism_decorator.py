@@ -1,9 +1,3 @@
-"""Consumer 2 of monotropism_depth -- the monotropic-focus hit-reorder,
-rekeyed off `community_id` resolved through the same boot-cached
-community_names map the writer and the other consumers use, so the
-`domain:`-tag reorder (which nothing ever emitted) becomes reachable.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -238,17 +232,6 @@ def test_hit_to_json_serializes_community_id_on_real_memoryhit():
     assert out["community_id"] == str(cid)
 
 
-# ---------------------------------------------------------------------------
-# Full-chain integration: real store -> dispatch -> serializer -> decorator.
-#
-# The dict-level tests above prove the decorator's own logic. This test
-# proves the thing a scored-only partial fix would still pass: that the
-# EXACT-AUTHORITY hit-construction site (core/__init__.py) actually carries
-# community_id through to the response the decorator sees, not just the
-# scored-hit site (pipeline.py).
-# ---------------------------------------------------------------------------
-
-
 class _StubEmbedder:
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
@@ -264,9 +247,6 @@ def _seeded_vec(seed: int) -> list[float]:
 
 
 def _blend_vec(base: list[float], other_seed: int, weight: float) -> list[float]:
-    """A vector cosine-close to `base` but strictly less similar to it than
-    `base` is to itself -- gives two authority hits distinct exact-cosine
-    scores so their pre-decorator head order is deterministic."""
     other = np.array(_seeded_vec(other_seed))
     b = np.array(base)
     mixed = (1 - weight) * b + weight * other
@@ -307,9 +287,6 @@ def test_authority_hit_carries_community_id_end_to_end_and_gets_promoted(tmp_pat
     cold_id = uuid4()
     community_hot = uuid4()
 
-    # cold's embedding IS the cue vector (cosine 1.0); hot's is a blend, so
-    # its exact-cosine is strictly lower -- without the decorator, cold sorts
-    # first in the authority head (never re-ranked by score).
     hot_rec = _make_record(hot_id, embedding=_blend_vec(cue_vec, 2002, 0.35), community_id=community_hot)
     cold_rec = _make_record(cold_id, embedding=cue_vec, community_id=None)
 
@@ -329,9 +306,6 @@ def test_authority_hit_carries_community_id_end_to_end_and_gets_promoted(tmp_pat
     monkeypatch.setattr(store, "query_similar", _query_similar_missing_both)
     stub_embedder_for_store(monkeypatch, _StubEmbedder(cue_vec))
 
-    # Pre-hydrate this store root so `dispatch`'s own (now community-name-
-    # aware) hydration call is a no-op on the store's empty persisted map
-    # and does not clobber the cache set immediately below.
     _core.ensure_profile_hydrated(store)
     core.set_community_names({str(community_hot): "jazz"})
     saved_profile = dict(_core._profile_state)

@@ -1,16 +1,3 @@
-//! AST-lane orchestration: an on-disk manifest (own magic, own store
-//! subdir) plus one immutable LASTIDX1 fact segment per batch. Reads
-//! fresh from disk on every call -- no `SegmentSetBuffer` residency.
-//!
-//! v3 manifest: `handles` + a `path -> (segment_id, file_id, content_hash)`
-//! `file_index` + a `(segment_id, file_id)` tombstone set + a
-//! `generation` counter bumped on every real publish. A v1 or v2
-//! manifest (the latter built under the case-insensitive resolver fixed
-//! in v3) discards ALL of it -- handles included, not just file_index/
-//! tombstones/generation -- so no old segment can resurrect a wrong
-//! edge through compaction's own file_index rebuild, and every path
-//! reads back stale instead.
-
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
@@ -22,12 +9,6 @@ use crate::ast_compaction;
 use crate::ast_segment::{AstSegment, AstSegmentError, FileFacts};
 
 const MANIFEST_MAGIC_V1: &[u8; 8] = b"LASTMNF1";
-/// Built under a case-insensitive resolver (fixed in v3) -- its
-/// file_index/tombstones/generation/handles are never trusted, exactly
-/// like v1. This forces `stale_paths` to report every previously-indexed
-/// path as stale, so a v2 store converges to case-sensitive resolution
-/// on its next index rather than silently keeping a wrong `to_def_slot`
-/// edge forever.
 const MANIFEST_MAGIC_V2: &[u8; 8] = b"LASTMNF2";
 const MANIFEST_MAGIC_V3: &[u8; 8] = b"LASTMNF3";
 const MANIFEST_FILE: &str = "manifest.laman";
@@ -42,25 +23,16 @@ pub enum AstIndexError {
     Segment(#[from] AstSegmentError),
 }
 
-/// A lightweight reference to an on-disk ast segment -- an id (unique
-/// among currently active segments) and its file name under the store
-/// root. Never carries the loaded `AstSegment`. `pub(crate)` so
-/// `ast_compaction.rs` (a sibling module, never a descendant) can build
-/// and swap handles without opening a segment it does not need to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AstHandle {
     pub(crate) id: u32,
     pub(crate) file_name: String,
 }
 
-/// Full on-disk ast manifest state: segment handles, the `file_index`
-/// consulted by `append_batch` before resolving and by `goto_definition`
-/// for an O(1) locate, the `(segment_id, file_id)` tombstone set, and a
-/// `generation` counter bumped on every real publish.
 pub(crate) struct AstManifestState {
     pub(crate) handles: Vec<AstHandle>,
     pub(crate) file_index: HashMap<String, (u32, u32, u64)>,
-    #[allow(dead_code)] // round-tripped for compaction's own tombstone-set parameter; consulted there, not re-read here
+    #[allow(dead_code)]
     pub(crate) tombstones: HashSet<(u32, u32)>,
     pub(crate) generation: u64,
 }
@@ -69,9 +41,6 @@ fn manifest_path(store_root: &Path) -> PathBuf {
     store_root.join(MANIFEST_FILE)
 }
 
-/// Loads just the segment handle list -- the pre-v2 accessor, kept as-is
-/// so a caller that only needs handles is unaffected by the v2
-/// file-index/tombstone/generation sections.
 pub(crate) fn load_manifest(store_root: &Path) -> Result<Vec<AstHandle>, AstIndexError> {
     Ok(load_manifest_full(store_root)?.handles)
 }
@@ -91,15 +60,6 @@ pub(crate) fn load_manifest_full(store_root: &Path) -> Result<AstManifestState, 
         return Err(AstIndexError::Corrupt("not an ast manifest file".into()));
     }
     let magic: [u8; 8] = raw[..8].try_into().unwrap();
-    // `has_v2_sections`: whether the payload's byte layout includes the
-    // file_index/tombstones/generation sections at all (v1 does not).
-    // `trust_v2_sections`: whether those sections' VALUES are trusted --
-    // false for v2, whose sections were built by the case-insensitive
-    // resolver. A v2 file is still walked byte-for-byte (so the trailing-
-    // bytes check below stays correct) but its decoded file_index/
-    // tombstones/generation are discarded in favor of empty/zero, forcing
-    // every path to read back as stale on the next index rather than
-    // trusting a persisted wrong `to_def_slot` edge.
     let (has_v2_sections, trust_v2_sections) = if magic == *MANIFEST_MAGIC_V3 {
         (true, true)
     } else if magic == *MANIFEST_MAGIC_V2 {
@@ -157,8 +117,6 @@ pub(crate) fn load_manifest_full(store_root: &Path) -> Result<AstManifestState, 
         let file_index_count =
             u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        // Lower bound only (path_len u16 + segment_id u32 + file_id u32 +
-        // content_hash u64 = 18 fixed bytes; path bytes are variable).
         need(off, file_index_count.saturating_mul(18))?;
         for _ in 0..file_index_count {
             need(off, 2)?;
@@ -201,13 +159,6 @@ pub(crate) fn load_manifest_full(store_root: &Path) -> Result<AstManifestState, 
         ));
     }
 
-    // Discard `handles` too, not just file_index/tombstones/generation:
-    // `ast_compaction::compact` rebuilds file_index from EVERY active
-    // handle's own segment payload, filtered only by `tombstones` (which
-    // is also empty here) -- keeping the old handles would let a v1/v2
-    // segment's wrong (case-insensitive) `to_def_slot` edges resurrect
-    // into a freshly-compacted v3 file_index the very first time
-    // compaction fires post-upgrade, silently undoing the discard above.
     let handles = if trust_v2_sections { handles } else { Vec::new() };
 
     if !trust_v2_sections {
@@ -234,8 +185,6 @@ fn save_manifest(store_root: &Path, state: &AstManifestState) -> Result<(), AstI
         payload.extend_from_slice(name_bytes);
     }
 
-    // Sorted so a manifest re-saved from an unchanged logical state is
-    // byte-stable.
     let mut file_index_entries: Vec<(&String, &(u32, u32, u64))> =
         state.file_index.iter().collect();
     file_index_entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -277,21 +226,11 @@ fn segment_file_name(id: u32) -> String {
     format!("ast-{id}.lastidx")
 }
 
-/// `(file_index.len(), generation)` for the AST manifest under
-/// `store_root`, read fresh off disk on every call -- mirrors
-/// `manifest_stats` (the whole-file lane's own accessor).
 pub(crate) fn manifest_stats(store_root: &Path) -> Result<(u64, u64), AstIndexError> {
     let state = load_manifest_full(store_root)?;
     Ok((state.file_index.len() as u64, state.generation))
 }
 
-/// Publishes ONE new immutable AST fact segment under `store_root` (the
-/// AST lane's own subdir) from already-extracted facts, incrementally: a
-/// file whose content hash is unchanged since the last publish is
-/// skipped (no new slot, no tombstone); a changed or new file's prior
-/// `(segment_id, file_id)`, if any, is tombstoned. A no-op batch (every
-/// file already current) leaves the manifest byte-identical and bumps no
-/// generation.
 pub(crate) fn append_batch(store_root: &Path, files: Vec<FileFacts>) -> Result<(), AstIndexError> {
     if files.is_empty() {
         return Ok(());
@@ -301,8 +240,6 @@ pub(crate) fn append_batch(store_root: &Path, files: Vec<FileFacts>) -> Result<(
 
     let (segment, new_tombstones) = AstSegment::build_incremental(files, &state.file_index)?;
     if segment.files.is_empty() && new_tombstones.is_empty() {
-        // Every file in this batch is already current -- no new segment,
-        // no tombstone, manifest stays byte-identical -- a genuine no-op.
         return Ok(());
     }
 
@@ -330,10 +267,6 @@ pub(crate) fn append_batch(store_root: &Path, files: Vec<FileFacts>) -> Result<(
 
     if ast_compaction::should_compact(state.handles.len()) {
         let prior_handles = state.handles.clone();
-        // The append above is already durable in the manifest -- a
-        // compaction failure (e.g. one unloadable source segment) must
-        // degrade to "compaction skipped this round", never fail the
-        // append that already succeeded.
         match ast_compaction::compact(store_root, &state.handles, &state.tombstones) {
             Ok((merged_handle, source_ids)) => {
                 match AstSegment::load(&store_root.join(&merged_handle.file_name)) {
@@ -388,12 +321,6 @@ pub(crate) fn append_batch(store_root: &Path, files: Vec<FileFacts>) -> Result<(
     Ok(())
 }
 
-/// One go-to-definition query outcome. `Resolved` carries the definite
-/// target; `Unresolved` means the file was indexed and parsed but no
-/// definite target was found for `name` (absent entirely, ambiguous, or
-/// reachable only through a wildcard import); `NotIndexed`/`ParseError`
-/// distinguish the two honestly-scoped nothing-found cases that are NOT
-/// about the queried name at all, but about `from_path` itself.
 pub(crate) enum GotoStatus {
     Resolved { path: String, line: u32 },
     Unresolved,
@@ -401,11 +328,6 @@ pub(crate) enum GotoStatus {
     ParseError,
 }
 
-/// Looks up `name` as referenced from `from_path`. A same-file
-/// definition wins first; otherwise reads the ref's own `to_def_slot`,
-/// resolved at build time -- never re-resolved here. `to_def_slot`
-/// always indexes into the SAME segment as the ref (same-batch-only
-/// resolution): it is never valid against any other segment.
 pub(crate) fn goto_definition(
     store_root: &Path,
     name: &str,
@@ -456,12 +378,6 @@ pub(crate) fn goto_definition(
     Ok(GotoStatus::Unresolved)
 }
 
-/// One find-references row's confirmation state: `Resolved` means the
-/// reference's `to_def_slot` structurally confirms the queried
-/// definition; `Unresolved` means the reference's name matches but no
-/// build-time link confirmed it (a wildcard import's exports cannot be
-/// enumerated, so a call reachable only through one stays `Unresolved`
-/// rather than silently dropped or falsely marked resolved).
 pub(crate) enum RefRowStatus {
     Resolved,
     Unresolved,
@@ -472,8 +388,6 @@ pub(crate) struct ReferenceRow {
     pub(crate) status: RefRowStatus,
 }
 
-/// One find-references query outcome, mirroring `GotoStatus`'s honestly-
-/// scoped nothing-found axis.
 pub(crate) enum FindReferencesStatus {
     Hits(Vec<ReferenceRow>),
     NoReferences,
@@ -481,12 +395,6 @@ pub(crate) enum FindReferencesStatus {
     ParseError,
 }
 
-/// Reverse of `goto_definition`: every reference in `def_path`'s own
-/// segment whose name matches `name`, tagged `Resolved` when its
-/// `to_def_slot` confirms the target def in `def_path`, `Unresolved`
-/// otherwise. A reference confirmed to a DIFFERENT definition (same
-/// name, different file) is excluded, not treated as ambiguous. Never
-/// re-resolves at query time.
 pub(crate) fn find_references(
     store_root: &Path,
     name: &str,
@@ -541,12 +449,6 @@ pub(crate) fn find_references(
     }
 }
 
-/// Reads each of `paths`' current bytes and returns the subset whose
-/// content hash is absent from or differs from the AST manifest's own
-/// `file_index` -- the pre-`ast.parse` staleness gate. Reuses the SAME
-/// hash function `AstSegment`'s own build path computes, never a second
-/// hash. A path that read-fails is reported stale (fail toward re-parse,
-/// never toward silently skipping a file that may have changed).
 pub(crate) fn stale_paths(store_root: &Path, paths: &[String]) -> Result<Vec<String>, AstIndexError> {
     let state = load_manifest_full(store_root)?;
     let mut stale = Vec::new();
@@ -597,10 +499,6 @@ mod tests {
         )
         .unwrap();
 
-        // Rewrite the just-saved (v3) manifest's magic to v2, as if it had
-        // been built by the pre-fix case-insensitive resolver, then patch
-        // the CRC to match so the rewritten file still passes the fail-
-        // closed integrity gate.
         let path = manifest_path(&store_root);
         let mut raw = fs::read(&path).unwrap();
         raw[..8].copy_from_slice(MANIFEST_MAGIC_V2);
@@ -621,9 +519,6 @@ mod tests {
         assert!(state.tombstones.is_empty());
         assert_eq!(state.generation, 0);
 
-        // With file_index empty, the previously-indexed path must read
-        // back as stale, forcing a real re-parse rather than silently
-        // keeping the old (possibly wrong) resolution.
         let stale = stale_paths(&store_root, &[only.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(stale, vec![only.to_string_lossy().into_owned()]);
 
@@ -641,11 +536,6 @@ mod tests {
         let never_resubmitted =
             write_file(&dir, "never_resubmitted.py", "def Foo():\n    return 1\nfoo()\n");
 
-        // The current (fixed) resolver can never PRODUCE a case-mismatched
-        // edge, so this constructs one directly -- exactly the on-disk
-        // shape a pre-fix build would have written -- and hand-assembles a
-        // v2-tagged manifest pointing at it, mirroring what
-        // `append_batch`/`save_manifest` would have done pre-fix.
         let content_hash =
             crate::ast_segment::content_hash64(&fs::read(&never_resubmitted).unwrap());
         let bad_segment = AstSegment {
@@ -665,7 +555,7 @@ mod tests {
                 name: "foo".into(),
                 line: 3,
                 kind: RefKind::Call,
-                to_def_slot: Some(0), // the wrong, case-insensitively-resolved edge a pre-fix build produced
+                to_def_slot: Some(0),
             }],
         };
         bad_segment.save(&store_root.join("ast-1.lastidx")).unwrap();
@@ -695,9 +585,6 @@ mod tests {
         raw[8..12].copy_from_slice(&new_crc.to_le_bytes());
         fs::write(&path, &raw).unwrap();
 
-        // Re-index only OTHER files past the compaction threshold --
-        // `never_resubmitted.py` is never resubmitted, matching a caller
-        // that only re-indexes files it knows changed after the upgrade.
         for i in 0..(crate::ast_compaction::COMPACTION_THRESHOLD + 1) {
             let f = write_file(&dir, &format!("other_{i}.py"), &format!("def marker_{i}():\n    pass\n"));
             append_batch(
@@ -714,8 +601,6 @@ mod tests {
             .unwrap();
         }
 
-        // Compaction has fired by now. The never-resubmitted file's wrong
-        // edge must NOT have resurrected into the rebuilt file_index.
         match goto_definition(&store_root, "foo", &never_resubmitted.to_string_lossy()).unwrap() {
             GotoStatus::NotIndexed => {}
             other => panic!(
@@ -829,7 +714,6 @@ mod tests {
             }
             _ => panic!("expected a cross-file resolved definition via the same-batch import"),
         }
-        // Own-file def still wins first.
         match goto_definition(&store_root, "target_symbol", &def_file.to_string_lossy()).unwrap() {
             GotoStatus::Resolved { path, .. } => assert_eq!(path, def_file.to_string_lossy()),
             _ => panic!("expected the own-file definition to resolve"),
@@ -907,7 +791,6 @@ mod tests {
                 }
             ),
         }
-        // The real, case-correct query must still resolve.
         match goto_definition(&store_root, "Foo", &only.to_string_lossy()).unwrap() {
             GotoStatus::Resolved { line, .. } => assert_eq!(line, 1),
             _ => panic!("expected the case-correct query \"Foo\" to resolve"),
@@ -969,9 +852,6 @@ mod tests {
         }];
         append_batch(&store_root, facts).unwrap();
 
-        // A second, independent load of the manifest -- proves the
-        // segment is read fresh from disk, not held in any in-memory
-        // buffer across calls.
         let handles = load_manifest(&store_root).unwrap();
         assert_eq!(handles.len(), 1);
         match goto_definition(&store_root, "target_symbol", &only.to_string_lossy()).unwrap() {

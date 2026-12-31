@@ -1,9 +1,3 @@
-"""Injected memory is advice with explicit staleness signals: every hint
-carries its age, a fact that already replaced earlier beliefs carries a
-revision marker, and both the pack and the session payload invite the agent
-to re-verify — an old or volatile memory must prompt a fresh search, never
-substitute for one.
-"""
 from __future__ import annotations
 
 import re
@@ -96,8 +90,6 @@ def test_pack_marks_corrector_as_revised(tmp_path):
     body = foresight.pack_path(store, "today").read_text(encoding="utf-8")
     current_lines = [l for l in body.splitlines() if "pearl database" in l]
     assert current_lines, body
-    # The stale belief travels only under the superseded flag; the corrector
-    # itself is a fact that already changed once — it must carry ↻1.
     plain = [l for l in current_lines if "superseded" not in l]
     if plain:
         assert any("↻1 ·" in l for l in plain), current_lines

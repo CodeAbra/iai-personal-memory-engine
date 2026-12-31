@@ -1,16 +1,3 @@
-"""Part A: the recall path sanitizes (nan_to_num) and L2-normalizes the whole
-N x D pool matrix fresh on every recall -- no cross-call memoization on the
-graph. This part spies ``np.linalg.norm`` and asserts the full-pool-sized
-pass fires once per recall, proving the matrix is never served from a stale
-cache.
-
-Part B (quality trap guard): centrality-driven seed ranking must not depend
-on whether the pool matrix was cached. On an EDGE-DENSE corpus build-time
-betweenness is genuinely nonzero, and the seed order produced from the
-build-resolved centrality must match the order a per-recall recompute would
-produce. Identical order proves the recompute is pure waste on a static
-graph.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -71,9 +58,6 @@ def _make_rec(vec: list[float], text: str, tags: list[str]) -> MemoryRecord:
 
 
 def _seed_store_connected(path, n: int, seed: int = 0):
-    """Seed records AND a connected edge backbone + chords so build-time
-    betweenness is genuinely nonzero (mirrors the connected-corpus pattern in
-    test_runtime_graph_centrality_child.py)."""
     from tests.test_pipeline_perf import _PerfEmbedder
     from iai_mcp.retrieve import build_runtime_graph
     from iai_mcp.store import MemoryStore
@@ -110,8 +94,6 @@ def _seed_store_connected(path, n: int, seed: int = 0):
 def test_full_pool_renorm_runs_every_recall(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Part A: the full-pool sanitize + L2 renorm runs on every recall -- no
-    graph-side memoization retains it across calls."""
     from tests.test_pipeline_perf import _seed_store
 
     store, embedder, graph, assignment, rich_club = _seed_store(
@@ -124,7 +106,6 @@ def test_full_pool_renorm_runs_every_recall(
 
     def _counting_norm(x, *args, **kwargs):
         arr = np.asarray(x)
-        # A full-pool renorm passes the whole N x D matrix with axis=1.
         if (
             arr.ndim == 2
             and arr.shape[0] == pool_size
@@ -171,18 +152,12 @@ def _build_centrality_arr(graph, pool_ids):
 
 
 def test_edge_dense_centrality_nonzero_and_seed_parity(tmp_path):
-    """Part B: on an edge-dense corpus build-time centrality is nonzero, and the
-    seed order from the build-resolved centrality matches the order the per-recall
-    recompute would produce. GREEN today; must stay GREEN after the fix."""
     from iai_mcp.centrality_approx import centrality_for_runtime
 
     store, embedder, graph, assignment, rich_club, ids = _seed_store_connected(
         tmp_path, n=300, seed=7,
     )
 
-    # Degenerate-fixture guard: the connected backbone + chords must yield at
-    # least one genuinely nonzero build-time betweenness value, else the parity
-    # check below is vacuous.
     nodes = list(graph.iter_nodes())
     build_centrality = {nid: graph.get_centrality(nid) for nid in nodes}
     assert any(v != 0.0 for v in build_centrality.values()), (
@@ -190,21 +165,16 @@ def test_edge_dense_centrality_nonzero_and_seed_parity(tmp_path):
         "is degenerate and the seed-parity guard would be vacuous."
     )
 
-    # Pool order mirrors the pipeline (graph.iter_nodes() with present embeddings).
     pool_ids = [nid for nid in nodes if graph.get_embedding(nid) is not None]
     assert pool_ids, "no pooled embeddings on the connected corpus"
 
-    # Resolved arm: read centrality straight from the build-resolved map.
     resolved_arr = _build_centrality_arr(graph, pool_ids)
 
-    # Baseline arm: force a fresh per-recall recompute and read that map.
     recomputed = centrality_for_runtime(graph)
     recomputed_arr = np.array(
         [float(recomputed.get(rid, 0.0)) for rid in pool_ids], dtype=np.float32
     )
 
-    # A representative candidate slice (cosine-top proxy): rank all pooled ids by
-    # a fixed cue so the seed selection has a real candidate set.
     cue_vec = np.asarray(embedder.embed("alice auth db web"), dtype=np.float32)
     cue_vec = cue_vec / (np.linalg.norm(cue_vec) or 1.0)
     pool_embs = np.array(
@@ -223,15 +193,12 @@ def test_edge_dense_centrality_nonzero_and_seed_parity(tmp_path):
 
     assert list(seeds_resolved) == list(seeds_recomputed), (
         "seed order from the build-resolved centrality differs from the per-recall "
-        "recompute order; the fix would silently change ranking quality.\n"
+        "recompute order, which changes the ranking.\n"
         f"resolved={list(seeds_resolved)} recomputed={list(seeds_recomputed)}"
     )
 
 
 def test_normalize_pool_reflects_in_place_embedding_change():
-    """`_normalize_pool` always recomputes from its `pool_embs`
-    argument -- an in-place embedding mutation is reflected on the very next
-    call, with no cache to go stale."""
     a, b = uuid4(), uuid4()
     graph = MemoryGraph()
     graph.add_node(a, community_id=None, embedding=[1.0, 0.0])

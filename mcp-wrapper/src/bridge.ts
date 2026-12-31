@@ -1,4 +1,3 @@
-
 import * as crypto from "node:crypto";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -95,9 +94,6 @@ export class PythonCoreBridge {
   ): Promise<net.Socket> {
     return new Promise((resolve, reject) => {
       const sock = createDaemonConnection(target);
-      // Keep a pending/abandoned connect attempt from pinning the event loop
-      // (e.g. an in-flight reconnect after socket death). A live connected
-      // socket re-refs below so real RPC still holds the process open.
       sock.unref();
       const t = setTimeout(() => {
         try { sock.destroy(); } catch {  }
@@ -179,9 +175,6 @@ export class PythonCoreBridge {
     if (!handler) return;
     this.pending.delete(msg.id);
     if (msg.error) {
-      // The JSON-RPC error code travels with the Error so tool handlers
-      // can classify daemon-side failures (e.g. embedder refusals)
-      // without matching message prose.
       const err = new Error(msg.error.message) as Error & { code?: number };
       err.code = msg.error.code;
       handler.reject(err);
@@ -249,9 +242,8 @@ export class PythonCoreBridge {
   }
 
   disconnect(): void {
-    // Suppress the reconnect that destroying the socket below would otherwise
-    // trigger via the "close" handler — an explicit teardown must not spawn a
-    // fresh connect attempt.
+    // Suppress the reconnect that destroying the socket below would otherwise trigger via
+    // the "close" handler — an explicit teardown must not spawn a fresh connect attempt.
     this.reconnectAttempted = true;
     if (this.sock) {
       try { this.sock.end(); } catch {  }

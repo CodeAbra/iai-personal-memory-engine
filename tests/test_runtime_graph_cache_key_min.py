@@ -326,16 +326,6 @@ def test_load_recall_structural_case3_cold(tmp_path, monkeypatch):
 def test_cache_encryption_key_fallback_uses_store_root_not_env_default(
     tmp_path, monkeypatch
 ):
-    """The fallback key resolution uses the store's own root, not the env default.
-
-    A store-like object with root=X and an unrelated IAI_MCP_STORE=Y must resolve
-    its encryption key under X. If the fallback were root-agnostic it would place the
-    key file under Y (the env path), so the cache written to X would be undecryptable
-    in any context where IAI_MCP_STORE != X.
-
-    We seed pre-existing key files under BOTH roots so the file path is the deciding
-    factor (passphrase env var stripped so only the file path matters).
-    """
     from iai_mcp.crypto import CryptoKey as _CK
 
     store_root_x = tmp_path / "store_x"
@@ -343,8 +333,6 @@ def test_cache_encryption_key_fallback_uses_store_root_not_env_default(
     env_root_y = tmp_path / "env_y"
     env_root_y.mkdir(parents=True, exist_ok=True)
 
-    # Create a unique key file under X and a distinct key under Y so the two
-    # roots produce different keys (confirming which root was used).
     import secrets
     key_under_x = secrets.token_bytes(32)
     key_under_y = secrets.token_bytes(32)
@@ -363,17 +351,13 @@ def test_cache_encryption_key_fallback_uses_store_root_not_env_default(
     _write_key(store_root_x, key_under_x)
     _write_key(env_root_y, key_under_y)
 
-    # Env root is different from the store root; strip passphrase so the file
-    # path is the deciding factor.
     monkeypatch.setenv("IAI_MCP_STORE", str(env_root_y))
     monkeypatch.delenv("IAI_MCP_CRYPTO_PASSPHRASE", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
 
-    # A minimal store-like object: has a root but no direct key source.
     class _FakeStore:
         root = store_root_x
         user_id = "test-user"
-        # no _crypto_key, no _key() method
 
     key = rgc._cache_encryption_key(_FakeStore())
 
@@ -389,18 +373,11 @@ def test_cache_encryption_key_fallback_uses_store_root_not_env_default(
 
 
 def test_cache_encryption_key_raises_without_key_or_root(tmp_path, monkeypatch):
-    """When the store has no key source AND no root, the fallback raises RuntimeError.
-
-    The absence of both signals means there is no unambiguous key to use and no
-    root to bind to; the function must fail loud rather than resolve silently under
-    some unrelated default root.
-    """
     monkeypatch.setenv("HOME", str(tmp_path))
 
     class _RootlessStore:
         root = None
         user_id = "test-user"
-        # no _crypto_key, no _key()
 
     import pytest
     with pytest.raises(RuntimeError, match="no store root"):

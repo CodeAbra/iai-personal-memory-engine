@@ -1,11 +1,3 @@
-"""A resident, freshness-checked full-corpus graph already holds a
-boot-decrypted `literal_surface` per node. `_RankIndexHandle._build` reuses
-that plaintext by reference for every bundle-resident id instead of paying
-its own independent decrypt, collapsing the two whole-corpus decrypt passes
-(boot + first rank-index build) into one. A bundle-absent id (no warm graph,
-or a row the warm graph never saw) still pays its own decrypt exactly as
-before.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -20,7 +12,7 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.store._rank_index import rank_index_for
 from iai_mcp.types import MemoryRecord
 
-_DIM = 16  # small synthetic dim -- keeps this a single-file, native-embedder-free test
+_DIM = 16
 
 
 @pytest.fixture(autouse=True)
@@ -92,9 +84,6 @@ def _build_corpus(store: MemoryStore, n: int = 3) -> dict[str, UUID]:
 
 
 def _decrypt_spy(store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> dict[UUID, int]:
-    """Wraps `store._decrypt_for_record` with a per-id call counter, still
-    delegating to the original implementation so decrypted content stays
-    correct."""
     calls: dict[UUID, int] = {}
     original = store._decrypt_for_record
 
@@ -112,7 +101,6 @@ def test_build_reuses_warm_bundle_surface_zero_decrypt_calls(
     ids = _build_corpus(_store)
     calls = _decrypt_spy(_store, monkeypatch)
 
-    # Boot: populates store._warm_graph_bundle with fully-decrypted surfaces.
     graph, _assignment, _rich_club = retrieve.build_runtime_graph(_store)
     assert calls, "fixture self-check: the boot pass must decrypt at least once"
     calls.clear()
@@ -145,9 +133,6 @@ def test_build_falls_back_to_decrypt_when_no_warm_bundle(
     ids = _build_corpus(_store)
     calls = _decrypt_spy(_store, monkeypatch)
 
-    # No retrieve.build_runtime_graph call -- store._warm_graph_bundle is
-    # absent, so the fallback path must decrypt every row itself, exactly
-    # as before this change.
     handle = rank_index_for(_store)
     handle._build()
 
@@ -165,14 +150,6 @@ def test_build_falls_back_to_decrypt_when_no_warm_bundle(
 def test_build_divergence_bundle_authoritative_over_a_failing_independent_decrypt(
     _store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Closes the open decrypt-divergence question: for a bundle-resident
-    id, a build-time decrypt attempt that would independently fail (e.g. a
-    transient crypto error unrelated to the bytes the boot pass already
-    proved decryptable) must never run, and must never change indexed
-    membership -- the merge makes the boot decrypt authoritative for
-    bundle-resident rows instead of requiring a second, independently
-    successful decrypt.
-    """
     ids = _build_corpus(_store)
     target_id = ids["rec_1"]
 
@@ -193,7 +170,7 @@ def test_build_divergence_bundle_authoritative_over_a_failing_independent_decryp
     monkeypatch.setattr(_store, "_decrypt_for_record", _divergent)
 
     handle = rank_index_for(_store)
-    handle._build()  # must not raise -- the divergent path is never taken
+    handle._build()
 
     assert divergent_calls == [], (
         "a bundle-resident id must never reach the independent decrypt "

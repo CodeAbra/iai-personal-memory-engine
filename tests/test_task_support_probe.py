@@ -1,8 +1,3 @@
-"""The task_support display-path signal: one shared visibility predicate
-drives both the decorator strip and the recorded ``retrieval_used`` flag,
-and the buffered event carries the join keys the nightly tuner needs.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -27,11 +22,6 @@ def _reset_probe_cache():
     core.set_task_support_probe_active_until(saved)
 
 
-# ---------------------------------------------------------------------------
-# 1. Predicate truth table
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "mode,probe_active,expected",
     [
@@ -47,11 +37,6 @@ def test_suggestions_visible_truth_table(mode, probe_active, expected) -> None:
 
 def test_suggestions_visible_defaults_to_cued_recognition_when_unset() -> None:
     assert suggestions_visible({}, False) is True
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 def _seed_hit(store: MemoryStore, *, suggestions: list) -> MemoryHit:
@@ -93,11 +78,6 @@ def _run_pipeline(
     return events[0]["data"]
 
 
-# ---------------------------------------------------------------------------
-# 2. cued_recognition: visible + non-empty suggestion_ids
-# ---------------------------------------------------------------------------
-
-
 def test_cued_recognition_event_records_visible_and_suggestion_ids(tmp_path) -> None:
     store = MemoryStore(path=tmp_path)
     sugg_id = uuid4()
@@ -115,11 +95,6 @@ def test_cued_recognition_event_records_visible_and_suggestion_ids(tmp_path) -> 
     datetime.fromisoformat(data["timestamp"])
 
 
-# ---------------------------------------------------------------------------
-# 3. blank_recall, no probe: strip AND flag both say hidden
-# ---------------------------------------------------------------------------
-
-
 def test_blank_recall_no_probe_strips_and_flags_hidden(tmp_path) -> None:
     store = MemoryStore(path=tmp_path)
     sugg_id = uuid4()
@@ -132,11 +107,6 @@ def test_blank_recall_no_probe_strips_and_flags_hidden(tmp_path) -> None:
     response = {"hits": [{"adjacent_suggestions": [str(sugg_id)]}]}
     apply_profile(response, profile_state, probe_active=False)
     assert response["hits"][0]["adjacent_suggestions"] == []
-
-
-# ---------------------------------------------------------------------------
-# 4. blank_recall WITH probe: shown, not stripped
-# ---------------------------------------------------------------------------
 
 
 def test_blank_recall_with_probe_shows_and_flags_visible(tmp_path) -> None:
@@ -156,18 +126,10 @@ def test_blank_recall_with_probe_shows_and_flags_visible(tmp_path) -> None:
     assert response["hits"][0]["adjacent_suggestions"] == [str(sugg_id)]
 
 
-# ---------------------------------------------------------------------------
-# Non-vacuity: the strip decision and the recorded flag must be driven by
-# the SAME predicate -- prove the test actually detects drift between them.
-# ---------------------------------------------------------------------------
-
-
 def test_non_vacuity_strip_and_flag_share_one_predicate(tmp_path) -> None:
     profile_state = {"task_support": "blank_recall"}
     sugg_id = uuid4()
 
-    # A decorator that drifted from suggestions_visible() (e.g. hardcoded
-    # False -> never strip) would fail this assertion.
     response = {"hits": [{"adjacent_suggestions": [str(sugg_id)]}]}
     apply_profile(response, profile_state, probe_active=False)
     assert response["hits"][0]["adjacent_suggestions"] == []

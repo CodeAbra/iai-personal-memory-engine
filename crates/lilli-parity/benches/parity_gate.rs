@@ -1,10 +1,3 @@
-//! Parity-gate bench skeleton.
-//!
-//! The real measurement targets (the Rust store and recall path) do not exist
-//! yet, so this body is a stub that references the committed threshold constants
-//! from the library so they live in exactly one place. The live measurements and
-//! their match-or-beat assertions land when the store is wired in.
-
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion};

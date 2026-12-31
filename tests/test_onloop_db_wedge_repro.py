@@ -101,7 +101,7 @@ class _ThreadedProbe:
                 ok = asyncio.run(
                     _probe_status_roundtrip(self._sock_path, self._read_timeout)
                 )
-            except Exception:  # noqa: BLE001 -- probe failure == unservable
+            except Exception:  # noqa: BLE001
                 ok = False
             rtt = (time.monotonic() - t0) if ok else float("inf")
             self._samples.append(rtt)
@@ -136,7 +136,7 @@ def _measured_get(store: MemoryStore, rid) -> float:
     t0 = time.monotonic()
     try:
         store.get(rid)
-    except Exception:  # noqa: BLE001 -- timing the block, not asserting the value
+    except Exception:  # noqa: BLE001
         pass
     return time.monotonic() - t0
 
@@ -259,9 +259,6 @@ def test_on_loop_store_read_under_held_lock_stays_served(tmp_path):
             await asyncio.sleep(0.2)
 
             arm1_worst, arm1_samples = probe.report()
-            # an on-loop store read no longer waits on _conn_lock at all: it
-            # streams from a dedicated RO snapshot connection, so it stays
-            # fast even while a writer holds the lock for the full window
             assert block_sec < _PROBE_READ_TIMEOUT, (
                 "on-loop get blocked behind the held _conn_lock "
                 f"(block={block_sec:.3f}s, hold={_HOLD_SEC}s) — reads must be "
@@ -324,19 +321,12 @@ def test_off_loop_store_read_under_held_lock_keeps_probe_served(tmp_path):
             assert ok, "worker never acquired _conn_lock"
             ticks_before = ticks["n"]
             worker_get_sec = await asyncio.to_thread(_measured_get, store, rid)
-            # the RO-snapshot read completes fast (see the assert below), so
-            # ticks across the read alone would no longer be a meaningful
-            # sample -- span the full held-lock window instead, which still
-            # proves the loop never stalls for the writer's hold duration
             await asyncio.to_thread(done.wait, _HOLD_SEC + 10.0)
             ticks_after = ticks["n"]
             await asyncio.to_thread(worker.join, 5.0)
             await asyncio.sleep(0.2)
 
             arm2_worst, arm2_samples = probe.report()
-            # the off-loop get streams from the RO snapshot too: it no longer
-            # waits on _conn_lock, so it stays fast even under a held writer
-            # lock (this is in addition to, not instead of, loop responsiveness)
             assert worker_get_sec < _PROBE_READ_TIMEOUT, (
                 "to_thread get blocked behind the held _conn_lock "
                 f"(get={worker_get_sec:.3f}s, hold={_HOLD_SEC}s) — reads must "

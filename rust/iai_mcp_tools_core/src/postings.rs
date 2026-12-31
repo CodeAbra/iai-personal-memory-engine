@@ -1,9 +1,6 @@
-//! CSR postings builder for whole-file BM25 -- feature-id keyed, two-pass.
-
 use std::collections::HashMap;
 
 pub struct PostingsCsr {
-    /// feature_id -> compact CSR index -- never a token string.
     pub token_lookup: HashMap<u32, u32>,
     pub post_offsets: Vec<u32>,
     pub post_doc_slots: Vec<u32>,
@@ -14,14 +11,10 @@ pub struct PostingsCsr {
     pub total_len: u64,
 }
 
-/// Two-pass CSR builder: assign compact ids + count doc-frequency per
-/// token, then fill `post_doc_slots`/`post_tfs` via a cursor array. Doc
-/// order is preserved by the outer `for slot in 0..n` loop, so no sort is
-/// needed.
 pub fn rebuild_postings_csr(n: usize, token_freqs: &[HashMap<u32, u32>]) -> PostingsCsr {
     let mut token_lookup: HashMap<u32, u32> = HashMap::new();
     let mut token_doc_count: Vec<u32> = Vec::new();
-    let mut raw_postings: Vec<(u32, u32, u32)> = Vec::new(); // (compact_index, slot, tf)
+    let mut raw_postings: Vec<(u32, u32, u32)> = Vec::new();
     let mut doc_len = Vec::with_capacity(n);
     let mut total_len: u64 = 0;
 
@@ -90,12 +83,6 @@ mod tests {
     use crate::bm25::bm25_score;
     use crate::tokenize::{feature_id, tokenize};
 
-    /// Fixed 3-doc corpus, tokenized with the real tokenizer so feature ids
-    /// match production, then compared against a hand-written expected
-    /// table:
-    ///   doc0 "cat dog"      -> cat:1, dog:1        (len 2)
-    ///   doc1 "dog bird"     -> dog:1, bird:1       (len 2)
-    ///   doc2 "cat cat bird" -> cat:2, bird:1        (len 3)
     fn fixed_corpus_csr() -> PostingsCsr {
         let docs = ["cat dog", "dog bird", "cat cat bird"];
         let freqs: Vec<HashMap<u32, u32>> = docs
@@ -131,17 +118,14 @@ mod tests {
             )
         };
 
-        // "cat": doc0 (tf=1), doc2 (tf=2) -- ascending slot order preserved.
         let (slots, tfs) = postings_for("cat");
         assert_eq!(slots, vec![0, 2]);
         assert_eq!(tfs, vec![1, 2]);
 
-        // "dog": doc0 (tf=1), doc1 (tf=1).
         let (slots, tfs) = postings_for("dog");
         assert_eq!(slots, vec![0, 1]);
         assert_eq!(tfs, vec![1, 1]);
 
-        // "bird": doc1 (tf=1), doc2 (tf=1).
         let (slots, tfs) = postings_for("bird");
         assert_eq!(slots, vec![1, 2]);
         assert_eq!(tfs, vec![1, 1]);
@@ -161,9 +145,6 @@ mod tests {
         assert_eq!(end - start, 2, "zebra appears in both docs");
     }
 
-    /// Single-token query ("cat") over the fixed corpus ranks documents by
-    /// descending BM25 score: doc2 (tf=2, longer doc) outscores doc0
-    /// (tf=1), both computed through the real CSR + BM25 path.
     #[test]
     fn single_token_query_ranks_by_descending_bm25() {
         let csr = fixed_corpus_csr();

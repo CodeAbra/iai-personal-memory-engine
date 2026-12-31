@@ -196,10 +196,6 @@ def test_failed_attempt_retry_policy_still_holds(iai_home, monkeypatch):
     aged = time.time() - 1000
     os.utime(attempt_3, (aged, aged))
 
-    # Inject the failure at the live drain path: the backlog drain routes new
-    # events through `_drain_write_pending`, not the synchronous `capture_turn`,
-    # so the `insert-failed:` reason that drives the failed-path promotion must
-    # come from there.
     def _stub(*_args: Any, **_kwargs: Any) -> dict:
         return {"status": "skipped", "record_id": None, "reason": "insert-failed:test"}
 
@@ -352,9 +348,9 @@ def test_atomic_claim_logs_generic_oserror(tmp_path, monkeypatch):
     finally:
         keyring.core._keyring_backend = None
 
-    assert fpath.exists(), "FIX A regression: file should remain after claim failure"
+    assert fpath.exists(), "file should remain after claim failure"
     assert ".processing-" not in fpath.name, (
-        f"FIX A regression: file basename should NOT have a .processing- segment, "
+        f"file basename should NOT have a .processing- segment, "
         f"got {fpath.name}"
     )
     assert ".crash-" not in fpath.name
@@ -367,10 +363,10 @@ def test_atomic_claim_logs_generic_oserror(tmp_path, monkeypatch):
     assert log_path.exists(), "deferred-drain log should be created"
     log_text = log_path.read_text()
     assert "claim-failed" in log_text, (
-        f"FIX A regression: log should contain 'claim-failed', got: {log_text!r}"
+        f"log should contain 'claim-failed', got: {log_text!r}"
     )
     assert "PermissionError" in log_text, (
-        f"FIX A regression: log should name PermissionError, got: {log_text!r}"
+        f"log should name PermissionError, got: {log_text!r}"
     )
 
     assert counts["files_drained"] == 0

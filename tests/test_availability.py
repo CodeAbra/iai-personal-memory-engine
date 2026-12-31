@@ -1,10 +1,3 @@
-"""Unit tests for the tri-state measurable-session accounting helper.
-
-Mirrors the pass/underpowered/non-pass pattern in
-bench/fhrr_verdict_recall_delta.py: an unavailable session must never
-collapse into pass or fail, and an all-unavailable run must stay safe
-and non-success-looking.
-"""
 from __future__ import annotations
 
 import pytest
@@ -33,9 +26,6 @@ def test_available_session_classifies_pass_or_fail():
 
 
 def test_available_session_with_unknown_outcome_raises_instead_of_silent_fail():
-    # available=True with passed=None means the caller never computed an
-    # outcome -- this must never silently count as a measured FAIL, which
-    # would distort the measurable-session accounting.
     with pytest.raises(ValueError):
         classify_session_outcome(available=True, passed=None)
 
@@ -44,8 +34,6 @@ def test_availability_from_source_marks_only_unavailable_signal_as_unavailable()
     assert availability_from_source(None) is True
     assert availability_from_source("unavailable") is False
     assert availability_from_source("UNAVAILABLE") is False
-    # A degraded-but-responding source is still available -- degraded is
-    # not the same state as unavailable.
     assert availability_from_source("cold-structural-degrade") is True
     assert availability_from_source("cortex-fallback") is True
 
@@ -72,7 +60,7 @@ def test_all_unavailable_summary_is_zero_measured_and_safe():
     assert summary.failed == 0
     assert summary.excluded_unavailable == 2
 
-    rendered = format_measurable_summary(summary)  # must not raise ZeroDivisionError
+    rendered = format_measurable_summary(summary)
     assert "0/0" in rendered
     assert "100%" not in rendered
     assert "excluded: unavailable" in rendered

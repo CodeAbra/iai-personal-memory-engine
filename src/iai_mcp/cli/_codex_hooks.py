@@ -1,14 +1,3 @@
-"""Codex CLI hook wiring: the same four hook scripts, a different host.
-
-Codex's hook protocol mirrors Claude Code's — command hooks receive one
-JSON object on stdin carrying `session_id`, `transcript_path`, `cwd`,
-plus `prompt` (UserPromptSubmit) and `source` (SessionStart) — so the
-shipped hook scripts run unchanged. Only the registration differs:
-Codex reads `~/.codex/hooks.json` (event -> matcher group -> handlers).
-
-`transcript_path` may be null on Codex; every script already skips when
-it is missing, so absent fields degrade to a no-op, never a crash.
-"""
 from __future__ import annotations
 
 import json
@@ -26,14 +15,9 @@ _HOOK_SCRIPTS = (
     "iai-mcp-per-turn-recall.sh",
 )
 
-# Deployed alongside the hook scripts, in lockstep, but never wired as an
-# event handler itself -- the per-turn-recall hook sys.path-inserts its own
-# directory and imports this by name; a stale or missing copy silently
-# drops the render step, not the whole accelerator.
 _RECALL_RENDER_HELPER = "_recall_render.py"
 
 _EVENT_WIRING = (
-    # (event, marker script, timeout seconds, matcher or None)
     ("Stop", "iai-mcp-session-capture.sh", 35, None),
     ("UserPromptSubmit", "iai-mcp-turn-capture.sh", 5, None),
     ("UserPromptSubmit", "iai-mcp-per-turn-recall.sh", 5, None),
@@ -54,8 +38,7 @@ def _codex_paths() -> "tuple[Path, Path]":
 
 
 def _load_hooks_json(path: Path) -> "dict | None":
-    """None means the file exists but is unreadable/unparseable — callers
-    must refuse to rewrite it, or foreign entries would be silently lost."""
+    """None means the file exists but is unreadable/unparseable — callers must refuse to rewrite it, or foreign entries would be silently lost."""
     if not path.exists():
         return {}
     try:

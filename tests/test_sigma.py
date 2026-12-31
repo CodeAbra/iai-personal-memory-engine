@@ -88,6 +88,5 @@ def test_sigma_module_does_not_call_nx_sigma():
     forbidden_calls = ["nx.sigma(", "networkx.sigma("]
     for needle in forbidden_calls:
         assert needle not in text, (
-            f"sigma.py must NOT call {needle} -- use fast_sigma "
-            f"(RESEARCH §Pitfall 1)"
+            f"sigma.py must NOT call {needle} -- use fast_sigma"
         )

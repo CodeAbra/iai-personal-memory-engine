@@ -1,8 +1,3 @@
-"""Regression guard for the phys_footprint harness's hermeticity-by-construction
-audit hook. Exercises the pure decision functions on synthetic path strings and
-synthetic audit-event tuples only -- never reads the real store, never spawns
-the worker, never installs a real `sys.addaudithook`.
-"""
 from __future__ import annotations
 
 import os
@@ -14,18 +9,10 @@ from tests.rss_rca.phys_footprint_harness import (
     _paths_for_audit_event,
 )
 
-# Synthetic top-level roots guaranteed to not exist and not be a symlink on
-# any platform (unlike /tmp or /var, which are symlinks on macOS) -- keeps
-# os.path.realpath a no-op so the test is platform-independent.
 _TMP_ROOT = "/iai-test-tmproot"
 _SYS_PREFIX = "/iai-test-venv"
 _OUT_DIR = "/iai-test-outdir"
 _ROOTS = (_TMP_ROOT, _SYS_PREFIX, _OUT_DIR)
-
-
-# ---------------------------------------------------------------------------
-# _path_is_allowlisted
-# ---------------------------------------------------------------------------
 
 
 def test_tmp_root_path_is_allowed() -> None:
@@ -54,15 +41,7 @@ def test_arbitrary_off_allowlist_root_is_a_violation() -> None:
 
 
 def test_sibling_string_prefix_is_not_a_false_allow() -> None:
-    # Shares a STRING prefix with the allowlisted root but is a DIFFERENT
-    # directory -- a naive str.startswith(root) without the separator guard
-    # would wrongly allow this.
     assert not _path_is_allowlisted(f"{_TMP_ROOT}-evil/leak", _ROOTS)
-
-
-# ---------------------------------------------------------------------------
-# _build_allowlist_roots
-# ---------------------------------------------------------------------------
 
 
 def test_build_allowlist_roots_includes_tmp_root_and_out_dir(tmp_path, monkeypatch) -> None:
@@ -91,12 +70,6 @@ def test_build_allowlist_roots_omits_out_dir_when_none(tmp_path, monkeypatch) ->
     assert os.path.realpath(tmp_path) in roots
 
 
-# ---------------------------------------------------------------------------
-# _open_event_is_write -- write-intent filtering for the shared "open" event
-# (builtin open()/io.open() AND os.open(), which reuses the same event).
-# ---------------------------------------------------------------------------
-
-
 def test_string_read_mode_is_not_a_write() -> None:
     assert not _open_event_is_write(("/some/path", "rb", None))
 
@@ -110,8 +83,6 @@ def test_string_read_plus_mode_is_a_write() -> None:
 
 
 def test_os_open_readonly_flags_is_not_a_write() -> None:
-    # os.open() reuses the "open" event with mode=None and real int flags in
-    # position 2 (confirmed empirically -- no separate "os.open" event).
     assert not _open_event_is_write(("/some/path", None, os.O_RDONLY))
 
 
@@ -121,11 +92,6 @@ def test_os_open_creat_flag_is_a_write() -> None:
 
 def test_unrecognized_shape_defaults_to_write() -> None:
     assert _open_event_is_write(("/some/path",))
-
-
-# ---------------------------------------------------------------------------
-# _paths_for_audit_event -- path + dir_fd extraction per event shape.
-# ---------------------------------------------------------------------------
 
 
 def test_open_event_extracts_single_path() -> None:

@@ -1,16 +1,3 @@
-"""ANN-shaped adapter over the native exact cosine index.
-
-Presents the constructor/init/load/query surface the storage layer was
-written against, backed by ``iai_mcp_native.vec.ExactIndex`` — an exact
-sweep over L2-normalized vectors. At this store's corpus scale the exact
-sweep answers in single-digit milliseconds with perfect recall, so the
-approximate graph parameters (``M``, ``ef``) are accepted and ignored.
-
-Error parity is load-bearing: ``mark_deleted`` on an already-deleted label
-and ``unmark_deleted`` on a live label both raise ``RuntimeError``, exactly
-like the previous index — the refill path branches on those raises.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -25,8 +12,6 @@ class Index:
             raise ValueError(f"unsupported space {space!r}: only cosine")
         self._dim = int(dim)
         self._impl: ExactIndex | None = None
-        # Recorded search-width knob: exact search ignores it, but callers
-        # raise-and-restore it around big-k queries and assert the restore.
         self.ef: int = 0
 
     def _require(self) -> ExactIndex:
@@ -38,7 +23,7 @@ class Index:
         self,
         max_elements: int,
         ef_construction: int = 0,
-        M: int = 0,  # noqa: N803 -- mirrors the ANN library's parameter name
+        M: int = 0,  # noqa: N803
         allow_replace_deleted: bool = True,
     ) -> None:
         del ef_construction, M, allow_replace_deleted

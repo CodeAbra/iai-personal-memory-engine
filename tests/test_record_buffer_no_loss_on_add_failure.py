@@ -1,10 +1,3 @@
-"""Write-fault durability: a failed buffer flush must NOT drop verbatim content.
-
-The record buffer carries verbatim literal_surface. A transient `.add()` fault
-(disk error, lock contention) must leave the batch buffered so the next flush
-retries — never silently drop the captured records on the floor. Clear-after-
-success: rows are removed from the buffer only after the write succeeds.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -58,10 +51,8 @@ def test_record_buffer_survives_add_failure_then_persists_byte_exact(tmp_path: P
     from iai_mcp import store as store_mod
     from iai_mcp.store import RECORDS_TABLE, MemoryStore, flush_record_buffer
 
-    # non-English fixture data: multilingual behavior under test — keep
     surfaces = [
         "verbatim content one — must survive a transient write fault",
-        # non-English fixture data: multilingual behavior under test — keep
         "雪 второй verbatim 🧠 unicode literal_surface",
         '{"json": "verbatim payload", "n": 3}',
     ]
@@ -87,7 +78,6 @@ def test_record_buffer_survives_add_failure_then_persists_byte_exact(tmp_path: P
             def __getattr__(self, name):
                 return getattr(self._inner, name)
 
-        # First flush: .add() raises. The batch MUST stay buffered (no loss).
         store.db.open_table = lambda name: (
             _RaisingTable(real_open_table(name)) if name == RECORDS_TABLE
             else real_open_table(name)
@@ -101,7 +91,6 @@ def test_record_buffer_survives_add_failure_then_persists_byte_exact(tmp_path: P
             "verbatim content must never be dropped on a write fault"
         )
 
-        # Restore the real engine and flush again: now it succeeds.
         store.db.open_table = real_open_table
         flushed2 = flush_record_buffer(store)
         assert flushed2 == len(surfaces), "retry flush must persist the full batch"
@@ -110,14 +99,12 @@ def test_record_buffer_survives_add_failure_then_persists_byte_exact(tmp_path: P
             "buffer must be empty after the successful retry"
         )
 
-        # Read back from SQLite via the store codec: byte-exact, no duplication.
         recovered = {r.literal_surface for r in store.all_records()}
         for s in surfaces:
             assert s in recovered, (
                 f"verbatim literal_surface lost or corrupted: {s!r} not in store"
             )
 
-        # No duplication: each surface appears exactly once.
         all_surfaces = [r.literal_surface for r in store.all_records()]
         for s in surfaces:
             assert all_surfaces.count(s) == 1, (
@@ -126,7 +113,6 @@ def test_record_buffer_survives_add_failure_then_persists_byte_exact(tmp_path: P
 
 
 def test_record_buffer_keeps_concurrently_appended_row_on_retry(tmp_path: Path):
-    """A row appended AFTER the snapshot must not be dropped by clear-after-success."""
     from iai_mcp import store as store_mod
     from iai_mcp.store import RECORDS_TABLE, MemoryStore, flush_record_buffer
 
@@ -144,8 +130,6 @@ def test_record_buffer_keeps_concurrently_appended_row_on_retry(tmp_path: Path):
                 self._inner = inner
 
             def add(self, rows):
-                # Simulate a concurrent append landing during the write window,
-                # then persist the snapshotted rows for real.
                 store_mod._record_buffer.setdefault(id(store), []).append(later_row)
                 return self._inner.add(rows)
 

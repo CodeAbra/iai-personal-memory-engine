@@ -1,24 +1,3 @@
-"""Deferred profile_modulates edge boost through the shared reinforce queue.
-
-Task 2 covers: end-to-end deferred-write-lands, the queue-absent synchronous
-fallback, and the coactivation-still-defers-hebbian regression guard (the
-refactor's most likely silent breakage). Task 3 adds the byte-identical
-edge-state differential (plus a non-vacuity control), the answer-thread spy,
-and the lock/FIFO guard in this same file.
-
-A downstream-recall differential (a K-recall sequence read back through
-ranking) is NOT included: ranking degree is read from the caller-supplied
-in-memory graph object (pipeline.py's degree map), never from a live store
-query, and nothing in the edge-write path mutates that object. The only path
-by which a written edge could reach a later recall's rank is a fresh
-runtime-graph rebuild, whose warm-cache/freshness-fuse behavior makes the
-timing non-deterministic, and the profile_modulates degree delta cannot be
-isolated from hebbian/reinforce edges landing in the same window. See the
-phase SUMMARY for the full writeup.
-
-Dual-driver: parametrizes LILLI_STORAGE_DRIVER, the same pattern as
-test_lazy_decode_ranking_parity.py.
-"""
 from __future__ import annotations
 
 import threading
@@ -85,9 +64,6 @@ def _edge_weight(store, a: UUID, b: UUID, edge_type: str) -> "float | None":
 
 
 def _seeded_recs(store: MemoryStore, ids: "list[UUID]") -> "list[MemoryRecord]":
-    """Insert records at fixed ids with deterministic one-hot embeddings, so
-    two separately-built stores compare by the same (record_id, sentinel)
-    edge pairs when seeded with the same id list."""
     now = datetime.now(timezone.utc)
     recs = []
     for i, rid in enumerate(ids):
@@ -146,13 +122,6 @@ def _all_profile_modulates_edges(store) -> dict:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_profile_modulate_edge_state_identical_legacy_vs_deferred(driver, tmp_path, monkeypatch):
-    """Edge-state differential: the deferred path must write the SAME
-    (pairs, weights) as the legacy synchronous path -- only later. n=10
-    identically-seeded records under profile_state={"interest_boost": 0.5}
-    give every record the same 1.5 gain, so the deferred arm's one grouped
-    enqueue crosses boost_edges' >4 full-scan branch while the legacy
-    chunked arm (<=4 pairs/call) stays on its cheap per-pair branch --
-    exercising both internal boost_edges paths, not just timing."""
     _select_driver(driver, monkeypatch)
     from tests.test_recall_core_unit import _FakeEmbedder, _flat_assignment
 
@@ -199,11 +168,6 @@ def test_profile_modulate_edge_state_identical_legacy_vs_deferred(driver, tmp_pa
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_profile_modulate_edge_state_differential_detects_broken_deferral(driver, tmp_path, monkeypatch):
-    """Non-vacuity control for the edge-state differential above: if the
-    deferral silently dropped the write, the comparator must be able to
-    tell. Proven by forcing exactly that (stub queue_profile_modulate to a
-    no-op) and asserting the resulting edge set is empty -- distinct from
-    the real arms' non-empty set."""
     _select_driver(driver, monkeypatch)
     from tests.test_recall_core_unit import _FakeEmbedder, _flat_assignment
 
@@ -230,18 +194,6 @@ def test_profile_modulate_edge_state_differential_detects_broken_deferral(driver
 def test_profile_modulate_edge_state_identical_legacy_vs_deferred_distinct_deltas(
     driver, tmp_path, monkeypatch,
 ):
-    """Non-shared-delta companion to the byte-identical differential above:
-    every hit gets a genuinely distinct total_gain (not one shared value),
-    so queue_profile_modulate's live-queue branch issues one enqueue_pairs
-    call PER DISTINCT DELTA -- the common multi-distinct-delta fan-out that
-    a realistic per-hit profile_modulation_gain produces, which the
-    byte-identical differential's single shared delta never exercises.
-    profile_modulation_for_record is monkeypatched to a per-record-id gain
-    so the distinctness is deterministic and independent of community-gate
-    internals (already covered by tests/lilli/test_profile_modulates_edges.py).
-    Asserts the deferred arm converges to the same final profile_modulates
-    edge weights as the legacy arm, and (non-vacuity) that the fan-out
-    actually produced more than one distinct enqueue_pairs delta."""
     _select_driver(driver, monkeypatch)
     from tests.test_recall_core_unit import _FakeEmbedder, _flat_assignment
 
@@ -300,18 +252,13 @@ def test_profile_modulate_edge_state_identical_legacy_vs_deferred_distinct_delta
     assert legacy_edges, f"[{driver}] legacy arm must have written profile_modulates edges"
     assert deferred_edges == legacy_edges, (
         f"[{driver}] deferred and legacy profile_modulates edge state "
-        f"diverged under genuinely distinct per-hit deltas: "
+        f"diverged under distinct per-hit deltas: "
         f"legacy={legacy_edges!r} deferred={deferred_edges!r}"
     )
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_profile_modulate_boost_moves_off_answer_thread(driver, tmp_path, monkeypatch):
-    """Non-vacuity spy: on the legacy arm, boost_edges(profile_modulates)
-    fires synchronously on the answer (main) thread. On the deferred arm it
-    must NOT fire on the main thread during the recall call, but must fire
-    on a background thread once flushed, and the edge must land -- proving
-    the write moved off-thread rather than vanishing."""
     _select_driver(driver, monkeypatch)
     from tests.test_recall_core_unit import _FakeEmbedder, _flat_assignment
 
@@ -379,13 +326,6 @@ def test_profile_modulate_boost_moves_off_answer_thread(driver, tmp_path, monkey
 
 
 def test_profile_modulate_flush_pairs_routes_through_boost_edges_conn_lock():
-    """Lock/FIFO guard (source form): the worker's edge-boost flush routes
-    exclusively through boost_edges -- which acquires db._conn_lock itself
-    on both its per-pair and full-scan branches -- rather than touching the
-    connection directly, so lock order stays _hnsw_lock-outer /
-    _conn_lock-inner with no new acquisition path. Same source-assertion
-    style already used for this class of invariant
-    (test_heavy_cycle_boost_edges_uses_hebbian_type)."""
     import inspect
 
     from iai_mcp import reinforce_queue as rq_mod
@@ -414,9 +354,6 @@ def test_profile_modulate_flush_pairs_routes_through_boost_edges_conn_lock():
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_profile_modulate_deferral_keeps_single_consumer_thread(driver, tmp_path, monkeypatch):
-    """Runtime companion to the source guard above: enabling the queue and
-    flushing a profile_modulates write does not add a second reinforce-queue
-    thread -- strict FIFO per store is preserved."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     ids = [uuid4() for _ in range(2)]
@@ -477,9 +414,6 @@ def test_profile_modulate_queue_absent_falls_back_to_sync(driver, tmp_path, monk
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_coactivation_still_defers_hebbian_through_generalized_enqueue(driver, tmp_path, monkeypatch):
-    """Regression guard: generalizing enqueue_pairs for profile_modulates must
-    not break the already-working hebbian coactivation deferral -- the most
-    likely silent breakage from this refactor."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     a = _record(text="a")

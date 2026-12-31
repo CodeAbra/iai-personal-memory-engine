@@ -1,10 +1,3 @@
-"""Sweep Claude Code conversation transcripts already on disk and stage new
-turns into the deferred capture spool.
-
-Reads only transcript files on disk; writes only the deferred spool, its own
-per-file sweep state, and a receipt log. Never opens the memory store and
-never holds a store lock.
-"""
 from __future__ import annotations
 
 import argparse
@@ -29,25 +22,15 @@ log = logging.getLogger(__name__)
 
 _RECEIPT_CHANNEL = "transcript-sweep"
 
-# Set in the scheduled sweeper's own unit environment so its interval runs
-# pass the live-home guard below without a flag on every fire.
 SWEEP_SCHEDULED_ENV_VAR = "IAI_MCP_SWEEP_SCHEDULED"
 
-# A re-swept file that changed less than this many seconds ago is left for
-# a later pass -- it is still being actively written. Never applied to a
-# file's first-ever sweep: a brand-new session must be captured promptly.
+# Never applied to a file's first-ever sweep: a brand-new session must be captured promptly.
 QUIET_WINDOW_SEC = 90
 
-# An unseen transcript is staged in full up to this many lines. Beyond it,
-# the pass stops here rather than reading further -- a multi-hundred-
-# megabyte pre-existing transcript is never read whole in one pass.
 FIRST_SWEEP_LINE_BOUND = 5_000
 
 _SWEEP_STATE_SUFFIX = ".transcript-sweep"
 
-# Same restricted set the hook scripts enforce on a host-supplied
-# configuration directory: absolute, existing, no parent-directory
-# traversal segment, letters/digits/space/"._/-" only.
 _SAFE_ROOT_RE = re.compile(r"[A-Za-z0-9._/ -]+")
 
 
@@ -74,13 +57,6 @@ def _validated_env_root(raw: str) -> "Path | None":
 
 
 def _transcript_roots() -> "list[Path]":
-    """Every live Claude Code ``projects/`` tree on this machine: the
-    shared host home, every dormant agent home under each Cowork session
-    root (both the direct ``device_dir/<entry>/.claude`` layout and the
-    legacy ``device_dir/agent/<entry>/.claude`` layout -- both are checked
-    since either or both may be populated on a given machine), and a
-    validated configuration-directory override read from this process's
-    own environment. De-duped by resolved path."""
     from iai_mcp.cli._cowork import _cowork_session_roots
 
     candidates: "list[Path]" = [Path.home() / ".claude"]
@@ -126,10 +102,6 @@ def _transcript_roots() -> "list[Path]":
 
 
 def _iter_transcript_files(claude_root: Path):
-    """One level deep only: yields the top-level session transcripts under
-    ``claude_root/projects/<slug>/*.jsonl``. A session's sibling directories
-    (subagent transcripts, tool-result captures) sit one level below this
-    glob and are never reached."""
     projects_dir = claude_root / "projects"
     if not projects_dir.is_dir():
         return
@@ -159,7 +131,6 @@ def _append_receipt(*, session_id: str, lines: int) -> None:
 
 
 def _count_staged_events(spool_path: Path) -> int:
-    # One header line always precedes the event lines this function counts.
     try:
         with spool_path.open("r", encoding="utf-8") as fh:
             return max(sum(1 for _ in fh) - 1, 0)
@@ -205,11 +176,6 @@ def _write_sweep_state(session_id: str, state: "_SweepState") -> None:
     state_dir = capture_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
     path = _sweep_state_path(session_id)
-    # Unique per writer: two concurrent sweeps on the same session id must
-    # never share a tmp name, or the second os.replace loses the race and
-    # raises FileNotFoundError on the first one's already-consumed tmp file.
-    # Digits only (no dots/hex letters) so the name still matches the
-    # stale-tmp GC regex `\.tmp\d*$` in capture.py.
     tmp_path = path.with_name(f"{path.name}.tmp{os.getpid()}{secrets.randbelow(1 << 64)}")
     payload = {
         "mtime_ns": state.mtime_ns,
@@ -230,10 +196,10 @@ def _should_sweep(path: Path, prior: "_SweepState | None", *, now: float) -> boo
     except OSError:
         return False
     if prior is not None and st.st_mtime_ns == prior.mtime_ns and st.st_size == prior.size:
-        return False  # unchanged since the last pass
+        return False
     if prior is not None and (now - st.st_mtime) < QUIET_WINDOW_SEC:
-        return False  # actively being written; wait for it to go quiet
-    return True  # unseen file (always swept promptly) or a quiet, changed one
+        return False
+    return True
 
 
 def _reclaim_orphan_sweep_state(known_session_ids: "set[str]") -> None:
@@ -255,12 +221,6 @@ def _reclaim_orphan_sweep_state(known_session_ids: "set[str]") -> None:
 
 
 def _same_day_capture_hooks_session_ids(*, now: datetime) -> "set[str]":
-    """Session ids with a same-day capture-hooks receipt -- reused from
-    _read_hook_receipts rather than re-parsing the log. A "capture" kind
-    receipt comes from the turn-capture log, written on every user prompt
-    of a code session already served by the capture-hooks command; a
-    same-day hit means the Stop hook's own final catch-up has that session
-    covered too."""
     from iai_mcp.cli._cowork import _read_hook_receipts
 
     receipts = _read_hook_receipts(_spool_root(), days=1)
@@ -277,23 +237,6 @@ def sweep_once(
     *,
     skip_receipted_sessions: bool = True,
 ) -> dict:
-    """Stage every discovered transcript's new turns into the deferred
-    spool once. Opens no store and acquires no lock -- filesystem-only,
-    safe to run off the memory system's own awake path.
-
-    A re-swept file stages only the lines added since the last pass, kept
-    in a small per-file state alongside the tool-trailer state needed to
-    keep a resumed slice byte-identical to a single full pass. An unseen
-    file larger than the first-sweep bound is staged only up to that bound
-    -- the pass stops there rather than reading the rest.
-
-    A session that already carries a same-day capture-hooks receipt is
-    skipped -- the Stop hook already captured it, and re-staging it here
-    would be wasted I/O even though the store would dedup it. This guard
-    is the waste-avoidance half of double-capture prevention; the store's
-    own exact-key idem-dedup, at drain time, is the correctness half that
-    holds even with ``skip_receipted_sessions=False``.
-    """
     if roots is None:
         roots = _transcript_roots()
     now = time.time()
@@ -342,15 +285,11 @@ def sweep_once(
                     _SweepState(
                         mtime_ns=st.st_mtime_ns,
                         size=st.st_size,
-                        # ``lines_read`` is already an absolute count from the
-                        # start of the file (the writer's own ``seen`` counter),
-                        # not a delta past ``since_line`` -- it is the correct
-                        # value to persist directly.
                         lines_swept=lines_read,
                         pending_tools=tuple(ending_pending),
                     ),
                 )
-            except Exception:  # noqa: BLE001 -- one bad transcript must never stall the rest
+            except Exception:  # noqa: BLE001
                 summary["files_failed"] += 1
                 log.warning(
                     "transcript sweep failed for %s", transcript_path, exc_info=True
@@ -361,8 +300,7 @@ def sweep_once(
 
 
 def _system_home_dir() -> "Path | None":
-    """HOME can be redirected; the password database's pw_dir cannot."""
-    import pwd  # POSIX-only; deferred so a non-POSIX import never breaks the CLI
+    import pwd
 
     try:
         return Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -371,9 +309,6 @@ def _system_home_dir() -> "Path | None":
 
 
 def _targets_live_home() -> bool:
-    """True when this process, with its current environment, would sweep
-    the real account's own memory store -- i.e. nothing has redirected
-    HOME away from the OS-reported home directory."""
     system_home = _system_home_dir()
     if system_home is None:
         return False

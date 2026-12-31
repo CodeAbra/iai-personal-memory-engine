@@ -1,15 +1,3 @@
-"""Read-after-write visibility through the pooled RO readers.
-
-A pooled read-only reader is a snapshot-at-open. The pool's staleness
-generation used to be bumped only by corpus-count-changing writes
-(insert-flush / pending-row paths), so a plain UPDATE — provenance append,
-reinforcement, tombstone flip — left every warm reader serving the pre-write
-field values indefinitely. The writer connection now signals EVERY mutating
-statement (and every commit) to all pools registered for the store path, so
-the next borrow refreshes the snapshot.
-
-Every store here lives under ``tmp_path`` — never a real or prod store.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -73,7 +61,6 @@ def _warm_reader(store: MemoryStore, record_id) -> None:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_update_visible_after_warm_reader(driver, tmp_path: Path, monkeypatch):
-    """The exact stale-read shape: read (warm a reader), UPDATE, read again."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     r = _insert_flushed(store, "write-visibility-target")
@@ -90,7 +77,6 @@ def test_update_visible_after_warm_reader(driver, tmp_path: Path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_raw_writer_update_visible_through_ro_conn(driver, tmp_path: Path, monkeypatch):
-    """A raw UPDATE through db._conn must invalidate pooled readers too."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     r = _insert_flushed(store, "raw-update-target")
@@ -115,7 +101,6 @@ def test_raw_writer_update_visible_through_ro_conn(driver, tmp_path: Path, monke
 def test_second_store_instance_write_invalidates_first_pool(
     driver, tmp_path: Path, monkeypatch
 ):
-    """Cross-instance in-process: a write via instance B refreshes A's readers."""
     _select_driver(driver, monkeypatch)
     store_a = MemoryStore(path=tmp_path)
     r = _insert_flushed(store_a, "cross-instance-target")

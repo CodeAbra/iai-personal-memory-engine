@@ -1,10 +1,3 @@
-"""Bounded proof that `child_worker_rss_probe` runs and produces a parseable
-decomposition. This asserts SHAPE, not a byte-count threshold -- the numbers
-are diagnostic input, not a pass/fail gate. Single-file, well under
-the 300s budget at this bounded N; the heavier N=3000/8000 anchor runs are
-opt-in (`--runslow`), and the full N=15000/30000 sweep is a manual background
-step (see `tests/rss_rca/child_worker_rss_probe.py`'s module docstring).
-"""
 from __future__ import annotations
 
 import pytest
@@ -39,8 +32,6 @@ def test_probe_emits_full_decomposition_at_bounded_n() -> None:
     )
     assert real_spawn.get("child_rss_delta_mib") is not None
 
-    # Divergence must be surfaced (comparable) whenever both sides produced a
-    # positive number -- absence here would mean the check silently no-oped.
     divergence = summary["divergence"]
     assert divergence.get("comparable") is True, (
         f"arm(i)/arm(iii) divergence check did not run: {divergence}"
@@ -49,7 +40,6 @@ def test_probe_emits_full_decomposition_at_bounded_n() -> None:
 
 @pytest.mark.perf
 def test_probe_at_n3000_and_n8000() -> None:
-    """Heavier anchor points, opt-in (`--perf`), out of the default gate."""
     for n in (3000, 8000):
         summary = run_all_arms(n, timeout_sec=280.0)
         assert summary["staged"].get("ok") is True

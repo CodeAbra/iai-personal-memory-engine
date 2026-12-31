@@ -1,9 +1,3 @@
-"""Shared retire/resolve seam for standing-order directives.
-
-Both the CLI `directive remove` handler and the drain-worker REMOVE-marker
-path retire through `retire_directive()` -- one write path, one cache
-refresh, so every flip stays consistent across callers and drivers.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -27,11 +21,6 @@ class ResolveResult:
 
 
 def iter_live_directives(store: MemoryStore) -> "list[tuple[str, UUID, str]]":
-    """Ordered (short_id, record_id, text) triples for live directives.
-
-    short_id is the first 8 hex chars of the record's dashless UUID --
-    stable because it derives from the immutable id, not list position.
-    """
     from iai_mcp.session import _live_directive_ids
 
     ids = _live_directive_ids(store)
@@ -59,10 +48,6 @@ def _all_record_ids(store: MemoryStore) -> "list[UUID]":
 
 
 def resolve_directive_short_id(store: MemoryStore, token: "str | None") -> ResolveResult:
-    """Resolve `token` (a full UUID or a short-id prefix) against live
-    directives first, then against all records so the CLI/drain caller can
-    distinguish an already-retired id from a genuinely unknown one.
-    """
     token_norm = (token or "").strip().lower().replace("-", "")
     if not token_norm:
         return ResolveResult(ResolveOutcome.UNKNOWN)
@@ -81,11 +66,6 @@ def resolve_directive_short_id(store: MemoryStore, token: "str | None") -> Resol
 
 
 def retire_directive(store: MemoryStore, record_id: UUID) -> None:
-    """Flip `directive` -> False for one record, then synchronously refresh
-    the directive cache from the store root -- never `tombstoned_at`, never
-    `live`. Same shape as `retrieve.contradict()` and
-    `migrate/_directive_sweep.py::sweep_phantom_directives`.
-    """
     flush_record_buffer(store)
     tbl = store.db.open_table(RECORDS_TABLE)
     tbl.update(
@@ -95,8 +75,6 @@ def retire_directive(store: MemoryStore, record_id: UUID) -> None:
 
     from iai_mcp.directive_cache import write_directives_cache
 
-    # Derived from the store root, not the bare default -- a bare call would
-    # write the operator's real ~/.iai-mcp cache even during a tmp-store test.
     cache_path = store.root / ".directives.cached.md"
     write_directives_cache(store, cache_path=cache_path)
 

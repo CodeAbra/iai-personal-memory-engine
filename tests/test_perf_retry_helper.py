@@ -1,8 +1,3 @@
-"""The perf-tripwire retry contract: one assertion miss is absorbed on a
-fresh store, two consecutive misses stay red, and non-assertion errors
-propagate immediately — the helper must never convert a crash into a
-retry.
-"""
 from __future__ import annotations
 
 import pytest

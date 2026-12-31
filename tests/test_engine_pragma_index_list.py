@@ -1,10 +1,3 @@
-"""PRAGMA index_list parity: engine rows match the stdlib sqlite3 oracle.
-
-Scope: explicitly created indexes only. sqlite3 additionally materialises
-``sqlite_autoindex_*`` rows for UNIQUE column constraints; the engine enforces
-uniqueness without autoindex rows, so those oracle rows are filtered before
-comparison.
-"""
 from __future__ import annotations
 
 import sqlite3

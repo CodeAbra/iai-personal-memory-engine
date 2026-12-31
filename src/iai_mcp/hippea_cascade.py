@@ -56,7 +56,7 @@ async def _install_warm(records: list) -> int:
                 if rid is not None:
                     _warm_lru[rid] = rec
                     inserted += 1
-            except Exception as exc:  # noqa: BLE001 -- never let a bad record crash the warmer
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("install_warm_failed", extra={"err": str(exc)[:80]})
                 continue
     return inserted

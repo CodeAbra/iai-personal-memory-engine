@@ -24,14 +24,7 @@ def step_embedding_integrity(
 
         store = self._store
 
-        # The identity-guarded embedder drives BOTH lanes on success. On an
-        # identity mismatch Lane B is skipped — comparing a stored vector
-        # against an unconfirmed embedder identity could migrate a good vector
-        # into the wrong space. Lane A re-resolves with the guard bypassed: a
-        # zero vector is "no answer was ever written", not "a different model's
-        # answer", so any resolvable embedder filling it is a strict
-        # improvement even under an unconfirmed identity. The bypass is for
-        # Lane A write-back only and must never widen to Lane B.
+        # The bypass is for Lane A write-back only and must never widen to Lane B.
         embedder: Any = None
         embedder_for_zero_lane: Any = None
         try:
@@ -48,7 +41,7 @@ def step_embedding_integrity(
                 embedder_for_zero_lane = embedder_for_store(
                     store, allow_identity_mismatch=True,
                 )
-            except Exception as exc2:  # noqa: BLE001 -- detection still runs
+            except Exception as exc2:  # noqa: BLE001
                 logger.info(
                     "embed_integrity: bypassed embedder also unavailable (%s); "
                     "zero lane detects only this cycle",
@@ -62,11 +55,6 @@ def step_embedding_integrity(
             interrupt_check=interrupt_check,
         )
 
-        # info only when everything found this cycle was healed and no operator
-        # signal is pending; warning whenever something was found-but-not-healed
-        # (mass mismatch, a low-sample defer, an unresolvable embedder, a skipped
-        # or deferred drift lane, or a budget-truncated write-back) — anything
-        # carrying rows into the next cycle.
         fully_healed = (
             result.get("zero_found", 0) == result.get("zero_healed", 0)
             and result.get("sample_flagged", 0) == result.get("sample_healed", 0)
@@ -85,12 +73,12 @@ def step_embedding_integrity(
                 {**result, "step": SleepStep.EMBEDDING_INTEGRITY.name},
                 severity=severity,
             )
-        except Exception as exc:  # noqa: BLE001 -- telemetry is best-effort
+        except Exception as exc:  # noqa: BLE001
             logger.debug("embed_integrity_selfheal event write failed: %s", exc)
 
         return True, result
 
-    except Exception as exc:  # noqa: BLE001 -- step must not crash the pipeline
+    except Exception as exc:  # noqa: BLE001
         logger.warning(
             "embedding_integrity step failed: %s", exc, exc_info=True,
         )

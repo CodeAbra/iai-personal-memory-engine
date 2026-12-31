@@ -70,49 +70,28 @@ L0_BUDGET_TOKENS = 80
 L1_BUDGET_TOKENS = 200
 L2_PER_COMMUNITY_TOKENS = 50
 L2_COMMUNITY_CAP = 7
-# Selection is always keyed to the legacy (verbose) line cost, never to the
-# compact-label render cost -- raising this over-admits, lowering it drops
-# records. IAI_MCP_RICH_CLUB_COMPACT_LABEL only swaps which label gets
-# EMITTED for an already-selected record; it never changes the budget.
 RICH_CLUB_BUDGET_TOKENS = 1500
 RICH_CLUB_CLS_SUMMARY_CAP = 30
 _RICH_CLUB_DEEP_BUDGET_TOKENS = 2000
 TOTAL_CACHED_BUDGET = 2000
 DYNAMIC_TAIL_TOKENS = 1000
 SESSION_START_TOTAL_BUDGET_TOKENS = TOTAL_CACHED_BUDGET + DYNAMIC_TAIL_TOKENS
-# Eager floor for wake_depth=minimal: non-empty but well under the
-# standard branch's _l1_segment default of 10 -- minimal must never serve
-# less than identity + a small critical-facts sample, but must stay
-# cheaper than standard.
 MINIMAL_FLOOR_MAX_RECORDS = 3
 
 L0_RECORD_UUID = UUID("00000000-0000-0000-0000-000000000001")
 
 SESSION_START_CACHE_MAX_CHARS: int = 10_000
 
-# Marker vocabulary appended AFTER format_payload_as_markdown returns, by
-# every downstream serve site: cli/_capture.py::cmd_session_start appends
-# HEALTHY to a live-composed payload; the recall hook's stale_suffix
-# appends STALE to a served cache (hardcoded there in shell, guarded
-# against drift by a hook-parsing test). The reserve is sized to the
-# LARGER of the two so the trim below leaves headroom for whichever
-# suffix a caller ends up appending.
 SESSION_START_MARKER_HEALTHY = "[iai-mcp memory: HEALTHY]"
 SESSION_START_MARKER_STALE = "[iai-mcp memory: STALE]"
 SESSION_START_MARKER_RESERVE_BYTES = max(
     len(f"\n\n{SESSION_START_MARKER_HEALTHY}".encode("utf-8")),
     len(f"\n\n{SESSION_START_MARKER_STALE}".encode("utf-8")),
 )
-# Effective ceiling the priority trim targets, measured in UTF-8 BYTES --
-# not chars -- because the recall hook enforces its own cap via `head -c`,
-# a byte count; a char-only reserve would still let multi-byte punctuation
-# (em dash, ellipsis) push the byte length past that cap undetected.
 SESSION_START_EFFECTIVE_CHAR_CAP_BYTES = (
     SESSION_START_CACHE_MAX_CHARS - SESSION_START_MARKER_RESERVE_BYTES
 )
 
-# Per-turn refresh delta contract: the renderer must fit inside this ceiling
-# instead of re-injecting the full session-start brief on every advance.
 DELTA_MAX_TOKENS: int = 500
 K_DELTA: int = 12
 
@@ -170,14 +149,7 @@ _COMPACT_LABEL_ENTITY_CHAR_CAP = 40
 
 
 def _compact_aaak_label(tier: str, tags: list[str]) -> str:
-    # Render-site transform built directly from record fields -- never from
-    # a generate-then-reparse round trip through generate_aaak_index, so a
-    # tag/entity value containing '/' can't mis-split into a spoofed field.
     wing = _TIER_TO_WING.get(tier, "?")
-    # Capped by BOTH count and character length: a handful of long entity
-    # names can grow the joined string past the shared 88-char aaak
-    # truncation guard just as easily as too many short ones, at which
-    # point the compact form no longer saves anything over the legacy one.
     all_entities = [t[len("entity:"):] for t in tags if t.startswith("entity:")]
     entities = all_entities[:_COMPACT_LABEL_ENTITY_CAP]
     if not entities:
@@ -201,18 +173,12 @@ def _l0_segment(store: MemoryStore) -> str:
     rec = _fetch_record(store, L0_RECORD_UUID)
     if rec is None:
         return ""
-    # Regenerate at display: the stored index freezes the room at mint
-    # time, while community stamping may have landed since.
     aaak = _display_aaak(rec)
     cleaned = _clean_surface(rec.literal_surface)[:200]
     return f"{aaak}\n{cleaned}"
 
 
 def _pinned_hi_detail_ids(store: MemoryStore) -> "list[UUID]":
-    """Id-only predicate scan on plain columns — the pinned set is tiny and
-    the composer must never materialize the corpus (this runs inside the
-    per-message refresh RPC; a full decrypt sweep at 35k records took
-    minutes and presented as a hung daemon)."""
     db = store.db
     with db._conn_lock:
         rows = db._conn.execute(
@@ -255,8 +221,6 @@ def _l1_segment(store: MemoryStore, max_records: int = 10) -> str:
 
 
 def _live_directive_ids(store: MemoryStore) -> "list[UUID]":
-    """Plain-column scan, no embedding/cue/rank/similarity gate -- directives
-    must survive every wake_depth including minimal."""
     db = store.db
     with db._conn_lock:
         rows = db._conn.execute(
@@ -274,8 +238,6 @@ def _live_directive_ids(store: MemoryStore) -> "list[UUID]":
 
 
 def render_directive_segment(store: MemoryStore) -> str:
-    """Renders the full accepted set with no truncation -- the capture-time
-    budget gate already bounds it; a cut here would silently drop an order."""
     if os.environ.get("IAI_MCP_DIRECTIVES_OFF") == "1":
         return ""
     try:
@@ -300,17 +262,7 @@ def render_directive_segment(store: MemoryStore) -> str:
 
 
 def render_live_state_segment(*, fold_sensory: bool = True) -> str:
-    """Narrow session-continuity render from the process-global focal task:
-    goal + focus + next_action only, never subgoals/hypotheses/results/raw
-    sensory. Reads the GLOBAL focal task (no session_id) -- the composer's
-    session_id is a placeholder on the daemon's cached fast path and must
-    never scope this read. No store/embedding/cue/rank/similarity gate.
-
-    fold_sensory is threaded straight to working_tier.read_task -- this
-    render itself reads only goal/focus/next_action either way, so
-    fold_sensory=False changes no output, only whether the read holds
-    read_task's lock across the (unused here) sensory-tail disk fold.
-    """
+    """Reads the GLOBAL focal task (no session_id) -- the composer's session_id is a placeholder on the daemon's cached fast path and must never scope this read."""
     from iai_mcp import working_tier
 
     entry = working_tier.read_task(fold_sensory=fold_sensory)
@@ -340,20 +292,11 @@ def _agent_model_prefix(model: str | None) -> str:
 
 
 def render_agent_registry_segment(now: datetime | None = None) -> str:
-    """Direct, lock-free, fail-soft read of the running-agent registry in
-    daemon_state.json -- no store, no embedding/cue/rank/similarity gate,
-    off the awake-recall critical path.
-
-    Filters to status=='pending' AND spawned_at within
-    RUNNING_AGENT_TTL_HOURS at READ TIME: a /clear scenario fires no
-    subsequent write to trigger prune_stale_agents, so an abandoned pending
-    agent must never render as active. A completed entry never renders.
-    """
     from iai_mcp.daemon_state import RUNNING_AGENT_TTL_HOURS, load_state
 
     try:
         state = load_state()
-    except Exception:  # noqa: BLE001 -- registry render must never break the payload
+    except Exception:  # noqa: BLE001
         return ""
     agents = state.get("running_agents")
     if not isinstance(agents, dict) or not agents:
@@ -410,11 +353,6 @@ def _continuity_cache_path(store: Any) -> Path:
 
 
 def clear_continuation_marker_paths(base: "Path | str") -> list[Path]:
-    """Every per-session /clear-continuation marker under base, matching the
-    exact glob the SessionStart hook writes to
-    (".session-clear-continuation.<sid>") -- reused by the daemon's
-    boot-time invalidation sweep so the pattern is defined in exactly one
-    place."""
     try:
         return sorted(Path(base).glob(".session-clear-continuation.*"))
     except OSError:
@@ -429,8 +367,6 @@ def _live_state_block_is_substantive(block: str) -> bool:
 
 
 def _extract_sentinel_block(text: str, name: str) -> str:
-    """Inner content between <name> and </name> (first well-formed pair),
-    or "" if the pair is absent/malformed."""
     open_tag = f"<{name}>"
     close_tag = f"</{name}>"
     start = text.find(open_tag)
@@ -444,10 +380,6 @@ def _extract_sentinel_block(text: str, name: str) -> str:
 
 
 def _resanitize_preserved_live_state(block: str) -> str:
-    """A block re-read from disk may predate a marker-stripping fix; only
-    re-use lines matching the exact fold-free shape this renderer emits,
-    and reject any surviving marker-tag punctuation -- never launder disk
-    content back into the file unexamined."""
     lines: list[str] = []
     for line in block.splitlines():
         if not (
@@ -462,37 +394,33 @@ def _resanitize_preserved_live_state(block: str) -> str:
     return "\n".join(lines)
 
 
+def _replace_private(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def drop_from_continuity_cache(store: Any, text: str) -> None:
+    path = _continuity_cache_path(store)
+    quoted = _clean_surface(text)
+    quoting = {f"{name}: {quoted}" for name in ("goal", "focus", "next action")}
+    if not path.exists():
+        return
+    try:
+        was = path.stat()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        kept = [line for line in lines if line not in quoting]
+        if kept != lines:
+            _replace_private(path, "\n".join(kept) + "\n")
+            os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
+    except OSError as exc:
+        logger.warning("continuity file not cleaned after a hide: %s", exc)
+
+
 def write_continuity_cache(
     store: Any, *, allow_downgrade: bool = False, session_id: str | None = None,
 ) -> None:
-    """Write the ONE session-agnostic eager continuity file: a live-state
-    block (phase/step, rendered fold-free) then an agent-registry block
-    (pending agents), each independently sentinel-delimited. Mirrors the
-    working-tier snapshot's atomic tmp+chmod(0600)+os.replace idiom, resolved
-    under the same store root. Nothing precedes the first open sentinel; an
-    empty segment writes its sentinel pair with no inner lines.
-
-    A thin park-then-reopen (a task switch that opens a fresh, still-empty
-    entry) must never clobber a substantive live-state block already on
-    disk -- the eager file is the sole reconstruction source across a
-    /clear, and the new session's own entry has no next_action yet.
-    allow_downgrade=True bypasses this guard for an explicit close or an
-    explicit caller-cleared focus/next_action, where an empty block IS the
-    new ground truth.
-
-    When session_id is a real (non-"-") id, a sidecar records the last
-    writer's session so a reader from a different session can refuse this
-    shared file (fail open when either side is unknown) -- the sidecar is
-    stamped only on the path where the cache body actually changes, never
-    on the no-op refresh. "-" is this codebase's own sentinel for "no known
-    session id"; a body-changing write with that sentinel unlinks the
-    sidecar instead of stamping it, so a reader sees "absent -> unknown ->
-    fail open" rather than a stale prior owner's id attributed to content
-    that owner never wrote. session_id=None means the caller has no session
-    opinion at all (e.g. an agent-registry-only update) -- it must leave any
-    existing sidecar attribution untouched, never unlink it as a side effect
-    of a body change it didn't cause.
-    """
     path = _continuity_cache_path(store)
     live_state = render_live_state_segment(fold_sensory=False)
     agent_registry = render_agent_registry_segment()
@@ -526,9 +454,6 @@ def write_continuity_cache(
     text = "\n".join(lines) + "\n"
 
     if existing_text == text and path.exists():
-        # mtime means "last confirmed current," not "last content change" --
-        # a stable, unchanging monotropic session must not read as stale
-        # once RUNNING_AGENT_TTL_HOURS of identical content has elapsed.
         try:
             os.utime(path, None)
         except OSError:
@@ -536,22 +461,13 @@ def write_continuity_cache(
         return
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _replace_private(path, text)
 
     state_path = path.with_name(path.name.replace(".cached.md", ".state.json"))
     if session_id and session_id != "-":
-        state_tmp = state_path.with_name(state_path.name + ".tmp")
-        state_tmp.write_text(json.dumps({"session_id": session_id}), encoding="utf-8")
-        os.chmod(state_tmp, 0o600)
-        os.replace(state_tmp, state_path)
+        _replace_private(state_path, json.dumps({"session_id": session_id}))
     elif session_id == "-":
         state_path.unlink(missing_ok=True)
-    # session_id is None: caller has no session context to assert -- leave
-    # any existing sidecar attribution untouched.
-
 
 def _l2_segments(
     store: MemoryStore,
@@ -567,7 +483,7 @@ def _l2_segments(
         for mid in assignment.mid_regions.get(cid, [])[:3]
     ]
     try:
-        by_uuid = store.get_batch(member_ids)
+        by_uuid = store.get_batch(member_ids, live_only=True)
     except (OSError, RuntimeError, ValueError):
         return []
 
@@ -606,21 +522,13 @@ def _rich_club_admission(
     budget: int,
     now: datetime | None = None,
 ) -> list[tuple[UUID, MemoryRecord, str, str, str]]:
-    # `now` is injectable so a caller threading its own value observes the
-    # same age snapshot the render uses -- required for callers that must
-    # compare two passes without a clock-read race between them.
     if not rich_club:
         return []
     try:
-        by_uuid = store.get_batch(rich_club)
+        by_uuid = store.get_batch(rich_club, live_only=True)
     except (OSError, RuntimeError, ValueError):
         return []
 
-    # Decay re-ranks WITHIN this pre-selected set only -- a node the caller
-    # never included can never be admitted here. Incoming list position is
-    # the only centrality proxy this layer has (raw scores are not passed
-    # through), so it's blended with staleness the same way richclub.py
-    # blends the raw centrality float.
     from iai_mcp.pipeline import _age_penalty
 
     club_size = len(rich_club)
@@ -629,9 +537,6 @@ def _rich_club_admission(
         idx, uid = indexed
         rec = by_uuid.get(uid)
         decay = _age_penalty(rec.created_at) if rec is not None else 1.0
-        # Missing/fully-decayed nodes all collapse to key 0.0; Python's
-        # stable sort then keeps their ORIGINAL relative order even under
-        # reverse=True -- not reversed among themselves.
         return (club_size - idx) * (1.0 - decay)
 
     rich_club = [uid for _, uid in sorted(enumerate(rich_club), key=_decay_key, reverse=True)]
@@ -648,10 +553,6 @@ def _rich_club_admission(
             continue
         age = age_label(rec.created_at, now)
         age_part = f" ({age})" if age else ""
-        # Selection is always keyed to the legacy (verbose) line cost, after
-        # the same 88-char truncation the render applies -- so the admitted
-        # set is identical to the pre-compaction render at any corpus size.
-        # The toggle only changes what gets EMITTED, never what gets picked.
         legacy_aaak = generate_aaak_index(rec)
         if len(legacy_aaak) > 88:
             legacy_aaak = legacy_aaak[:88] + "…"
@@ -701,7 +602,7 @@ def _candidate_session_id(rec: object) -> str:
             if isinstance(entry, dict) and entry.get("session_id"):
                 return str(entry["session_id"])
         return str(getattr(rec, "session_id", "") or "")
-    except Exception:  # noqa: BLE001 -- attribution must never break the payload
+    except Exception:  # noqa: BLE001
         return ""
 
 
@@ -714,15 +615,12 @@ def _model_label(rec: object) -> str:
             model = normalize_model(value)
             if model:
                 return f"[model:{model}] "
-    except Exception:  # noqa: BLE001 -- attribution must never break the payload
+    except Exception:  # noqa: BLE001
         pass
     return ""
 
 
 def _origin_label(rec: object) -> str:
-    # Ambient feeds mix every session and project; an unlabeled line reads as
-    # "my recent work" and a parallel session's thread gets adopted as this
-    # one's. The label names the origin so the model can attribute, not guess.
     model_label = _model_label(rec)
     try:
         prov = getattr(rec, "provenance", None) or []
@@ -744,7 +642,7 @@ def _origin_label(rec: object) -> str:
             sid = str(getattr(rec, "session_id", "") or "")
         if sid and sid != "-":
             return f"[s:{sid[:6]}] {model_label}"
-    except Exception:  # noqa: BLE001 -- labels must never break the payload
+    except Exception:  # noqa: BLE001
         pass
     return model_label
 
@@ -755,10 +653,6 @@ def _recent_thread_segment(
     max_records: int = 5,
     pending_live_events: "list | None" = None,
 ) -> str:
-    # Recent-N via the ordered top-K fast path; the composer runs inside the
-    # per-message refresh RPC and must never materialize the corpus (a full
-    # decrypt sweep at 35k records took minutes and presented as a hung
-    # daemon). Pending-event dedup goes through the indexed tag lookup.
     try:
         records = store._recent_user_turns_candidate_rows(max(4 * max_records, 40))
     except (OSError, RuntimeError, ValueError, AttributeError):
@@ -798,9 +692,6 @@ def _recent_thread_segment(
                 model=ev.get("model"),
             ))
 
-    # Composite reuses the shared decay + salience helpers -- getattr is
-    # load-bearing here: candidates mix MemoryRecord and _PendingTurn, and
-    # _PendingTurn's __slots__ carries no salience_level.
     from iai_mcp import rank_boost
     from iai_mcp.pipeline import _age_penalty
 
@@ -818,8 +709,6 @@ def _recent_thread_segment(
     for r in candidates:
         if len(lines) >= max_records:
             break
-        # Procedural chunks are indexed/reachable but never served as
-        # visible text -- mirrors core._passes_mode_filter.
         if r.tier == "procedural":
             continue
         cleaned = _clean_surface(r.literal_surface)
@@ -833,8 +722,6 @@ def _recent_thread_segment(
 
 
 def _norm_delta_ts(ts: "datetime | str") -> str:
-    # Same fail-open UTC-normalize compare idiom the RPC uses on the caller
-    # watermark, extended to accept the datetime rows the delta read returns.
     try:
         dt = ts if isinstance(ts, datetime) else datetime.fromisoformat(
             str(ts).replace("Z", "+00:00").replace(" ", "T")
@@ -852,10 +739,6 @@ def render_session_delta(
     *,
     session_id: str = "-",
 ) -> str:
-    """Per-turn delta: only records newer than watermark, in the
-    recent-thread line format, under one header — never the static
-    session-start blocks (those already shipped once at session start).
-    """
     fetch_k = max(4 * K_DELTA, 40)
     try:
         rows = store._recent_user_turns_candidate_rows(fetch_k)
@@ -919,12 +802,8 @@ def render_session_delta(
         r_norm = _norm_delta_ts(r.created_at)
         if watermark_norm and r_norm <= watermark_norm:
             continue
-        # The delta is cross-session memory: the caller's own turns are
-        # already in its context and would only echo back.
         if session_id != "-" and _candidate_session_id(r) == session_id:
             continue
-        # Procedural chunks are indexed/reachable but never served as
-        # visible text -- mirrors core._passes_mode_filter.
         if r.tier == "procedural":
             continue
         cleaned = _clean_surface(r.literal_surface)
@@ -1184,9 +1063,6 @@ def _trim_priority(
     *,
     still_over,
 ) -> tuple[list[str], str, str]:
-    # Priority order: rich-club -> L2 (whole tail segments) -> recent-thread.
-    # Directives/live-state are the last resort and are never touched here
-    # (render_directive_segment's no-self-truncation contract).
     if rich_club:
         rc_lines = rich_club.split("\n")
         while rc_lines and still_over(l2, rich_club, recent_thread):
@@ -1245,9 +1121,6 @@ def _assemble_markdown(
             "starting points, not current truth; the older an item, the more "
             "it deserves re-verification (memory_recall or any other tool)._"
         )
-    # Notify-only, cache-only: the session-start path never touches the
-    # network — the daemon's tick keeps this cache fresh. An empty payload
-    # stays empty: the notice rides real content, never travels alone.
     if blocks:
         try:
             from iai_mcp.version_check import pending_update_line
@@ -1255,15 +1128,9 @@ def _assemble_markdown(
             _upd = pending_update_line()
             if _upd:
                 blocks.append(f"_{_upd}_")
-        except Exception:  # noqa: BLE001 — an update notice must never break recall
+        except Exception:  # noqa: BLE001
             pass
     text = "\n\n".join(blocks)
-    # Leading placement is load-bearing: every downstream truncation (daemon
-    # cache write, CLI hook cap, shell head -c) cuts from the end, so only
-    # fixed-position leading lines survive all three. Rides real content
-    # only, per the update-notice precedent above. source_watermark, when
-    # present, is always line 1; wake_depth follows immediately after so a
-    # hook can anchor a parse to each marker's own fixed line.
     marker_lines: list[str] = []
     if source_watermark:
         marker_lines.append(f"<!-- iai-mcp:source_watermark={source_watermark} -->")
@@ -1296,8 +1163,6 @@ def format_payload_as_markdown(payload: "SessionStartPayload | dict") -> str:
         source_watermark = payload.source_watermark
         wake_depth = payload.wake_depth
 
-    # Strict no-op below threshold: `still_over` is evaluated BEFORE any
-    # mutation, so a payload already under budget never enters the trim.
     token_over = _token_budget_check(l0, l1, directives, live_state, source_watermark, wake_depth)
     if token_over(l2, rich_club, recent_thread):
         l2, rich_club, recent_thread = _trim_priority(l2, rich_club, recent_thread, still_over=token_over)
@@ -1307,12 +1172,6 @@ def format_payload_as_markdown(payload: "SessionStartPayload | dict") -> str:
                 extra={"budget": SESSION_START_TOTAL_BUDGET_TOKENS},
             )
 
-    # SESSION_START_CACHE_MAX_CHARS mirrors a confirmed hard external Claude
-    # Code SessionStart-hook output limit (10,000 chars). The same priority
-    # order bounds the payload to SESSION_START_EFFECTIVE_CHAR_CAP_BYTES --
-    # that ceiling already reserves the largest marker suffix a downstream
-    # caller appends (HEALTHY/STALE), so the naive tail-chops those callers
-    # apply on top (CLI hook cap, recall hook's `head -c`) never fire.
     char_over = _char_budget_check(l0, l1, directives, live_state, source_watermark, wake_depth)
     if char_over(l2, rich_club, recent_thread):
         l2, rich_club, recent_thread = _trim_priority(l2, rich_club, recent_thread, still_over=char_over)

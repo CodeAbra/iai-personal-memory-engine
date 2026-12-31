@@ -1,30 +1,3 @@
-"""Suite-resident proof: a REAL spawned lilli daemon serves recall through
-its cold boot on an isolated store.
-
-Two prior cutover attempts failed exactly where no automated proof existed:
-an ANN-build timeout starving recall, and a wrong-key cache pre-warm
-degrading recall to zero. This module spawns a real ``python -m
-iai_mcp.daemon`` subprocess against an isolated, synthetic store and proves,
-on every suite run, that:
-
-- recall answers over the daemon's own socket while the boot preload/warm-up
-  are still running, both with the persisted column-index sidecar present
-  (the load path) and absent (the lazy-rebuild bypass-safe fallback);
-- the boot warm-up accelerator fires (and its kill-switch works);
-- a second boot of the same store is a warm-cache boot;
-- the daemon's own runtime-state file resolves under the isolated store
-  root, never the default home store, and the default store's runtime state
-  and wake signal are provably untouched by every test in this module.
-
-Every store here lives under ``tmp_path`` with its own auto-created crypto
-key — never a copy of a real store, never a passphrase-injected cache. The
-unix-domain socket itself lives under a short, separately allocated temp
-directory (never nested under ``tmp_path``): the kernel's ``sun_path`` limit
-(104 bytes on macOS) is easy to exceed under pytest's deeply nested per-test
-tmp directories, which would silently fail the bind while the daemon
-otherwise boots healthy — a wedge with no socket, not a slow boot.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -88,12 +61,6 @@ def _embedding_blob(seed: int) -> bytes:
 
 
 def _seed_records(store: MemoryStore, n: int) -> None:
-    """Insert n plain records at the real embed dim directly via SQL.
-
-    Bypasses the embedder entirely (raw float32 blobs) — the daemon still
-    embeds the recall CUE with the real Rust embedder, so record dims must
-    match.
-    """
     db = store.db
     now_iso = datetime.now(timezone.utc).isoformat()
     rows = []
@@ -152,14 +119,6 @@ def _seed_curiosity_events(store: MemoryStore, n: int) -> None:
 
 @contextlib.contextmanager
 def _lilli_driver_env():
-    """Force LILLI_STORAGE_DRIVER=lilli for the corpus build.
-
-    The spawned daemon subprocess always sets this explicitly (the isolation
-    env), so the store built here must use the same driver — building the
-    corpus under the default stdlib driver would hand the lilli daemon a
-    format it cannot open (a checksum mismatch at engine open), independent
-    of the caller's ambient shell environment.
-    """
     prev = os.environ.get("LILLI_STORAGE_DRIVER")
     os.environ["LILLI_STORAGE_DRIVER"] = "lilli"
     try:
@@ -187,12 +146,6 @@ def _sidecar_path(store_root: Path) -> Path:
 
 
 def _create_own_crypto_key(store_root: Path) -> None:
-    """Auto-create a fresh, random crypto key file for this isolated store.
-
-    Mirrors the `iai-mcp crypto init` CLI path exactly (fresh random bytes,
-    written 0o600 under the store root) — never a passphrase-derived key,
-    never a copy of any real store's key.
-    """
     import secrets
 
     from iai_mcp.crypto import KEY_BYTES, CryptoKey
@@ -202,15 +155,6 @@ def _create_own_crypto_key(store_root: Path) -> None:
 
 
 def _build_corpus(store_root: Path, *, persist_index: bool = True) -> None:
-    """Build a synthetic lilli store, close it fully, then optionally run a
-    DEDICATED final open->persist->close pass with a zero-scan load-proof.
-
-    Every buffered/deferred flush from the corpus-building store must commit
-    BEFORE any persist — a committed write after persist would advance the
-    write-generation and silently divert the daemon onto the lazy-rebuild
-    path while this fixture (and the test consuming it) would still pass,
-    proving nothing about the loaded-sidecar behavior.
-    """
     store_root.mkdir(parents=True, exist_ok=True)
     _create_own_crypto_key(store_root)
     with _lilli_driver_env():
@@ -236,8 +180,6 @@ def _build_corpus(store_root: Path, *, persist_index: bool = True) -> None:
             "the dedicated final pass must create records.colindex"
         )
 
-        # Load-proof: a throwaway fresh connection must serve an indexed read
-        # with zero full scans — the stamp provably matches before any spawn.
         proof_store = MemoryStore(path=store_root)
         proof_conn = _lilli_conn(proof_store)
         with proof_store.db._conn_lock:
@@ -258,8 +200,6 @@ def _build_corpus(store_root: Path, *, persist_index: bool = True) -> None:
 
 
 def _isolation_preflight(store_root: Path) -> None:
-    """Assert the daemon's runtime-state file resolves under the isolated
-    store root, never the default home store, BEFORE any spawn."""
     resolved = daemon_state_path(store_root)
     assert resolved == store_root / ".daemon-state.json", (
         f"daemon_state_path must resolve under the isolated store root; "
@@ -299,19 +239,6 @@ def _assert_prod_unchanged(snap: dict) -> None:
 
 @contextlib.contextmanager
 def _short_socket_dir():
-    """Allocate a short-path scratch dir for the unix-domain socket only.
-
-    The kernel's ``sun_path`` field is capped at 104 bytes on macOS — a path
-    nested under pytest's own ``tmp_path`` (itself several directories deep)
-    routinely exceeds that cap. A socket bind past the cap fails, but the
-    daemon's own boot sequence does not treat that failure as fatal, so the
-    process reaches a healthy, watchdog-monitored event loop with NO socket
-    ever bound — a silent wedge that the watchdog's own status probe cannot
-    reach either, self-killing the daemon only after the failure debounce
-    window. Using a short, independently allocated temp dir for the socket
-    (never nested under the store root or ``tmp_path``) keeps every spawn
-    well under the cap regardless of how deep the test's own tmp path is.
-    """
     d = Path(tempfile.mkdtemp(prefix="iai-sock-"))
     try:
         yield d / ".daemon.sock"
@@ -410,11 +337,6 @@ def _poll_for_file(path: Path, timeout: float) -> bool:
     return path.exists()
 
 
-# ---------------------------------------------------------------------------
-# Test 1: recall serves through the cold boot with the persisted index
-# present, and the boot warm-up accelerator fires.
-# ---------------------------------------------------------------------------
-
 def test_recall_serves_through_cold_boot_with_persisted_index(tmp_path: Path) -> None:
     store_root = tmp_path / "iso-store"
     _isolation_preflight(store_root)
@@ -446,12 +368,6 @@ def test_recall_serves_through_cold_boot_with_persisted_index(tmp_path: Path) ->
             _assert_prod_unchanged(prod_snap)
 
 
-# ---------------------------------------------------------------------------
-# Test 2: with the sidecar deleted, the daemon still boots and serves a
-# correct recall (the lazy ensure_built fallback) — correctness never
-# depends on the sidecar file.
-# ---------------------------------------------------------------------------
-
 def test_boot_without_sidecar_is_bypass_safe(tmp_path: Path) -> None:
     store_root = tmp_path / "iso-store-nosidecar"
     _isolation_preflight(store_root)
@@ -470,11 +386,6 @@ def test_boot_without_sidecar_is_bypass_safe(tmp_path: Path) -> None:
             _teardown(proc)
             _assert_prod_unchanged(prod_snap)
 
-
-# ---------------------------------------------------------------------------
-# Test 3: the warm-up kill-switch (IAI_MCP_BOOT_WARMUP_OFF=1) is honored
-# end-to-end — recall still works, and no warm-up sidecar is ever written.
-# ---------------------------------------------------------------------------
 
 def test_warmup_kill_switch_end_to_end(tmp_path: Path) -> None:
     store_root = tmp_path / "iso-store-killswitch"
@@ -503,12 +414,6 @@ def test_warmup_kill_switch_end_to_end(tmp_path: Path) -> None:
             _assert_prod_unchanged(prod_snap)
 
 
-# ---------------------------------------------------------------------------
-# Test 4: a second boot of the same isolated store is a warm-cache boot —
-# the runtime graph cache and the persisted column index both survive across
-# boots, and the second boot still serves a correct recall.
-# ---------------------------------------------------------------------------
-
 def test_warm_second_boot(tmp_path: Path) -> None:
     store_root = tmp_path / "iso-store-warmboot"
     _isolation_preflight(store_root)
@@ -516,8 +421,6 @@ def test_warm_second_boot(tmp_path: Path) -> None:
 
     _build_corpus(store_root, persist_index=True)
 
-    # Boot 1: cold. Wait for the runtime graph cache to appear (the
-    # background build writes it), then a clean teardown.
     with _short_socket_dir() as socket_path:
         proc = _spawn_daemon(store_root, socket_path)
         try:
@@ -534,12 +437,6 @@ def test_warm_second_boot(tmp_path: Path) -> None:
             _teardown(proc)
             _assert_prod_unchanged(prod_snap)
 
-    # Boot 2: same store. The warm-cache precondition (cache file presence)
-    # held from boot 1; boot 2 must still serve a correct recall. The
-    # persisted column index also survives across boots (re-emitted by the
-    # sleep cadence, not consumed by a boot) — presence + recall correctness
-    # is the observable contract here, not a zero-scan assertion (boot 1's
-    # own recall traffic may legitimately have staled its generation stamp).
     with _short_socket_dir() as socket_path2:
         proc2 = _spawn_daemon(store_root, socket_path2)
         try:

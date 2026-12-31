@@ -41,14 +41,6 @@ def _count_iai_mcp_processes() -> dict[str, int]:
     return counts
 
 def _daemon_pids_on_socket(sock_path: Path) -> set[int]:
-    """Return PIDs of iai_mcp.daemon processes bound to exactly this socket.
-
-    Scoped by the test's own unique socket path so the count ignores the
-    always-warm production daemon and any daemon from another test/session that
-    happens to start or exit during the window — those bind different sockets.
-    A daemon spawned by the sub-agent path would bind THIS socket, so the count
-    still detects a real singleton violation.
-    """
     target = str(sock_path)
     res = subprocess.run(
         ["lsof", "-U", "-F", "pn"],
@@ -240,11 +232,6 @@ def test_subagent_spawns_zero_new_processes(built_wrapper, tmp_path):
             f"(before={before['core']} after={after['core']} delta={core_delta})"
         )
 
-        # Scope the singleton check to daemons bound to THIS test's socket so an
-        # unrelated daemon (the production daemon, or another test's) starting or
-        # exiting during the window cannot perturb the count. A sub-agent that
-        # wrongly spawned its own daemon would bind this same socket and appear
-        # as a new PID here.
         new_daemons = after_daemons - before_daemons
         assert not new_daemons, (
             f"singleton violated: sub-agent path spawned an extra daemon on "

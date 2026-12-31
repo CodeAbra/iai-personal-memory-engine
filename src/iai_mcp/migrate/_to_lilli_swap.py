@@ -1,16 +1,3 @@
-"""In-place swap of a verified native copy into the live store root.
-
-Closes the gap between "a verified native copy exists" (``migrate_sqlite_to_lilli``
-+ ``verify_store_equality``) and "the daemon now runs on it": replaces only the
-``hippo/`` subdirectory inside the live store root, so a root-level crypto key
-file never moves and the staging tree (also inside the live root by default)
-makes the final rename same-filesystem by construction.
-
-Dry-run by default; refuses loudly rather than racing a live daemon or
-clobbering an existing backup. The function has no process authority -- a
-blocker names the sanctioned stop/start commands as text; it never calls them.
-"""
-
 from __future__ import annotations
 
 import json
@@ -29,11 +16,6 @@ LOCK_FILE_NAME = ".swap.lock"
 
 
 def _device_id(path: Path) -> int:
-    """The filesystem device id for ``path`` (or its nearest existing parent).
-
-    A named seam so a test can force a cross-filesystem refusal without a
-    second real filesystem.
-    """
     probe = path
     while not probe.exists():
         probe = probe.parent
@@ -45,11 +27,6 @@ def _same_filesystem(live_root: Path, staging_root: Path) -> bool:
 
 
 def _rename(src: Path, dst: Path) -> None:
-    """The atomic rename primitive both swap renames go through.
-
-    A named seam so a test can key a controlled failure on the destination
-    argument alone -- the predicate that is unique to the second swap rename.
-    """
     os.replace(str(src), str(dst))
 
 
@@ -62,13 +39,6 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _write_marker(live_root: Path) -> Path:
-    """Write the swap-in-progress marker at the live ROOT, atomically.
-
-    Root-level placement is load-bearing: the first rename moves the whole
-    hippo/ subdirectory to the dated backup, so a marker written inside it
-    would ride into the backup and be absent from the live root for exactly
-    the interval it exists to cover.
-    """
     marker = live_root / MARKER_FILE_NAME
     payload = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -86,12 +56,6 @@ def _write_marker(live_root: Path) -> Path:
 
 
 def _read_marker(live_root: Path) -> Optional[dict]:
-    """The marker's recorded fields, or ``None`` when no marker is present.
-
-    An unreadable or non-JSON marker still counts as present -- it returns a
-    dict with ``malformed=True`` rather than ``None``, so a caller can never
-    mistake "cannot parse this" for "nothing is here."
-    """
     marker = live_root / MARKER_FILE_NAME
     if not marker.exists():
         return None
@@ -109,8 +73,6 @@ def _read_marker(live_root: Path) -> Optional[dict]:
 
 
 def _remove_marker(live_root: Path) -> None:
-    """Remove the marker this swap itself wrote -- the last step of the
-    mutation window. Never called by anything but the swap that wrote it."""
     marker = live_root / MARKER_FILE_NAME
     try:
         marker.unlink()
@@ -119,11 +81,6 @@ def _remove_marker(live_root: Path) -> None:
 
 
 def refuse_if_marker_present(live_root: str | Path) -> Optional[str]:
-    """A store root carrying the swap marker -> an operator-facing refusal
-    reason; a root without one -> ``None``. Never deletes the marker -- a
-    marker found here means a swap was interrupted, and clearing it is an
-    operator decision, never an automatic repair.
-    """
     root = Path(live_root)
     info = _read_marker(root)
     if info is None:
@@ -170,10 +127,6 @@ def _prepare_swap_plan(
     dst_root: str | Path | None,
     probe: Callable[[], "int | None"],
 ) -> dict:
-    """Sniff the on-disk format and, for a legacy store, resolve the staging
-    and backup paths and compute every blocker. Read-only, no filesystem
-    write.
-    """
     from iai_mcp.hippo._db import _resolve_effective_driver
 
     plan: dict = {
@@ -187,7 +140,6 @@ def _prepare_swap_plan(
     detected = _resolve_effective_driver(str(src_db))
     plan["source_format"] = detected
     if detected == "lilli":
-        # Already native: success, not a refusal -- no blockers, no work.
         return plan
 
     if dst_root is None:
@@ -240,20 +192,6 @@ def swap_migrated_store(
     batch: int = 500,
     live_pid_probe: Callable[[], "int | None"] | None = None,
 ) -> dict:
-    """Replace the live ``hippo/`` subdirectory with a verified native copy.
-
-    ``src_db`` is the live store's ``hippo/brain.sqlite3`` (or a path to it
-    through a symlinked store root, resolved to its real target before any
-    check runs). Dry-run (the default) performs no filesystem write of any
-    kind and reports what an apply would do -- no lock needed, since it
-    writes nothing. Apply refuses loudly -- and changes nothing -- while any
-    blocker applies; otherwise it copies into a staging root, verifies, and
-    replaces ``hippo/`` in place, keeping the previous store under a dated
-    backup. Apply serializes the entire mutating body behind an exclusive,
-    non-blocking lock on a root-level lock file: a second concurrent apply
-    against the same root fails immediately with a blocker instead of racing
-    into the copy/verify/rename sequence.
-    """
     src_db = Path(src_db).resolve()
     live_hippo_dir = src_db.parent
     if live_hippo_dir.name != "hippo":
@@ -314,8 +252,6 @@ def swap_migrated_store(
         _apply_plan(plan)
 
         if plan["source_format"] == "lilli":
-            # Already native (possibly swapped by the invocation that just
-            # released this lock): success, not a refusal -- no work.
             return summary
 
         if plan["blockers"]:
@@ -338,8 +274,6 @@ def swap_migrated_store(
         )
         summary["verify_ok"] = verify_report.ok
         if not verify_report.ok:
-            # Abort before any rename and before the marker; the staging
-            # tree is left in place for inspection.
             summary["blockers"] = [
                 f"{name}: {dim.reason}"
                 for name, dim in verify_report.dimensions.items()
@@ -347,11 +281,6 @@ def swap_migrated_store(
             ]
             return summary
 
-        # Re-check liveness immediately before the first rename to narrow the
-        # window between the check and the mutation. The marker (written
-        # next) is what actually closes it -- a respawn arriving after this
-        # point reads the marker and refuses instead of opening a store in
-        # motion.
         pid2 = probe()
         if pid2 is not None:
             summary["daemon_pid"] = pid2
@@ -364,20 +293,12 @@ def swap_migrated_store(
 
         _write_marker(live_root)
 
-        # Rename ordering is load-bearing: backup FIRST, then the staged
-        # tree into the vacated path -- replacing a non-empty directory
-        # cannot work the other way round.
         _rename(live_hippo_dir, backup_dir)
         _rename(staging_root / "hippo", live_hippo_dir)
         _fsync_dir(live_root)
 
-        # Marker removal is the LAST step of the mutation window -- removing
-        # it any earlier reopens the race it exists to close.
         _remove_marker(live_root)
 
-        # The runtime graph cache is root-relative (a sibling of hippo/),
-        # so the hippo/-only rename above never carries a freshly built
-        # one along -- relocate it to where the swapped-in store looks.
         try:
             staging_cache = staging_root / "runtime_graph_cache.json"
             live_cache = live_root / "runtime_graph_cache.json"
@@ -417,7 +338,7 @@ def swap_migrated_store(
                 )
             finally:
                 audit_store.db.close()
-        except Exception as exc:  # noqa: BLE001 -- an audit failure never fails a completed swap
+        except Exception as exc:  # noqa: BLE001
             _log.warning("post-swap audit event failed: %s", exc, exc_info=True)
 
         return summary

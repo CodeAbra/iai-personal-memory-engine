@@ -265,11 +265,6 @@ def test_neutral_cue_does_not_apply_downweight(tmp_path, monkeypatch):
     assert gold_undw is not None, "GOLD must appear once the downweight is neutralized"
     assert wrong_dw is not None, "corrector must also appear in neutral cue results"
 
-    # On a neutral (non-historical_verbatim) cue the superseded GOLD record
-    # is downweighted by exactly STALE_DOWNWEIGHT_FACTOR relative to its
-    # undownweighted score (current-fact primacy). The historical_verbatim
-    # exemption from this downweight is covered by the other tests in this
-    # file that use a historical cue.
     assert abs(gold_dw.score - gold_undw.score * real_factor) < 1e-6, (
         f"GOLD score on a neutral cue must equal its undownweighted score "
         f"times STALE_DOWNWEIGHT_FACTOR={real_factor}; "
@@ -283,7 +278,6 @@ def test_russian_historical_cue_corrector_ranks_above_original(tmp_path):
 
     (store, embedder, graph, assignment, rich_club,
      gold_id, wrong_id, _no_edge_id, cue_vec) = _seed_bench_scenario(tmp_path)
-    # non-English fixture data: multilingual behavior under test — keep
     ru_cue = "приведи оригинальную формулировку"
     embedder.set_fixed(ru_cue, cue_vec)
 

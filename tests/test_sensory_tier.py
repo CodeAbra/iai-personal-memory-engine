@@ -1,14 +1,3 @@
-"""Dual-driver safety net for the sensory tier (`.live.jsonl` pre-encode buffer).
-
-Covers the bounded-read cap, the recall-critical-path no-op proof (SC-d),
-and the permission-hardening RED guard (SC-e). The permission test is
-EXPECTED TO FAIL on current HEAD (files are created mode 0644) — it guards
-the fix that lands in the follow-up plan; it must not be xfail-marked so it
-flips visibly GREEN once the fix lands.
-
-No production source file is modified by this test file.
-"""
-
 from __future__ import annotations
 
 import os
@@ -20,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from _helpers import make_tmp_store  # noqa: E402 — test helper; sys.path manipulated above
+from _helpers import make_tmp_store  # noqa: E402
 
 from iai_mcp import core
 from iai_mcp.capture import (
@@ -44,9 +33,6 @@ def _monkeypatch_env(monkeypatch, tmp_path: Path) -> None:
 
 
 def _monkeypatch_env_with_store(monkeypatch, tmp_path: Path) -> Path:
-    """Same as _monkeypatch_env, plus a real crypto passphrase so the
-    write-side compaction path's internal MemoryStore() open succeeds.
-    """
     fake_home = tmp_path / "home"
     fake_home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(fake_home))
@@ -86,18 +72,7 @@ def _seed_one_record(store: MemoryStore, text: str = "reference content") -> Non
     store.insert(rec)
 
 
-# ---------------------------------------------------------------------------
-# SC-b: bounded-tail read cap (files + lines)
-# ---------------------------------------------------------------------------
-
 def test_bounded_tail_read_caps_lines_and_files(tmp_path, monkeypatch):
-    """read_pending_live_events() never returns more than the existing caps.
-
-    Writes more session files than _LIVE_SELECT_MAX_FILES and more event
-    lines than _TAIL_MAX_EVENT_LINES into one file, then asserts the read
-    path honors both caps. This proves the existing read bound holds and
-    gives the write-side bound decision a companion assertion.
-    """
     monkeypatch.setenv("HOME", str(tmp_path))
 
     n_files = _LIVE_SELECT_MAX_FILES + 5
@@ -124,18 +99,8 @@ def test_bounded_tail_read_caps_lines_and_files(tmp_path, monkeypatch):
     )
 
 
-# ---------------------------------------------------------------------------
-# SC-d: recall critical path never calls sensory-tier functions
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_recall_path_no_sensory_calls(driver, tmp_path, monkeypatch):
-    """memory_recall dispatch never touches the sensory tier, on either driver.
-
-    Monkeypatches the three sensory-tier entry points to raise if called, then
-    invokes the production recall dispatch. The dispatch must return normally
-    (no raise) -- a measurable no-op proof for SC-d.
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -175,18 +140,7 @@ def test_recall_path_no_sensory_calls(driver, tmp_path, monkeypatch):
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# SC-e: permission hardening RED guard (guards a follow-up fix)
-# ---------------------------------------------------------------------------
-
 def test_live_jsonl_permission_mode_is_0600(tmp_path, monkeypatch):
-    """write_deferred_event() must create .live.jsonl at mode 0600, not 0644.
-
-    RED on current HEAD: write_deferred_event opens the file with the
-    default umask (0644). This test guards the follow-up permission-hardening
-    fix and is expected to flip GREEN only once that fix lands. Do NOT
-    xfail this test -- it must surface as a visible failure until fixed.
-    """
     monkeypatch.setenv("HOME", str(tmp_path))
 
     path = write_deferred_event("sess-perm-probe", "user", "permission probe content here")
@@ -198,11 +152,6 @@ def test_live_jsonl_permission_mode_is_0600(tmp_path, monkeypatch):
 
 
 def test_live_jsonl_permission_tightened_on_preexisting_0644(tmp_path, monkeypatch):
-    """A pre-existing 0644 .live.jsonl is tightened to 0600 on the next open.
-
-    O_CREAT only sets the mode on create; a legacy world-readable file must be
-    hardened to 0600 on every open, not only on the fresh-create path.
-    """
     monkeypatch.setenv("HOME", str(tmp_path))
 
     session_id = "sess-perm-tighten"
@@ -225,13 +174,6 @@ def test_live_jsonl_permission_tightened_on_preexisting_0644(tmp_path, monkeypat
 
 
 def test_compaction_preserves_concurrent_append(tmp_path, monkeypatch):
-    """A line appended during compaction (between the read and os.replace) must
-    never be lost. The lossless fence re-stats before the swap and aborts on any
-    change, leaving the full file (including the concurrent append) intact.
-
-    Simulates the same-session cross-process race by injecting an O_APPEND write
-    at the exact moment os.replace is about to run.
-    """
     from iai_mcp import capture as capture_mod
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -254,11 +196,8 @@ def test_compaction_preserves_concurrent_append(tmp_path, monkeypatch):
         )
     live_path.write_text("".join(lines), encoding="utf-8")
 
-    # Half the events already promoted (drain-offset set), so compaction would
-    # otherwise rewrite the file down to the un-promoted tail.
     (state_dir / f"{session_id}.drain-offset").write_text(str(n_events // 2))
 
-    # Drain is a no-op here (offset already set on disk); avoid a real store open.
     monkeypatch.setattr(
         capture_mod, "drain_active_live_captures", lambda *a, **k: {}
     )
@@ -268,10 +207,6 @@ def test_compaction_preserves_concurrent_append(tmp_path, monkeypatch):
     injected = {"done": False}
 
     def _open_with_concurrent_append(pathname, flags, *args, **kwargs):
-        # The compaction opens the tmp file for writing AFTER it has read the
-        # source (and captured pre_stat) and BEFORE the pre-replace re-stat.
-        # Injecting a same-session O_APPEND write to the live file here lands a
-        # fresh un-promoted line squarely inside the read->replace race window.
         fd = real_open(pathname, flags, *args, **kwargs)
         if not injected["done"] and str(pathname).endswith(".jsonl.compact-tmp"):
             injected["done"] = True
@@ -288,8 +223,6 @@ def test_compaction_preserves_concurrent_append(tmp_path, monkeypatch):
 
     monkeypatch.setattr(capture_mod.os, "open", _open_with_concurrent_append)
 
-    # This append triggers the compaction path; the injected concurrent append
-    # lands mid-compaction and must survive.
     write_deferred_event(session_id, "user", "trigger line that fires compaction")
 
     surviving = live_path.read_text(encoding="utf-8")
@@ -300,25 +233,10 @@ def test_compaction_preserves_concurrent_append(tmp_path, monkeypatch):
     assert injected["done"], "test did not exercise the compaction os.replace path"
 
 
-# ---------------------------------------------------------------------------
-# SC-2: write-side bound -- lossless wins over bounded when nothing promoted;
-# compaction removes only already-promoted lines when a drain succeeds.
-# ---------------------------------------------------------------------------
-
 _TEST_WRITE_SIDE_CAP = 30
 
 
 def test_write_side_bound_never_drops_unpromoted_when_no_drain_possible(tmp_path, monkeypatch):
-    """Filling past the write-side cap with un-promoted content, where the
-    drain itself cannot run, must NOT truncate the file -- lossless wins
-    over bounded.
-
-    Forces drain_active_live_captures to fail (simulating e.g. an
-    unreachable store) so nothing is promoted; the self-compact guard must
-    catch this and leave the file fully intact rather than lose un-promoted
-    raw content. The cap is monkeypatched down so the test exercises the
-    real code path without writing thousands of lines.
-    """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     monkeypatch.setattr("iai_mcp.capture._WRITE_SIDE_MAX_EVENT_LINES", _TEST_WRITE_SIDE_CAP)
@@ -336,9 +254,6 @@ def test_write_side_bound_never_drops_unpromoted_when_no_drain_possible(tmp_path
     path = Path.home() / ".iai-mcp" / ".deferred-captures" / f"{session_id}.live.jsonl"
     with path.open(encoding="utf-8") as fh:
         lines = [ln for ln in fh if ln.endswith("\n")]
-    # header + every written event line must still be present: the drain
-    # raised, so compaction must have been a no-op -- lossless wins over
-    # bounded.
     assert len(lines) - 1 == n_lines, (
         f"expected all {n_lines} event lines to survive (no promotion "
         f"possible), found {len(lines) - 1}"
@@ -347,12 +262,6 @@ def test_write_side_bound_never_drops_unpromoted_when_no_drain_possible(tmp_path
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_write_side_bound_compacts_only_promoted_lines(driver, tmp_path, monkeypatch):
-    """Filling past the write-side cap WITH promotion available compacts the
-    file down to only the un-promoted tail; total on-disk lines stay bounded.
-
-    The cap is monkeypatched down so the test exercises the real code path
-    (real drain + real store inserts) without writing thousands of lines.
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -365,13 +274,8 @@ def test_write_side_bound_compacts_only_promoted_lines(driver, tmp_path, monkeyp
     else:
         monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     monkeypatch.setattr("iai_mcp.capture._WRITE_SIDE_MAX_EVENT_LINES", _TEST_WRITE_SIDE_CAP)
-    # Byte-size gate: force it to trip well before the real event-line size
-    # would naturally cross the (now tiny) cap, so the compaction path is
-    # exercised deterministically at this small n.
     monkeypatch.setattr("iai_mcp.capture._WRITE_SIDE_MIN_BYTES_PER_LINE", 1)
 
-    # Open (and immediately close) a store once up-front so the on-disk store
-    # exists before any write triggers the internal compaction store-open.
     store = MemoryStore(path=store_root)
     store.close()
 
@@ -385,9 +289,6 @@ def test_write_side_bound_compacts_only_promoted_lines(driver, tmp_path, monkeyp
         lines = [ln for ln in fh if ln.endswith("\n")]
     event_line_count = len(lines) - 1
 
-    # This session's own file was drained by the self-compaction sentinel
-    # (exclude_session_id="-" != session_id), so at least the lines written
-    # before the cap tripped were promoted and compacted away.
     assert event_line_count < n_lines, (
         f"[driver={driver}] expected compaction to shrink the file below "
         f"{n_lines} lines, found {event_line_count}"
@@ -411,21 +312,8 @@ def test_write_side_bound_compacts_only_promoted_lines(driver, tmp_path, monkeyp
         store2.close()
 
 
-# ---------------------------------------------------------------------------
-# SC-a: raw content lands pre-encode -- resident in the sensory buffer before
-# any embed/HD-encode call.
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_content_lands_pre_encode(driver, tmp_path, monkeypatch):
-    """A sensory-appended turn is readable back from the pending buffer
-    before any Hippo record (and therefore any embedding) exists for it.
-
-    write_deferred_event() never touches the embedder or the store -- it is
-    a plain JSONL append. This proves raw content is observable pre-encode:
-    the pending event carries the raw text while no matching Hippo record
-    exists yet.
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -465,20 +353,8 @@ def test_content_lands_pre_encode(driver, tmp_path, monkeypatch):
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# SC-c: a sensory entry is traceable end-to-end into a resulting Hippo
-# record via the drain -> capture_turn -> embed -> store.insert chain.
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_promotion_observable_end_to_end(driver, tmp_path, monkeypatch):
-    """trace_promotion() observes a raw sensory entry landing in Hippo.
-
-    Writes a unique-nonce sensory entry, runs promotion via
-    sensory.trace_promotion, and asserts a Hippo record now carries that
-    nonce in its literal_surface -- the full sensory -> Hippo trace, on
-    both drivers.
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -516,17 +392,8 @@ def test_promotion_observable_end_to_end(driver, tmp_path, monkeypatch):
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# SC-e: promotion preserves literal_surface byte-for-byte, modulo only the
-# existing leading/trailing strip + MAX_CAPTURE_LEN truncate.
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_promotion_preserves_literal_surface(driver, tmp_path, monkeypatch):
-    """Promoted literal_surface is byte-identical to the raw sensory text,
-    modulo only strip()/MAX_CAPTURE_LEN truncation -- no paraphrase, no
-    whitespace normalization, no case-folding.
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -541,8 +408,6 @@ def test_promotion_preserves_literal_surface(driver, tmp_path, monkeypatch):
 
     store = MemoryStore(path=store_root)
     try:
-        # Case 1: internal irregular whitespace, mixed case, odd punctuation;
-        # no leading/trailing ws -- must round-trip byte-identical.
         session_a = f"sess-verbatim-a-{driver}"
         irregular = (
             f"Odd   Spacing,MixedCase!!  and\ttabs -- {driver} verbatim probe??"
@@ -559,7 +424,6 @@ def test_promotion_preserves_literal_surface(driver, tmp_path, monkeypatch):
             f"the irregular-formatting probe; candidates found: {candidates_a!r}"
         )
 
-        # Case 2: leading/trailing whitespace -- only strip() applies.
         session_b = f"sess-verbatim-b-{driver}"
         padded = f"   leading and trailing ws stripped only {driver} probe   "
         expected_b = padded.strip()

@@ -171,8 +171,6 @@ def detect_wind_down(
 
     from iai_mcp.quiet_window import effective_consolidation_window
 
-    # Same resolver as the consolidation gate: a reset or unlearned window
-    # must fall back to the night default here too, never go dark.
     window = effective_consolidation_window(
         state.get("quiet_window") if isinstance(state, dict) else None,
         manual=(

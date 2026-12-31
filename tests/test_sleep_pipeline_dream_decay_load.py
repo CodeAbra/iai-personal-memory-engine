@@ -109,8 +109,6 @@ class TestDecayChunkedTransactions:
         n = sleep_module.DECAY_CHUNK_EDGES + 100
         store = self._store_with_stale_edges(tmp_path, n)
 
-        # First run yields after chunk 0: its edges are committed and carry a
-        # fresh updated_at; nothing else is touched.
         first = sleep_module._decay_edges(
             store, should_defer=lambda chunk_no: chunk_no >= 1,
         )
@@ -118,8 +116,6 @@ class TestDecayChunkedTransactions:
         applied_first = first["decayed"] + first["pruned"]
         assert applied_first == sleep_module.DECAY_CHUNK_EDGES
 
-        # Second run resumes for free — the grace window skips the already-
-        # applied edges — and completes exactly the remainder.
         second = sleep_module._decay_edges(store)
         assert second["interrupted"] is False
         applied_second = second["decayed"] + second["pruned"]

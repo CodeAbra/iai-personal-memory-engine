@@ -1,0 +1,65 @@
+{
+  "benchmark": "recall_latency",
+  "iai_mcp_version": "3.3.1",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "generated_at_utc": "2026-12-30T22:51:49.636710+00:00",
+  "results": [
+    {
+      "n": 100,
+      "iterations": 50,
+      "latency_ms_p50": 10.85,
+      "latency_ms_p95": 11.29,
+      "build_ms": 589.74,
+      "stage_timings_ms": {
+        "embed": 0.059,
+        "pool": 0.079,
+        "pool_collection": 0.205,
+        "degree": 0.135,
+        "gate": 0.09,
+        "seeds": 2.1,
+        "spread": 0.013,
+        "rank": 0.931
+      },
+      "passed": true,
+      "threshold_ms": 100.0
+    },
+    {
+      "n": 1000,
+      "iterations": 50,
+      "latency_ms_p50": 36.88,
+      "latency_ms_p95": 41.54,
+      "build_ms": 988.02,
+      "stage_timings_ms": {
+        "embed": 0.061,
+        "pool": 0.161,
+        "pool_collection": 2.023,
+        "degree": 1.28,
+        "gate": 0.549,
+        "seeds": 0.319,
+        "spread": 0.013,
+        "rank": 8.387
+      },
+      "passed": true,
+      "threshold_ms": 100.0
+    },
+    {
+      "n": 10000,
+      "iterations": 50,
+      "latency_ms_p50": 262.61,
+      "latency_ms_p95": 268.46,
+      "build_ms": 1926.36,
+      "stage_timings_ms": {
+        "embed": 0.068,
+        "pool": 2.414,
+        "pool_collection": 21.533,
+        "degree": 13.322,
+        "gate": 5.37,
+        "seeds": 5.153,
+        "spread": 0.016,
+        "rank": 84.822
+      },
+      "passed": false,
+      "threshold_ms": 100.0
+    }
+  ]
+}

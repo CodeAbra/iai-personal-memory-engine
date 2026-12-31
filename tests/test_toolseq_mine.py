@@ -1,7 +1,3 @@
-"""Tracer coverage for the Signal-B tool-call-sequence miner, driven through
-step_proc_mine end to end (not the loader/miner functions called by hand --
-the wiring into the sleep step is what a tracer plan proves)."""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -117,9 +113,6 @@ def _ts_seq():
 
 
 def _make_turn(ts: datetime, session_id: str, tools: "list[str] | None") -> dict:
-    """Pure in-memory turn dict, the exact shape mine_tool_ngrams consumes --
-    no store, mirrors test_proc_mine.py's _make_event for the pure-function
-    gate/boundary tests."""
     trailer = f"\n[tools: {', '.join(tools)}]" if tools else ""
     return {
         "provenance": [{"session_id": session_id}],
@@ -143,9 +136,6 @@ def _run_step(store: MemoryStore, tmp_path: Path, label: str) -> dict:
     return payload
 
 
-# --- mint through step_proc_mine, RED variant, both drivers ----------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_tool_bigram_mints_procedural_chunk_through_step_proc_mine(
     tmp_path, monkeypatch, driver,
@@ -163,18 +153,10 @@ def test_tool_bigram_mints_procedural_chunk_through_step_proc_mine(
             _insert_assistant_turn(store, session_id, pair, ts)
             ts = ts + timedelta(seconds=1)
 
-    # IAI_MCP_TEST_NO_AUTOFLUSH disables the conftest autoflush fixture
-    # entirely, so the planted input turns need their own explicit flush to
-    # become visible to load_assistant_turns' SELECT -- the opt-out is there
-    # to expose persist_proc_chunk's OWN buffered-liveness window during the
-    # step below, not to hide our fixture's own writes.
     flush_record_buffer(store)
 
     payload = _run_step(store, tmp_path, f"mint-{driver}")
 
-    # Settle whatever the real buffered-visibility window still held so the
-    # on-disk state is assertable -- the mint-vs-nothing decision already
-    # happened under the real unflushed window above.
     flush_record_buffer(store)
 
     transitions = store.db.open_table("proc_transitions").to_pandas()
@@ -204,10 +186,6 @@ def test_tool_bigram_mints_procedural_chunk_through_step_proc_mine(
 def test_no_repeated_bigram_mints_zero_tool_sequence_chunks_red(
     tmp_path, monkeypatch, driver,
 ):
-    """RED variant of the mint test above: an otherwise-identical store
-    whose trailers never repeat the same bigram twice mints nothing for
-    Signal B -- proving the mint above is caused by the planted repeats,
-    not by inserting assistant turns at all."""
     _set_driver(monkeypatch, driver)
     store, _home = _fresh_store(tmp_path)
 
@@ -263,11 +241,6 @@ def test_return_counts_reflect_both_producers_not_a_alone(tmp_path, monkeypatch)
 
     payload = _run_step(store, tmp_path, "both-producers")
 
-    # Tight equalities, not >= floors: this fixture plants exactly one
-    # gating Signal-A pair (a_id1, a_id2) and exactly one gating Signal-B
-    # bigram (Bash, Agent) -- a payload of (2, 2) with Signal A contributing
-    # both would pass a >= 2 assertion while still proving Signal B mined
-    # nothing, which is exactly what this test's name claims to rule out.
     assert payload["candidates_gated"] == 2
     assert payload["chunks_persisted"] == 2
 
@@ -277,10 +250,6 @@ def test_return_counts_reflect_both_producers_not_a_alone(tmp_path, monkeypatch)
 
 
 def test_tombstoned_assistant_turns_never_feed_the_miner(tmp_path, monkeypatch):
-    """A retired assistant turn must not keep minting durable procedural
-    state -- the census's WHERE clause this loader promotes has no
-    tombstone filter because the census only reports on a read-only copy;
-    this loader mints, so a tombstoned source record must be excluded."""
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     store, _home = _fresh_store(tmp_path)
 
@@ -312,10 +281,6 @@ def test_tombstoned_assistant_turns_never_feed_the_miner(tmp_path, monkeypatch):
 def test_unparseable_created_at_turn_excluded_signal_a_unaffected(
     tmp_path, monkeypatch, driver,
 ):
-    """An assistant turn whose stored created_at is not a parseable
-    timestamp must not crash step_proc_mine -- the turn is excluded from
-    Signal-B's sequence grouping (it cannot be ordered), and Signal A's own
-    candidates still mint in the same step."""
     _set_driver(monkeypatch, driver)
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     store, _home = _fresh_store(tmp_path)
@@ -369,11 +334,6 @@ def test_unparseable_created_at_turn_excluded_signal_a_unaffected(
 def test_malformed_provenance_shape_turn_excluded_signal_a_unaffected(
     tmp_path, monkeypatch, driver, malformed_provenance_json,
 ):
-    """An assistant turn whose stored provenance decodes to a shape that is
-    not a list-of-dicts (a list of strings, or a bare top-level dict) must
-    not crash step_proc_mine -- the turn is excluded from Signal-B's sequence
-    grouping (its session_id cannot be read), and Signal A's own candidates
-    still mint in the same step."""
     _set_driver(monkeypatch, driver)
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     store, _home = _fresh_store(tmp_path)
@@ -403,8 +363,6 @@ def test_malformed_provenance_shape_turn_excluded_signal_a_unaffected(
     tbl = store.db.open_table(RECORDS_TABLE)
     rows = tbl.to_pandas()
     turn_id = rows[rows["tags_json"].str.contains("role:assistant")]["id"].iloc[0]
-    # provenance_json is an encrypted column -- updates require an id-keyed
-    # WHERE clause for AAD binding, unlike the plaintext created_at column.
     tbl.update(
         where=f"id = '{turn_id}'",
         values={"provenance_json": malformed_provenance_json},
@@ -418,11 +376,6 @@ def test_malformed_provenance_shape_turn_excluded_signal_a_unaffected(
     b_rows = transitions[transitions["source"] == TOOLSEQ_MINE_SOURCE]
     assert len(b_rows) == 0
     store.close()
-
-
-# --- count + distinct-session gate; boundary pass ---------------------------
-# Pure-function tests against mine_tool_ngrams directly, mirroring
-# test_proc_mine.py's own gate/boundary test shapes for mine_cofired_pairs.
 
 
 def test_over_both_floors_bigram_included():
@@ -481,9 +434,6 @@ def test_at_both_floors_bigram_mints_exactly_one():
 
 
 def test_boundary_only_bigram_never_mints():
-    """A pair eligible ONLY via cross-turn boundary occurrences (never
-    co-occurring inside a single turn) must never mint -- mirrors
-    test_proc_mine.py::test_inter_event_only_pair_never_gates."""
     x, y = "ToolX", "ToolY"
     ts_gen = _ts_seq()
     n_sessions = max(PAIR_COUNT_FLOOR, MIN_DISTINCT_SESSIONS)
@@ -498,10 +448,6 @@ def test_boundary_only_bigram_never_mints():
 
 
 def test_boundary_count_populated_on_eligible_pair_never_widens_gate():
-    """The SAME pair minted via intra-turn occurrences additionally gains
-    boundary_count from cross-turn adjacency, but count/session_count stay
-    exactly at the intra-turn values -- mirrors
-    test_proc_mine.py::test_boundary_count_and_source_discriminator."""
     a, b = "Bash", "Agent"
     ts_gen = _ts_seq()
     splits = _uneven_splits(PAIR_COUNT_FLOOR, MIN_DISTINCT_SESSIONS)
@@ -509,9 +455,6 @@ def test_boundary_count_populated_on_eligible_pair_never_widens_gate():
     for i, n in enumerate(splits):
         session_id = f"sess-{i}"
         turns += _repeated_pair_turns((a, b), n, session_id, ts_gen)
-        # One boundary occurrence per session: last tool of this turn ("a")
-        # -> first tool of the next turn ("b") forms an extra (a, b) pair
-        # that must land in boundary_count, never in count.
         turns.append(_make_turn(next(ts_gen), session_id, [f"lead-{i}", a]))
         turns.append(_make_turn(next(ts_gen), session_id, [b, f"tail-{i}"]))
 
@@ -543,9 +486,6 @@ def test_deterministic_gate_order():
     assert first == second
     counts = [cand.count for cand in first]
     assert counts == sorted(counts, reverse=True)
-
-
-# --- source non-collision, both-driver parity -------------------------------
 
 
 def test_source_discriminator_no_collision_with_signal_a(tmp_path):
@@ -584,9 +524,6 @@ def test_source_discriminator_no_collision_with_signal_a(tmp_path):
     store.close()
 
 
-# --- provenance-grouping edge cases ------------------------------------------
-
-
 def test_missing_trailer_returns_empty_contributes_no_bigram():
     assert parse_tool_sequence("just plain text, no trailer here at all") == []
     turn = _make_turn(_BASE_TS, "sess-1", None)
@@ -611,8 +548,6 @@ def test_mid_text_decoy_rejected_by_trailing_anchor():
 
 
 def test_overflow_trailer_strips_suffix_keeps_eight_named_tools():
-    """Grounded in capture.py::_tools_trailer's real overflow shape: up to
-    8 named tools, ` +N` for the count dropped past 8."""
     names = [f"tool{i}" for i in range(8)]
     surface = f"turn text\n[tools: {', '.join(names)} +5]"
     assert parse_tool_sequence(surface) == names
@@ -622,8 +557,6 @@ def test_overflow_trailer_strips_suffix_keeps_eight_named_tools():
         "created_at": _BASE_TS,
         "literal_surface": surface,
     }
-    # The 8-name prefix still yields real bigrams; overflow strip does not
-    # block mining, it only stops the miner from asserting completeness.
     candidates = mine_tool_ngrams([turn], min_count=1, min_distinct_sessions=1)
     pairs = {c.pair for c in candidates}
     assert (names[0], names[1]) in pairs
@@ -643,8 +576,6 @@ def test_double_captured_turn_deduped_counts_once_through_step_proc_mine(
     for i, n in enumerate(splits):
         session_id = f"sess-{i}"
         for _j in range(n):
-            # Same (session_id, created_at) captured twice -- a retry/replay
-            # scenario. Must count as ONE turn, never two.
             _insert_assistant_turn(store, session_id, pair, ts)
             _insert_assistant_turn(store, session_id, pair, ts)
             ts = ts + timedelta(seconds=1)
@@ -669,10 +600,6 @@ def test_double_captured_turn_deduped_counts_once_through_step_proc_mine(
 def test_cross_session_discrimination_below_then_at_session_floor(
     tmp_path, monkeypatch, driver,
 ):
-    """The same bigram, at a count that already clears PAIR_COUNT_FLOOR,
-    does not mint while its distinct-session spread is below
-    MIN_DISTINCT_SESSIONS, and mints exactly once once the spread reaches
-    it -- both drivers, column-read tombstone-lens, never get()==None."""
     _set_driver(monkeypatch, driver)
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     store, _home = _fresh_store(tmp_path)
@@ -700,8 +627,6 @@ def test_cross_session_discrimination_below_then_at_session_floor(
     assert len(b_rows) == 0
     assert payload_below["chunks_persisted"] == 0
 
-    # One more session's worth clears MIN_DISTINCT_SESSIONS -- the count
-    # floor was already cleared above, isolating this to the session gate.
     session_id = f"below-sess-{below_sessions}"
     for _j in range(PAIR_COUNT_FLOOR):
         _insert_assistant_turn(store, session_id, pair, ts)
@@ -729,13 +654,6 @@ def test_cross_session_discrimination_below_then_at_session_floor(
     store.close()
 
 
-# --- keyset-paginated load_assistant_turns hardening ------------------------
-# load_assistant_turns reads through store.iter_record_columns (keyset
-# pagination over the primary key) rather than store.iter_records. These
-# tests prove the paginated stream matches iter_records' output shape and
-# that pagination survives a multi-page corpus.
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_load_assistant_turns_paginated_matches_full_materialize_equivalence(
     tmp_path, monkeypatch, driver,
@@ -749,7 +667,6 @@ def test_load_assistant_turns_paginated_matches_full_materialize_equivalence(
         session_id = f"sess-{i % 4}"
         _insert_assistant_turn(store, session_id, pair, ts)
         ts = ts + timedelta(seconds=1)
-    # An untrailered assistant turn -- proves parity holds for that shape too.
     _insert_assistant_turn(store, "sess-decoy", None, ts)
     flush_record_buffer(store)
 
@@ -779,9 +696,6 @@ def test_load_assistant_turns_paginated_matches_full_materialize_equivalence(
 
 
 def test_load_assistant_turns_paginated_exhausts_multi_page_corpus(tmp_path, monkeypatch):
-    """iter_record_columns's default batch_size is 1024 -- plant enough
-    turns to force at least two keyset pages and prove no page boundary
-    drops or duplicates a row."""
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     store, _home = _fresh_store(tmp_path)
 

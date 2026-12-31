@@ -1,12 +1,3 @@
-"""Field-for-field equivalence between single-row get() and batched get_batch().
-
-get_batch() must be a drop-in substitute for get() in the recall hot-path: the
-record it returns has to be byte-identical across EVERY MemoryRecord field,
-including the V5-codec structure fields (structure_hv, structure_hv_payload,
-hv_tier) that travel through distinct projection paths. This holds under both
-storage drivers.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -62,29 +53,20 @@ def _record(
 
 
 def _corpus() -> list[MemoryRecord]:
-    """Records that exercise every projection-sensitive field path."""
     return [
-        # Plain record (structure_hv auto-bound on insert -> non-empty).
         _record(text="hello world"),
-        # Verbatim torture: NUL, emoji, CJK, RTL.
         _record(text="line1\x00line2 \U0001f9e0 漢字 العربية mixed"),
-        # Pinned + never_merge (these flags must round-trip exactly).
         _record(text="pinned fact", pinned=True, never_merge=True),
-        # Non-empty V5 structure_hv_payload on a non-bsc tier — the field the
-        # projection must not silently zero.
         _record(
             text="codec payload record",
             hv_tier="fhrr",
             structure_hv_payload=bytes(range(64)),
         ),
-        # Populated provenance (encrypted JSON round-trip).
         _record(
             text="provenance record",
             provenance=[{"session_id": "sess-42", "captured_at": "2026-06-26"}],
         ),
-        # Non-default scalars.
         _record(text="scored record", centrality=0.731, s5_trust_score=0.875),
-        # semantic tier with a distinct embedding vector.
         _record(
             text="semantic record",
             tier="semantic",
@@ -121,7 +103,6 @@ def test_get_batch_field_identical_to_get(tmp_path, monkeypatch, driver):
 
     ids = [r.id for r in records]
 
-    # Single-id batch: get_batch([id])[id] must equal get(id) field-for-field.
     for rid in ids:
         got = store.get(rid)
         assert got is not None, f"get({rid}) returned None"
@@ -131,8 +112,6 @@ def test_get_batch_field_identical_to_get(tmp_path, monkeypatch, driver):
         for field in _FIELDS:
             _assert_field_identical(got, batched, field)
 
-    # structure_hv must be non-empty after insert auto-binds it, and must
-    # survive the batched projection (the gate the consensus flagged).
     for rid in ids:
         got = store.get(rid)
         batched = store.get_batch([rid])[rid]
@@ -142,7 +121,6 @@ def test_get_batch_field_identical_to_get(tmp_path, monkeypatch, driver):
             "get_batch silently zeroed structure_hv"
         )
 
-    # Multi-id batch in one call: every record identical to its get().
     full = store.get_batch(ids)
     assert set(full.keys()) == set(ids)
     for rid in ids:
@@ -160,4 +138,4 @@ def test_get_batch_missing_id_is_skipped(tmp_path, monkeypatch, driver):
     absent = uuid4()
     batch = store.get_batch([r.id, absent])
     assert r.id in batch
-    assert absent not in batch  # identical to the loop's `if rec is None: skip`
+    assert absent not in batch

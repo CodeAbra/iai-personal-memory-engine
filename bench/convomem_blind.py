@@ -38,6 +38,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
+from bench.adapters.throwaway_store import throwaway_store
+
 PRODUCTION_STORE = Path.home() / ".iai-mcp"
 BENCH_PASSPHRASE = "iai-mcp-bench-falsifiability-deterministic-2026"
 BASE_URL = (
@@ -120,7 +122,6 @@ def _run_one_case(
     from iai_mcp.embed import Embedder
     from iai_mcp.pipeline import recall_for_benchmark
     from iai_mcp.retrieve import build_runtime_graph
-    from iai_mcp.store import MemoryStore
     from iai_mcp.types import MemoryRecord
 
     items = case.get("evidenceItems") or []
@@ -145,70 +146,68 @@ def _run_one_case(
             speaker = str(msg.get("speaker", "")).strip()
             texts.append(f"{speaker}: {text}" if speaker else text)
 
-    store_dir.mkdir(parents=True, exist_ok=True)
-    os.environ["IAI_MCP_STORE"] = str(store_dir)
     if not os.environ.get("IAI_MCP_CRYPTO_PASSPHRASE"):
         os.environ["IAI_MCP_CRYPTO_PASSPHRASE"] = BENCH_PASSPHRASE
-    store = MemoryStore(path=store_dir / "lancedb")
-    asyncio.run(store.enable_async_writes(coalesce_ms=50, max_batch=128))
-    embedder = Embedder()
+    with throwaway_store(store_dir) as store:
+        asyncio.run(store.enable_async_writes(coalesce_ms=50, max_batch=128))
+        embedder = Embedder()
 
-    base = datetime.now(timezone.utc) - timedelta(minutes=len(texts) + 1)
-    embeddings = embedder.embed_batch(texts)
-    for i, (surface, emb) in enumerate(zip(texts, embeddings)):
-        ts = base + timedelta(minutes=i)
-        store.insert(MemoryRecord(
-            id=uuid4(),
-            tier="episodic",
-            literal_surface=surface,
-            aaak_index="",
-            embedding=list(emb),
-            community_id=None,
-            centrality=0.0,
-            detail_level=2,
-            pinned=False,
-            stability=0.0,
-            difficulty=0.0,
-            last_reviewed=None,
-            never_decay=False,
-            never_merge=False,
-            provenance=[{"ts": ts.isoformat(), "cue": surface[:60],
-                         "session_id": "bench-convomem"}],
-            created_at=ts,
-            updated_at=ts,
-            tags=["bench-convomem"],
-            language="en",
-        ))
-    asyncio.run(store.disable_async_writes())
-    if warm_lexical:
-        try:
-            store.lexical_search("lexical warm-up", k=1)
-        except Exception:  # noqa: BLE001 -- warm-up is best-effort
-            pass
-    if entity_link:
-        from iai_mcp.entity_link import mine_entity_edges
-        mine_entity_edges(store)
-    graph, assignment, rich_club = build_runtime_graph(store)
+        base = datetime.now(timezone.utc) - timedelta(minutes=len(texts) + 1)
+        embeddings = embedder.embed_batch(texts)
+        for i, (surface, emb) in enumerate(zip(texts, embeddings)):
+            ts = base + timedelta(minutes=i)
+            store.insert(MemoryRecord(
+                id=uuid4(),
+                tier="episodic",
+                literal_surface=surface,
+                aaak_index="",
+                embedding=list(emb),
+                community_id=None,
+                centrality=0.0,
+                detail_level=2,
+                pinned=False,
+                stability=0.0,
+                difficulty=0.0,
+                last_reviewed=None,
+                never_decay=False,
+                never_merge=False,
+                provenance=[{"ts": ts.isoformat(), "cue": surface[:60],
+                             "session_id": "bench-convomem"}],
+                created_at=ts,
+                updated_at=ts,
+                tags=["bench-convomem"],
+                language="en",
+            ))
+        asyncio.run(store.disable_async_writes())
+        if warm_lexical:
+            try:
+                store.lexical_search("lexical warm-up", k=1)
+            except Exception:  # noqa: BLE001
+                pass
+        if entity_link:
+            from iai_mcp.entity_link import mine_entity_edges
+            mine_entity_edges(store)
+        graph, assignment, rich_club = build_runtime_graph(store)
 
-    resp = recall_for_benchmark(
-        store=store, graph=graph, assignment=assignment,
-        rich_club=rich_club, embedder=embedder,
-        cue=question, session_id="bench-convomem",
-        k_hits=pool, mode="concept",
-    )
-    hits = list(resp.hits) if hasattr(resp, "hits") else []
-    ranked_texts = [getattr(h, "literal_surface", "") or "" for h in hits]
+        resp = recall_for_benchmark(
+            store=store, graph=graph, assignment=assignment,
+            rich_club=rich_club, embedder=embedder,
+            cue=question, session_id="bench-convomem",
+            k_hits=pool, mode="concept",
+        )
+        hits = list(resp.hits) if hasattr(resp, "hits") else []
+        ranked_texts = [getattr(h, "literal_surface", "") or "" for h in hits]
 
-    return {
-        "question": question,
-        "n_evidence": len(evidences),
-        "n_messages": len(texts),
-        "context_size": int(case.get("contextSize", 0)),
-        "evidence_recall_at_5": evidence_recall_at_k(ranked_texts, evidences, 5),
-        "evidence_recall_at_10": evidence_recall_at_k(ranked_texts, evidences, 10),
-        "any_hit_at_5": any_evidence_hit_at_k(ranked_texts, evidences, 5),
-        "any_hit_at_10": any_evidence_hit_at_k(ranked_texts, evidences, 10),
-    }
+        return {
+            "question": question,
+            "n_evidence": len(evidences),
+            "n_messages": len(texts),
+            "context_size": int(case.get("contextSize", 0)),
+            "evidence_recall_at_5": evidence_recall_at_k(ranked_texts, evidences, 5),
+            "evidence_recall_at_10": evidence_recall_at_k(ranked_texts, evidences, 10),
+            "any_hit_at_5": any_evidence_hit_at_k(ranked_texts, evidences, 5),
+            "any_hit_at_10": any_evidence_hit_at_k(ranked_texts, evidences, 10),
+        }
 
 
 def _aggregate(rows: "list[dict[str, Any]]") -> "dict[str, Any]":

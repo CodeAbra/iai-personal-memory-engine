@@ -1,14 +1,3 @@
-"""Foresight against the labelled REAL-thread fixture (local-only, opt-in).
-
-The fixture and the store copy carry the operator's real memory content and
-are NEVER committed; absent fixture -> graceful skip. Heavy (copies the real
-store, builds the ANN index), so it is opt-in via --runslow like the other
-subprocess-heavy gates.
-
-Gate rationale: first measured run scored pack_hit_rate=1.0 and
-labelled_precision_floor=0.825 over 40 cues; the gate sits safely below so
-only a real regression trips it, not measurement noise.
-"""
 from __future__ import annotations
 
 import sys
@@ -20,8 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def _local_eval_env() -> "tuple[str, str] | None":
-    """The suite sandboxes HOME, so this LOCAL-ONLY gate activates only when
-    both the fixture and a pre-copied store are handed in explicitly."""
     import os
 
     fixture = os.environ.get("IAI_MCP_EVAL_FIXTURE_PATH")

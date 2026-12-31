@@ -241,10 +241,6 @@ def test_drain_partial_insert_failure_preserves_file(iai_home, monkeypatch):
     )
     assert fpath.exists()
 
-    # The two-phase drain writes each genuinely-new turn as a pending row via
-    # HippoDB.insert_pending_row (no synchronous embed). Fail that write for the
-    # sentinel event and assert the whole file is preserved as .failed-* — the
-    # per-file insert-failure contract is identical, just at the new write site.
     real_insert_pending = HippoDB.insert_pending_row
 
     def insert_pending_or_fail(self, *, literal_surface, **kwargs):
@@ -391,9 +387,6 @@ def test_daemon_main_drain_does_not_crash_on_bad_file(tmp_path, monkeypatch):
             f"poll_status={proc.poll()}"
         )
 
-        # The socket binds BEFORE the embedder builds and the startup drain
-        # runs — socket-up no longer implies boot work done. Poll with a
-        # deadline instead of a fixed sleep.
         deadline = time.monotonic() + 60.0
         while bad.exists() and time.monotonic() < deadline:
             assert proc.poll() is None, (
@@ -436,20 +429,13 @@ def test_daemon_main_drain_does_not_crash_on_bad_file(tmp_path, monkeypatch):
 
 
 def test_drain_streams_caps_and_preserves_remainder(iai_home, monkeypatch):
-    """A single deferred file larger than the per-run cap is drained in bounded
-    batches: each run processes at most the cap, the unread tail is preserved
-    verbatim for the next run, no event is lost across runs, and the file is
-    never materialized whole — the read step interleaves parse with read so its
-    resident batch tracks the cap, not the file size."""
     import iai_mcp.capture as capture_mod
     from iai_mcp.capture import drain_deferred_captures
 
-    # Shrink the per-run cap so the test stays fast while still exercising the
-    # cap-and-remainder path with a file several times larger than the cap.
     cap = 5
     monkeypatch.setattr(capture_mod, "MAX_DRAIN_EVENTS_PER_RUN", cap)
 
-    total_events = 12  # 2 full cap batches + a short final batch (5 + 5 + 2)
+    total_events = 12
     deferred_dir = iai_home / ".iai-mcp" / ".deferred-captures"
     events = [
         _make_event(
@@ -461,11 +447,6 @@ def test_drain_streams_caps_and_preserves_remainder(iai_home, monkeypatch):
     fpath = _write_deferred_jsonl(deferred_dir, "session-stream", events, ts_suffix=7)
     assert fpath.exists()
 
-    # Streaming proof: wrap the deferred file's handle so we can observe how many
-    # lines have been pulled from it at the moment the first EVENT is parsed. A
-    # read-all (list comprehension) drains every line before parsing the first
-    # event; a streaming drain parses the first event after pulling only the
-    # header + that one event line.
     real_open = Path.open
     lines_pulled_when_first_event_parsed: dict[str, int] = {}
     peak_lines_pulled_before_first_parse: dict[str, int] = {}
@@ -502,8 +483,6 @@ def test_drain_streams_caps_and_preserves_remainder(iai_home, monkeypatch):
 
     def counting_open(self, *args, **kwargs):
         inner = real_open(self, *args, **kwargs)
-        # Only wrap the deferred-capture jsonl we care about (the claimed file
-        # carries a .processing- marker; match on the session stem).
         if "session-stream" in self.name and self.suffix == ".jsonl":
             handle = _CountingHandle(inner)
             active_handle["h"] = handle
@@ -515,8 +494,6 @@ def test_drain_streams_caps_and_preserves_remainder(iai_home, monkeypatch):
 
     def spy_loads(s, *a, **k):
         obj = real_loads(s, *a, **k)
-        # The first non-header object parsed is an event (the header is parsed
-        # first; events carry a "text" field, the header does not).
         if (
             isinstance(obj, dict)
             and "text" in obj
@@ -532,22 +509,17 @@ def test_drain_streams_caps_and_preserves_remainder(iai_home, monkeypatch):
 
     store = _open_isolated_store()
 
-    # --- First drain: cap-bounded, remainder preserved ------------------------
     counts1 = drain_deferred_captures(store)
     assert counts1["events_inserted"] == cap, counts1
     assert counts1["files_drained"] == 1, counts1
     assert counts1["files_failed"] == 0, counts1
 
-    # Streaming proven: when the first event was parsed, only header + 1 event
-    # line had been pulled from the handle (== 2). A read-all would have pulled
-    # all total_events + 1 lines before the first parse.
     assert first_event_seen["done"], "no event was ever parsed"
     assert peak_lines_pulled_before_first_parse["v"] <= 2, (
         "drain materialized the file before parsing the first event "
         f"(pulled {peak_lines_pulled_before_first_parse['v']} lines first)"
     )
 
-    # Original file consumed; a .partial.jsonl remainder must exist with the rest.
     assert not fpath.exists(), "original deferred file must be unlinked after cap"
     partials = list(deferred_dir.glob("session-stream-7*.partial.jsonl"))
     assert len(partials) == 1, f"expected 1 .partial.jsonl, got {partials}"
@@ -555,20 +527,14 @@ def test_drain_streams_caps_and_preserves_remainder(iai_home, monkeypatch):
     partial_lines = [
         ln for ln in partial.read_text().splitlines() if ln.strip()
     ]
-    # header + (total_events - cap) event lines preserved.
     assert len(partial_lines) == 1 + (total_events - cap), partial_lines
-    # Remainder header is byte-identical to the original header.
     assert json.loads(partial_lines[0])["session_id"] == "session-stream"
-    # Remainder events are exactly events[cap:] in order (no loss, no reorder).
     remainder_texts = [json.loads(ln)["text"] for ln in partial_lines[1:]]
     assert remainder_texts == [e["text"] for e in events[cap:]], "remainder reordered/dropped"
 
-    # Restore the partial to a plain .jsonl so the next drain claims it (the
-    # daemon promotes .partial.jsonl back into the rotation between cycles).
     promoted = deferred_dir / "session-stream-7next.jsonl"
     partial.rename(promoted)
 
-    # --- Second drain: next cap-bounded batch ---------------------------------
     counts2 = drain_deferred_captures(store)
     assert counts2["events_inserted"] == cap, counts2
 
@@ -577,13 +543,11 @@ def test_drain_streams_caps_and_preserves_remainder(iai_home, monkeypatch):
     promoted2 = deferred_dir / "session-stream-7final.jsonl"
     partials2[0].rename(promoted2)
 
-    # --- Third drain: finishes the tail (< cap remaining) ---------------------
     counts3 = drain_deferred_captures(store)
     assert counts3["events_inserted"] == total_events - 2 * cap, counts3
     assert not list(deferred_dir.glob("*.partial.jsonl")), "no remainder should survive"
     assert not list(deferred_dir.glob("session-stream*.jsonl")), "all files consumed"
 
-    # No event lost: inserts across the three runs sum to the full file.
     assert (
         counts1["events_inserted"]
         + counts2["events_inserted"]
@@ -593,9 +557,6 @@ def test_drain_streams_caps_and_preserves_remainder(iai_home, monkeypatch):
 
 
 def test_drain_dedup_before_embed_skips_pending_write(iai_home, monkeypatch):
-    """A duplicate event on the drain path is skipped by the exact-key idem
-    check BEFORE any pending-row write, and the embedder is never invoked at all
-    during the drain (the two-phase drain defers all embedding)."""
     import iai_mcp.capture as capture_mod
     from iai_mcp.capture import drain_deferred_captures
     from iai_mcp.embed import Embedder
@@ -605,14 +566,12 @@ def test_drain_dedup_before_embed_skips_pending_write(iai_home, monkeypatch):
         "this exact turn appears twice and must dedup before any write or embed"
     )
 
-    # First drain: stores the record (one pending-row write, no embed).
     f1 = _write_deferred_jsonl(deferred_dir, "session-dup", [dup_event], ts_suffix=100)
     store = _open_isolated_store()
     counts1 = drain_deferred_captures(store)
     assert counts1["events_inserted"] == 1, counts1
     assert not f1.exists()
 
-    # Second drain: the SAME turn (same session/role/ts/text → same idem tag).
     f2 = _write_deferred_jsonl(deferred_dir, "session-dup", [dup_event], ts_suffix=200)
 
     pending_calls: list[str] = []
@@ -634,14 +593,10 @@ def test_drain_dedup_before_embed_skips_pending_write(iai_home, monkeypatch):
 
     counts2 = drain_deferred_captures(store)
 
-    # The duplicate is reinforced, never re-inserted.
     assert counts2["events_inserted"] == 0, counts2
     assert counts2["events_reinforced"] == 1, counts2
-    # Dedup fired BEFORE the pending-row write: the write site was never reached
-    # for the duplicate.
     assert pending_calls == [], (
         f"_drain_write_pending was called for a duplicate: {pending_calls}"
     )
-    # The embedder is never touched on the drain path (two-phase deferral).
     assert embed_calls == [], f"embedder invoked during drain: {embed_calls}"
     assert not f2.exists()

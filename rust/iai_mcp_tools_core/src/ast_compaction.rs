@@ -1,26 +1,9 @@
-//! Fixed-threshold AST-lane compaction: merges the active ast segment set
-//! into ONE segment when the active count crosses a locked threshold.
-//! Mirrors xref_compaction.rs's shape by copy -- own segment file naming,
-//! own threshold, never imports the xref lane's types. Takes its
-//! tombstone set as a parameter from the caller's own already-loaded
-//! manifest snapshot (no `SegmentSetBuffer` instance), so `ast_index.rs`
-//! performs the (merged IN, sources OUT) manifest swap directly against
-//! the plain handle list this module hands it.
-//!
-//! An AST ref's `to_def_slot` references a row in the SAME segment's own
-//! def table. A def whose owning file was superseded is dropped here,
-//! and every ref that pointed at it degrades to `to_def_slot = None`
-//! rather than dangling.
-
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::ast_index::AstHandle;
 use crate::ast_segment::{AstDef, AstFileMeta, AstRef, AstSegment, AstSegmentError};
 
-/// v1: a plain, unexposed constant -- not a config knob. Same value as
-/// the other lanes' own threshold, kept as an independent constant so no
-/// lane shares a compile-time dependency on another's tuning.
 pub(crate) const COMPACTION_THRESHOLD: usize = 16;
 
 pub(crate) fn should_compact(active_segment_count: usize) -> bool {
@@ -37,19 +20,6 @@ struct FileCandidate {
     meta: AstFileMeta,
 }
 
-/// Reads every active ast segment fully, excludes tombstoned
-/// `(segment_id, file_id)` pairs, keeps at most ONE file per path
-/// (highest segment_id wins -- also heals any pre-existing duplicate-path
-/// pollution), and builds ONE merged segment over the survivors. A def
-/// whose own `(segment_id, file_slot)` did not survive is dropped, along
-/// with every ref pointing at it (degraded to `to_def_slot = None`,
-/// never left dangling). Writes the merged segment durably BEFORE it is
-/// ever referenced by the active set. Does not touch the manifest -- the
-/// caller performs the (merged IN, sources OUT) swap as one step, so a
-/// crash between this call returning and that swap leaves the pre-merge
-/// manifest, and therefore the pre-merge store, untouched and loadable.
-/// All-or-nothing: if any active segment fails to load, the whole merge
-/// aborts rather than reconciling over a subset.
 pub(crate) fn compact(
     store_root: &Path,
     handles: &[AstHandle],
@@ -92,7 +62,7 @@ pub(crate) fn compact(
     for l in &loaded {
         for (local_slot, meta) in l.seg.files.iter().enumerate() {
             if tombstones.contains(&(l.segment_id, local_slot as u32)) {
-                continue; // superseded -- excluded, permanently reclaimed here
+                continue;
             }
             candidates.push(FileCandidate {
                 segment_id: l.segment_id,
@@ -106,7 +76,6 @@ pub(crate) fn compact(
         }
     }
 
-    // At most one file per path -- prefer the highest segment_id (most recent).
     let mut best_by_path: HashMap<String, usize> = HashMap::new();
     for (i, c) in candidates.iter().enumerate() {
         match best_by_path.get(&c.meta.path) {
@@ -118,7 +87,6 @@ pub(crate) fn compact(
     }
     let kept: HashSet<usize> = best_by_path.into_values().collect();
 
-    // (segment_id, local file slot) -> merged file slot, for the surviving files.
     let mut file_slot_map: HashMap<(u32, u32), u32> = HashMap::new();
     let mut all_files: Vec<AstFileMeta> = Vec::new();
     for (i, c) in candidates.into_iter().enumerate() {
@@ -130,13 +98,12 @@ pub(crate) fn compact(
         all_files.push(c.meta);
     }
 
-    // (segment_id, old def index within that segment) -> merged def slot.
     let mut def_slot_map: HashMap<(u32, u32), u32> = HashMap::new();
     let mut all_defs: Vec<AstDef> = Vec::new();
     for l in &loaded {
         for (old_def_idx, d) in l.seg.defs.iter().enumerate() {
             let Some(&new_file_slot) = file_slot_map.get(&(l.segment_id, d.file_slot)) else {
-                continue; // this def's file instance was superseded
+                continue;
             };
             let new_slot = all_defs.len() as u32;
             def_slot_map.insert((l.segment_id, old_def_idx as u32), new_slot);
@@ -153,7 +120,7 @@ pub(crate) fn compact(
     for l in &loaded {
         for r in &l.seg.refs {
             let Some(&new_file_slot) = file_slot_map.get(&(l.segment_id, r.file_slot)) else {
-                continue; // this ref's own file instance was superseded
+                continue;
             };
             let new_to_def_slot = r
                 .to_def_slot
@@ -181,9 +148,6 @@ pub(crate) fn compact(
     Ok((AstHandle { id, file_name }, source_ids))
 }
 
-/// Deletes the retired source segment files -- called ONLY after the
-/// manifest swap that drops them is durable on disk. A crash before this
-/// runs leaves harmless orphan files, never a correctness fault.
 pub(crate) fn delete_sources(
     store_root: &Path,
     source_ids: &HashSet<u32>,

@@ -27,7 +27,6 @@
     background: rgba(255,107,125,.14); color: #ffd0d6; text-align: center;
     padding: 7px; font-size: 12px; letter-spacing: .04em;
     border-bottom: 1px solid rgba(255,107,125,.3); }
-  /* the down-banner must not sit on the burgers' hit area */
   body:has(#reach-banner) .burger { top: 62px; }
   body.resting #vitals, body.resting #economy { opacity: .55;
     transition: opacity .4s; }
@@ -40,7 +39,6 @@
     .grain { position: fixed; inset: 0; pointer-events: none; z-index: 9; opacity: .35;
     background: repeating-linear-gradient(0deg, transparent 0 3px, rgba(0,0,0,.13) 3px 4px); }
 
-  /* frameless floating chrome */
   #spine { position: fixed; left: 26px; top: 26px; bottom: 26px; z-index: 20;
     display: flex; flex-direction: column; align-items: center; gap: 18px; width: 20px; }
   #spine .word { writing-mode: vertical-rl; font-weight: 200; font-size: 15px;
@@ -227,15 +225,10 @@
   #tip .t-tier { font-size: 8.5px; letter-spacing: .3em; text-transform: uppercase;
     color: var(--sem); display: block; margin-bottom: 2px; }
   #tip .t-hint { color: var(--pin); font-size: 10px; display: block; margin-top: 3px; }
-  /* pointer-events none + bounded width: the hint is narration, and it must
-     never intercept a click or reach under the legend/eeg chrome. */
   #hint { position: fixed; left: 50%; transform: translateX(-50%); bottom: 88px; z-index: 19;
     color: var(--faint); font-size: 10.5px; letter-spacing: .18em; text-transform: uppercase;
     transition: opacity .6s; pointer-events: none;
     max-width: min(76vw, 720px); text-align: center; }
-  /* responsive: keep the frameless chrome from colliding on small viewports */
-  /* Tiered narrow layout: whatever stops fitting folds behind a burger and
-     slides out as a drawer — nothing ever overlaps. */
   @media (max-width: 1240px) {
     #burger-l { display: flex; }
     #spine { display: none; }
@@ -277,8 +270,6 @@
     #hint { font-size: 9px; padding: 0 14px; text-align: center; }
     #vitals .stat:nth-child(n+3) { display: none; }
   }
-  /* below this the findbox (70px + 40vw) reaches the stats column — the
-     search field wins, the counters yield entirely */
   @media (max-width: 560px) {
     #vitals { display: none; }
   }
@@ -350,8 +341,8 @@
   <div class="actions">
     <button id="btn-pin">☆ pin</button>
     <button id="btn-copy">⧉ copy</button>
-    <button id="btn-forget">⌛ let it fade</button>
-    <button id="btn-rescue">✚ cancel fading</button>
+    <button id="btn-forget">◌ hide</button>
+    <button id="btn-rescue">✚ bring back</button>
   </div>
 </div>
 
@@ -369,7 +360,7 @@
   <div class="lg lg-tier" data-tier="semantic"><i style="background:#e79bff"></i>knowledge <b id="lg-n-semantic"></b></div>
   <div class="lg lg-tier" data-tier="procedural"><i style="background:#a9ffd0"></i>skills <b id="lg-n-procedural"></b></div>
   <div class="lg"><i style="border:1px solid #ffd166;border-radius:50%"></i>pinned</div>
-  <div class="lg"><i style="background:#4a5668"></i>being forgotten</div>
+  <div class="lg"><i style="background:#4a5668"></i>hidden</div>
 </div>
 <div id="toast"></div>
 <div id="tip"></div>
@@ -378,17 +369,12 @@
 
 <script>
 "use strict";
-/* A living organ rendered as a volumetric stipple field: the anatomy emerges
-   from tissue density and cortical striations, not from an outline. Pseudo-3D
-   parallax and a slow breath give it body; memories are luminous cells on the
-   substrate; the busier the corpus, the more life inside. */
 const canvas = document.getElementById("space");
 const ctx = canvas.getContext("2d");
 const panel = document.getElementById("panel");
 const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
 let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
 
-/* ---------- anatomy ---------- */
 const OUTLINE = [
   [.115,.560],[.085,.455],[.105,.340],[.165,.235],[.255,.150],[.370,.092],
   [.500,.068],[.630,.072],[.745,.105],[.840,.170],[.905,.265],[.930,.375],
@@ -436,11 +422,8 @@ function hash32(str, seed) {
   return (h >>> 0) / 4294967296;
 }
 
-/* ---------- volumetric tissue (stipple field) ---------- */
 let tissue = [];
 function foldField(x, y) {
-  // gyri wrap the form: angularly-warped concentric bands around the organ's
-  // center, like cortical folds following the mantle's curvature
   const dx = x - 0.50, dy = (y - 0.40) * 1.25;
   const r = Math.hypot(dx, dy);
   const th = Math.atan2(dy, dx);
@@ -457,23 +440,21 @@ function buildTissue() {
     const fold = foldField(x, y);
     const inCore = inEllipse(x, y, HIPPO), inCb = inEllipse(x, y, CEREB);
     let w = 0.14;
-    if (ed < 0.085) w += 0.6 * (1 - ed / 0.085);             // cortical mantle
-    if (Math.abs(fold) > 0.45) w += 1.1 * (Math.abs(fold) - 0.45) / 0.55; // striations
-    if (inCore) w += 0.35 * (0.6 + 0.4 * Math.random());     // hippocampal density
-    if (inCb) w += 0.55;                                      // cerebellum
+    if (ed < 0.085) w += 0.6 * (1 - ed / 0.085);
+    if (Math.abs(fold) > 0.45) w += 1.1 * (Math.abs(fold) - 0.45) / 0.55;
+    if (inCore) w += 0.35 * (0.6 + 0.4 * Math.random());
+    if (inCb) w += 0.55;
     if (Math.random() > w) continue;
-    // hue: violet mantle -> cyan core
     const coreT = inCore ? 1 : Math.max(0, 1 - Math.hypot(x - HIPPO.cx, y - HIPPO.cy) / .42);
     const zm = zmax(x, y);
     const mantle = ed < 0.085;
     const sign = Math.random() < 0.5 ? -1 : 1;
     tissue.push({
       x, y,
-      // the mantle hugs the surface shell; interior tissue fills the volume
       z3: mantle ? sign * zm * (0.72 + 0.28 * Math.random())
                  : (2 * Math.random() - 1) * zm * 0.92,
       a: .22 + Math.random() * .55 * (0.5 + w * .8),
-      hue: inCb ? 150 : 265 - coreT * 75,   // cerebellum green, mantle violet, core cyan
+      hue: inCb ? 150 : 265 - coreT * 75,
       ph: Math.random() * 7,
       big: Math.random() < .10,
     });
@@ -493,21 +474,17 @@ function brainPath() {
 let _projNow = 0;
 function projPt(p) { return proj(p[0], p[1], 0, _projNow); }
 
-/* a real volume: free trackball rotation + perspective + breath; zoom/pan on top */
 const VIEW = { k: 1, ox: 0, oy: 0 };
-// Orientation is a 3x3 matrix (row-major), not Euler angles: it tumbles freely
-// in any direction with no gimbal lock and no pitch clamp. vx/vy carry the last
-// drag step (screen px/frame) so a flick keeps spinning.
 const ROT = { m: [1,0,0, 0,1,0, 0,0,1], vx: 0, vy: 0 };
 const PERSP = 1.9;
 const ROT_SPEED = 0.0062;
-function rotMul(a, b) {                 // a·b, row-major 3x3
+function rotMul(a, b) {
   const r = new Array(9);
   for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++)
     r[i*3+j] = a[i*3]*b[j] + a[i*3+1]*b[3+j] + a[i*3+2]*b[6+j];
   return r;
 }
-function rotOrtho(m) {                  // re-orthonormalize: kills accumulated drift
+function rotOrtho(m) {
   let x = [m[0],m[1],m[2]], y = [m[3],m[4],m[5]];
   const nx = Math.hypot(x[0],x[1],x[2]) || 1; x = [x[0]/nx,x[1]/nx,x[2]/nx];
   const d = y[0]*x[0]+y[1]*x[1]+y[2]*x[2]; y = [y[0]-d*x[0],y[1]-d*x[1],y[2]-d*x[2]];
@@ -515,8 +492,6 @@ function rotOrtho(m) {                  // re-orthonormalize: kills accumulated 
   const z = [x[1]*y[2]-x[2]*y[1], x[2]*y[0]-x[0]*y[2], x[0]*y[1]-x[1]*y[0]];
   return [x[0],x[1],x[2], y[0],y[1],y[2], z[0],z[1],z[2]];
 }
-// Tumble by a screen-space drag: left-multiply camera-space rotations so the
-// surface always follows the cursor, no matter how the brain is already turned.
 function tumble(ax, ay) {
   const cx = Math.cos(ax), sx = Math.sin(ax), cy = Math.cos(ay), sy = Math.sin(ay);
   const Rx = [1,0,0, 0,cx,-sx, 0,sx,cx];
@@ -524,8 +499,6 @@ function tumble(ax, ay) {
   ROT.m = rotOrtho(rotMul(rotMul(Ry, Rx), ROT.m));
 }
 function zmax(x, y) {
-  // half-thickness of the organ at (x,y): full in the middle, tapering to
-  // the outline — the silhouette revolved into a volume
   const ed = edgeDist(x, y);
   return 0.34 * Math.sqrt(Math.min(Math.max(ed, 0), 0.18) / 0.18);
 }
@@ -546,12 +519,8 @@ function depthFade(sc) {
   return Math.max(0.16, Math.min(1, 0.35 + (sc - 0.85) * 2.6));
 }
 function frontality() {
-  // how face-on the view is: 1 when the depth axis is unrotated, →0 edge-on
   return Math.abs(ROT.m[8]);
 }
-// The organ is pinned to screen center: zoom scales AROUND the brain (never
-// toward the cursor — cursor-anchored zoom is how residual pan used to park
-// it off-center), and any drag-pan springs back home on release.
 let HOMING = false;
 canvas.addEventListener("wheel", e => {
   e.preventDefault();
@@ -566,13 +535,11 @@ canvas.addEventListener("mousedown", e => {
   panDrag = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY,
               ox: VIEW.ox, oy: VIEW.oy, moved: false,
               pan: e.shiftKey || e.button === 1 };
-  ROT.vx = 0; ROT.vy = 0;                       // grab kills any leftover spin
-  HOMING = false;                                // ...and any homing in flight
+  ROT.vx = 0; ROT.vy = 0;
+  HOMING = false;
   canvas.style.cursor = "grabbing";
 });
 window.addEventListener("mouseup", () => { panDrag = null; canvas.style.cursor = "grab"; });
-// The ambient idle turntable also rotates the organ, so raw orientation says
-// nothing about intent: only a USER-caused turn makes the view "not home".
 let USER_TURNED = false;
 function goHome() {
   HOMING = true;
@@ -593,7 +560,6 @@ function rotNearIdentity() {
   return ROT.m[0] > 0.9995 && ROT.m[4] > 0.9995 && ROT.m[8] > 0.9995;
 }
 
-/* ---------- luminous sprites (cheap, soft glow) ---------- */
 function makeSprite(color, size) {
   const c = document.createElement("canvas");
   c.width = c.height = size;
@@ -607,8 +573,6 @@ function makeSprite(color, size) {
   return c;
 }
 function makeCrisp(color, size) {
-  // Tight core, almost no halo: a dense layer (the cortex band) must read
-  // as a dotted outline — overlapping soft halos add up into a glowing wall.
   const c = document.createElement("canvas");
   c.width = c.height = size;
   const g = c.getContext("2d");
@@ -629,17 +593,14 @@ const SPRITE = {
   contra: makeSprite("rgba(255,107,125,.9)", 32),
 };
 
-/* ---------- state ---------- */
 const TIER_COLOR = { episodic: "#8fe7ff", semantic: "#e79bff", procedural: "#a9ffd0" };
 const nodes = [], nodeById = new Map();
 let edges = [], pulses = [], flashes = [];
 let selected = null, hover = null, crosshair = null;
-let monoFocus = null;  // monotropism: the single deep tunnel — node + its direct edges
+let monoFocus = null;
 let eegBuf = new Array(150).fill(0), eegEnergy = 0.15;
 
 async function j(url, opts) { const r = await fetch(url, opts); return r.json(); }
-// The ONE escaper every innerHTML sink routes user/derived content through —
-// per-sink inline replaces depend on every future sink remembering to add one.
 function esc(s) {
   return String(s ?? "").replace(/[<>&"']/g, c => (
     { "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" }[c]
@@ -685,16 +646,12 @@ function place(n) {
   const [x, y] = regionSample(n);
   n.nx = x; n.ny = y;
   const zm = zmax(x, y), h = hash32(n.id, 3), sgn = hash32(n.id, 17) < 0.5 ? -1 : 1;
-  if (n.tier === "semantic") n.z3 = sgn * zm * (0.82 + 0.18 * h);      // cortex shell
-  else if (n.tier === "procedural") n.z3 = (2 * h - 1) * zm * 0.5;     // cerebellum body
-  else n.z3 = (2 * h - 1) * zm * 0.55;                                  // deep structures
+  if (n.tier === "semantic") n.z3 = sgn * zm * (0.82 + 0.18 * h);
+  else if (n.tier === "procedural") n.z3 = (2 * h - 1) * zm * 0.5;
+  else n.z3 = (2 * h - 1) * zm * 0.55;
 }
 
 function rankSizer(ns) {
-  // Size is a RELATIVE channel and a hub is an OUTLIER: a value shared by
-  // a whole class of nodes (default 0.0s, a flat 0.5 tier, any level with
-  // >5% of the corpus) earns the base size — only genuinely rare high
-  // values grow. Works untouched from a fresh store to a recomputed one.
   const live = ns.filter(n => !n.ghost);
   const freq = new Map();
   for (const n of live) {
@@ -722,9 +679,9 @@ function mergeGraph(g) {
     if (!node) {
       node = { born: performance.now() };
       nodeById.set(n.id, node); nodes.push(node);
-      Object.assign(node, n); place(node);
+      Object.assign(node, n); node.ghost = !!n.ghost; place(node);
       if (!n.ghost) flashes.push({ nx: node.nx, ny: node.ny, t0: performance.now(), col: TIER_COLOR[n.tier] });
-    } else Object.assign(node, n);
+    } else { Object.assign(node, n); node.ghost = !!n.ghost; }
     node.r = sizeOf(n.centrality);
   }
   for (let i = nodes.length - 1; i >= 0; i--)
@@ -752,7 +709,6 @@ function spawnPulse(burst) {
   }
 }
 
-/* ---------- drawing ---------- */
 function resize() {
   W = window.innerWidth; H = window.innerHeight;
   canvas.width = W * DPR; canvas.height = H * DPR;
@@ -767,8 +723,6 @@ function draw(now) {
   ctx.clearRect(0, 0, W, H);
   _projNow = now;
 
-  // the organ's body: an unclipped glow (the silhouette is only honest
-  // face-on; rotated, the point cloud itself carries the form)
   const F = frontality();
   const [hx, hy] = proj(HIPPO.cx, HIPPO.cy, 0, now);
   let g = ctx.createRadialGradient(hx, hy, 10, hx, hy, bs * .52 * VIEW.k);
@@ -781,7 +735,6 @@ function draw(now) {
   g.addColorStop(1, "transparent");
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
 
-  // rim light only near the frontal pose where the silhouette is true
   if (F > 0.55) {
     ctx.globalAlpha = (F - 0.55) / 0.45;
     brainPath();
@@ -791,7 +744,6 @@ function draw(now) {
     ctx.globalAlpha = 1;
   }
 
-  // instrument: one arc scale, left side (asymmetric, not a grid)
   ctx.strokeStyle = "rgba(186,220,240,.10)"; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.arc(hx, hy, bs * .56, Math.PI * .72, Math.PI * 1.28); ctx.stroke();
   for (let i = 0; i <= 10; i++) {
@@ -803,7 +755,6 @@ function draw(now) {
     ctx.stroke();
   }
 
-  // volumetric tissue (grain scales gently with zoom)
   const grain = Math.min(VIEW.k, 2.4);
   for (const p of tissue) {
     const [x, y, sc] = proj(p.x, p.y, p.z3, now);
@@ -820,19 +771,16 @@ function draw(now) {
     }
   }
 
-  // project all memory cells once; edges reuse, cells draw far-to-near
   for (const a of nodes) {
     const pr = proj(a.nx, a.ny, a.z3 || 0, now);
     a._x = pr[0]; a._y = pr[1]; a._s = pr[2]; a._d = pr[3];
   }
 
-  // synapses: whisper-quiet unless carrying a pulse or touching selection
   for (const e of edges) {
     if (e.a.ghost || e.b.ghost) continue;
     const ax = e.a._x, ay = e.a._y, bxp = e.b._x, byp = e.b._y;
     if (ax === undefined || bxp === undefined) continue;
     const c = ctrlPt(ax, ay, bxp, byp, e.a.id, e.b.id);
-    // monotropism: only the tunnel's own synapses carry current; the rest go dark
     const inTunnel = !monoFocus || (monoFocus.has(e.a.id) && monoFocus.has(e.b.id));
     if (monoFocus && !inTunnel) continue;
     ctx.globalAlpha = Math.min(depthFade(e.a._s), depthFade(e.b._s));
@@ -855,7 +803,6 @@ function draw(now) {
   ctx.globalAlpha = 1;
   ctx.setLineDash([]);
 
-  // action potentials
   for (let i = pulses.length - 1; i >= 0; i--) {
     const p = pulses[i]; p.t += p.sp;
     if (p.t >= 1 || !p.e._c) { pulses.splice(i, 1); continue; }
@@ -871,7 +818,6 @@ function draw(now) {
     ctx.globalAlpha = 1;
   }
 
-  // memory cells: painter's order, deepest first
   const zorder = nodes.slice().sort((n1, n2) => (n2._d || 0) - (n1._d || 0));
   for (const a of zorder) {
     const x = a._x, y = a._y;
@@ -882,20 +828,15 @@ function draw(now) {
     if (a.ghost) {
       const gr = Math.max(a.r * Math.sqrt(VIEW.k), 2.6);
       a._r = gr;
-      const fl = REDUCED ? .5 : .3 + .3 * Math.sin(now / 130 + x);
+      const fl = .5;
       ctx.strokeStyle = `rgba(122,139,160,${fl})`; ctx.lineWidth = 1;
       ctx.setLineDash([2, 3]);
       ctx.beginPath(); ctx.arc(x, y, gr, 0, 7); ctx.stroke();
       ctx.setLineDash([]);
-      if (!REDUCED && Math.random() < .05) {
-        ctx.fillStyle = "rgba(122,139,160,.5)";
-        ctx.fillRect(x + (Math.random() - .5) * 8, y - Math.random() * 14, 1, 1);
-      }
       continue;
     }
 
     const tw = REDUCED ? 1 : 0.86 + 0.14 * Math.sin(now / 800 + x * 0.11);
-    const hintFl = a.hinted && !REDUCED ? .55 + .45 * Math.sin(now / 220 + y) : 1;
     const r = Math.max(a.r * Math.sqrt(VIEW.k) * tw * (a._s || 1) + spawn * 10, 1.4);
     a._r = r;
     const spr = SPRITE[a.tier] || SPRITE.episodic;
@@ -903,13 +844,9 @@ function draw(now) {
     let focusDim = tierFocus && a.tier !== tierFocus ? 0.10 : 1;
     if (folderFocus) focusDim = folderFocus.has(a.id) ? 1 : 0.08;
     if (monoFocus) focusDim = monoFocus.has(a.id) ? 1 : 0.04;
-    ctx.globalAlpha = (a === selected || a === hover ? 1 : .88) * hintFl * focusDim * dfade;
+    ctx.globalAlpha = (a === selected || a === hover ? 1 : .88) * focusDim * dfade;
     ctx.drawImage(spr, x - S / 2, y - S / 2, S, S);
     ctx.globalAlpha = 1;
-    if (a.hinted) {
-      ctx.strokeStyle = "rgba(255,209,102,.75)"; ctx.lineWidth = 1; ctx.setLineDash([2, 4]);
-      ctx.beginPath(); ctx.arc(x, y, r + 6, 0, 7); ctx.stroke(); ctx.setLineDash([]);
-    }
     if (a.pinned) {
       ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 1.2;
       ctx.beginPath(); ctx.arc(x, y, r + 5, 0, 7); ctx.stroke();
@@ -920,8 +857,6 @@ function draw(now) {
     }
   }
 
-  // captions: the resting brain is wordless — names appear only once you
-  // zoom in, and more of them the deeper you go (semantic zoom)
   const labelBudget = VIEW.k < 1.25 ? 0 : VIEW.k < 2 ? 26 : VIEW.k < 3.2 ? 70 : 999;
   const byImportance = nodes.filter(n => !n.ghost && (n._s || 1) > 0.97
                                       && n._x >= 0 && n._x <= W && n._y >= 0 && n._y <= H)
@@ -986,13 +921,8 @@ function draw(now) {
 
 const eegCanvas = document.getElementById("eeg");
 const ectx = eegCanvas.getContext("2d");
-// Oscilloscope of the REAL signal (HIPPEA: raw, precise, unsmoothed). The
-// trace is driven by actual activity — action potentials riding real edges
-// plus the live event rate — not a decorative sine. Crisp 1px line, exact
-// graticule, no glow that would blur the reading.
 let eegPeak = 0;
 function drawEEG(now) {
-  // sample = real action potentials this frame + a decaying event impulse
   eegEnergy = Math.max(0, eegEnergy * 0.94);
   const sample = Math.min(1, pulses.length / 24 + eegEnergy);
   eegBuf.push(sample);
@@ -1000,12 +930,10 @@ function drawEEG(now) {
   eegPeak = Math.max(sample, eegPeak * 0.98);
   const w = eegCanvas.width, h = eegCanvas.height;
   ectx.clearRect(0, 0, w, h);
-  // graticule: precise divisions, faint
   ectx.strokeStyle = "rgba(169,255,208,.10)"; ectx.lineWidth = 1;
   ectx.beginPath();
   for (let gx = 0; gx <= w; gx += w / 6) { ectx.moveTo(gx, 0); ectx.lineTo(gx, h); }
   ectx.moveTo(0, h - 1); ectx.lineTo(w, h - 1); ectx.stroke();
-  // trace: sharp, baseline at the bottom (a rate meter, not a bipolar wave)
   ectx.strokeStyle = "rgba(169,255,208,.9)"; ectx.lineWidth = 1;
   ectx.beginPath();
   eegBuf.forEach((sv, i) => {
@@ -1013,7 +941,6 @@ function drawEEG(now) {
     i ? ectx.lineTo(x, y) : ectx.moveTo(x, y);
   });
   ectx.stroke();
-  // peak-hold tick — an exact instrument readout
   const py = h - 1 - eegPeak * (h - 3);
   ectx.strokeStyle = "rgba(143,231,255,.6)";
   ectx.beginPath(); ectx.moveTo(0, py); ectx.lineTo(w, py); ectx.stroke();
@@ -1027,27 +954,18 @@ for (const ev of ["pointermove", "pointerdown", "wheel", "keydown", "touchstart"
 
 function loop(now) {
   if (document.hidden) { setTimeout(() => requestAnimationFrame(loop), 900); return; }
-  // A webview can finish its first layout AFTER the boot-time resize() ran,
-  // or swallow the resize event entirely — a stale W/H bakes the organ into a
-  // wrong-sized viewport (off-center, wrong scale) until a manual resize.
   if (W !== window.innerWidth || H !== window.innerHeight) resize();
-  // Watching without touching the mouse is a real mode: ambient stays a
-  // smooth ~30fps (half the cost of active), near-zero only when hidden.
   const idle = now - lastInteract > 6000;
   if (!REDUCED) {
-    // inertia always decays (no stale leftover velocity kicking on re-activation)
     if (!panDrag) {
       if (Math.abs(ROT.vx) > 0.01 || Math.abs(ROT.vy) > 0.01) {
-        tumble(ROT.vy * ROT_SPEED, ROT.vx * ROT_SPEED);  // flick keeps spinning
+        tumble(ROT.vy * ROT_SPEED, ROT.vx * ROT_SPEED);
         ROT.vx *= 0.90; ROT.vy *= 0.90;
       } else if (idle && !HOMING) {
-        tumble(0, 0.0022);                                // slow turntable while idle
+        tumble(0, 0.0022);
       }
     }
   }
-  // The organ always finds its way home: a released drag-pan springs back to
-  // dead center at any zoom, and homing (button / double-click) additionally
-  // eases zoom and orientation back to the default view.
   if (!panDrag) {
     if (VIEW.ox !== 0 || VIEW.oy !== 0) {
       VIEW.ox *= 0.88; VIEW.oy *= 0.88;
@@ -1073,7 +991,6 @@ function loop(now) {
   else requestAnimationFrame(loop);
 }
 
-/* ---------- interaction ---------- */
 const tip = document.getElementById("tip");
 function snippet(text, n) {
   const clean = (text || "").replace(/[#*`>|_~\[\]]+/g, " ").replace(/\s+/g, " ").trim();
@@ -1095,10 +1012,10 @@ canvas.addEventListener("mousemove", ev => {
     const dx = ev.clientX - panDrag.x, dy = ev.clientY - panDrag.y;
     if (Math.abs(dx) + Math.abs(dy) > 4) panDrag.moved = true;
     if (panDrag.moved && !panDrag.pan) {
-      const ix = ev.clientX - panDrag.lx, iy = ev.clientY - panDrag.ly;  // step since last frame
+      const ix = ev.clientX - panDrag.lx, iy = ev.clientY - panDrag.ly;
       USER_TURNED = true;
       tumble(iy * ROT_SPEED, ix * ROT_SPEED);
-      ROT.vx = ix; ROT.vy = iy;                    // carry velocity for the flick
+      ROT.vx = ix; ROT.vy = iy;
       panDrag.lx = ev.clientX; panDrag.ly = ev.clientY;
       canvas.style.cursor = "grabbing";
       tip.style.display = "none";
@@ -1116,8 +1033,7 @@ canvas.addEventListener("mousemove", ev => {
     tip.innerHTML =
       `<span class="t-tier">${esc(hover.tier)}${hover.pinned ? " · pinned" : ""}</span>` +
       esc(snippet(hover.surface, 120)) +
-      (hover.ghost ? `<span class="t-hint">dissolving — click to rescue</span>`
-       : hover.hinted ? `<span class="t-hint">fading — click to rescue</span>` : "");
+      (hover.ghost ? `<span class="t-hint">hidden — click to bring it back</span>` : "");
     tip.style.display = "block";
     const tw = tip.offsetWidth, th = tip.offsetHeight;
     tip.style.left = Math.min(ev.clientX + 16, W - tw - 12) + "px";
@@ -1146,8 +1062,7 @@ function showPanel(n) {
   document.getElementById("p-tier").textContent =
     (TIER_PLAIN[n.tier] || n.tier) + (n.pinned ? " · pinned" : "");
   document.getElementById("p-fade").textContent =
-    n.ghost ? "◍ dissolving — erased for good after the retention window"
-    : n.hinted ? "◔ fading — queued for forgetting by your hint" : "";
+    n.ghost ? "◍ hidden — recall does not use it" : "";
   document.getElementById("p-surface").textContent = n.surface || "(empty)";
   document.getElementById("p-meta").textContent =
     localDate(n.created_at) +
@@ -1157,14 +1072,14 @@ function showPanel(n) {
     (n.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
   const pBtn = document.getElementById("btn-pin");
   pBtn.textContent = n.pinned ? "★ unpin" : "☆ pin";
+  pBtn.style.display = n.ghost ? "none" : "";
   pBtn.onclick = async () => {
     const r = await j("/api/pin", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: n.id, on: !n.pinned }) });
     if (r.status === "pinned" || r.status === "unpinned") {
       n.pinned = r.status === "pinned";
-      toast(n.pinned ? "pinned — protected from being forgotten"
-                     : "unpinned — can be forgotten again");
+      toast(n.pinned ? "pinned — it cannot be hidden or merged" : "unpinned");
       showPanel(n);
     } else toast(humanStatus(r));
   };
@@ -1182,37 +1097,38 @@ function showPanel(n) {
   };
   const fBtn = document.getElementById("btn-forget");
   const rBtn = document.getElementById("btn-rescue");
-  const fading = n.ghost || n.hinted;
-  fBtn.style.display = fading ? "none" : "block";
-  rBtn.style.display = fading ? "block" : "none";
+  fBtn.style.display = n.ghost ? "none" : "block";
+  rBtn.style.display = n.ghost ? "block" : "none";
   fBtn.disabled = n.pinned;
-  fBtn.textContent = n.pinned ? "⛔ pinned" : "⌛ let it fade";
+  fBtn.textContent = n.pinned ? "⛔ pinned" : "◌ hide";
   fBtn.onclick = async () => {
     fBtn.disabled = true;
     const r = await j("/api/forget", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: n.id }) });
-    toast(r.status === "queued_for_forgetting"
-      ? "hinted — the sleep cycle will let it fade" : (r.reason || r.status));
     fBtn.disabled = false;
-    n.hinted = true; showPanel(n); refreshGraph();
+    if (r.status === "hidden") {
+      n.ghost = true;
+      toast("hidden — you can bring it back");
+      showPanel(n); refreshGraph();
+    } else toast(humanStatus(r));
   };
   rBtn.onclick = async () => {
     rBtn.disabled = true;
     const r = await j("/api/rescue", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: n.id }) });
-    toast(r.status === "rescued" ? "rescued — this memory stays" : humanStatus(r));
     rBtn.disabled = false;
-    n.hinted = false; n.ghost = false; showPanel(n); refreshGraph();
+    if (r.status === "rescued") {
+      n.ghost = false;
+      toast("brought back");
+      showPanel(n); refreshGraph();
+    } else toast(humanStatus(r));
   };
   panel.style.display = "block";
   document.body.classList.add("panel-open");
 }
 function enterTunnel(node) {
-  // monotropism: attention is a single deep channel. The focused memory and
-  // everything one synapse away form the tunnel; the rest of the brain
-  // recedes hard — not a gentle dim, a collapse to a faint substrate.
   const t = new Set([node.id]);
   for (const e of edges) {
     if (e.a.id === node.id) t.add(e.b.id);
@@ -1231,11 +1147,12 @@ const STATUS_COPY = {
   daemon_down: "the subconscious is away — memory still works",
   error: "that didn't go through",
   forbidden: "blocked for safety",
+  refused: "pinned — unpin it first",
+  queued_for_forgetting: "the background service is an older version that still erases — restart it: iai-mcp daemon restart",
 };
 function humanStatus(r) {
   if (!r || typeof r !== "object") return "done";
   if (STATUS_COPY[r.status]) return STATUS_COPY[r.status];
-  // never surface a raw internal reason string to the user
   return STATUS_COPY.error;
 }
 function toast(msg) {
@@ -1244,7 +1161,6 @@ function toast(msg) {
   clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3200);
 }
 
-/* ---------- find a memory ---------- */
 const findInput = document.getElementById("find");
 const resultsBox = document.getElementById("results");
 let findTimer = null;
@@ -1259,9 +1175,6 @@ findInput.addEventListener("keydown", e => {
   if (e.key === "Enter" && lastHits.length) focusMemory(lastHits[0]);
   if (e.key === "Escape") { resultsBox.style.display = "none"; findInput.blur(); }
 });
-// Narrow-layout drawers: the burgers slide the folder explorer (left) and the
-// system rail (right) in and out; opening one closes the other. The brain
-// canvas, Escape, and picking a folder all put the drawer away.
 const burgerL = document.getElementById("burger-l");
 const burgerR = document.getElementById("burger-r");
 function closeDrawers() {
@@ -1277,17 +1190,13 @@ burgerR.addEventListener("click", () => {
 });
 canvas.addEventListener("pointerdown", closeDrawers);
 document.body.addEventListener("pointerdown", e => {
-  // a tap on the scrim (the body itself) puts the drawer away
   if (e.target === document.body) closeDrawers();
 });
 window.addEventListener("resize", () => {
-  // growing past a drawer tier restores the inline layout; a stale open
-  // class must not leave a scrim or drawer state behind
   if (innerWidth > 1240) document.body.classList.remove("menu-l");
   if (innerWidth > 1000) document.body.classList.remove("menu-r");
 });
 
-// "/" focuses search from anywhere; Escape backs out of the open overlay
 window.addEventListener("keydown", e => {
   if (e.key === "/" && document.activeElement !== findInput) {
     e.preventDefault(); findInput.focus();
@@ -1329,9 +1238,9 @@ function focusMemory(h) {
   if (!node) {
     node = { born: performance.now(), fromSearch: true };
     nodeById.set(h.id, node); nodes.push(node);
-    Object.assign(node, h); place(node);
-    node.r = 3.4;  // search hits: neutral size, selection ring carries the emphasis
-  } else Object.assign(node, h);
+    Object.assign(node, h); node.ghost = !!h.ghost; place(node);
+    node.r = 3.4;
+  } else { Object.assign(node, h); node.ghost = !!h.ghost; }
   selected = node;
   crosshair = { n: node, t0: performance.now() };
   enterTunnel(node);
@@ -1339,11 +1248,10 @@ function focusMemory(h) {
   resultsBox.style.display = "none";
 }
 
-/* ---------- memory explorer (folders) ---------- */
 const foldTree = document.getElementById("foldtree");
 const contentsBox = document.getElementById("contents");
-let folderFocus = null;   // Set of ids spotlighted on the canvas
-let activeFolder = null;  // "kind/key" of the open folder
+let folderFocus = null;
+let activeFolder = null;
 
 const SECTION_META = [
   ["time", "when"],
@@ -1424,7 +1332,6 @@ function closeFolder() {
 refreshFolders();
 setInterval(refreshFolders, 90000);
 
-/* ---------- tier focus (legend click) ---------- */
 let tierFocus = null;
 for (const el of document.querySelectorAll(".lg-tier")) {
   el.tabIndex = 0; el.setAttribute("role", "button");
@@ -1438,7 +1345,6 @@ for (const el of document.querySelectorAll(".lg-tier")) {
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
 }
 
-/* ---------- autonomic ---------- */
 let daemonUp = false;
 async function daemonAction(action, label) {
   const r = await j("/api/daemon", { method: "POST",
@@ -1456,8 +1362,6 @@ document.getElementById("btn-consolidate").onclick = async () => {
       "queued — it'll catch up as soon as the brain gets a quiet moment");
     if (r && r.status !== "ok") toast(humanStatus(r));
   } finally {
-    // force is fire-and-forget: the real sort runs at the next lull. Show the
-    // 'tidying up' hint briefly, then let the live Health/activity reflect it.
     setTimeout(() => document.body.classList.remove("consolidating"), 6000);
   }
 };
@@ -1474,7 +1378,6 @@ document.getElementById("btn-stop").onclick = () => {
   setTimeout(refreshOverview, 2500);
 };
 
-/* ---------- teaching: files only ---------- */
 const drop = document.getElementById("dropzone");
 const fileInput = document.getElementById("file");
 drop.addEventListener("click", () => !drop.classList.contains("busy") && fileInput.click());
@@ -1499,8 +1402,6 @@ async function teach(file) {
   drop.classList.add("busy");
   const big = drop.querySelector(".big"), sub = drop.querySelector(".sub");
   const big0 = big.innerHTML, sub0 = sub.textContent;
-  // live elapsed clock so "working" is never mistaken for "hung"; a cancel
-  // affordance aborts the request (the studying itself is idempotent).
   const t0 = performance.now();
   teachAbort = new AbortController();
   dismissHint(true);
@@ -1562,7 +1463,6 @@ function showReport(r) {
   clearTimeout(el._h); el._h = setTimeout(() => el.style.display = "none", 12000);
 }
 
-/* ---------- data refresh ---------- */
 let overviewFails = 0;
 async function refreshOverview() {
   try {
@@ -1577,7 +1477,7 @@ async function refreshOverview() {
       `<div class="stat"><b>${c.semantic}</b><span>knowledge</span></div>` +
       `<div class="stat"><b>${c.procedural}</b><span>skills</span></div>` +
       `<div class="stat"><b>${c.edges}</b><span>connections</span></div>` +
-      `<div class="stat fade"><b>${c.tombstoned}</b><span>forgetting</span></div>`;
+      `<div class="stat fade"><b>${c.tombstoned}</b><span>hidden</span></div>`;
     for (const t of ["episodic", "semantic", "procedural"]) {
       const el = document.getElementById("lg-n-" + t);
       if (el) el.textContent = (c[t] ?? 0).toLocaleString("en-US");
@@ -1596,7 +1496,7 @@ async function refreshOverview() {
       daemonUp ? "<small>⟳</small>restart the subconscious" : "<small>⏻</small>wake the subconscious";
     document.getElementById("btn-stop").style.display = daemonUp ? "" : "none";
   } catch (e) {
-    if (++overviewFails >= 3) setReachBanner(true);  // booting vs. dead
+    if (++overviewFails >= 3) setReachBanner(true);
   }
 }
 function setReachBanner(show) {
@@ -1611,16 +1511,14 @@ function setReachBanner(show) {
 function renderHomeostat(c) {
   const live = (c.episodic || 0) + (c.semantic || 0) + (c.procedural || 0);
   const total = live + (c.tombstoned || 0);
-  // experience -> knowledge: share of moments already condensed into a
-  // summary (server-side coverage; summary-count ratio only as fallback)
   const consolidation = (c.coverage != null) ? c.coverage
                       : (live ? (c.semantic || 0) / live : 0);
-  const connectivity = live ? (c.edges || 0) / live : 0;        // synapses per neuron
-  const pruning = total ? (c.tombstoned || 0) / total : 0;      // forgetting fraction
+  const connectivity = live ? (c.edges || 0) / live : 0;
+  const hiddenShare = total ? (c.tombstoned || 0) / total : 0;
   const rows = [
     ["turned into knowledge", consolidation, (consolidation * 100).toFixed(1) + "%"],
     ["how connected", Math.min(connectivity / 3, 1), connectivity.toFixed(2) + "×"],
-    ["cleaned up", pruning, (pruning * 100).toFixed(1) + "%"],
+    ["hidden", hiddenShare, (hiddenShare * 100).toFixed(1) + "%"],
   ];
   document.getElementById("homeostat").innerHTML = rows.map(([lbl, frac, val]) =>
     `<div class="gauge"><span class="gl">${lbl}</span><span class="gv mono">${val}</span>` +
@@ -1668,8 +1566,9 @@ const EVENT_WORDS = {
   recall_dispatched: "remembered something",
   retrieval_used: "remembered something",
   recall_source: "found a memory",
-  forget_hint: "letting a memory fade",
-  forget_rescue: "rescued a memory",
+  forget_hint: "hid a memory",
+  forget_rescue: "brought a memory back",
+  hidden_records_restored: "brought hidden memories back",
   erasure_optimize_drops: "cleared old memories",
   erasure_agent_pass: "clearing old memories",
   orphan_edge_sweep: "cleaned up loose ends",
@@ -1692,7 +1591,6 @@ const EVENT_WORDS = {
 function humanEvent(kind) {
   const k = String(kind || "").toLowerCase();
   if (EVENT_WORDS[k]) return EVENT_WORDS[k];
-  // fall back: strip internal prefixes, drop trailing states, spaces not _
   let w = k.replace(/^(daemon|hippo|hippea|sleep|mcp|s\d)_/g, "")
            .replace(/_(started|completed|complete|pass|wake|update|flush)$/g, "")
            .replace(/_/g, " ").trim();

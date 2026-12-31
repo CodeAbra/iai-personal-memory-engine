@@ -18,9 +18,6 @@ ENTROPY_MID: float = 0.7
 ENTROPY_HIGH: float = 0.9
 COOLDOWN_TURNS: int = 3
 
-# The miner resolves a pending question when its topic gains records after
-# the question was minted (the conversation moved on); the TTL is the
-# backstop for questions whose topic simply went quiet.
 PENDING_TTL_DAYS: int = 7
 
 MINE_MAX_PER_SESSION: int = 2
@@ -29,10 +26,6 @@ MINE_SCAN_LIMIT: int = 500
 
 _log = logging.getLogger(__name__)
 
-# Curiosity signals are advisory: the recall dispatch does not need
-# per-recall freshness. A cached projection older than this threshold
-# triggers a background single-flight refresh instead of blocking the
-# caller on the two live query_events scans.
 _CURIOSITY_CACHE_REFRESH_SEC: float = 30.0
 
 
@@ -49,10 +42,6 @@ class CuriosityQuestion:
 
 
 def compute_entropy(scores: list[float]) -> float:
-    # Normalized to [0, 1] by log2(n): the tier thresholds (ENTROPY_LOW /
-    # silent / question) are calibrated on that scale — raw Shannon entropy
-    # grows with candidate count and would push every multi-hit recall past
-    # the top threshold.
     if not scores:
         return 0.0
     positive = [max(0.0, float(s)) for s in scores]
@@ -179,11 +168,6 @@ def _mint_question(
 def _fresh_topic_scan(
     store: MemoryStore, cue: str,
 ) -> "tuple[list[UUID], dict[UUID, object]]":
-    """Rank the cue against the CURRENT store: (top ids, id -> record).
-
-    Empty result on any failure — a question needs present-tense evidence,
-    so a failed scan means no question, never a stale one.
-    """
     try:
         from iai_mcp.embed import embed_query, embedder_for_store
 
@@ -194,7 +178,7 @@ def _fresh_topic_scan(
             return [], {}
         recs = store.get_batch(ids)
         return ids, recs
-    except Exception as exc:  # noqa: BLE001 -- nightly step must degrade, not crash
+    except Exception as exc:  # noqa: BLE001
         _log.debug("curiosity_fresh_scan_failed: %s", exc)
         return [], {}
 
@@ -202,12 +186,11 @@ def _fresh_topic_scan(
 def _contradiction_pair(
     store: MemoryStore, top_ids: "list[UUID]", recs: dict,
 ) -> "tuple[UUID, UUID] | None":
-    """First contradicts edge incident to the fresh top candidates."""
     try:
         edges = store.incident_edges(
             top_ids, edge_types=["contradicts"], top_k=None,
         )
-    except Exception as exc:  # noqa: BLE001 -- evidence probe must degrade
+    except Exception as exc:  # noqa: BLE001
         _log.debug("curiosity_contradiction_probe_failed: %s", exc)
         return None
     for src, lst in edges.items():
@@ -229,24 +212,6 @@ def process_deferred_inputs(
     *,
     scan_limit: int = MINE_SCAN_LIMIT,
 ) -> dict:
-    """Replay buffered ``deferred_curiosity_input`` events and mint pending
-    questions from PRESENT contradictions.
-
-    The deferred event is only a pointer at a topic; every decision is made
-    against the current store. Per event: re-rank the cue now; if the topic
-    gained records after the snapshot it is being actively worked — skip,
-    and resolve any pending question on that cue (the conversation moved
-    on). A question mints only when the fresh top candidates carry a live
-    ``contradicts`` edge — the question then names both sides verbatim.
-    High-entropy topics without a contradiction are dense knowledge, not
-    confusion: they earn at most a silent log.
-
-    A ``curiosity_mine_run`` watermark event records the newest processed
-    timestamp, so re-running (including a WAL-recovery replay of the sleep
-    cycle) never double-mints. Events written before scores were added to
-    the payload carry no entropy signal and are skipped past by the
-    watermark.
-    """
     since: datetime | None = None
     runs = query_events(store, kind="curiosity_mine_run", limit=1)
     if runs:
@@ -281,8 +246,6 @@ def process_deferred_inputs(
     skipped_active = 0
     per_session: dict[str, int] = {}
     through_ts: datetime | None = None
-    # The same cue recurs across a day's deferred events; embed + rank +
-    # edge-probe once per distinct cue, not once per event.
     scan_memo: dict[str, tuple] = {}
 
     for e in events:
@@ -457,25 +420,6 @@ def get_pending_questions(store: MemoryStore, limit: int = 2) -> list[dict]:
 
 
 class _CuriosityCache:
-    """Refresh-ahead, single-flight, in-process cache of the pending-questions
-    projection for one ``MemoryStore``.
-
-    Curiosity signals are advisory -- the recall dispatch does not need a
-    per-recall-fresh read. This cache mirrors the corpus-count-cache
-    discipline (lock guards only the dict/state access, never the SQL): a
-    warm read returns the last computed projection immediately; a stale or
-    cold read also returns immediately (the current value, or ``[]`` if
-    never computed) and, if no refresh is already in flight, schedules
-    exactly one background refresh via a daemon thread. The refresh reuses
-    ``get_pending_questions`` verbatim, so the underlying question-set
-    correctness (resolved-filtering, session scoping) is unchanged -- only
-    WHEN it runs moves off the caller's thread.
-
-    No-raise contract: a refresh failure is caught and logged; the cache
-    keeps (or reverts to) its last-known value rather than propagating the
-    exception into the caller.
-    """
-
     def __init__(self, refresh_after_sec: float = _CURIOSITY_CACHE_REFRESH_SEC) -> None:
         self._lock = threading.Lock()
         self._value: list[dict] = []
@@ -484,9 +428,6 @@ class _CuriosityCache:
         self._refresh_after_sec = float(refresh_after_sec)
 
     def get(self, store: MemoryStore, limit: int = 2) -> list[dict]:
-        """Return the cached projection, triggering a background refresh if
-        stale/cold. Never blocks on ``query_events``; never raises.
-        """
         with self._lock:
             value = list(self._value)
             is_stale = (
@@ -514,7 +455,7 @@ class _CuriosityCache:
     def _refresh_once(self, store: MemoryStore) -> None:
         try:
             fresh = get_pending_questions(store, limit=200)
-        except Exception as exc:  # noqa: BLE001 -- refresh must never raise into a bg thread
+        except Exception as exc:  # noqa: BLE001
             _log.debug("curiosity_cache_refresh_failed: %s", exc)
             with self._lock:
                 self._refresh_in_flight = False
@@ -525,8 +466,6 @@ class _CuriosityCache:
             self._refresh_in_flight = False
 
 
-# Module-level cache keyed by store identity so multiple stores in one
-# process (e.g. tests, or a future multi-store host) do not share state.
 _caches: dict[int, _CuriosityCache] = {}
 _caches_lock = threading.Lock()
 
@@ -550,16 +489,4 @@ def _cache_for(store: MemoryStore) -> _CuriosityCache:
 
 
 def get_pending_questions_cached(store: MemoryStore, limit: int = 2) -> list[dict]:
-    """Recall-path variant of ``get_pending_questions``.
-
-    Serves the projection from a refresh-ahead, single-flight, in-process
-    cache instead of running the two synchronous ``query_events`` scans on
-    the caller's thread. A cold cache returns ``[]`` immediately and
-    schedules the first background refresh. Advisory only: a slightly stale
-    signal is acceptable, and any refresh failure degrades to the
-    last-known (or empty) value -- never raises, never blocks.
-
-    Non-recall callers that want a live read (e.g. the ``curiosity_pending``
-    MCP tool) should keep calling ``get_pending_questions`` directly.
-    """
     return _cache_for(store).get(store, limit=limit)

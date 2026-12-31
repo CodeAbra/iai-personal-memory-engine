@@ -64,12 +64,6 @@ class TestCountRowsBaseline:
 
 @pytest.fixture(params=["stdlib", "lilli"])
 def storage_driver(request, monkeypatch):
-    """Select the storage driver before any HippoDB in the test is constructed.
-
-    The driver is read from the environment at connection-open time, so setting
-    it here ensures the concurrency bodies exercise BOTH the stdlib sqlite3 path
-    (current) and the vendored engine (post-fix serialization).
-    """
     driver = request.param
     if driver == "lilli":
         monkeypatch.setenv("LILLI_STORAGE_DRIVER", "lilli")
@@ -127,8 +121,7 @@ class TestCountRowsConcurrentAccess:
         )
         assert not none_counts, (
             f"count_rows returned None {len(none_counts)} time(s) under concurrent writes — "
-            "pre-fix regression: execute()+fetchone() not protected by a threading lock. "
-            "Fix: add threading.Lock to HippoDB and acquire it in count_rows."
+            "execute()+fetchone() is not protected by the connection lock"
         )
 
 
@@ -175,7 +168,7 @@ class TestCountRowsAsyncioToThread:
         )
         assert not none_results, (
             f"count_rows returned None under asyncio.to_thread {len(none_results)} time(s) — "
-            "pre-fix regression: daemon crash pattern reproduced"
+            "the daemon would crash on it"
         )
 
 
@@ -193,9 +186,6 @@ class TestCountRowsDefensiveRaise:
         mock_conn.execute.return_value = mock_cursor
         mock_conn.in_transaction = False
 
-        # count_rows reads through the RO pool when a db is attached, and
-        # through _conn otherwise — poison BOTH paths so the None-row check
-        # is exercised regardless of which one the implementation takes.
         tbl._conn = mock_conn
 
         @contextmanager
@@ -235,8 +225,7 @@ class TestCountRowsDefensiveRaise:
             raised_integrity_error = True
 
         assert not raised_type_error, (
-            "count_rows raised TypeError — pre-fix behavior. "
-            "Must raise HippoIntegrityError instead."
+            "count_rows raised TypeError instead of HippoIntegrityError"
         )
         assert raised_integrity_error, (
             "count_rows must raise HippoIntegrityError when fetchone returns None."

@@ -135,7 +135,7 @@ command, and the [technical reference](docs/REFERENCE.md) documents the full flo
 | Session end | Remaining transcript content is rolled over for ingestion; hook failures do not block the host |
 | Session start | A bounded memory prefix is exposed as host context; an empty store or unavailable engine yields empty output |
 | Later turns | Supported hosts receive a small foresight or delta pack with age and revision markers |
-| Idle time | Captures are embedded, deduplicated, encrypted, inserted, clustered, consolidated, reinforced, and decayed |
+| Idle time | Captures are embedded, deduplicated, encrypted, inserted, clustered, consolidated, and reinforced; weak links decay, memories are never deleted |
 
 The background process is called the `daemon` in the CLI. The MCP wrapper and
 `iai` can still read the local store directly when it is asleep or temporarily
@@ -163,9 +163,9 @@ interval, creates a new record, and links the two.
 
 While idle, the engine groups related episodes, induces semantic memory,
 reinforces useful paths, and decays weak unreviewed edges. One REM step, on by
-default, may invoke `claude -p` through the user's existing Claude subscription,
-capped at no more than 1% of the daily quota; `IAI_MCP_REM_DISABLED=1` turns it
-off. No Anthropic API key is required.
+default, makes at most one short `claude -p` call a night through the user's
+existing Claude subscription; `IAI_MCP_REM_DISABLED=1` turns it off. No Anthropic
+API key is required.
 
 ### First-party components
 
@@ -185,7 +185,7 @@ iai brain
 ```
 
 The local dashboard searches the store, exposes graph neighbourhoods and
-contradictions, pins or fades memories, ingests files, controls the background
+contradictions, pins or hides memories, ingests files, controls the background
 engine, and reports token-use estimates from your own store.
 
 ```text
@@ -193,33 +193,33 @@ iai recall · temporal-recall · search · ask · capture · teach · upload
 iai watch · brain · status · last
 ```
 
-`iai upload` accepts documents, Office files, e-books, source code,
-configuration files, and directories. Full formats and administrative commands
-are listed in [`docs/REFERENCE.md`](docs/REFERENCE.md).
+`iai upload` accepts documents, Office files, e-books, source code, and
+configuration files; `iai teach` also takes a whole directory. Full formats and
+administrative commands are listed in [`docs/REFERENCE.md`](docs/REFERENCE.md).
 
 ---
 
 ## Benchmarks
 
-Every harness ships in `bench/`; methodology and reproduce commands are in
+Measured on release 3.3.1 with the default embedding model. Every benchmark
+ships in `bench/`; the method, the commands and the limits of each result are in
 [`BENCHMARKS.md`](BENCHMARKS.md).
 
-| Benchmark | Result |
-|---|---:|
-| Rescue@10 after contradiction | **1.000** |
-| Historical-verbatim hit@10 | **1.000** |
-| LongMemEval-S R@5, product embedder | **0.962** |
-| LongMemEval-S R@10, product embedder | **0.978** |
+| Benchmark | iai-memory | Flat cosine |
+|---|---:|---:|
+| Current fact found after a correction, Rescue@10 | **1.000** | 1.000 |
+| Superseded wording still found, historical-verbatim hit@10 | **1.000** | 0.713 |
+| Personal facts after 30 unrelated sessions, recall@10 | **1.000** | – |
+| LongMemEval-S, 500 questions, R@5 / R@10 | **0.962 / 0.978** | 0.962 / 0.978 |
 
-Historical-verbatim retrieval uses a flat-cosine baseline of about 0.71. With
-the matched `all-MiniLM-L6-v2` embedder, iai-memory and mempalace v3.3.6 both
-score R@5 `0.966` and R@10 `0.978`; no win is claimed.
+*Flat cosine* is a plain nearest-neighbour search over the same vectors.
+LongMemEval-S is a one-shot retrieval test, and no win over other systems is
+claimed on it.
 
 On the author's store, an automatically injected memory pack averaged about
-350 tokens versus about 2,850 tokens for the agent-search round trip it
-replaced: approximately 88% cheaper on that measured workload. This does not
-apply to explicit `memory_recall`, whose default response budget is 1,500
-tokens.
+350 tokens, against about 2,850 tokens for the agent search it replaced: about
+88% cheaper on that workload. This does not apply to an explicit
+`memory_recall`, whose default response budget is 1,500 tokens.
 
 ---
 
@@ -259,11 +259,10 @@ behavioural-profile control; and store introspection.
 
 ## Privacy and limitations
 
-- Records are encrypted at rest with AES-256-GCM. The store and key live under
-  `~/.iai-mcp/`; back them up together. Two kinds of files there are plain
-  text: the per-turn capture spool until the engine's next pass encrypts it,
-  and the caches the hooks inject memory from. The
-  [plugin README](plugin/README.md#privacy) lists them.
+- The text of records in the store is encrypted at rest with AES-256-GCM. The
+  store and key live under `~/.iai-mcp/`; back them up together. Working files
+  next to the store are plain text and can hold parts of your conversations;
+  the [plugin README](plugin/README.md#privacy) names the main ones.
 - macOS and Linux use a Unix socket. Windows uses an ephemeral loopback port
   with a per-user token.
 - There is no iai-memory account, telemetry pipeline, hosted dashboard, or
@@ -290,7 +289,7 @@ behavioural-profile control; and store introspection.
 Health and updates:
 
 ```bash
-iai-mcp doctor          # 38 checks
+iai-mcp doctor          # full health check
 iai-mcp daemon status
 iai-mcp self-update
 ```
@@ -316,7 +315,7 @@ machine, used by the assistant they already have.
 ## Documentation
 
 - [`docs/REFERENCE.md`](docs/REFERENCE.md) — technical and operational reference
-- [`BENCHMARKS.md`](BENCHMARKS.md) — methodology and reproduce commands
+- [`BENCHMARKS.md`](BENCHMARKS.md) — results, method and commands
 - [`docs/EMBEDDERS.md`](docs/EMBEDDERS.md) — providers, languages, and migrations
 - [`CHANGELOG.md`](CHANGELOG.md) — release history
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development and test setup

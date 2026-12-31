@@ -1,3 +1,4 @@
+"""Verbatim recall: are pinned records returned word for word after noise?"""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +9,6 @@ from uuid import uuid4
 
 import numpy as np
 
-import sys
 from pathlib import Path
 _SRC_PATH = str(Path(__file__).resolve().parent.parent / "src")
 _ROOT_PATH = str(Path(__file__).resolve().parent.parent)
@@ -17,6 +17,7 @@ if _SRC_PATH not in sys.path:
 if _ROOT_PATH not in sys.path:
     sys.path.insert(0, _ROOT_PATH)
 
+from bench.adapters.throwaway_store import throwaway_store
 from iai_mcp.core import _seed_l0_identity
 from iai_mcp.retrieve import recall
 from iai_mcp.store import EMBED_DIM, MemoryStore, flush_record_buffer
@@ -91,7 +92,13 @@ def run_verbatim_bench(
     storage_direct: bool = False,
     k: int | None = None,
 ) -> dict:
-    s = store if store is not None else MemoryStore()
+    if store is None:
+        with throwaway_store() as scratch:
+            return run_verbatim_bench(
+                scratch, n_records, session_gap, noise_per_session, seed,
+                skip_l0_seed=skip_l0_seed, storage_direct=storage_direct, k=k,
+            )
+    s = store
     if not skip_l0_seed:
         _seed_l0_identity(s)
 
@@ -154,17 +161,17 @@ def run_verbatim_bench(
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench.verbatim",
-        description="verbatim recall benchmark + diagnostics",
+        description=__doc__,
     )
     parser.add_argument(
         "--skip-l0-seed",
         action="store_true",
-        help="D5-01 diagnostic: skip _seed_l0_identity to isolate L0 crowding effect",
+        help="diagnostic: skip _seed_l0_identity to isolate L0 crowding effect",
     )
     parser.add_argument(
         "--storage-direct",
         action="store_true",
-        help="D5-01 diagnostic: bypass recall(), call store.query_similar directly",
+        help="diagnostic: bypass recall(), call store.query_similar directly",
     )
     parser.add_argument(
         "--n", "--n-records",

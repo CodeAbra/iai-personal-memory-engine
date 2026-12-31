@@ -276,7 +276,7 @@ def test_utc_normalization(iai_home, monkeypatch):
     assert rpc_calls == [], "Same instant in different TZ format must NOT trigger"
 
 
-def test_sc3_end_to_end(iai_home, monkeypatch):
+def test_end_to_end(iai_home, monkeypatch):
     from iai_mcp import cli
     from iai_mcp.cli import write_watermark
     from iai_mcp.session import max_record_created_at
@@ -314,7 +314,7 @@ def test_sc3_end_to_end(iai_home, monkeypatch):
 
     assert rc == 0
     out = captured.getvalue()
-    assert out != "", "additionalContext must be emitted on SC3 trigger"
+    assert out != "", "additionalContext must be emitted when the trigger fires"
 
     payload = json.loads(out)
     assert "hookSpecificOutput" in payload
@@ -343,10 +343,10 @@ def test_hook_shape_regression():
     )
 
     assert "MemoryStore(" not in content, (
-        "Hook must NOT open a MemoryStore — all store mutations are daemon-owned (Pitfall 7)"
+        "Hook must NOT open a MemoryStore — all store mutations are daemon-owned"
     )
     assert "drain_deferred_captures" not in content, (
-        "Hook must NOT call drain_deferred_captures directly — call via daemon RPC (Pitfall 7)"
+        "Hook must NOT call drain_deferred_captures directly — call via daemon RPC"
     )
 
 
@@ -511,7 +511,7 @@ def test_drain_active_live_insert_failure_holds_offset(iai_home, monkeypatch):
     )
 
 
-def test_sc3_b_still_open_surfaces_via_refresh(iai_home, monkeypatch):
+def test_still_open_surfaces_via_refresh(iai_home, monkeypatch):
     from iai_mcp import cli
     from iai_mcp.cli import write_watermark
     from iai_mcp.session import max_record_created_at

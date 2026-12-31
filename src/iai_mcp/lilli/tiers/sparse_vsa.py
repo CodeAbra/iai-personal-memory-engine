@@ -11,10 +11,8 @@ from iai_mcp.lilli.core.seed import seed_from_str
 
 
 LILLI_SPARSE_DIM: int = 2048
-"""Hypervector dimension.  All active-bit indices live in [0, LILLI_SPARSE_DIM)."""
 
 SPARSE_K: int = 20
-"""Number of active bits per HV (~1 % sparsity at D=2048)."""
 
 SPARSE_ROLE_SEED_PREFIX: str = "lilli-sparse-role"
 SPARSE_FILLER_SEED_PREFIX: str = "lilli-sparse-filler"
@@ -26,11 +24,8 @@ TIER_INFO: dict = {
     "bytes_per_hv": 40,
     "use_case": "procedural",
 }
-"""Tier metadata dictionary (read-only; consumed by tier_info() dispatcher)."""
 
 _SENTINEL: int = 0xFFFF
-"""Padding sentinel value used when pack_indices receives fewer than SPARSE_K
-indices.  Stripped on unpack."""
 
 
 def random_indices(seed: int) -> list[int]:
@@ -72,14 +67,10 @@ def _pad_to_k(indices: list[int], seed_a: list[int], seed_b: list[int]) -> list[
     if len(existing) >= SPARSE_K:
         return sorted(existing)[:SPARSE_K]
 
-    # Backfill seed is derived from the sorted operand lists via the shared
-    # SHA256 head, so the pad path is process-stable (independent of any
-    # per-process hash randomisation) and reproducible across implementations.
     operand_repr = f"{sorted(seed_a)}|{sorted(seed_b)}"
     state = seed_from_str(SPARSE_PAD_SEED_PREFIX, operand_repr)
 
     while len(existing) < SPARSE_K:
-        # SplitMix64 step over the seed stream proposes candidate indices.
         state = (state + _SPLITMIX64_GAMMA) & _SPLITMIX64_MASK
         z = state
         z = ((z ^ (z >> 30)) * _SPLITMIX64_MIX1) & _SPLITMIX64_MASK

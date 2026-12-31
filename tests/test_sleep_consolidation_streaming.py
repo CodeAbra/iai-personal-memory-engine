@@ -170,7 +170,7 @@ def test_tier0_schema_surfacing_below_cluster_min_size_returns_empty(
         f"CLUSTER_MIN_SIZE ({CLUSTER_MIN_SIZE}); got {candidates!r}"
     )
 
-def test_tier0_schema_surfacing_byte_identical_to_pre_w3(
+def test_tier0_schema_surfacing_matches_a_full_tag_count(
     store: MemoryStore,
 ) -> None:
     for _ in range(5):
@@ -226,7 +226,7 @@ def test_tier0_schema_surfacing_handles_malformed_tags_json_gracefully(
 
     real_iter = store.iter_record_columns
 
-    def iter_with_malformed_tail(columns, **kwargs):  # noqa: ANN001 — match arg shape
+    def iter_with_malformed_tail(columns, **kwargs):  # noqa: ANN001
         yield from real_iter(columns, **kwargs)
         yield {"tags_json": "not valid json {{{"}
 

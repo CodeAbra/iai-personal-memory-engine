@@ -1,14 +1,3 @@
-"""Proof that a store predating the directive column migrates cleanly.
-
-Builds a genuine pre-migration schema (the records table without the
-directive column, exactly as an on-disk store created before this change
-would have it), inserts rows against that schema, then reopens the same
-store path with the real schema-reconcile code to trigger the actual
-ALTER TABLE / add_columns call. Existing rows must read back
-directive == False on both storage drivers, and the reconcile call itself
-must not raise.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -197,8 +186,6 @@ def test_pre_migration_store_backfills_false_on_reopen(tmp_path, monkeypatch, dr
         _store_mod.MemoryStore._to_row = real_to_row
         del _store_mod.MemoryStore._to_row_real
 
-    # Reopen with the real reconcile code -- this must trigger the actual
-    # column-add and must not raise.
     store2 = MemoryStore(path=tmp_path)
 
     with store2.db._conn_lock:
@@ -218,10 +205,6 @@ def test_pre_migration_store_backfills_false_on_reopen(tmp_path, monkeypatch, dr
 
 
 def test_lilli_reconcile_add_column_does_not_raise(tmp_path, monkeypatch):
-    """Standalone probe: the lilli engine accepts add_columns against a
-    genuinely pre-migration on-disk schema (not merely a fresh CREATE TABLE
-    that already has the column). A raise here means STOP and report -- do
-    not attempt a Rust source change."""
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "lilli")
 
     real_ensure_tables = _db_mod.HippoDB._ensure_tables

@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# SessionStart hook -- injects the iai-tools tool-selection hierarchy into
-# the main session's additionalContext once per lifecycle event (startup,
-# resume, clear, compact).
-#
-# Sibling to iai-tools-session-index.sh, which stays side-effect-only (no
-# stdout) -- this hook is the dedicated context injector instead.
-#
-# Fail-open by design: missing jq or unparseable stdin exits 0 with no
-# output so a broken hook never blocks session start.
 
 input=$(cat 2>/dev/null || true)
 

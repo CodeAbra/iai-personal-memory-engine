@@ -1,13 +1,3 @@
-"""Contract: a tier=procedural record never surfaces via the secondary
-merge points (exact-authority merge, crisis-degraded direct path) that sit
-downstream of the concept-mode strip.
-
-The shared predicate _passes_mode_filter gates both merge points; its
-"Concept mode applies no tier filter" behavior was correct for the world
-where only pattern:-tagged semantic records needed protecting, but leaves
-a procedural chunk that wins the always-on exact-cosine authority scan
-free to reach the served recall response under the default concept mode.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -47,8 +37,6 @@ def _clear_authority_kill_switch(monkeypatch):
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder — a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -190,9 +178,9 @@ def test_procedural_chunk_excluded_from_authority_merge_under_concept_mode(store
     resp_with = _dispatch_recall(store, cue_vec)
 
     assert resp_with["cue_mode"] == "concept", (
-        "load-bearing: if the stubbed cue ever classified as verbatim, "
-        "exclusion would come from the pre-existing verbatim branch and "
-        f"leave this fix unproven; got cue_mode={resp_with['cue_mode']!r}"
+        "if the stubbed cue ever classified as verbatim, "
+        "exclusion would come from the pre-existing verbatim branch; "
+        f"got cue_mode={resp_with['cue_mode']!r}"
     )
 
     hit_ids = {h["record_id"] for h in resp_with["hits"]}
@@ -202,12 +190,6 @@ def test_procedural_chunk_excluded_from_authority_merge_under_concept_mode(store
     )
     assert str(proc_id) not in anti_hit_ids
 
-    # Budget non-inflation: the SAME store, with store.exact_top_k also
-    # patched to drop proc_id for this comparison call, so the ANN tail
-    # (already identical via the query_similar drop above) and the
-    # candidate-pool cardinality are identical between the two calls —
-    # the only remaining variable is whether the authority head can see
-    # the chunk at all.
     _orig_exact_top_k = store.exact_top_k
 
     def _exact_top_k_missing_proc(vec, *args, **kwargs):

@@ -63,10 +63,6 @@ def _make_record(
     )
 
 
-# ---------------------------------------------------------------------------
-# Store-identity-keyed adapter + cold-build salience backfill
-# ---------------------------------------------------------------------------
-
 def test_adapter_two_store_isolation(tmp_path: Path):
     store_a = MemoryStore(path=tmp_path / "a" / "lancedb")
     store_a.root = tmp_path / "a"
@@ -116,9 +112,6 @@ def test_backfill_salience_from_plaintext_column_for_preexisting_corpus(
     store.insert(rec)
     graph, _assignment, _rc = retrieve.build_runtime_graph(store)
 
-    # Simulate the pre-existing-corpus gap this backfill exists to close: an
-    # in-memory payload that never carried salience_level, regardless of
-    # whether the write-time hook now sends it going forward.
     graph._node_payload[str(rec.id)].pop("salience_level", None)
 
     handle = rank_index_for(store)
@@ -127,15 +120,7 @@ def test_backfill_salience_from_plaintext_column_for_preexisting_corpus(
     assert levels[rec.id.int] == SALIENCE_LEVEL_RANK["critical"]
 
 
-# ---------------------------------------------------------------------------
-# Hook wiring -- feed() on every write, salience_level in the payload
-# ---------------------------------------------------------------------------
-
-def test_hook_payload_carries_full_bucket_a_field_set(store: MemoryStore):
-    # The graph must already be built (hook registered) before the write
-    # under test, so this insert flows through the LIVE hook path -- not
-    # the initial cold corpus stream, which sources salience_level from the
-    # separate plaintext-column backfill covered by its own test above.
+def test_hook_payload_carries_every_resident_field(store: MemoryStore):
     seed = _make_record(store, "seed", 0.1)
     store.insert(seed)
     graph, _assignment, _rc = retrieve.build_runtime_graph(store)
@@ -149,7 +134,7 @@ def test_hook_payload_carries_full_bucket_a_field_set(store: MemoryStore):
         "tier", "tags", "salience_level", "centrality",
         "language", "valence",
     ):
-        assert key in payload, f"Bucket-A field {key!r} missing from hook payload"
+        assert key in payload, f"resident field {key!r} missing from hook payload"
 
 
 def test_hook_wires_rank_index_feed_with_salience_level_parity(store: MemoryStore):
@@ -162,8 +147,6 @@ def test_hook_wires_rank_index_feed_with_salience_level_parity(store: MemoryStor
     handle.snapshot([])
     assert handle.salience_levels().get(rec.id.int) == SALIENCE_LEVEL_RANK["notable"]
 
-    # A record inserted AFTER the index already exists must be fed
-    # incrementally through the shared hook, not require a fresh cold build.
     rec2 = _make_record(store, "second-write", 0.5)
     rec2.salience_level = "critical"
     store.insert(rec2)
@@ -207,10 +190,6 @@ def test_snapshot_pure_read_when_generation_matches_no_extra_write(
     assert rec2.id.int in ids2
 
 
-# ---------------------------------------------------------------------------
-# Close the raise_salience_level_if_higher hook bypass
-# ---------------------------------------------------------------------------
-
 def test_salience_raise_bumps_generation_and_updates_resident_payload(
     store: MemoryStore,
 ):
@@ -243,7 +222,6 @@ def test_salience_raise_no_hook_registered_no_ops_sync_but_still_writes_column(
     s.root = tmp_path
     rec = _make_record(s, "no-hook", 0.2)
     s.insert(rec)
-    # No graph built, no hook registered -- the sync must no-op, never raise.
     changed = s.raise_salience_level_if_higher(rec.id, "critical")
     assert changed is True
     reloaded = s.get(rec.id)
@@ -262,11 +240,6 @@ def test_salience_raise_monotone_lower_level_no_ops(store: MemoryStore):
     assert graph._pool_content_version == gen_before
     assert store.get(rec.id).salience_level == "critical"
 
-
-# ---------------------------------------------------------------------------
-# Delete-replay safety: a queued delete for an id the published buffer never
-# actually held must never crash the drain on the next snapshot().
-# ---------------------------------------------------------------------------
 
 def test_hook_feed_delete_between_snapshots_is_benign(store: MemoryStore):
     seed = _make_record(store, "seed", 0.1)
@@ -297,9 +270,6 @@ def test_hook_feed_delete_of_never_inserted_id_is_benign(store: MemoryStore):
     phantom_id = uuid4()
     handle.feed("delete", _DeleteShim(phantom_id))
 
-    # A matching-generation snapshot never drains pending, so advance the
-    # generation with a real write before re-snapshotting -- otherwise this
-    # test would never exercise the replay path it exists to cover.
     seed3 = _make_record(store, "advance-generation", 0.25)
     store.insert(seed3)
 

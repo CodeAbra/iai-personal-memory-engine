@@ -1,16 +1,3 @@
-"""Render and byte-contract coverage for the running-agent registry and its
-session-agnostic continuity cache.
-
-render_agent_registry_segment is a direct, lock-free, fail-soft read of
-daemon_state.json -- no store, no embedding/cue/rank/similarity gate. It
-filters to status=='pending' AND age<TTL at READ time (a /clear scenario
-fires no subsequent write, so an abandoned pending agent must never render).
-
-write_continuity_cache emits the ONE session-agnostic eager file carrying a
-live-state block (phase/step, rendered fold-free) beside an agent-registry
-block, each independently sentinel-delimited.
-"""
-
 from __future__ import annotations
 
 import os
@@ -59,10 +46,6 @@ def _reset_working_tier_singleton():
     yield
     wt._reset()
 
-
-# ---------------------------------------------------------------------------
-# render_agent_registry_segment: pending-only, TTL-filtered, capped
-# ---------------------------------------------------------------------------
 
 def test_render_lists_pending_and_complete_agents_within_ttl(tmp_path, monkeypatch):
     _monkeypatch_env(monkeypatch, tmp_path)
@@ -137,10 +120,6 @@ def test_render_caps_rendered_count_and_line_length(tmp_path, monkeypatch):
     assert tokens <= AGENT_REGISTRY_BUDGET_TOKENS
 
 
-# ---------------------------------------------------------------------------
-# render_live_state_segment(fold_sensory=False) == default output
-# ---------------------------------------------------------------------------
-
 def test_live_state_fold_free_equals_default_output(tmp_path, monkeypatch):
     _monkeypatch_env(monkeypatch, tmp_path)
     wt.open_task("investigate the recall latency regression", session_id="s1")
@@ -161,10 +140,6 @@ def test_live_state_fold_free_empty_focal_returns_empty_string(tmp_path, monkeyp
     _monkeypatch_env(monkeypatch, tmp_path)
     assert render_live_state_segment(fold_sensory=False) == ""
 
-
-# ---------------------------------------------------------------------------
-# write_continuity_cache: frozen two-block byte contract
-# ---------------------------------------------------------------------------
 
 def test_write_continuity_cache_two_block_byte_contract_atomic_0600(tmp_path, monkeypatch):
     _monkeypatch_env(monkeypatch, tmp_path)
@@ -233,11 +208,6 @@ def test_write_continuity_cache_no_session_id_in_path(tmp_path, monkeypatch):
 def test_write_continuity_cache_agent_registry_sentinel_is_stripped_from_live_state(
     tmp_path, monkeypatch,
 ):
-    """A focus/next_action value carrying a raw <iai-mcp-agent-registry>
-    sentinel, plus a fabricated registry-shaped line, must never let the
-    hook's own sed extraction of the real agent-registry block pick up
-    smuggled content -- the sentinel is stripped at render time, so only
-    the file's genuine (here, empty) block remains extractable."""
     import subprocess
 
     _monkeypatch_env(monkeypatch, tmp_path)
@@ -279,11 +249,6 @@ def test_write_continuity_cache_agent_registry_sentinel_is_stripped_from_live_st
 
 
 def test_write_continuity_cache_bumps_mtime_on_unchanged_content(tmp_path, monkeypatch):
-    """mtime must mean 'last confirmed current,' not 'last content change' --
-    a stable session that keeps calling update_task/update_from_record
-    without altering goal/focus/next_action must not silently age past the
-    hooks' TTL just because the write short-circuited on a byte-identical
-    render."""
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / "store-mtime"
     store_root.mkdir(parents=True, exist_ok=True)
@@ -308,10 +273,6 @@ def test_write_continuity_cache_bumps_mtime_on_unchanged_content(tmp_path, monke
 
 
 def test_close_task_clears_the_eager_continuity_live_state_block(tmp_path, monkeypatch):
-    """A closed task must not linger in the session-agnostic eager file --
-    otherwise a later /clear within the TTL window would reconstruct a task
-    that no longer exists. close_task's refresh must bypass the ordinary
-    don't-downgrade guard: an explicit close IS the new ground truth."""
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / "store-close"
     store_root.mkdir(parents=True, exist_ok=True)
@@ -336,11 +297,6 @@ def test_close_task_clears_the_eager_continuity_live_state_block(tmp_path, monke
         "<iai-mcp-agent-registry>\n</iai-mcp-agent-registry>\n"
     )
 
-
-# ---------------------------------------------------------------------------
-# read_task(fold_sensory=False): no sensory fold; _persist_entry seam
-# refreshes the eager continuity cache, scan-free, on every focal mutation
-# ---------------------------------------------------------------------------
 
 def _make_record(text: str, session_id: str = "s1") -> MemoryRecord:
     now = datetime.now(timezone.utc)
@@ -419,9 +375,6 @@ def test_update_from_record_refreshes_continuity_live_state_block(tmp_path, monk
 
 
 def test_persist_triggered_continuity_refresh_invokes_no_sensory_fold(tmp_path, monkeypatch):
-    """The high-frequency write-triggered continuity render must never pay
-    the lock-held sensory-scan disk cost -- proven with a spy that asserts
-    zero calls across a store-persist-triggered refresh."""
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / "store-nofold"
     store_root.mkdir(parents=True, exist_ok=True)
@@ -447,9 +400,6 @@ def test_persist_triggered_continuity_refresh_invokes_no_sensory_fold(tmp_path, 
 
 
 def test_persist_entry_continuity_hook_is_fail_soft(tmp_path, monkeypatch):
-    """A continuity-write failure inside the _persist_entry seam must never
-    raise out of the persist -- the working-tier snapshot write still
-    succeeds."""
     _monkeypatch_env(monkeypatch, tmp_path)
     store_root = tmp_path / "store-failsoft"
     store_root.mkdir(parents=True, exist_ok=True)

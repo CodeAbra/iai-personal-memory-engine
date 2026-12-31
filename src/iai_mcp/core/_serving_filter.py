@@ -1,10 +1,3 @@
-"""Noise exclusion at the ``memory_recall`` serving choke point.
-
-Reuses the capture-time noise predicate and the tombstone-sweep carve-out
-gate so a noise record already in the store can never leak through the
-recall-serving path, regardless of whether it was swept at capture time.
-"""
-
 from __future__ import annotations
 
 
@@ -13,8 +6,6 @@ def is_excludable_noise(rec) -> bool:
 
     if not _is_noise(rec.literal_surface or ""):
         return False
-    # Carve-out gate verbatim from migrate/_template_pollution.py /
-    # migrate/_blob_quarantine.py -- a locked record is never excluded.
     return not (rec.never_merge or rec.never_decay)
 
 
@@ -27,8 +18,7 @@ def exclude_serving_noise(store, hits: list) -> list:
 
     try:
         records = store.get_batch(flagged_ids, decode="full")
-    except Exception:  # noqa: BLE001 -- fail toward leak: a broken lookup
-        # must never drop a hit that would otherwise be served.
+    except Exception:  # noqa: BLE001
         return hits
 
     excluded_ids = {

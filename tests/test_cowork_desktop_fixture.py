@@ -1,7 +1,3 @@
-"""Pin the Desktop-layout fixture to the research-verified shapes: the three
-on-disk layouts, both session-record field sets, and both hook-receipt
-kinds. Exists so a later change cannot silently drift the fixture out of
-agreement with what a real Desktop build and a real hook script produce."""
 from __future__ import annotations
 
 import json

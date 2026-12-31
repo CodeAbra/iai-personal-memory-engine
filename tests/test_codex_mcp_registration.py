@@ -1,10 +1,3 @@
-"""Codex MCP registration: surgical upsert of only [mcp_servers.iai-tools]
-in config.toml. The fixtures below mirror the shape of a real Codex
-config.toml -- a foreign server with its own env sub-table, a
-shell-environment-policy-shaped table, and a top-level scalar key, all
-holding fake tokens -- to prove the writer never touches anything
-outside its own table.
-"""
 from __future__ import annotations
 
 import tomllib
@@ -196,9 +189,6 @@ class TestInstall:
         install_codex_mcp()
 
         new_text = cfg.read_text(encoding="utf-8")
-        # A duplicate append (text scan missed the quoted header while
-        # tomllib found it) would leave two top-level iai-tools headers
-        # and a stale /stale/path.js entry alongside the new one.
         assert new_text.count('command = "node"') == 1
         assert "/stale/path.js" not in new_text
         data = tomllib.loads(new_text)
@@ -209,12 +199,6 @@ class TestInstall:
     ):
         codex_home.mkdir(parents=True)
         cfg = codex_home / "config.toml"
-        # The literal bracket text lives inside a multi-line string value of
-        # a foreign table -- tomllib sees no real iai-tools table (existing
-        # is None), but the naive line scanner sees a header-shaped line
-        # and reports a range (rng is not None). The symmetric guard must
-        # refuse on this disagreement instead of splicing at the phantom
-        # boundary and corrupting the string.
         config = (
             '[mcp_servers.other-server]\n'
             'command = "node"\n'
@@ -239,11 +223,6 @@ class TestInstall:
     ):
         codex_home.mkdir(parents=True)
         cfg = codex_home / "config.toml"
-        # Invalid TOML syntax (unterminated string) but the scanner still
-        # sees a header-shaped line -- existing is None because parsing
-        # fails outright, not because the table is genuinely absent. The
-        # refusal message must say so, not send the user hunting for a
-        # header disagreement that isn't the real cause.
         config = '[mcp_servers.iai-tools]\ncommand = "node\n'
         cfg.write_text(config, encoding="utf-8")
 

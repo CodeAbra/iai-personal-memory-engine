@@ -1,9 +1,3 @@
-"""Codex host wiring: the same four hook scripts registered in
-~/.codex/hooks.json, and the rollout transcript format consumed by the
-shared parser. Codex's hook stdin carries the same field names the
-scripts already read, so nothing here adapts payloads — only
-registration and transcript format differ from the Claude host.
-"""
 from __future__ import annotations
 
 import json
@@ -109,9 +103,6 @@ class TestInstaller:
             }
         }))
         install_codex_hooks()
-        # Uninstall cannot tell this foreign wrapper from a hand-edited own
-        # entry by content alone, so it takes the safe branch: kept, not
-        # silently deleted. The invariant under test is survival, not rc.
         uninstall_codex_hooks()
         data = json.loads((codex_home / "hooks.json").read_text())
         cmds = [h["command"] for e in data["hooks"]["Stop"] for h in e["hooks"]]
@@ -215,8 +206,6 @@ class TestRolloutParser:
             "payload": {"id": "abc", "cwd": "/x"},
         })
         assert _parse_transcript_line(meta) is None
-        # event_msg duplicates every user turn; consuming it would
-        # double-capture.
         dup = json.dumps({
             "timestamp": "t", "type": "event_msg",
             "payload": {"type": "user_message", "message": "hello"},
@@ -230,8 +219,6 @@ class TestRolloutParser:
         assert _parse_transcript_line(line) is None
 
     def test_schema_drift_tolerated(self):
-        # Unknown content kinds still parse as long as a text field exists;
-        # a message with no text yields None instead of raising.
         odd = json.dumps({
             "type": "response_item",
             "payload": {

@@ -1,15 +1,3 @@
-"""Read-path proof for salience_level through every memory_recall hit.
-
-Companion to test_epistemic_status_recall_render.py's coverage of the same
-8 MemoryHit construction sites across pipeline.py, retrieve.py, and
-core/__init__.py: each must thread the source record's salience_level onto
-the returned hit, and the field must reach the JSON response via the
-single _hit_to_json chokepoint. Correctness is proven by value-equality
-against a fixture with explicitly distinct per-record levels, not by a
-bare non-None check. The shared 8-site count-and-keyword AST guard lives
-in test_epistemic_status_recall_render.py and is widened there, not
-duplicated here.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -75,12 +63,6 @@ def _mk_rec(
 
 
 def test_retrieve_recall_hits_and_anti_hits_carry_salience_level(tmp_path):
-    """Sites 5 (hits) + 6 (anti_hits): full retrieve.recall() round trip.
-
-    Four fixture records with four DISTINCT salience_level values, ranked
-    deterministically by cosine to the cue so exactly two land as hits and
-    two land as anti_hits.
-    """
     store = MemoryStore(path=tmp_path / "recall-store")
 
     h1 = _mk_rec("alice's release shipped on schedule", _unit_vec(0), "critical")
@@ -130,7 +112,6 @@ def test_retrieve_recall_hits_and_anti_hits_carry_salience_level(tmp_path):
 
 
 def test_pipeline_find_anti_hits_carries_salience_level(tmp_path):
-    """Site 1: the contradicts-edge anti-hit loop in _find_anti_hits."""
     from iai_mcp.graph import MemoryGraph
     from iai_mcp.pipeline import _find_anti_hits
 
@@ -165,16 +146,6 @@ def test_pipeline_find_anti_hits_carries_salience_level(tmp_path):
 
 
 def test_pipeline_find_anti_hits_populated_cache_still_recovers_salience_level(tmp_path):
-    """Graph-cache-sourced regression: a contradicts-edge neighbour resolved
-    through a POPULATED records_cache (SimpleRecordView -- no
-    salience_level field) renders None straight out of _find_anti_hits
-    itself; the shared backfill helper that recall_for_response and
-    recall_for_benchmark run before returning must recover the real stored
-    value. The prior test at this file's
-    test_pipeline_find_anti_hits_carries_salience_level passes
-    records_cache=None, exercising only the store.get_batch branch, which
-    hides this drop entirely.
-    """
     from iai_mcp.graph import MemoryGraph
     from iai_mcp.pipeline import SimpleRecordView, _backfill_hit_metadata, _find_anti_hits
 
@@ -219,13 +190,9 @@ def test_pipeline_find_anti_hits_populated_cache_still_recovers_salience_level(t
         "precondition: a SimpleRecordView-sourced hit has no salience_level "
         "field, so it must render None (not a silently-defaulted 'unflagged') "
         "before the backfill runs — that distinction is what lets a caller "
-        "tell 'not yet enriched' apart from 'genuinely unflagged'"
+        "tell 'not yet enriched' apart from 'unflagged'"
     )
 
-    # _find_anti_hits alone does not repair the field -- that happens one
-    # layer up, in the shared backfill helper called by the recall entry
-    # points. Apply it explicitly here to prove the repair mechanism itself
-    # recovers the true stored value from a graph-view resolution.
     _backfill_hit_metadata([], anti, store)
     assert anti[0].salience_level == "critical", (
         f"backfill must recover the real stored salience_level for the "
@@ -234,24 +201,6 @@ def test_pipeline_find_anti_hits_populated_cache_still_recovers_salience_level(t
 
 
 def test_recall_for_response_anti_hit_from_graph_cache_carries_salience_level(tmp_path):
-    """End-to-end regression through the real recall_for_response call site,
-    not a hand-rolled call to the backfill helper. Both the primary hit and
-    its contradicting neighbour are graph-view-sourced (SimpleRecordView,
-    no salience_level field) via a real build_runtime_graph pass -- the
-    anti-hit must still carry the true stored level once recall_for_response
-    returns. Deleting the widened backfill call from recall_for_response
-    regresses this test.
-
-    The contradicting record stays at the neutral default level so the
-    salience rank boost cannot perturb which side of the hits/anti_hits
-    split it lands on -- the split itself is enforced by
-    the same graph-topology fixture shape (an orthogonal cue embedding plus
-    paired filler edges) the epistemic_status sibling test uses, and giving
-    the fragile record a non-default level here would conflate a boost bug
-    with a threading bug. The primary record, whose position in `hits` is
-    reinforced (not contested) by a higher level, carries the non-default
-    value instead.
-    """
     from iai_mcp.embed import Embedder
 
     store = MemoryStore(path=tmp_path / "e2e-anti-hit-store")
@@ -321,13 +270,6 @@ def test_recall_for_response_anti_hit_from_graph_cache_carries_salience_level(tm
 
 
 def test_recall_for_benchmark_graph_view_hit_carries_salience_level(tmp_path):
-    """recall_for_benchmark has no session_id-gated enrichment loop the way
-    recall_for_response does; a primary hit sourced from the graph-view
-    records_cache (SimpleRecordView, no salience_level field) renders None
-    unless the shared backfill helper runs at the end of this path. Prove
-    it recovers the real stored value. Paired with the scored-hits test
-    below, this covers both recall entry points.
-    """
     from iai_mcp.embed import Embedder
 
     store = MemoryStore(path=tmp_path / "benchmark-store")
@@ -363,10 +305,6 @@ def test_recall_for_benchmark_graph_view_hit_carries_salience_level(tmp_path):
 
 
 def test_pipeline_scored_hits_carry_salience_level(tmp_path):
-    """Site 3: the main scored-hits loop inside recall_for_response. This
-    is the second of the two "both recall entry points" proofs (paired
-    with the benchmark test above).
-    """
     from iai_mcp.embed import Embedder
 
     store = MemoryStore(path=tmp_path / "scored-hits-store")
@@ -400,13 +338,6 @@ def test_pipeline_scored_hits_carry_salience_level(tmp_path):
 
 
 def test_pipeline_pending_recency_marker_carries_salience_level(tmp_path):
-    """Site 4: the pending-recency marker union inside recall_for_response.
-
-    insert_pending_row does not accept a salience_level argument, so the
-    marker's genuine value is whatever recent_pending_markers() independently
-    returns (the MemoryRecord default) — read directly from the store rather
-    than assumed, so the check stays a real value-equality proof.
-    """
     from iai_mcp.embed import Embedder
 
     store = MemoryStore(path=tmp_path / "pending-marker-store")
@@ -454,11 +385,6 @@ def test_pipeline_pending_recency_marker_carries_salience_level(tmp_path):
 
 
 def test_hit_to_json_serializer_carries_salience_level():
-    """The single _hit_to_json chokepoint every JSON-facing recall response
-    (dispatch's main hits/anti_hits, first_turn_recall, and the
-    crisis-degraded direct hit) routes through must carry salience_level —
-    value equality against a hit with a non-default level, not a presence
-    check."""
     hit = MemoryHit(
         record_id=uuid4(), score=0.42, reason="test",
         literal_surface="alice's flagged record", adjacent_suggestions=[],
@@ -471,9 +397,6 @@ def test_hit_to_json_serializer_carries_salience_level():
 
 
 def test_memoryhit_dataclass_carries_salience_level_default_none():
-    """A MemoryHit constructed without salience_level stays None (not
-    'unflagged'), preserving the "not yet enriched" vs "genuinely
-    unflagged" distinction the backfill relies on."""
     hit = MemoryHit(
         record_id=uuid4(), score=0.1, reason="test",
         literal_surface="unset", adjacent_suggestions=[],

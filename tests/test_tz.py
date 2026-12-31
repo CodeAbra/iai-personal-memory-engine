@@ -17,7 +17,7 @@ def test_detect_tz_returns_iana_string():
     key = detect_tz()
     assert isinstance(key, str)
     assert len(key) > 0
-    ZoneInfo(key)  # noqa: B018 -- constructing is the check
+    ZoneInfo(key)  # noqa: B018
 
 def test_detect_tz_matches_system_or_utc_fallback():
     from iai_mcp.tz import detect_tz

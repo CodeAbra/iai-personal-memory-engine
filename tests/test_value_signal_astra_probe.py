@@ -1,12 +1,3 @@
-"""Permanent, deterministic regression guard for the recall surface's
-working named-entity cue: models the shape of the shipped
-knowledge-vs-chatter fixture's floor-drop pair (synthetic knowledge, a
-register-matched but uninformative chatter turn, a small-talk query) with a
-controlled embedder so the probe always runs, never skips on missing bench
-artifacts, and is fully deterministic. `rank_boost` is shared between this
-phase and later ranking work -- this guard must stay green through any
-change to that module.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -44,10 +35,6 @@ def _mix(i: int, j: int, cos_to_i: float) -> "list[float]":
 
 
 class _MappedEmbedder:
-    """Deterministic embedder: exact vectors for registered surfaces, a far
-    orthogonal vector for anything else -- no bench artifacts or model
-    caches needed, so this probe never skips."""
-
     def __init__(self, mapping: "dict[str, list[float]]") -> None:
         self._mapping = dict(mapping)
 
@@ -87,11 +74,6 @@ def _rec(text: str, emb: "list[float]", *, tier: str = "episodic") -> MemoryReco
 
 
 def test_named_entity_knowledge_surfaces_over_registered_chatter(tmp_path, monkeypatch):
-    """Deterministic, always-running guard: a named-entity knowledge record
-    must surface ahead of register-matched, register-matched-but-empty
-    chatter on the real `memory_recall` dispatch path -- the shared
-    recall/`rank_boost` surface must not regress the one cue that already
-    works."""
     query_vec = _unit(0)
     knowledge_vec = _mix(0, 1, 0.9)
     chatter_vec = _mix(0, 2, 0.05)

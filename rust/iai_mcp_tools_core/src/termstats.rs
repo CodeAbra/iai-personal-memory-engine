@@ -1,18 +1,9 @@
-//! Resident cross-segment term-stat table -- corpus-wide document
-//! frequency, incrementally folded in on publish/tombstone, never
-//! recomputed from scratch on a query. A per-segment df alone cannot give
-//! comparable IDF across segments; this table is the resident sum.
-
 use std::collections::HashMap;
 
 use crate::postings::PostingsCsr;
 
 #[derive(Clone, Default)]
 pub struct TermStats {
-    /// feature_id -> document frequency, summed across every folded-in
-    /// segment. Never a raw token string. Crate-visible so the on-disk
-    /// manifest (index.rs) can serialize/reconstruct this table without
-    /// re-scanning any segment.
     pub(crate) df: HashMap<u32, u32>,
     pub(crate) n_docs: u32,
     pub(crate) total_len: u64,
@@ -31,7 +22,6 @@ impl TermStats {
         self.df.get(&feature_id).copied().unwrap_or(0)
     }
 
-    /// Matches `rebuild_postings_csr`'s own n_docs==0 floor of 1.0.
     pub fn avg_len(&self) -> f64 {
         if self.n_docs == 0 {
             1.0
@@ -40,8 +30,6 @@ impl TermStats {
         }
     }
 
-    /// Folds one segment's distinct-token df contributions in -- O(distinct
-    /// tokens in the segment), never a corpus-wide rescan.
     pub fn add_segment(&mut self, postings: &PostingsCsr) {
         for (&feature_id, &compact_id) in &postings.token_lookup {
             let start = postings.post_offsets[compact_id as usize];
@@ -53,13 +41,10 @@ impl TermStats {
         self.total_len += postings.total_len;
     }
 
-    /// Reverses `add_segment`'s exact contributions for the same segment.
-    /// A zero-count entry is dropped so `df` never carries stale zero
-    /// rows. Must restore the prior totals exactly -- used on tombstone
-    /// (writes arrive in a later plan), never on a merge (a merge does
-    /// not change which files/tokens exist, so it must not touch this
-    /// table at all).
-    #[allow(dead_code)] // caller (per-file tombstone removal) arrives in a later plan
+    /// Must restore the prior totals exactly -- used on tombstone, never on a merge (a
+    /// merge does not change which files/tokens exist, so it must not touch this table at
+    /// all).
+    #[allow(dead_code)]
     pub fn remove_segment(&mut self, postings: &PostingsCsr) {
         for (&feature_id, &compact_id) in &postings.token_lookup {
             let start = postings.post_offsets[compact_id as usize];
@@ -100,8 +85,8 @@ mod tests {
 
     #[test]
     fn term_stats_global_df_sums_across_segments_sharing_a_token() {
-        let seg_a = csr_from_docs(&["zebra runs fast", "zebra sleeps"]); // local df(zebra) = 2
-        let seg_b = csr_from_docs(&["zebra hides", "zebra eats", "zebra jumps"]); // local df(zebra) = 3
+        let seg_a = csr_from_docs(&["zebra runs fast", "zebra sleeps"]);
+        let seg_b = csr_from_docs(&["zebra hides", "zebra eats", "zebra jumps"]);
 
         let mut stats = TermStats::new();
         stats.add_segment(&seg_a);

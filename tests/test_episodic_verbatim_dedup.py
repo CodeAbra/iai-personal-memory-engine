@@ -295,13 +295,13 @@ def test_f_semantic_gate2_still_merges(iai_home):
     flush_record_buffer(store)
 
     assert rec2.id == id1, (
-        f"Gate #2: semantic near-dup must be SKIP-merged; "
+        f"semantic near-dup must be SKIP-merged; "
         f"rec2.id={rec2.id} != rec1.id={id1}"
     )
     all_rec = store.all_records()
     semantic_rows = [r for r in all_rec if r.tier == "semantic"]
     assert len(semantic_rows) == 1, (
-        f"Gate #2: expected 1 semantic row after dedup; got {len(semantic_rows)}"
+        f"expected 1 semantic row after dedup; got {len(semantic_rows)}"
     )
 
 
@@ -323,7 +323,7 @@ def test_f_semantic_gate1_still_reinforces(iai_home):
     r2 = capture_turn(store, cue="test", text=SEMANTIC_TEXT,
                       tier="semantic", session_id=SESSION, role="user")
     assert r2["status"] == "reinforced", (
-        f"Gate #1: semantic duplicate must be reinforced; got {r2}"
+        f"semantic duplicate must be reinforced; got {r2}"
     )
 
 
@@ -454,14 +454,14 @@ def test_h_gate2_idem_skip_direct(iai_home):
     flush_record_buffer(store)
 
     assert rec2.id == id1, (
-        f"Gate #2 idem-skip: rec2.id must be mutated to existing id {id1}; "
+        f"idem-skip: rec2.id must be mutated to existing id {id1}; "
         f"got {rec2.id} (original was {original_rec2_id})"
     )
 
     all_rec = store.all_records()
     idem_rows = [r for r in all_rec if tag in (r.tags or [])]
     assert len(idem_rows) == 1, (
-        f"Gate #2 idem-skip: expected 1 row with idem tag; got {len(idem_rows)}"
+        f"idem-skip: expected 1 row with idem tag; got {len(idem_rows)}"
     )
 
 

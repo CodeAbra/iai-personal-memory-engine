@@ -1,15 +1,3 @@
-//! Property/fuzz harness at DEFAULT rebalance thresholds.
-//!
-//! The dense-cap harness (`btree_proptest.rs`) injects a small cell ceiling,
-//! which switches the delete rebalance onto its count-floor rules — so the
-//! byte-driven rules that govern production trees were never under test. This
-//! binary runs with the ceiling UNSET: wide varint keys and large payloads
-//! build real-shaped deep trees, and bulk deletes drive the byte-driven
-//! borrow / merge / redistribute paths that only exist at default thresholds.
-//!
-//! Own test binary on purpose: the cell-ceiling env var is process-wide, and
-//! integration test FILES are separate processes.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -18,8 +6,6 @@ use lillibrain::Store;
 
 use proptest::prelude::*;
 
-// Keys up here encode as 9-byte varints — the widest interior cell, the shape
-// of a production id-indexed tree.
 const WIDE_BASE: i64 = 0x0100_0000_0000_0000;
 const WIDE_STEP: i64 = 1_000;
 
@@ -149,10 +135,6 @@ impl XorShift64 {
     }
 }
 
-/// 300–900 byte values: a handful of cells per leaf, so a few thousand keys
-/// build a depth-3 tree whose interior pages are byte-full — the production
-/// shape. A rare overflow-sized payload exercises spill chains among the
-/// rebalances.
 fn dense_value(rng: &mut XorShift64) -> Vec<u8> {
     let roll = rng.below(100);
     let len = if roll < 3 {
@@ -178,7 +160,6 @@ fn default_thresholds_deep_tree_survives_bulk_delete_and_churn() {
     let mut oracle: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
     let mut rng = XorShift64(0x00DD_BA11_5EED_F00D);
 
-    // Stage 1 — build the production shape: wide keys, dense values, depth 3.
     const N_KEYS: i64 = 2_600;
     for i in 0..N_KEYS {
         let key = WIDE_BASE + i * WIDE_STEP;
@@ -191,9 +172,6 @@ fn default_thresholds_deep_tree_survives_bulk_delete_and_churn() {
     }
     assert_invariants(&store, root, &oracle).unwrap_or_else(|r| panic!("after build: {r}"));
 
-    // Stage 2 — bulk-delete a contiguous 60% band: cascaded leaf merges drive
-    // interior underflow handling on byte-full interior pages (the exact path
-    // that used to die with "interior page overflow while packing cells").
     let band_start = (N_KEYS / 5) as i64;
     let band_end = band_start + (N_KEYS * 3 / 5) as i64;
     for i in band_start..band_end {
@@ -206,9 +184,6 @@ fn default_thresholds_deep_tree_survives_bulk_delete_and_churn() {
     }
     assert_invariants(&store, root, &oracle).unwrap_or_else(|r| panic!("after band: {r}"));
 
-    // Stage 3 — churn with MIXED varint widths: narrow keys interleave 1–2
-    // byte cells into interiors that also hold 9-byte cells, making byte
-    // footprints lumpy across siblings (the redistribute band lives here).
     const CHURN: usize = 4_000;
     for i in 0..CHURN {
         let key = if rng.below(2) == 0 {
@@ -229,7 +204,6 @@ fn default_thresholds_deep_tree_survives_bulk_delete_and_churn() {
     }
     assert_invariants(&store, root, &oracle).unwrap_or_else(|r| panic!("after churn: {r}"));
 
-    // Stage 4 — drain to empty: full cascade down to root shrink.
     let all_keys: Vec<i64> = oracle.keys().copied().collect();
     for (i, key) in all_keys.iter().enumerate() {
         apply(&store, root, &mut oracle, &Op::Delete(*key));
@@ -242,8 +216,6 @@ fn default_thresholds_deep_tree_survives_bulk_delete_and_churn() {
     assert_invariants(&store, root, &oracle).unwrap_or_else(|r| panic!("after drain: {r}"));
 }
 
-/// Shrinkable variant: mixed-width keys and dense values at default
-/// thresholds; any divergence minimizes to the exact failing op prefix.
 fn op_strategy() -> impl Strategy<Value = Op> {
     let key = prop_oneof![(0i64..64).prop_map(|k| WIDE_BASE + k * WIDE_STEP), 0i64..64,];
     let value = prop_oneof![

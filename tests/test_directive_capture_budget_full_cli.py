@@ -1,8 +1,3 @@
-"""`iai capture --directive` on a full directive budget must land the text
-as an ordinary memory record and report that distinctly -- never "capture
-failed" / exit 1, which would make the caller re-submit and duplicate the
-ordinary-tier record.
-"""
 from __future__ import annotations
 
 import argparse
@@ -36,8 +31,6 @@ def _args(text: str) -> argparse.Namespace:
 
 @pytest.fixture(autouse=True)
 def _redirect_directive_cache(tmp_path, monkeypatch):
-    """Same redirect as test_directive_cli_channel.py -- the cache write
-    is bound at import time from the real home directory."""
     import iai_mcp.directive_cache as _directive_cache_mod
 
     real_write = _directive_cache_mod.write_directives_cache

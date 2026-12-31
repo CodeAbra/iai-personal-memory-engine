@@ -1,13 +1,3 @@
-"""Human-readable topic names for communities: a pure keyphrase derivation
-over each community's own member text, plus the AES-encrypted union map
-that survives restart.
-
-Storage mirrors ``persistence.py``: one JSON blob in the store's
-``_hippo_meta`` table, encrypted with the same field-level AES-256-GCM
-boundary as ``literal_surface`` -- topic vocabulary is derived directly
-from user content, so it carries the same sensitivity.
-"""
-
 from __future__ import annotations
 
 import json
@@ -29,8 +19,6 @@ COMMUNITY_NAMES_META_KEY = "community_names"
 COMMUNITY_NAMES_AAD = b"community_names"
 COMMUNITY_NAMES_BLOB_VERSION = 1
 
-#: A candidate must appear in at least this fraction of a community's
-#: members to count as shared vocabulary rather than one record's fluke.
 NAME_MIN_MEMBER_DF = 0.30
 NAME_MIN_LEN = 3
 NAME_MAX_LEN = 24
@@ -68,11 +56,6 @@ def _ranked_qualifying(
     corpus_df: "dict[str, int]",
     n_docs: int,
 ) -> "list[str]":
-    """Discriminating tokens for one community, ranked by
-    ``in_community_tf * corpus_idf``, highest first. A token must appear in
-    >= NAME_MIN_MEMBER_DF of the community's members to qualify; a token
-    absent from the corpus df table (df<=0) is skipped rather than scored --
-    an unindexed token would otherwise carry a fabricated IDF spike."""
     if n_docs <= 0 or not member_surfaces:
         return []
     n_members = len(member_surfaces)
@@ -107,15 +90,6 @@ def derive_community_name(
     *,
     prior_name: "str | None" = None,
 ) -> "str | None":
-    """Top discriminating keyphrase for one community, or None when no
-    token clears the acceptance gate -- the caller renders the honest
-    ``topic-<id8>`` fallback, never a fabricated word.
-
-    HYSTERESIS: when `prior_name` still clears the gate this night, it is
-    returned unchanged even if a new token edges ahead on score. A name
-    flips only when the prior name genuinely drops out of the qualifying
-    set, so the dict key stays stable and per-key learning accumulates.
-    """
     ranked = _ranked_qualifying(member_surfaces, corpus_df, n_docs)
     if prior_name is not None and prior_name in ranked:
         return prior_name
@@ -130,15 +104,6 @@ def derive_second_term(
     exclude: "str | None",
     prior_name: "str | None" = None,
 ) -> "str | None":
-    """Second-ranked discriminating token, for the de-dup disambiguator.
-
-    HYSTERESIS: mirrors `derive_community_name` -- when `prior_name` still
-    clears the gate this night (and is not the base token), it is kept even
-    if a new token edges ahead on score. Without this, a compound display
-    name (`music-jazz`) can rotate its disambiguation term night-to-night
-    while the base topic stays put, resetting the depth key that name
-    carries even though nothing about the topic changed.
-    """
     ranked = _ranked_qualifying(member_surfaces, corpus_df, n_docs)
     if prior_name is not None and prior_name != exclude and prior_name in ranked:
         return prior_name
@@ -156,10 +121,6 @@ def disambiguate(
     names_by_cid: "dict[str, str]",
     second_terms: "dict[str, str]",
 ) -> "dict[str, str]":
-    """When two or more communities share a top token, each colliding cid
-    gets its own second discriminating term appended (`music-jazz`); never
-    a numeric suffix. If the two-term names also collide, they are left
-    equal -- the merge/max-depth survivor on the consuming side handles it."""
     groups: "dict[str, list[str]]" = {}
     for cid, name in names_by_cid.items():
         groups.setdefault(name, []).append(cid)
@@ -186,17 +147,10 @@ def save_community_names(
     payload = {
         "version": COMMUNITY_NAMES_BLOB_VERSION,
         "reverse_index": dict(reverse_index),
-        # Pre-disambiguation base name per cid -- hysteresis compares against
-        # this, never against a compound display name: the tokenizer that
-        # feeds the qualifying set never emits the hyphen a disambiguated
-        # name carries, so hysteresis would silently no-op if fed
-        # `reverse_index` instead.
         "base_index": dict(base_index or {}),
         "provenance": dict(provenance),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    # AES boundary: identical to the profile blob and literal_surface --
-    # never a plaintext row, never the profile blob, never a plaintext event.
     ct = encrypt_field(
         json.dumps(payload), store._key(), associated_data=COMMUNITY_NAMES_AAD,
     )
@@ -231,8 +185,6 @@ def load_community_names(store: Any) -> "dict[str, dict]":
             value, store._key(), associated_data=COMMUNITY_NAMES_AAD,
         )
     except (InvalidTag, ValueError, CryptoKeyError):
-        # Fail-safe, mirroring persistence.py: never overwrite ciphertext this
-        # process cannot open -- a miss here is silent, not destructive.
         return {}
     try:
         payload = json.loads(plaintext)

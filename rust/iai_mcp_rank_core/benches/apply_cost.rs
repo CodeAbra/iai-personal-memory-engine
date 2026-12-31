@@ -1,15 +1,3 @@
-//! Read-path apply timing at production-representative volume. Builds a
-//! ~20k-record columnar index, feeds a write burst of pending upserts and
-//! deletes, then times one stale `DoubleBuffer::snapshot` -- the
-//! INCREMENTAL apply: copy columns off the published `Inner`, apply
-//! pending ops in place (scalar/vector columns updated directly,
-//! adjacency/tags/postings deltas recorded in the bounded overlay), never
-//! a wholesale CSR rebuild. Also times `DoubleBuffer::fold`, the separate
-//! off-critical-path operation that still performs that wholesale rebuild,
-//! for direct contrast against the incremental numbers above it.
-//! Disposable fixture harness, no production surface: `harness = false`,
-//! run directly by `cargo bench`.
-
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -17,28 +5,15 @@ use iai_mcp_rank_core::{tokenize, DoubleBuffer, Inner, PendingOp};
 
 const DIM: usize = 384;
 const N_RECORDS: usize = 20_000;
-const EDGES_PER_RECORD: usize = 3; // ~60k adjacency entries at 20k records
-const WORDS_PER_DOC: usize = 20; // ~387k posting entries at 20k records
+const EDGES_PER_RECORD: usize = 3;
+const WORDS_PER_DOC: usize = 20;
 const VOCAB_SIZE: u32 = 500;
 const BURST_UPSERTS: usize = 1_000;
 const BURST_DELETES: usize = 200;
 const WARM_ITERS: usize = 5;
-// Regression fence, not a latency budget: DoubleBuffer::snapshot's stale
-// path applies incrementally now -- cost tracks overlay (touched-id) size,
-// not corpus size. Set with headroom above the incremental design's
-// expected cost so this stays a feasibility gate against a real
-// regression (e.g. a change that reintroduces a wholesale rebuild on this
-// path), not a flaky wall-clock lock.
 const CEILING_MS: f64 = 500.0;
-// A read-path apply this far under CEILING_MS is evidence it took the
-// incremental branch, not the ~160-270 ms wholesale-rebuild class this
-// same fixture measured before the overlay existed -- a much tighter
-// bound than the regression fence above, calibrated with headroom over
-// the incremental design's expected cost, not the old wholesale one.
 const INCREMENTAL_APPLY_CEILING_MS: f64 = 50.0;
 
-/// Deterministic xorshift32 -- a disposable fixture generator has no
-/// business pulling in an RNG crate dependency.
 fn xorshift32(state: &mut u32) -> u32 {
     let mut x = *state;
     x ^= x << 13;
@@ -119,10 +94,6 @@ fn build_fixture() -> (Inner, usize) {
     (inner, adjacency_count)
 }
 
-// Layer-1 candidate-set scale: a per-call cold `Inner::from_columns` build
-// over the ANN/hop-hydrated candidate window (a few hundred to a few
-// thousand rows), distinct from the corpus-wide 14-20k scale measured
-// above -- feasibility input for a per-call rebuild design.
 const LAYER1_SIZES: [usize; 3] = [200, 1_000, 3_600];
 const LAYER1_WARM_ITERS: usize = 9;
 
@@ -249,10 +220,6 @@ fn main() {
     let mut rng: u32 = 0xC0FF_EE11;
     let mut gen = 2u64;
 
-    // With-burst: re-feed a fresh pending burst before each generation
-    // bump -- times the INCREMENTAL apply (scalar/vector columns updated
-    // in place, adjacency/tags/postings deltas recorded in the overlay),
-    // never a wholesale CSR rebuild.
     let mut with_burst_ms = Vec::with_capacity(WARM_ITERS);
     for _ in 0..WARM_ITERS {
         for op in build_burst(&mut rng) {
@@ -265,9 +232,6 @@ fn main() {
         gen += 1;
     }
 
-    // Zero-pending: bump the generation with an EMPTY pending queue,
-    // isolating the base per-call apply cost (clone + zero ops) from the
-    // burst-apply cost above.
     let mut zero_pending_ms = Vec::with_capacity(WARM_ITERS);
     for _ in 0..WARM_ITERS {
         let start = Instant::now();
@@ -298,11 +262,6 @@ fn main() {
          re-tokenizing the whole corpus on this call",
     );
 
-    // fold cost: the off-critical-path operation that STILL performs the
-    // wholesale postings/adjacency/tags CSR rebuild, timed for direct
-    // contrast against the incremental apply above -- this must stay far
-    // more expensive than the incremental numbers, since it is the same
-    // O(corpus) work that used to run inline on the recall path.
     let mut fold_ms = Vec::with_capacity(WARM_ITERS);
     for _ in 0..WARM_ITERS {
         for op in build_burst(&mut rng) {

@@ -65,8 +65,6 @@ def test_each_tool_description_le_30_tokens():
     )
 
 def test_total_tool_descriptions_within_budget():
-    # Total budget = N_tools * avg target (15 * 25 tok/tool); per-tool ceiling
-    # stays at 30 (enforced by the sibling test). Adjust both when N_tools changes.
     descs = _extract_top_level_descriptions()
     total = sum(_tok(d) for _, d in descs)
     assert total <= 375, (

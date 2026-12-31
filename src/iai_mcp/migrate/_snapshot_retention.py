@@ -1,14 +1,9 @@
-"""Retention and orphan sweep for the pre-write snapshots every migration
-command leaves behind, plus aux directories from a superseded storage layout.
-"""
 from __future__ import annotations
 
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-# Reviewed allowlist of obsolete-layout directory names. Extending it
-# requires review, never a runtime "not in my known-good list" inference.
 _ORPHAN_PATTERNS = ("lancedb", "lancedb-orphan-*", "lance")
 
 
@@ -36,8 +31,6 @@ def _live_hippo_dir(store_root: Path) -> Path:
 
 
 def _is_live_store(candidate: Path, live_dir: Path) -> bool:
-    """Identity check, never a name comparison -- a symlink or a case-fold
-    alias must still resolve to the same inode as the live store."""
     try:
         return candidate.samefile(live_dir)
     except (FileNotFoundError, OSError):
@@ -45,14 +38,6 @@ def _is_live_store(candidate: Path, live_dir: Path) -> bool:
 
 
 def _probe_store_lock(store_root: Path) -> str | None:
-    """None when the store is free (absent, or not currently locked); the
-    holder identifier when something else holds it exclusively. Never opens
-    a store that doesn't exist yet -- there is nothing to prune-guard, and
-    opening a MemoryStore would create the hippo directory as a side effect
-    even in read-only mode. SHARED + read-only coexists with the daemon's
-    steady-state SHARED lock -- reaching a lock error here means an
-    EXCLUSIVE holder (a running migration, another prune) is active right
-    now, mirroring the probe iai-mcp doctor already uses."""
     db_path = Path(store_root) / "hippo" / "brain.sqlite3"
     if not db_path.exists():
         return None
@@ -67,22 +52,18 @@ def _probe_store_lock(store_root: Path) -> str | None:
         )
     except (HippoLockHeldError, ConsolidationPendingError) as exc:
         return str(getattr(exc, "holding_pid", "locked"))
-    except Exception as exc:  # noqa: BLE001 -- probe is advisory, must never crash the run
+    except Exception as exc:  # noqa: BLE001
         return f"probe failed: {type(exc).__name__}"
     finally:
         if store is not None:
             try:
                 store.close()
-            except Exception:  # noqa: BLE001 -- probe cleanup must never crash the run
+            except Exception:  # noqa: BLE001
                 pass
     return None
 
 
 def list_snapshots(store_root: Path) -> list[SnapshotInfo]:
-    """Newest first, ordered by directory mtime -- never by parsing the
-    trailing timestamp out of the name, since a manually-named snapshot can
-    lack the full timestamp shape. Raises OSError on a genuine enumeration
-    failure; the caller decides fail-open vs fail-closed."""
     out: list[SnapshotInfo] = []
     for p in Path(store_root).glob("hippo-pre-*"):
         if not p.is_dir():
@@ -92,8 +73,6 @@ def list_snapshots(store_root: Path) -> list[SnapshotInfo]:
 
 
 def list_orphans(store_root: Path) -> list[Path]:
-    """Directories matching the reviewed obsolete-layout allowlist only --
-    never an unrecognized-therefore-delete inference."""
     store_root = Path(store_root)
     out: list[Path] = []
     for pattern in _ORPHAN_PATTERNS:
@@ -108,12 +87,6 @@ def prune_snapshots(
     apply: bool = False,
     prune_orphans: bool = True,
 ) -> dict:
-    """Plan (dry-run) or execute (apply) removal of snapshots beyond the
-    newest ``keep`` plus allowlisted orphan directories. ``keep`` is
-    clamped to at least 1 so a rollback point always survives; the live
-    store is excluded by inode identity, never by name. Refuses a
-    snapshot-shaped ``store_root`` outright, before any enumeration, and
-    skips a store whose lock is held by another process."""
     store_root = Path(store_root)
     if store_root.name.startswith("hippo-pre-"):
         raise ValueError(f"refusing snapshot-shaped store root: {store_root}")

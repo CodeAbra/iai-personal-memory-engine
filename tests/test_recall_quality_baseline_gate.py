@@ -1,11 +1,3 @@
-"""Default-gate accuracy-regression gate for recall quality.
-
-Loads the committed recall-quality baseline fixture, recomputes the same
-reference-cue recalls at n=1000, and fails if any field regresses beyond
-its tolerance. This is the numeric consumer the fixture was missing: the
-slow fixture-producing test only validated structural presence, so a real
-regression could silently overwrite the committed baseline and pass.
-"""
 from __future__ import annotations
 
 import copy
@@ -33,9 +25,6 @@ from iai_mcp.embed import Embedder
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "recall_quality_baseline.json"
 
-# The fixture's own small_k_ef_blast_radius.change_direction is a fixed
-# qualitative label produced by the fixture-generating test, not derived
-# from a live comparison -- mirrored here so the diff exercises the field.
 _BLAST_RADIUS_CHANGE_DIRECTION = "toward-exact-or-unchanged"
 
 
@@ -141,10 +130,6 @@ def test_n1k_recall_quality_matches_committed_baseline(tmp_path, monkeypatch, dr
     cue_vec_specific = embedder.embed(LEXICAL_SPECIFIC_CUE)
 
     store_path = tmp_path / "quality-gate-n1k-store"
-    # Must build from the SAME reference-store shape the committed fixture
-    # was produced from -- a differently-shaped store (different gold-record
-    # graph degree) changes graph-based ranking and makes this diff compare
-    # two different systems, not the same system at two points in time.
     store, gold_ids = build_gate_b_reference_store(
         store_path, n_records, cue_vec_generic, cue_vec_specific,
     )
@@ -180,8 +165,6 @@ def test_diff_helper_no_violations_when_unchanged():
 
 
 def test_diff_helper_flags_planted_recall_at_200_regression():
-    """Positive control: prove the diff helper actually flags a planted
-    regression, not just passes vacuously because nothing trips it."""
     committed = _load_committed_n1k()
     fresh = copy.deepcopy(committed)
     cue_label = next(iter(fresh["recall_at_200"]))
@@ -195,8 +178,6 @@ def test_diff_helper_flags_planted_recall_at_200_regression():
 
 
 def test_diff_helper_flags_planted_must_hit_recall_drop():
-    """Positive control: an exact-match field (recall_at_5 for a must-hit
-    cue) must be flagged, not just the epsilon-banded recall_at_200."""
     committed = _load_committed_n1k()
     fresh = copy.deepcopy(committed)
     assert fresh["reference_cues"][0]["must_hit"] is True
@@ -207,8 +188,6 @@ def test_diff_helper_flags_planted_must_hit_recall_drop():
 
 
 def test_diff_helper_flags_planted_boolean_flip():
-    """Positive control: a boolean field flip must be flagged exactly, not
-    tolerated the way recall_at_200's epsilon band tolerates noise."""
     committed = _load_committed_n1k()
     fresh = copy.deepcopy(committed)
     fresh["two_hop_gold_reachable_via_2hop"] = not committed["two_hop_gold_reachable_via_2hop"]
@@ -218,8 +197,6 @@ def test_diff_helper_flags_planted_boolean_flip():
 
 
 def test_diff_helper_flags_planted_qualitative_change():
-    """Positive control: the qualitative small_k_ef_blast_radius field must
-    be flagged on an exact mismatch."""
     committed = _load_committed_n1k()
     fresh = copy.deepcopy(committed)
     fresh["small_k_ef_blast_radius"]["change_direction"] = "away-from-exact"
@@ -229,9 +206,6 @@ def test_diff_helper_flags_planted_qualitative_change():
 
 
 def test_diff_helper_flags_cue_dropped_entirely_from_fresh_side():
-    """Positive control: a cue present in the committed baseline but absent
-    from the fresh recompute (e.g. a caller bug that drops a must-hit cue)
-    must be flagged, not silently pass because the loop never visits it."""
     committed = _load_committed_n1k()
     fresh = copy.deepcopy(committed)
     dropped_label = fresh["reference_cues"][0]["cue_label"]

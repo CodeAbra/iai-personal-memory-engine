@@ -1,6 +1,3 @@
-"""Boot-time source stamp for the roots a running daemon pins, and the doctor
-row that turns a silently stale sleep path into a visible warning."""
-
 from __future__ import annotations
 
 import json
@@ -10,11 +7,6 @@ import pytest
 
 @pytest.fixture
 def isolated_daemon_state(tmp_path, monkeypatch):
-    """Redirect daemon-state resolution into tmp_path.
-
-    Without this the checks under test read and the fixture writes the
-    operator's real ~/.iai-mcp/.daemon-state.json.
-    """
     from iai_mcp import daemon_state
 
     store_dir = tmp_path / "store"
@@ -154,8 +146,6 @@ def test_row_warns_when_daemon_booted_without_a_stamp(
 def test_stale_code_row_never_plans_a_repair(
     isolated_daemon_state, fake_pinned_root
 ) -> None:
-    """The only remedy is a daemon stop+start; the unattended reflex must
-    never take that decision."""
     from iai_mcp.code_stamp import compute_code_stamp
     from iai_mcp.doctor import _plan_repair_actions, check_ff_daemon_code_current
 
@@ -171,8 +161,6 @@ def test_stale_code_row_never_plans_a_repair(
 
 
 def test_run_diagnosis_includes_the_row(isolated_daemon_state, fake_pinned_root) -> None:
-    """Registration coverage: dropping the row from run_diagnosis makes the
-    warning invisible, which is the failure mode this row exists to prevent."""
     from iai_mcp import doctor
 
     _write_state(isolated_daemon_state, {"fsm_state": "WAKE"})

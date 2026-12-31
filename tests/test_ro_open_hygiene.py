@@ -1,10 +1,3 @@
-"""Two throwaway RO seams (keyset-snapshot scan, no-flock recency read) must
-open the stdlib file at the file layer via a `file:...?mode=ro` URI, not via
-a post-hoc PRAGMA that can be swallowed on failure. A lilli-format store
-short-circuits past the stdlib fallback entirely (`open_store_conn` returns
-the engine conn), so the defect class is stdlib-only; every test here forces
-the stdlib driver.
-"""
 from __future__ import annotations
 
 import pytest
@@ -37,8 +30,6 @@ def _seed_records(store: MemoryStore, n: int) -> None:
 
 
 class _ConnectSpy:
-    """Records positional args + kwargs of every call, then delegates."""
-
     def __init__(self, real_connect):
         self._real = real_connect
         self.calls: list[tuple[tuple, dict]] = []

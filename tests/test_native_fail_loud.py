@@ -48,10 +48,6 @@ def test_topology_native_failure_emits_and_raises(tmp_path, monkeypatch):
         raise RuntimeError("simulated native build failure")
 
     monkeypatch.setattr(retrieve, "build_runtime_graph", _fail)
-    # The topology snapshot cache is module-global with a 900s TTL; a warm
-    # entry from any earlier test would short-circuit dispatch before the
-    # patched build ever runs. Same for a held single-flight lock — it makes
-    # dispatch answer with a placeholder instead of raising.
     import threading
 
     monkeypatch.setattr(core, "_topology_cache", None)
@@ -179,8 +175,6 @@ def test_capture_encode_failure_emits_store_event_and_raises(
     )
 
 def test_topology_cache_never_crosses_stores(tmp_path, monkeypatch):
-    """A snapshot cached for one store must never be served for another —
-    the cache is process-global and only the store key keeps it honest."""
     import threading
     import time
 
@@ -207,8 +201,6 @@ def test_topology_cache_never_crosses_stores(tmp_path, monkeypatch):
         core.dispatch(store, "topology", {})
 
 def test_recall_raises_on_embedder_config_error(tmp_path, monkeypatch):
-    """An embedder-selection refusal must surface from recall — the soft
-    availability fallback would otherwise serve a zero-vector cue."""
     import iai_mcp.embed as embed_mod
     from iai_mcp import core
     from iai_mcp.embed import EmbedderConfigError

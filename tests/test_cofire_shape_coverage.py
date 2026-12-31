@@ -1,13 +1,3 @@
-"""Coverage gate: shapes observed on a real transcript corpus must be known
-shapes, and str_hits_json (the dominant real-traffic shape) is genuinely
-extracted, not fail-safe-skipped.
-
-`observed_shapes.json` is a static snapshot from a one-time bench probe run
-over the corpus available at authoring time -- it will not detect a genuinely
-new production shape until the probe is rerun and the fixture regenerated.
-Periodic regeneration against a live corpus sample is a manual follow-up, not
-covered by this gate.
-"""
 from __future__ import annotations
 
 import json
@@ -30,9 +20,6 @@ def _raise_recursion_error(*_args, **_kwargs):
     raise RecursionError("maximum recursion depth exceeded")
 
 
-# One representative content value per KNOWN_SHAPES key, so the two
-# independent classifiers (bench/cofire_shape_probe.py's read-only probe and
-# cofire.py's runtime copy) stay pinned in agreement.
 _SHAPE_SAMPLES: "dict[str, object]" = {
     "str_error": "not json at all",
     "str_other_json": json.dumps({"no_hits_key": True}),
@@ -68,8 +55,6 @@ def test_str_hits_json_classified_and_extracted():
     content = json.dumps({"hits": [{"record_id": "x", "literal_surface": "y"}]})
     assert cofire_classify(content) == "str_hits_json"
     assert _parse_hits(content) == (["x"], ["y"])
-    # The list-form parser stays str_hits_json-blind: only the shape-dispatched
-    # _parse_hits routes a string to the str_hits_json extractor.
     assert _parse_list_hits(content) == (None, None)
 
 

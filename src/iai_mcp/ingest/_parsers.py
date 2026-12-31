@@ -1,11 +1,3 @@
-"""Pure-function text extraction dispatch by file suffix.
-
-Stdlib-only at module-top; heavy / optional parsers (currently pypdf for .pdf)
-are lazy-imported inside their respective branches so a slimmed install can
-still ingest .txt / .md / .csv without pulling the full parser stack.
-Office containers (.docx / .pptx / .xlsx / .epub) are zip+XML and parsed with
-the stdlib alone.
-"""
 from __future__ import annotations
 
 import csv
@@ -33,8 +25,6 @@ SUPPORTED_SUFFIXES: "frozenset[str]" = (
     PLAINTEXT_SUFFIXES | OFFICE_SUFFIXES | frozenset({".csv", ".pdf"})
 )
 
-# Decompressed-size cap per archive member: the central directory's declared
-# size can lie, so the guard reads through the stream, not the header.
 _ZIP_MEMBER_CAP = 64 * 1024 * 1024
 
 
@@ -50,17 +40,12 @@ _DTD_MARKER_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 
 
 def _safe_xml_fromstring(xml: str) -> "ElementTree.Element":
-    # Legitimate OOXML never declares a DTD; refusing <!DOCTYPE / <!ENTITY
-    # outright removes the XXE and entity-expansion attack surface that
-    # stdlib XML parsers otherwise carry.
     if _DTD_MARKER_RE.search(xml):
         raise ValueError("XML carrying DTD declarations is refused")
     return ElementTree.fromstring(xml)
 
 
 def _xml_paragraph_text(xml: str) -> str:
-    """Paragraph-per-line text of a WordprocessingML / DrawingML body:
-    ``<w:p>`` / ``<a:p>`` group runs, ``<w:t>`` / ``<a:t>`` carry text."""
     root = _safe_xml_fromstring(xml)
     paragraphs: list[str] = []
     for node in root.iter():

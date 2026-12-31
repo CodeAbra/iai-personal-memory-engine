@@ -121,7 +121,7 @@ def test_enforce_english_raw_accepts_pure_english():
 
 
 def test_enforce_english_raw_rejects_cyrillic_without_tag():
-    r = _make(text="alice сказал: пусть сохранится точно", tags=["project"])  # non-English fixture data: ru round-trip under test
+    r = _make(text="alice сказал: пусть сохранится точно", tags=["project"])
     with pytest.raises(ValueError) as exc:
         enforce_english_raw(r)
     assert "English raw verbatim" in str(exc.value)
@@ -129,7 +129,7 @@ def test_enforce_english_raw_rejects_cyrillic_without_tag():
 
 def test_enforce_english_raw_accepts_cyrillic_with_raw_tag():
     r = _make(
-        text="alice сказал: пусть сохранится точно",  # non-English fixture data: ru round-trip under test
+        text="alice сказал: пусть сохранится точно",
         tags=["raw:ru", "project"],
     )
     enforce_english_raw(r)

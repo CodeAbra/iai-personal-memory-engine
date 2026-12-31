@@ -1,10 +1,3 @@
-"""Query planner: AST statement → PhysicalPlan (full scan only).
-
-Converts a parsed statement into an immutable PhysicalPlan. Every real-table
-statement emits scan_type='full' (no secondary-index lookup). The dbstat
-virtual size-estimate table is intercepted before any catalog lookup and
-emits scan_type='constant' — the executor answers it without a cursor.
-"""
 from __future__ import annotations
 
 from iai_mcp import errors
@@ -16,72 +9,22 @@ if TYPE_CHECKING:
     from iai_mcp.lillibrain.sql.catalog import Catalog
 
 
-# ---------------------------------------------------------------------------
-# Virtual table names answered by constant plans
-# ---------------------------------------------------------------------------
-
 _VIRTUAL_TABLES: frozenset[str] = frozenset({"dbstat"})
-
-
-# ---------------------------------------------------------------------------
-# Physical plan
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class PhysicalPlan:
-    """Immutable physical execution plan produced by the planner.
-
-    stmt_type: 'select', 'insert', 'update', 'delete', 'ddl'
-    table: the target table name
-    scan_type: 'full' for real-table scans, 'constant' for virtual tables
-    columns: projected columns (['*'] for SELECT *, [] for aggregates/DML)
-    where: the WHERE expression node, or None
-    limit: integer LIMIT value, or None
-    params: bound parameter values for '?' placeholders
-    aggregate: 'count', 'sum', 'min', or 'max', or None
-    aggregate_column: column name for SUM/MIN/MAX(col), or None
-    count_alias: output label for a sole COUNT(*) AS alias, or None for the
-        default "COUNT(*)" label (the scalar counterpart to group_count_alias)
-    order_by_col: single ORDER BY column name, or None
-    order_by_desc: True for ORDER BY ... DESC, False for ASC (the default)
-    order_by_col2: second ORDER BY column name (the ``ORDER BY a, b`` form), or
-        None when the ORDER BY has a single key
-    order_by_desc2: True for the second key's DESC, False for ASC
-    order_by_datetime: True when the first ORDER BY key was ``datetime(<col>)``,
-        so the executor sorts on the column's second-resolution normalised value
-    order_by_datetime2: the same flag for the second ORDER BY key
-    named_params: name->value map supplied for ``:name`` placeholder binds, or
-        None for the positional ``?`` path; the two are mutually exclusive (a
-        statement mixing the styles is rejected at bind time, matching sqlite3)
-    select_exprs: (expr, output_name) projection pairs when the SELECT list is
-        aliased / has a COALESCE expression; empty for the plain-column path
-    group_by_col: GROUP BY column name, or None when no GROUP BY is present
-    group_count_alias: output label for a COUNT(*) item in a grouped select list
-        (defaulting to "COUNT(*)"), or None when the grouped list has no count
-    group_select: ordered (kind, name) grouped-projection pairs — kind "col" for
-        a plain grouped column (its first-row-in-group value), "count" for the
-        COUNT(*) item — empty for a non-grouped query
-    having_op: comparison operator for a HAVING COUNT(*) group filter, or None
-    having_value: integer RHS of the HAVING COUNT(*) comparison, or None
-    insert_columns: column names for INSERT
-    set_clauses: (column, expr) pairs for UPDATE / ON CONFLICT DO UPDATE
-    conflict_keys: key columns in ON CONFLICT (...)
-    conflict_action: 'update' or 'nothing', or None
-    or_ignore: True for INSERT OR IGNORE
-    """
-
     stmt_type: str
     table: str
     scan_type: str = "full"
     columns: tuple[str, ...] = field(default_factory=tuple)
-    where: object = None                         # Expr | None at runtime
+    where: object = None
     limit: int | None = None
     limit_is_param: bool = False
     offset: int | None = None
     offset_is_param: bool = False
     params: tuple = field(default_factory=tuple)
-    named_params: dict | None = None             # name->value map for :name binds
+    named_params: dict | None = None
     aggregate: str | None = None
     aggregate_column: str | None = None
     count_alias: str | None = None
@@ -91,23 +34,18 @@ class PhysicalPlan:
     order_by_desc2: bool = False
     order_by_datetime: bool = False
     order_by_datetime2: bool = False
-    select_exprs: tuple = field(default_factory=tuple)   # tuple[(Expr, str)]
+    select_exprs: tuple = field(default_factory=tuple)
     group_by_col: str | None = None
     group_count_alias: str | None = None
-    group_select: tuple = field(default_factory=tuple)   # tuple[(str, str)]
+    group_select: tuple = field(default_factory=tuple)
     having_op: str | None = None
     having_value: int | None = None
     insert_columns: tuple[str, ...] = field(default_factory=tuple)
-    set_clauses: tuple = field(default_factory=tuple)   # tuple[(str, Expr)]
+    set_clauses: tuple = field(default_factory=tuple)
     conflict_keys: tuple[str, ...] = field(default_factory=tuple)
     conflict_action: str | None = None
     or_ignore: bool = False
     or_replace: bool = False
-
-
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
 
 
 def plan_stmt(
@@ -116,17 +54,6 @@ def plan_stmt(
     params: list,
     named_params: dict | None = None,
 ) -> PhysicalPlan:
-    """Produce a PhysicalPlan from a parsed statement and the current catalog.
-
-    For SELECT against a virtual table (dbstat), the dbstat interception fires
-    before any catalog lookup so CatalogError is never raised for the virtual
-    table name.
-
-    named_params is the name->value map for ``:name`` placeholder binds; it is
-    threaded onto the SELECT plan so the executor can resolve a NamedParam by
-    name. The positional ``params`` list serves the ``?`` path; the two styles
-    are mutually exclusive per statement (mixing is rejected at bind time).
-    """
     from iai_mcp.lillibrain.sql.ast_nodes import (  # noqa: PLC0415
         DDLStmt,
         DeleteStmt,
@@ -149,11 +76,6 @@ def plan_stmt(
     raise ValueError(f"plan_stmt: unsupported statement type {type(stmt).__name__!r}")
 
 
-# ---------------------------------------------------------------------------
-# Per-statement planners
-# ---------------------------------------------------------------------------
-
-
 def _plan_select(
     stmt: SelectStmt,
     catalog: Catalog,
@@ -162,7 +84,6 @@ def _plan_select(
 ) -> PhysicalPlan:
     table = stmt.table
 
-    # Intercept virtual tables before any catalog lookup.
     if table.lower() in _VIRTUAL_TABLES:
         return PhysicalPlan(
             stmt_type="select",
@@ -193,7 +114,6 @@ def _plan_select(
             having_value=stmt.having_value,
         )
 
-    # Validate the table exists in the catalog (raises CatalogError if absent).
     catalog.column_names(table)
 
     return PhysicalPlan(
@@ -232,17 +152,10 @@ def _plan_insert(
     params: list,
     named_params: dict | None = None,
 ) -> PhysicalPlan:
-    # Validate table (raises CatalogError if absent).
     catalog.column_names(stmt.table)
 
-    # Resolve VALUES expressions to concrete values in column order.
-    # Each value expression is either:
-    #   - Literal(value="?")  → consume the next positional param
-    #   - Literal(value=<x>)  → use the literal value directly
-    #   - NamedParam(name)    → resolve from named_params dict by name
-    # This ensures INSERT … VALUES (42) or (:a, :b) stores the correct values.
     from iai_mcp.lillibrain.sql.ast_nodes import Literal, NamedParam  # noqa: PLC0415
-    from iai_mcp.lillibrain.sql.types import SqlNull                    # noqa: PLC0415
+    from iai_mcp.lillibrain.sql.types import SqlNull  # noqa: PLC0415
 
     params_queue = list(params)
     resolved: list = []
@@ -256,9 +169,6 @@ def _plan_insert(
             resolved.append(SqlNull if v is None else v)
         elif isinstance(val_expr, Literal):
             if val_expr.value == "?":
-                # Placeholder — consume next positional param.
-                # Fail loud on underflow: mirrors the ProgrammingError raised
-                # for too-few bindings ("Incorrect number of bindings supplied").
                 if not params_queue:
                     raise errors.ProgrammingError(
                         "Incorrect number of bindings supplied: too few parameters "
@@ -269,14 +179,10 @@ def _plan_insert(
             else:
                 resolved.append(val_expr.value)
         else:
-            # Unsupported expression node in VALUES — fail loud rather than
-            # silently storing NULL.
             raise ValueError(
                 f"unsupported VALUES expression type {type(val_expr).__name__!r} in INSERT"
             )
 
-    # Fail loud on surplus params — mirrors the ProgrammingError raised for
-    # too-many bindings ("Incorrect number of bindings supplied").
     if params_queue:
         raise errors.ProgrammingError(
             "Incorrect number of bindings supplied: "

@@ -1,13 +1,3 @@
-"""Proof that a store predating the salience_level column migrates cleanly.
-
-Builds a genuine pre-migration schema (the records table without the
-salience_level column, exactly as an on-disk store created before this
-change would have it), inserts rows against that schema, then reopens the
-same store path with the real schema-reconcile code to trigger the actual
-ALTER TABLE. Existing rows must read back salience_level == "unflagged" on
-both storage drivers, and the lilli-engine ALTER itself must not raise.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -23,18 +13,12 @@ from iai_mcp.types import EMBED_DIM, MemoryRecord
 
 
 def _pre_migration_to_row(self, r):
-    """Reimplementation of MemoryStore._to_row with the salience_level key
-    omitted, matching what code genuinely predating this migration would
-    have written -- old rows never carried the column in the first place."""
     row = _store_mod.MemoryStore._to_row_real(self, r)
     row.pop("salience_level", None)
     return row
 
 
 def _pre_migration_ensure_tables(self) -> None:
-    """Reimplementation of HippoDB._ensure_tables with the salience_level
-    column and its reconcile entry both omitted, to build a genuine
-    pre-migration fixture on disk."""
     from iai_mcp.hippo._table import (
         _DDL_RECORDS,
         _DDL_RECORDS_INDEXES,
@@ -190,8 +174,6 @@ def test_pre_migration_store_backfills_unflagged_on_reopen(tmp_path, monkeypatch
         _store_mod.MemoryStore._to_row = real_to_row
         del _store_mod.MemoryStore._to_row_real
 
-    # Reopen with the real reconcile code -- this must trigger the actual
-    # ALTER TABLE ... ADD COLUMN salience_level ... and must not raise.
     store2 = MemoryStore(path=tmp_path)
 
     with store2.db._conn_lock:
@@ -206,10 +188,6 @@ def test_pre_migration_store_backfills_unflagged_on_reopen(tmp_path, monkeypatch
             "SELECT salience_level FROM records WHERE id = ?", (str(rec_a.id),)
         ).fetchall()
     raw_value = raw_rows[0]["salience_level"] if raw_rows else None
-    # Empirical evidence only: either the driver backfilled the DEFAULT
-    # literal or left the pre-existing row NULL -- both are acceptable,
-    # because correctness is guaranteed by _from_row's coercion below, not
-    # by this raw value.
     assert raw_value in (None, "unflagged"), raw_value
 
     got_a = store2.get(rec_a.id)
@@ -222,11 +200,6 @@ def test_pre_migration_store_backfills_unflagged_on_reopen(tmp_path, monkeypatch
 
 
 def test_lilli_reconcile_alter_does_not_raise(tmp_path, monkeypatch):
-    """Standalone probe: the lilli engine accepts the exact ALTER TABLE
-    grammar this migration relies on, against a genuinely pre-migration
-    on-disk schema (not merely a fresh CREATE TABLE that already has the
-    column). A raise here means STOP and report -- do not attempt a Rust
-    source change."""
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "lilli")
 
     real_ensure_tables = _db_mod.HippoDB._ensure_tables

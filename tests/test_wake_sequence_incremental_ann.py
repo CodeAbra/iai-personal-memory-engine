@@ -1,7 +1,3 @@
-"""A clean pending-drain pass must NOT rebuild the whole ANN index: flips are
-fed into the live buffer per row, so the unconditional rebuild re-added the
-entire corpus for a handful of flipped rows on every ambient drain — the
-daemon burned multiple cores re-indexing a store that had not diverged."""
 from __future__ import annotations
 
 import json
@@ -76,14 +72,12 @@ def test_clean_flip_pass_skips_the_full_rebuild(tmp_path):
             f"a clean flip pass must not re-add the whole corpus: {result}"
         )
 
-        # The flipped row must be ANN-findable through the incremental add.
         cue = emb.embed("incremental ann flip surface")
         got = store.query_similar(list(cue), k=3)
         assert any(str(r.id) == pid for r, _ in got), (
             "flipped row absent from ANN after the incremental add"
         )
 
-        # A clean follow-up pass with nothing pending is a pure skip.
         again = store.db.pending_embeddings_wake_sequence(embedder=emb)
         assert again["action"] == "skip", again
     finally:
@@ -99,7 +93,6 @@ def test_mismatch_still_routes_through_the_full_rebuild(tmp_path):
             store.insert(_make_rec(100 + i, store))
         flush_record_buffer(store)
 
-        # Manufacture an index/corpus divergence: drop one label-map entry.
         assert store.db._label_map, "seeded corpus must be indexed"
         dropped = next(iter(store.db._label_map))
         store.db._label_map.pop(dropped)

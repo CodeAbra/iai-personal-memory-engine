@@ -20,7 +20,7 @@ def step_curiosity_mine(
 
     try:
         result = process_deferred_inputs(self._store)
-    except Exception as exc:  # noqa: BLE001 -- advisory step must never fail the cycle
+    except Exception as exc:  # noqa: BLE001
         logger.warning("curiosity_mine step degraded: %s", exc)
         return True, {"curiosity_mine_error": type(exc).__name__}
     return True, result

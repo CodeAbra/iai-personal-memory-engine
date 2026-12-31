@@ -77,10 +77,6 @@ def test_wedge_after_n_consecutive_failures_kills():
 
 
 def test_wedge_is_grace_covered():
-    # A cold boot serves no socket until the store open + embedder warmup
-    # finish, and that window grows with the corpus. Killing on a debounced
-    # probe failure inside grace turns every legitimately-slow boot into a
-    # crashloop (observed live at 35k records: wedge-kill at ~30s, forever).
     assert _evaluate(probe_ok=False, consecutive=DEBOUNCE_N, uptime=1.0) == (
         "none",
         "healthy",
@@ -101,9 +97,6 @@ def test_leak_kills_even_at_normal_pressure():
 
 
 def test_leak_single_tick_kills_immediately_no_debounce():
-    # A resident-set reading over the hard cap is a runaway, not a transient.
-    # The hard cap must kill on the FIRST over-cap sample — it does not wait
-    # for the failure debounce that exists to ride out transient probe blips.
     assert _evaluate(rss=RSS_LEAK, pressure=NORMAL, consecutive=0) == (
         "kill",
         "leak",
@@ -156,10 +149,6 @@ def test_cold_start_grace_suppresses_memory_trigger():
 
 
 def test_cold_start_grace_does_not_suppress_hard_cap_leak():
-    # The cold-start grace suppresses the pressure/contributor path (a booting
-    # daemon's warm-up spike is legitimate), but it must NOT blind the hard cap:
-    # a runaway during the post-boot drain is exactly what the cap exists to
-    # catch. An over-hard-cap reading kills even within the grace window.
     assert _evaluate(
         rss=RSS_LEAK, pressure=NORMAL, uptime=10.0, consecutive=0
     ) == ("kill", "leak")
@@ -321,11 +310,6 @@ def test_thread_warn_plus_big_memory_kill(watchdog_env):
 
 
 def test_in_grace_window_suppresses_memory_kill(watchdog_env, monkeypatch):
-    # A booting daemon must NOT self-kill while within the cold-start grace
-    # window. The tick reads the boot timestamp from the package slot; if it
-    # read a stale module-local slot, uptime would collapse to the 1e9 branch,
-    # in_grace would be False, and these memory-kill inputs would trigger a
-    # spurious kill. Override the boot timestamp to "just started" (uptime ~ 0).
     monkeypatch.setattr(daemon, "_daemon_started_monotonic", time.monotonic())
     store = object()
     consec = 0

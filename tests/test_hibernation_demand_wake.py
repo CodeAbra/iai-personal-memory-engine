@@ -17,8 +17,6 @@ class TestHibernationDemandReason:
         assert reason == "wake_on_socket_request_in_hibernation"
 
     def test_socket_activity_at_boot_baseline_is_not_demand(self) -> None:
-        # last_activity_ts initializes to construction time; equality with
-        # the boot baseline must never read as demand or every boot wakes.
         assert _hibernation_demand_reason(False, 100.0, 100.0, 110.0) is None
 
     def test_socket_activity_before_boot_is_not_demand(self) -> None:
@@ -47,11 +45,6 @@ class TestHibernationDemandReason:
 
 
 class TestRequestArrivedDispatchGuard:
-    """REQUEST_ARRIVED returns WAKE from ANY state, including SLEEP — an
-    unguarded dispatch would abort a running nightly consolidation cycle.
-    Every dispatch site must sit inside a block that first proved the state
-    is HIBERNATION."""
-
     _GUARD_LOOKBACK_LINES = 40
 
     def _dispatch_sites(self, text: str) -> list[int]:

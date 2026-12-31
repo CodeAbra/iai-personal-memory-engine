@@ -1,4 +1,3 @@
-"""Tests for the migration-snapshot retention and orphan-sweep command."""
 from __future__ import annotations
 
 import argparse
@@ -7,9 +6,6 @@ from pathlib import Path
 
 import pytest
 
-# Captured at collection time, before the autouse fixture below replaces the
-# module attribute -- gives real-probe tests a handle on the genuine
-# implementation to restore per-test.
 from iai_mcp.migrate._snapshot_retention import _probe_store_lock as _REAL_PROBE_STORE_LOCK
 
 
@@ -42,7 +38,7 @@ def test_dry_run_lists_and_deletes_nothing(tmp_path):
     _make_live_store(tmp_path)
     _make_snapshot(tmp_path, "hippo-pre-cleanup-20260901T000000Z")
     _make_snapshot(tmp_path, "hippo-pre-idem-dedup-20260902T000000Z")
-    _make_snapshot(tmp_path, "hippo-pre-v17-restart-20260827")
+    _make_snapshot(tmp_path, "hippo-pre-upgrade-20260827")
 
     before = sorted(p.name for p in tmp_path.iterdir())
     summary = prune_snapshots(tmp_path, keep=1)
@@ -59,7 +55,7 @@ def test_snapshots_ordered_newest_first_by_mtime(tmp_path):
     from iai_mcp.migrate._snapshot_retention import list_snapshots
 
     now = 1_800_000_000.0
-    oldest = _make_snapshot(tmp_path, "hippo-pre-v17-restart-20260827", mtime=now)
+    oldest = _make_snapshot(tmp_path, "hippo-pre-upgrade-20260827", mtime=now)
     middle = _make_snapshot(
         tmp_path, "hippo-pre-cleanup-20260901T000000Z", mtime=now + 100
     )
@@ -192,8 +188,6 @@ def test_locked_store_skipped(tmp_path, monkeypatch):
 
 
 def test_probe_store_lock_real_no_lock_prune_proceeds(tmp_path, monkeypatch):
-    """Exercises the genuine _probe_store_lock body (no monkeypatch of the
-    probe itself) against a real, closed store: prune must proceed."""
     import iai_mcp.migrate._snapshot_retention as retention_mod
     from iai_mcp.migrate._snapshot_retention import prune_snapshots
     from iai_mcp.store import MemoryStore
@@ -214,13 +208,6 @@ def test_probe_store_lock_real_no_lock_prune_proceeds(tmp_path, monkeypatch):
 
 
 def test_probe_store_lock_real_exclusive_lock_skips_prune(tmp_path, monkeypatch):
-    """Exercises the genuine _probe_store_lock body against a store held
-    EXCLUSIVE by a real second in-process MemoryStore: prune must skip.
-
-    Mutation check: if _probe_store_lock's body were replaced with an
-    unconditional ``return None``, this test fails (both snapshots would be
-    pruned down to ``keep=1`` instead of the lock skipping the run outright).
-    """
     import iai_mcp.migrate._snapshot_retention as retention_mod
     from iai_mcp.migrate._snapshot_retention import prune_snapshots
     from iai_mcp.store import MemoryStore
@@ -242,10 +229,6 @@ def test_probe_store_lock_real_exclusive_lock_skips_prune(tmp_path, monkeypatch)
 
 
 def test_dry_run_against_nonexistent_store_creates_nothing(tmp_path, monkeypatch):
-    """Exercises the genuine _probe_store_lock body (no monkeypatch of the
-    probe itself) against a store-path that has never had a live store at
-    all: dry-run must not materialize a hippo directory as a side effect of
-    probing for a lock, and must still plan the snapshots it finds."""
     import iai_mcp.migrate._snapshot_retention as retention_mod
     from iai_mcp.migrate._snapshot_retention import prune_snapshots
 
@@ -326,9 +309,6 @@ def test_refuses_hippo_shaped_store_root(tmp_path):
 
 
 def test_dir_size_bytes_skips_files_that_vanish_mid_scan(tmp_path, monkeypatch):
-    """A file that stats successfully during the is_file() check but raises
-    on the explicit .stat() call right after (a vanish-mid-scan race) must
-    not crash sizing -- dry-run size accounting is advisory."""
     from iai_mcp.migrate._snapshot_retention import prune_snapshots
 
     _make_live_store(tmp_path)

@@ -62,9 +62,6 @@ def compute_m3_token_budget(
     store: MemoryStore,
     session_id: str,
 ) -> float:
-    # assemble_session_start stamps every live serve with session_started
-    # carrying total_cached_tokens — the instrument for the <=3000-token
-    # session-start budget.
     events = query_events(store, kind="session_started", limit=100)
     session_events = [e for e in events if e.get("session_id") == session_id]
     if not session_events:

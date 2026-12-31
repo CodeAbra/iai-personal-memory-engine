@@ -1,12 +1,3 @@
-"""Incident regression guard, distinct from the generic served-order gate:
-proves the standing-rule-vs-chatter shape specifically -- a directive-marked
-standing rule (captured via REAL capture_turn(directive=True), promoted by
-the REAL classify_salience path, never a hand-set salience_level) is served
-AHEAD of phrasing-similar chatter for the SAME relevant action, on the
-`<iai-mcp-foresight>` push surface, at the real unwidened production
-admission window. Admission is never mocked: every candidate set below
-comes from a real store.query_similar call over a real embedder.
-"""
 from __future__ import annotations
 
 import json
@@ -30,10 +21,6 @@ _RULE_SESSION = "standing-rule-capture-session"
 _CHATTER_SESSION = "standing-rule-chatter-session"
 _QUERY_SESSION = "standing-rule-query-session"
 
-# A short, register-generic query about the SAME action the rule governs,
-# sharing no distinctive token with the rule's own wording -- mirrors the
-# live incident's shape (a phatic question about the current action, not
-# the rule itself).
 _QUERY_TEXT = "yo, is this ready to ship or what"
 
 _STANDING_RULE_TEXT = (
@@ -74,11 +61,6 @@ assert len(_ALL_DISTRACTORS) >= max(_ATTEMPT_LEVELS), (
 
 
 def _construct_standing_rule_probe(driver: str) -> dict:
-    """Iterate _ATTEMPT_LEVELS until the standing rule is excluded from the
-    real, unwidened production admission window, exactly the sibling
-    admission-window-narrow construction's own methodology (real captures,
-    real embedder, real store.query_similar) -- self-contained here because
-    this incident's rule/chatter text is distinct from the sibling gate's."""
     mp = pytest.MonkeyPatch()
     try:
         _select_driver(driver, mp)
@@ -107,10 +89,6 @@ def _construct_standing_rule_probe(driver: str) -> dict:
             flush_record_buffer(store)
             rule_id = UUID(result["record_id"])
 
-            # Discriminating precondition: the reserve lane only discovers
-            # records whose salience_level is not "unflagged" -- if the real
-            # classify_salience path did not promote this capture, the rest
-            # of this probe would measure nothing about the relocation.
             rule_rec = store.get(rule_id)
             assert rule_rec is not None, "captured standing rule vanished"
             assert rule_rec.salience_level != "unflagged", (
@@ -191,16 +169,12 @@ def _construct_standing_rule_probe(driver: str) -> dict:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_standing_rule_served_ahead_of_phrasing_similar_chatter(driver):
-    """The incident shape: a directive-marked standing rule, excluded from
-    the real admission window on raw cosine alone, is served AHEAD of every
-    phrasing-similar chatter distractor for the same relevant action, with
-    chatter still present and the per-turn ceiling held."""
     result = _construct_standing_rule_probe(driver)
     print(json.dumps({"driver": driver, **result}, indent=2, default=str))
 
     if result["outcome"] == "inconclusive":
         pytest.fail(
-            f"[{driver}] INCONCLUSIVE: could not construct a genuine "
+            f"[{driver}] INCONCLUSIVE: could not construct a real "
             f"standing-rule-excluded reproduction within the bounded "
             f"attempt cap -- escalate, do not treat as a refutation: "
             f"{result}"

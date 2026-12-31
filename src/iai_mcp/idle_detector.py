@@ -30,14 +30,10 @@ _PMSET_SLEEP_MARKERS = ("System Sleep", "Display is turned off")
 
 _PMSET_DEFAULT_WINDOW_MIN = 5
 
-#: Half the significance window (_PMSET_DEFAULT_WINDOW_MIN) so a cached
-#: negative can never outlive the event it would have detected.
 _PMSET_CACHE_TTL_SEC = 150.0
 
 _HID_IDLE_THRESHOLD_SEC = 30 * 60
 
-#: Distinguishes "no precomputed idle passed" from a passed None (source
-#: reachable but not idle, or source absent).
 _UNSET = object()
 
 _PMSET_TS_RE = re.compile(
@@ -48,9 +44,6 @@ _PMSET_TS_FMT = "%Y-%m-%d %H:%M:%S"
 
 
 def _run_captured(cmd: list[str], timeout: float) -> str | None:
-    # System command output (pmset logs, ioreg device names) is not
-    # guaranteed valid UTF-8; text=True would raise UnicodeDecodeError,
-    # which escapes an OSError-only handler chain. Decode leniently.
     try:
         result = subprocess.run(
             cmd,
@@ -156,14 +149,6 @@ class IdleDetector:
             return None
 
     def _logind_session_paths(self) -> list[str]:
-        # Enumerate sessions rather than resolving "the calling process's own
-        # session" (e.g. via GetSessionByPID): the daemon runs as a systemd
-        # user service, not attached to any interactive session's cgroup, so
-        # a self-lookup by PID never resolves. Instead, find every one of the
-        # caller's user's seat-attached (interactive, non-headless) sessions
-        # -- there can be more than one on real multi-seat hardware, and
-        # picking just one arbitrarily risks reading the wrong seat's idle
-        # state while another seat is actively in use.
         payload = self._busctl_json(
             "--system", "call",
             "org.freedesktop.login1", "/org/freedesktop/login1",
@@ -187,15 +172,11 @@ class IdleDetector:
                 continue
             if uid != target_uid:
                 continue
-            # `seat` short-circuits the fallback: a seat-attached session
-            # never triggers an extra property lookup.
             if seat or self._logind_seatless_is_interactive(path):
                 paths.append(path)
         return paths
 
     def _logind_seatless_is_interactive(self, session_path: str) -> bool:
-        # Which property Linux actually populates for a seatless session is
-        # unverified here (no busctl on this dev box) -- accept either.
         tty = self._logind_get_property(session_path, "TTY")
         if isinstance(tty, str) and tty:
             return True
@@ -224,9 +205,6 @@ class IdleDetector:
         return max(0, (now_usec - idle_since_usec) // 1_000_000)
 
     def _logind_aggregate_idle(self, session_paths: list[str]) -> int | None:
-        # "Idle" means every seat-attached session is idle -- a single
-        # active seat means the user isn't idle overall, regardless of how
-        # long any other seat has been untouched.
         if not session_paths:
             return None
         idle_times: list[int] = []
@@ -239,19 +217,6 @@ class IdleDetector:
 
 
     def os_idle_time_sec(self) -> tuple[int | None, str | None]:
-        """Platform dispatcher for OS-level idle time.
-
-        Senses the current OS and queries whichever idle source it
-        supports. Returns ``(idle_seconds, source_name)``. Functional
-        consumers that only need ``idle_seconds`` (e.g. ``sleep_eligible``)
-        are fully platform-agnostic -- they never inspect ``source_name``.
-        ``source_name`` itself is a platform-specific label (``"HIDIdleTime"``,
-        ``"logind"``), set whenever the underlying source was reachable even
-        if ``idle_seconds`` is ``None`` (session not currently idle); it
-        exists for diagnostic/reporting consumers (``status()``,
-        ``describe()``), which is also where any source-name-specific
-        formatting belongs -- not in a caller of this class.
-        """
         system = platform.system()
         if system == "Darwin":
             idle_sec = self.hid_idle_time_sec()
@@ -267,8 +232,6 @@ class IdleDetector:
     def sleep_eligible(
         self, heartbeat_idle_30min: bool, os_idle_sec: "int | None | object" = _UNSET,
     ) -> bool:
-        # os_idle_sec lets the caller reuse one os_idle_time_sec() read for
-        # the whole decision — two reads per tick can disagree mid-decision.
         if heartbeat_idle_30min:
             return True
 
@@ -304,11 +267,6 @@ class IdleDetector:
 
 
     def describe(self) -> tuple[str, str]:
-        """Human-readable ``(detail, status)`` for doctor's idle-source
-        health check. Callers don't need to know which platform-specific
-        backend (HIDIdleTime, logind, ...) is actually in use -- that
-        knowledge stays here, next to the platform dispatch itself.
-        """
         status = self.status()
 
         def idle_str(none_label: str) -> str:
@@ -336,7 +294,7 @@ class IdleDetector:
             return detail, "PASS"
         detail = (
             f"HIDIdleTime: {idle_str('unavailable')}, pmset: {pmset_str}, "
-            f"available: {signals_str}; L6 will fall back to heartbeat-idle only"
+            f"available: {signals_str}; idle detection will fall back to heartbeat-idle only"
         )
         return detail, "WARN"
 

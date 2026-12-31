@@ -18,7 +18,7 @@ def step_cluster_summary(
 
     try:
         summaries_created = _process_cluster_summaries(self._store)
-    except Exception as exc:  # noqa: BLE001 -- step must not crash the pipeline
+    except Exception as exc:  # noqa: BLE001
         logger.warning("cluster_summary step failed: %s", exc, exc_info=True)
         summaries_created = 0
 

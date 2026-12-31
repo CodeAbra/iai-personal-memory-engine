@@ -1,7 +1,3 @@
-"""Non-vacuous coverage for the priming cache: build/save/load/invalidate
-over the encrypted `_hippo_meta` blob, and the PROC_MINE nightly tail that
-writes it.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -11,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from iai_mcp import prime_cache
-from iai_mcp.lilli.cycle.chunk import decay_proc_chunks, persist_proc_chunk
+from iai_mcp.lilli.cycle.chunk import persist_proc_chunk
 from iai_mcp.lilli.cycle.proc_mine import (
     MIN_DISTINCT_SESSIONS,
     PAIR_COUNT_FLOOR,
@@ -56,15 +52,7 @@ def _plant_transition(
     )
 
 
-# ---------------------------------------------------------------------------
-# build / save / load / invalidate
-# ---------------------------------------------------------------------------
-
-
 _MINT_TS = datetime(2026, 1, 1, tzinfo=timezone.utc)
-# Clears both chunk_decay's age and staleness windows with a wide margin --
-# eligibility does not depend on the exact configured values.
-_DECAY_NOW = _MINT_TS + timedelta(days=500)
 
 
 def _candidate(pair: tuple[str, str]) -> CofirePairCandidate:
@@ -79,32 +67,16 @@ def _candidate(pair: tuple[str, str]) -> CofirePairCandidate:
     )
 
 
-def _backdate(store: MemoryStore, record_id, *, created_at, last_reviewed) -> None:
-    store.db.open_table(RECORDS_TABLE).update(
-        where=f"id = '{record_id}'",
-        values={
-            "created_at": created_at.isoformat(),
-            "last_reviewed": last_reviewed.isoformat() if last_reviewed else None,
-        },
-    )
-
-
 def test_build_excludes_tombstoned_chunk(tmp_path: Path) -> None:
     store, _ = _fresh_store(tmp_path)
     dead_id = persist_proc_chunk(store, _candidate(("alice", "bob")))
     live_id = persist_proc_chunk(store, _candidate(("carol", "dave")))
     assert dead_id is not None and live_id is not None
 
-    # Only the first chunk clears both decay windows (old + stale). The
-    # second is old but freshly reviewed, so the staleness clause stays
-    # false and it must remain live.
-    _backdate(store, dead_id, created_at=_MINT_TS, last_reviewed=_MINT_TS)
-    _backdate(
-        store, live_id, created_at=_MINT_TS, last_reviewed=_DECAY_NOW - timedelta(days=5),
+    store.db.open_table(RECORDS_TABLE).update(
+        where=f"id = '{dead_id}'",
+        values={"tombstoned_at": _MINT_TS.isoformat(), "live": 0},
     )
-
-    result = decay_proc_chunks(store, now=_DECAY_NOW)
-    assert result["retired"] == 1
 
     with store.db._conn_lock:
         row = store.db._conn.execute(
@@ -162,8 +134,6 @@ def test_save_load_round_trips_through_hippo_meta(tmp_path: Path) -> None:
 def test_ciphertext_at_rest(tmp_path: Path) -> None:
     from iai_mcp.crypto import is_encrypted
 
-    # A long, low-alphabet marker -- unlike a short id, it cannot collide
-    # with base64 ciphertext bytes by chance.
     marker = "unmistakably-plaintext-marker-not-base64-safe-zzzzzzzzzzzzzz"
     store, _ = _fresh_store(tmp_path)
     prime_cache.save(
@@ -189,10 +159,6 @@ def test_load_on_fresh_store_returns_empty_and_never_raises(tmp_path: Path) -> N
 def test_load_raw_read_failure_degrades_to_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The raw `_hippo_meta` fetch, not just decrypt/parse, must be inside
-    # the never-raise guard -- boot warmup calls load() unconditionally.
-    # sqlite3.Connection.execute is a read-only C attribute on both drivers,
-    # so the failure is injected via a stand-in db object instead.
     import threading
 
     class _RaisingConn:
@@ -241,19 +207,12 @@ def test_invalidate_forces_reread_after_save(tmp_path: Path) -> None:
             "chunk_members": {"c1": ["A", "B"], "c2": ["A", "C"]},
         },
     )
-    # No invalidate() yet -- the process memo from the first load() must
-    # still be served stale.
     still_stale = prime_cache.load(store)
     assert still_stale["seed_to_chunks"] == {"A": ["c1"]}
 
     prime_cache.invalidate(store)
     fresh = prime_cache.load(store)
     assert fresh["seed_to_chunks"] == {"A": ["c1", "c2"]}
-
-
-# ---------------------------------------------------------------------------
-# PROC_MINE nightly tail -- live-mint through to the persisted cache
-# ---------------------------------------------------------------------------
 
 
 def _run_proc_mine_writes_prime_cache(tmp_path: Path) -> None:
@@ -291,8 +250,6 @@ def _run_proc_mine_writes_prime_cache(tmp_path: Path) -> None:
     chunk_id = row["chunk_id"]
     assert chunk_id
 
-    # Read the PERSISTED blob on a fresh store instance -- not a stale
-    # in-process memo -- to prove the tail actually wrote to _hippo_meta.
     store2 = MemoryStore(path=home / ".iai-mcp")
     blob = prime_cache.load(store2)
 
@@ -307,7 +264,5 @@ def test_proc_mine_writes_prime_cache(tmp_path: Path) -> None:
 def test_proc_mine_writes_prime_cache_no_autoflush(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Proves the cache-built assertion is not manufactured by the autouse
-    # per-test buffer flush.
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     _run_proc_mine_writes_prime_cache(tmp_path)

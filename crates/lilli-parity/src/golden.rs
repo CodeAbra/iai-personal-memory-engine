@@ -1,21 +1,8 @@
-//! Golden-fixture loader.
-//!
-//! A golden is a `<stem>.json` manifest plus a sibling `<stem>.bin` raw payload.
-//! [`load_golden`] reads both, then enforces the format contract: the `.bin`
-//! length must equal `product(shape) * sizeof(dtype)`, its sha256 must match the
-//! manifest, and the byte order must be little-endian. Any mismatch — a tampered
-//! or corrupted `.bin` — errors instead of returning silently wrong bytes.
-
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// Manifest describing a golden payload.
-///
-/// `format` selects the payload shape: `raw_bytes` (the implemented path, a raw
-/// little-endian array in the `.bin`) or `json` (reserved — structured data
-/// carried inline in `payload`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct GoldenManifest {
     pub name: String,
@@ -31,14 +18,12 @@ pub struct GoldenManifest {
     pub generated_by: String,
 }
 
-/// A loaded golden: the verified raw bytes plus its manifest.
 #[derive(Debug, Clone)]
 pub struct GoldenBytes {
     pub bytes: Vec<u8>,
     pub manifest: GoldenManifest,
 }
 
-/// Errors raised while loading or validating a golden.
 #[derive(Debug, thiserror::Error)]
 pub enum GoldenError {
     #[error("failed to read {path}: {source}")]
@@ -86,10 +71,6 @@ fn dtype_size(dtype: &str) -> Option<usize> {
     }
 }
 
-/// Load and validate a golden from its manifest path.
-///
-/// Reads the sibling `.bin`, then asserts length, sha256, and byte order against
-/// the manifest before returning the bytes.
 pub fn load_golden(manifest_path: impl AsRef<Path>) -> Result<GoldenBytes, GoldenError> {
     let manifest_path = manifest_path.as_ref();
 
@@ -118,11 +99,6 @@ pub fn load_golden(manifest_path: impl AsRef<Path>) -> Result<GoldenBytes, Golde
         dtype: manifest.dtype.clone(),
     })?;
 
-    // Reject a degenerate shape before computing the expected length. An empty
-    // shape makes `product()` return 1 (the multiplicative identity), and a zero
-    // dimension makes it return 0 — both turn the length assertion into a no-op
-    // that would pass an arbitrarily-sized `.bin`. A real golden has a concrete,
-    // non-empty extent in every dimension.
     if manifest.shape.is_empty() || manifest.shape.iter().any(|&d| d == 0) {
         return Err(GoldenError::DegenerateShape {
             shape: manifest.shape.clone(),
@@ -158,9 +134,6 @@ pub fn load_golden(manifest_path: impl AsRef<Path>) -> Result<GoldenBytes, Golde
 mod tests {
     use super::*;
 
-    /// Write a manifest + sibling `.bin` into a fresh temp dir and return the
-    /// manifest path. The caller owns the returned temp dir (kept alive via the
-    /// returned guard) for the duration of the test.
     fn write_pair(shape_json: &str, bin: &[u8]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
         let stem = dir.path().join("degenerate");
@@ -188,8 +161,6 @@ mod tests {
 
     #[test]
     fn empty_shape_is_rejected() {
-        // shape: [] makes product() == 1; without the guard a 1-byte .bin would
-        // pass the length check as a no-op. It must be rejected outright.
         let (_dir, manifest_path) = write_pair("[]", &[0u8]);
         let err = load_golden(&manifest_path).expect_err("empty shape must error");
         assert!(
@@ -200,8 +171,6 @@ mod tests {
 
     #[test]
     fn zero_dimension_is_rejected() {
-        // shape: [4, 0] makes product() == 0; the length guard would pass an
-        // empty .bin. It must be rejected outright.
         let (_dir, manifest_path) = write_pair("[4, 0]", &[]);
         let err = load_golden(&manifest_path).expect_err("zero dimension must error");
         assert!(

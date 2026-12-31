@@ -1,0 +1,14 @@
+{
+  "benchmark": "embedder_latency",
+  "iai_mcp_version": "3.3.1",
+  "model": "BAAI/bge-small-en-v1.5",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "generated_at_utc": "2026-12-30T22:47:45.047639+00:00",
+  "n_warmup": 5,
+  "n_samples_per_round": 50,
+  "n_rounds": 3,
+  "p50_ms": 56.1,
+  "p95_ms": 222.28,
+  "p99_ms": 230.07,
+  "cold_start_ms": 163.52
+}

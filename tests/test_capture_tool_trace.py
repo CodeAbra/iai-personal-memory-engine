@@ -1,11 +1,3 @@
-"""Captured episodes record their mechanics, not only their words.
-
-Memory stored what the assistant SAID — the results — while the tool calls
-that produced them lived only in the transcript. A later session could
-recall "the frame arrived" but never answer WHICH instrument was invoked.
-Assistant turns now carry a labeled trailer naming the tools the response
-used; action-only entries aggregate onto the response's nearest text turn.
-"""
 from __future__ import annotations
 
 import argparse
@@ -63,9 +55,9 @@ def test_action_only_entries_aggregate_onto_next_text_turn(tmp_path) -> None:
     store = MemoryStore(path=tmp_path / "iai")
     transcript = tmp_path / "t.jsonl"
     transcript.write_text(
-        _line("user", [_text_block("render the airplane frame please")])
-        + _line("assistant", [_tool_block("mcp__lovart__edit_media")])
-        + _line("assistant", [_tool_block("mcp__lovart__check_status")])
+        _line("user", [_text_block("render the lighthouse frame please")])
+        + _line("assistant", [_tool_block("mcp__studio__edit_media")])
+        + _line("assistant", [_tool_block("mcp__studio__check_status")])
         + _line("assistant", [
             _text_block("The frame arrived from the render service."),
         ]),
@@ -77,7 +69,7 @@ def test_action_only_entries_aggregate_onto_next_text_turn(tmp_path) -> None:
     surfaces = [r.literal_surface for r in store.all_records()]
     hit = [s for s in surfaces if "frame arrived" in s]
     assert hit, surfaces
-    assert "[tools: mcp__lovart__edit_media, mcp__lovart__check_status]" in hit[0]
+    assert "[tools: mcp__studio__edit_media, mcp__studio__check_status]" in hit[0]
 
 
 def test_user_turn_clears_pending_tools(tmp_path) -> None:
@@ -104,10 +96,6 @@ def _tool_result_block() -> dict:
 
 
 def test_tool_results_do_not_reset_pending_tools(tmp_path) -> None:
-    """Real Claude Code shape: assistant(tool_use) -> user(tool_result) ->
-    assistant(tool_use) -> user(tool_result) -> assistant(text). The
-    tool-result entries carry role user but are plumbing, not dialogue —
-    they must not clear the accumulated tool names."""
     store = MemoryStore(path=tmp_path / "iai")
     transcript = tmp_path / "t.jsonl"
     transcript.write_text(
@@ -131,9 +119,6 @@ def test_tool_results_do_not_reset_pending_tools(tmp_path) -> None:
 
 
 def test_trailer_never_lifts_a_stub_over_the_capture_floor(tmp_path) -> None:
-    """MIN_CAPTURE_LEN guards the BARE text: a short acknowledgement plus a
-    trailer must not become a permanent record; its tools ride forward to
-    the next recorded turn of the same response."""
     store = MemoryStore(path=tmp_path / "iai")
     transcript = tmp_path / "t.jsonl"
     transcript.write_text(
@@ -257,9 +242,6 @@ def test_antigravity_action_only_planner_rides_forward(tmp_path) -> None:
 
 
 def test_codex_filtered_user_turn_still_clears_pending(tmp_path) -> None:
-    """A user turn whose text is filtered out of capture (environment
-    context, empty content) is still a dialogue boundary — pending tool
-    names must not survive it and attach to an unrelated later answer."""
     store = MemoryStore(path=tmp_path / "iai")
     transcript = tmp_path / "rollout.jsonl"
     transcript.write_text(
@@ -304,7 +286,6 @@ def test_antigravity_empty_user_input_still_clears_pending(tmp_path) -> None:
 
 
 def test_host_tool_names_require_strings(tmp_path) -> None:
-    """Host schema drift must degrade to a missing name, never a repr."""
     from iai_mcp.capture import _tool_names_for_obj
 
     codex = {"type": "response_item",
@@ -317,8 +298,6 @@ def test_host_tool_names_require_strings(tmp_path) -> None:
 
 
 def test_tool_names_sanitized_on_every_host() -> None:
-    """A hostile tool name (MCP servers name their own tools) must not
-    forge trailer structure or leak a repr — on the Claude path too."""
     from iai_mcp.capture import _clean_tool_name, _tool_names
 
     assert _tool_names([{"type": "tool_use", "name": {"evil": 1}}]) == []
@@ -333,8 +312,6 @@ def test_tool_names_sanitized_on_every_host() -> None:
 
 
 def test_deferred_cli_trailer_survives_two_invocations(tmp_path, monkeypatch) -> None:
-    """A response straddling two per-turn invocations keeps its trailer:
-    the pending tool names persist beside the per-session offset."""
     from iai_mcp.cli import cmd_capture_turn_deferred
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -394,8 +371,6 @@ def test_permanent_failed_recovery_writes_trailer(tmp_path, monkeypatch) -> None
 
 
 def test_permanent_failed_recovery_survives_array_line(tmp_path, monkeypatch) -> None:
-    """A JSON-array line is dropped alone; the file still completes and is
-    removed instead of being abandoned to an eternal re-drain."""
     from iai_mcp.capture import drain_permanent_failed_files
 
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path / "iai"))
@@ -420,18 +395,12 @@ def test_permanent_failed_recovery_survives_array_line(tmp_path, monkeypatch) ->
 
 
 def test_legacy_offset_ahead_drops_pending_no_fabrication(tmp_path, monkeypatch) -> None:
-    """Adversarial mixed state (a legacy-only writer advanced the offset past
-    the snapshot): the stale snapshot pending must be dropped, because the
-    skipped region may contain the user boundary that would have cleared it."""
     from iai_mcp.cli import cmd_capture_turn_deferred
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     state_dir = tmp_path / ".iai-mcp" / ".capture-state"
     state_dir.mkdir(parents=True)
-    # Both representations of the mixed state: the snapshot pair AND the
-    # split-file pair a pre-snapshot reader consumes — the fabrication must
-    # be impossible whichever representation a reader trusts.
     (state_dir / "s-mixed.turnstate.json").write_text(
         json.dumps({"offset": 1, "pending": ["Read"]}), encoding="utf-8"
     )
@@ -462,15 +431,10 @@ def test_legacy_offset_ahead_drops_pending_no_fabrication(tmp_path, monkeypatch)
     texts = [e.get("text", "") for e in events]
     hit = [t for t in texts if "different later answer" in t]
     assert hit and "[tools:" not in hit[0], texts
-    # The split-file pair must not outlive the publish — it is exactly what
-    # a pre-snapshot reader would fabricate from.
     assert not (state_dir / "s-mixed.pending-tools").exists()
 
 
 def test_deferred_cli_fingerprint_catches_regrown_replacement(tmp_path, monkeypatch) -> None:
-    """Rotate-and-regrow past the old offset: the length fence cannot see
-    it, only the first-line fingerprint can — without it the head of the
-    replacement stream is lost and stale pending survives."""
     import hashlib
 
     from iai_mcp.cli import cmd_capture_turn_deferred

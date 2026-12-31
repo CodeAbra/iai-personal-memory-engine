@@ -1,14 +1,3 @@
-//! Fail-closed sandbox seam. No OS-level sandboxing ships: a spawned
-//! command inherits the caller's full environment and permissions, same
-//! as a local shell. `ensure_sandbox_ready` is the seam a future sandbox
-//! mode would refuse through on setup failure -- fail-closed, never
-//! fail-open.
-//!
-//! Sits inside `spawn::spawn_bounded`, the only call site of
-//! `Command::new` for a user-requested command in this crate (enforced by
-//! `command_new_is_confined_to_spawn_rs` below) -- every command-running
-//! surface reaches this check by construction.
-
 use super::ExecError;
 
 #[cfg(test)]
@@ -16,9 +5,6 @@ thread_local! {
     static FORCE_MISCONFIGURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Test-only hook: forces `ensure_sandbox_ready` to take the refuse-to-run
-/// branch on the CALLING THREAD only (each `#[test]` fn runs on its own
-/// thread, so this never leaks across tests).
 #[cfg(test)]
 pub(crate) fn force_misconfigured_for_test(on: bool) {
     FORCE_MISCONFIGURED.with(|f| f.set(on));
@@ -69,9 +55,6 @@ mod tests {
         result
     }
 
-    /// Surface: the one-shot `iai_tools_run` binary, and the resident
-    /// daemon's foreground `tool_run` path -- both call `exec::spawn_run`
-    /// directly.
     #[test]
     fn exec_spawn_run_refuses_when_seam_misconfigured() {
         with_tools_root(|| {
@@ -93,8 +76,6 @@ mod tests {
         });
     }
 
-    /// Surface: the resident daemon's `background: true` path --
-    /// `Daemon::spawn_background`.
     #[test]
     fn daemon_spawn_background_refuses_when_seam_misconfigured() {
         with_tools_root(|| {
@@ -119,9 +100,6 @@ mod tests {
         });
     }
 
-    /// Surface: the resident daemon's `tool_batch_run` path (both
-    /// concurrency modes share `run_one_with_timeout`, exercised here via
-    /// the same wire-level entry point the socket dispatches to).
     #[test]
     fn daemon_batch_run_refuses_when_seam_misconfigured() {
         with_tools_root(|| {
@@ -156,21 +134,8 @@ mod tests {
         }
     }
 
-    /// Static half of the fail-closed proof: the process-creation call this
-    /// seam guards must appear in exactly one PRODUCTION file. Scans only
-    /// the part of each file before its own `mod tests` block (this
-    /// repo's uniform convention: the test module is always the trailing
-    /// item) -- a test-only subprocess spawn (e.g. `state.rs`'s exit-code
-    /// fixture) never touches this seam's registry/artifact machinery and
-    /// is not part of the surface this test is proving. If a future
-    /// change spawns a child anywhere else in PRODUCTION code, it
-    /// bypasses the seam and this test catches it, rather than relying on
-    /// every author remembering to route through `spawn_bounded`.
     #[test]
     fn command_new_is_confined_to_spawn_rs() {
-        // Built via concat! so this literal does not match itself in a
-        // naive scan; excluding each file's `mod tests` block (below)
-        // additionally keeps this very panic message out of its own scan.
         let needle = concat!("Command", "::new(");
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 

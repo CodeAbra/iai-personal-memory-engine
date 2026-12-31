@@ -1,15 +1,3 @@
-"""build_runtime_graph's edge stream must never materialize a full-table
-pandas DataFrame for the edges table.
-
-Two contracts are pinned here:
-
-  1. No-DataFrame: `HippoTable.to_pandas` is never called for the "edges"
-     table while building the runtime graph (spy-asserted).
-  2. Equivalence: the graph's edge set built by `build_runtime_graph` is
-     identical (same src/dst/edge_type/weight, as a multiset) to a
-     `to_pandas().iterrows()` reference computed directly against the same
-     store. This holds under both storage drivers.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -73,12 +61,6 @@ def _flush(store: MemoryStore) -> None:
 
 
 def _seed_store_with_edges(store: MemoryStore, n: int = 40) -> list[UUID]:
-    """Seed ~n records plus ~60 edges across several edge_types.
-
-    Includes duplicate weights (tie material) and edges touching the same
-    node from multiple directions so the graph's undirected symmetrization
-    is exercised the same way the pandas path exercises it today.
-    """
     ids: list[UUID] = []
     for i in range(n):
         rec = _make_rec(i)
@@ -86,12 +68,9 @@ def _seed_store_with_edges(store: MemoryStore, n: int = 40) -> list[UUID]:
         ids.append(rec.id)
     _flush(store)
 
-    # hebbian backbone — a connected path, tie-heavy weight (all 1.0).
     backbone = [(ids[i], ids[i + 1]) for i in range(len(ids) - 1)]
     store.boost_edges(backbone, delta=1.0, edge_type="hebbian")
 
-    # hebbian chords — extra long-range links, distinct weight (2.0) so both
-    # weight values are represented among hebbian edges.
     rng = np.random.default_rng(99)
     chord_pairs: list[tuple[UUID, UUID]] = []
     seen_pairs: set[tuple[str, str]] = set()
@@ -108,11 +87,9 @@ def _seed_store_with_edges(store: MemoryStore, n: int = 40) -> list[UUID]:
         chord_pairs.append((ids[a], ids[b]))
     store.boost_edges(chord_pairs, delta=2.0, edge_type="hebbian")
 
-    # contradicts — a distinct edge_type on fresh (unseen) pairs.
     for a_idx, b_idx in [(0, 5), (2, 9), (3, 11)]:
         store.add_contradicts_edge(ids[a_idx], ids[b_idx])
 
-    # consolidated_from — a third edge_type, again on fresh pairs.
     cons_pairs: list[tuple[UUID, UUID]] = [
         (ids[1], ids[20]),
         (ids[4], ids[25]),
@@ -125,15 +102,10 @@ def _seed_store_with_edges(store: MemoryStore, n: int = 40) -> list[UUID]:
 
 
 def _norm_pair(a: str, b: str) -> tuple[str, str]:
-    """The graph symmetrizes every edge (both directions share the same attrs
-    dict), so comparisons must be orientation-independent — normalize by
-    sorting the endpoint pair rather than trusting the stored src/dst order."""
     return (a, b) if a <= b else (b, a)
 
 
 def _pandas_reference_edges(store: MemoryStore) -> list[tuple[str, str, str, float]]:
-    """The pre-existing pandas path, computed directly in the test — pins
-    today's exact semantics so the streaming rewrite cannot drift."""
     edges_df = store.db.open_table("edges").to_pandas()
     ref: list[tuple[str, str, str, float]] = []
     for _, row in edges_df.iterrows():
@@ -143,12 +115,6 @@ def _pandas_reference_edges(store: MemoryStore) -> list[tuple[str, str, str, flo
 
 
 def _graph_edges(graph) -> list[tuple[str, str, str, float]]:
-    """Extract (src, dst, edge_type, weight) triples from a built MemoryGraph.
-
-    ``_adj`` is undirected/symmetrized by ``add_edge`` (both directions carry
-    the identical attrs dict), so dedup with the same ``u <= v`` rule the
-    graph's own ``iter_edges_with_weight`` uses to avoid double-counting.
-    """
     out: list[tuple[str, str, str, float]] = []
     for u_label, neighbors in graph._adj.items():
         for v_label, attrs in neighbors.items():
@@ -173,7 +139,7 @@ def test_edge_stream_no_pandas_materialization(
 
     monkeypatch.setattr(HippoTable, "to_pandas", _spy_to_pandas)
 
-    retrieve.build_runtime_graph(store)  # graph, assignment, rich_club
+    retrieve.build_runtime_graph(store)
 
     assert "edges" not in called_tables, (
         "build_runtime_graph must not call HippoTable.to_pandas for the "

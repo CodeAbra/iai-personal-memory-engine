@@ -275,11 +275,6 @@ def test_drain_deferred_deduplicates_already_inserted_uuid(iai_home):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_immediate_and_walk_same_prompt_id_collapse_to_one_row(driver, iai_home, monkeypatch):
-    """The immediate stdin capture stamps source_uuid=prompt_id; the later
-    transcript walk of the SAME prompt re-keys role:user to promptId via
-    _parse_transcript_line. Both must collapse through find_record_by_tag —
-    a second stored row here is the double-capture regression this phase
-    exists to prevent."""
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401

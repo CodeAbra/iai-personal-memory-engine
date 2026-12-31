@@ -1,15 +1,3 @@
-"""Guard: ``import iai_mcp.core`` must resolve to the package, never the
-shadowed flat module of the same name.
-
-``src/iai_mcp/`` contains both a ``core/`` package (the live recall
-dispatch) and a flat ``core.py`` file (dead, unreferenced by any import).
-Python's package-over-module precedence means the package always wins, but
-the flat file is a standing hazard: a future edit that targets `core.py`
-by name (e.g. a grep-driven patch) silently does nothing to the live
-dispatch path. This pins the resolution so any future change to that
-precedence — or accidental removal of the package's ``__init__.py`` — fails
-loudly here instead of surfacing as a "the fix didn't take" bug report.
-"""
 from __future__ import annotations
 
 import os

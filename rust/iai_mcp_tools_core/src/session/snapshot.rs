@@ -1,28 +1,11 @@
-//! Pure post-compaction snapshot builder. No I/O and no session_id
-//! validation here -- the caller has already loaded validated events
-//! through the store's choke point, so this function structurally cannot
-//! reach any session other than the one whose events it was handed.
-
 use std::collections::BTreeMap;
 
 use super::SessionEvent;
 
-/// Cap on how many characters of a summarized item's `data` are shown
-/// inline -- readability only. The follow-up query below it retrieves the
-/// full, untruncated event, so this cap never limits what can be recovered.
 const SUMMARY_ITEM_MAX_CHARS: usize = 80;
 
-/// How many of a category's most recent items get an inline summary line.
 const SUMMARY_RECENT_ITEMS: usize = 2;
 
-/// Groups `events` by category and emits, for each non-empty category, one
-/// summary section (count plus the most recent one or two items' `data`,
-/// text-shortened for readability) plus exactly one runnable follow-up
-/// query -- never a raw dump of the events themselves, and never a
-/// byte-budget truncation of which events exist. Category order is
-/// deterministic (sorted) so output is stable across calls on the same
-/// input; within a category, the summarized items are the most recent
-/// first, matching the timeline order the events arrived in.
 pub fn build_snapshot(events: &[SessionEvent]) -> String {
     let mut by_category: BTreeMap<&str, Vec<&SessionEvent>> = BTreeMap::new();
     for event in events {
@@ -49,9 +32,6 @@ pub fn build_snapshot(events: &[SessionEvent]) -> String {
     out
 }
 
-/// Shortens `s` to at most `max_chars` characters for the human-readable
-/// summary line only -- the emitted follow-up query is unaffected and
-/// always retrieves the full stored event.
 fn shorten(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -87,17 +67,14 @@ mod tests {
         ];
         let snap = build_snapshot(&events);
 
-        // One section per non-empty category, no section for an absent category.
         assert!(snap.contains("file: 2 event(s)"));
         assert!(snap.contains("error: 1 event(s)"));
         assert!(!snap.contains("decision:"));
         assert!(!snap.contains("task:"));
 
-        // Exact runnable follow-up query shape, one per non-empty category.
         assert!(snap.contains("iai_tools_session search --session sess-golden --category file"));
         assert!(snap.contains("iai_tools_session search --session sess-golden --category error"));
 
-        // Underlying data is never dropped: both file items are named, not just the count.
         assert!(snap.contains("src/one.rs"));
         assert!(snap.contains("src/two.rs"));
     }
@@ -115,8 +92,6 @@ mod tests {
 
         assert!(snap.contains("..."));
         assert!(!snap.contains(&long_data));
-        // The follow-up query targets the whole category, not a truncated
-        // id -- running it retrieves the full untruncated event.
         assert!(snap.contains("iai_tools_session search --session sess-long --category file"));
     }
 }

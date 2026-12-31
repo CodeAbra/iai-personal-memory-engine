@@ -262,7 +262,7 @@ def test_neural_map_bench_passes_after_encryption(tmp_path):
 
     min_p95 = best_of_n(_one_p95, n=3)
     assert min_p95 < D_SPEED_P95_MS, (
-        f"D-SPEED regression post-encryption: best-of-3 p95={min_p95:.1f} ms "
+        f"latency budget regression post-encryption: best-of-3 p95={min_p95:.1f} ms "
         f">= {D_SPEED_P95_MS} ms"
     )
 
@@ -320,14 +320,6 @@ def test_cli_crypto_init_refuses_when_file_exists(tmp_path, monkeypatch, capsys)
 
 
 def test_cli_crypto_rotate_no_loss_on_reencrypt_failure(tmp_path, monkeypatch):
-    """A mid-rotation re-encryption failure must NOT lose the original record.
-
-    The fixed implementation re-encrypts each record's ciphertext columns
-    in-place via a targeted SQL UPDATE (no delete involved at any point).  If
-    encrypt_field raises for a specific record, that record's original
-    ciphertext under the old key remains on disk intact.  We verify this by
-    patching encrypt_field to fail when called with a specific plaintext and
-    confirming the affected record still exists in the table after rotation."""
     import argparse
 
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -389,18 +381,11 @@ def test_cli_crypto_rotate_no_loss_on_reencrypt_failure(tmp_path, monkeypatch):
     store.insert(rec1)
     store.insert(rec2)
 
-    # Capture the old ciphertext for rec2 so we can confirm it's preserved.
     tbl = store.db.open_table(RECORDS_TABLE)
     pre_df = tbl.to_pandas()
     old_ct_rec2 = pre_df[pre_df["id"] == str(rec2.id)].iloc[0]["literal_surface"]
     assert old_ct_rec2.startswith("iai:enc:v1:"), "rec2 must be encrypted before rotation"
 
-    # Patch encrypt_field in the iai_mcp.crypto module so it raises when
-    # called with rec2's plaintext literal_surface — simulating a mid-rotation
-    # failure for that specific record.  We patch the source module (not the
-    # cli._crypto import site) because cmd_crypto_rotate imports encrypt_field
-    # inside the function body via `from iai_mcp.crypto import encrypt_field`,
-    # which resolves at call time and will pick up the patched attribute.
     import iai_mcp.crypto as _crypto_mod
     original_encrypt = _crypto_mod.encrypt_field
 
@@ -413,12 +398,8 @@ def test_cli_crypto_rotate_no_loss_on_reencrypt_failure(tmp_path, monkeypatch):
 
     args = argparse.Namespace(user_id="default")
     exit_code = cmd_crypto_rotate(args)
-    # Rotate completes with partial status (exit 0 — failures are reported
-    # in the JSON output but do not abort the whole operation).
     assert exit_code == 0
 
-    # Both records must still exist on disk.  rec2 never got re-encrypted
-    # (encrypt_field raised), so the original row under the old key persists.
     store2 = MemoryStore()
     tbl2 = store2.db.open_table(RECORDS_TABLE)
     post_df = tbl2.to_pandas()
@@ -428,29 +409,21 @@ def test_cli_crypto_rotate_no_loss_on_reencrypt_failure(tmp_path, monkeypatch):
         "rec2 (failed rotation) must still be present — original must not be lost"
     )
 
-    # rec2's ciphertext must be UNCHANGED (still the old-key ciphertext),
-    # proving the re-encryption failure left the original intact.
     post_ct_rec2 = post_df[post_df["id"] == str(rec2.id)].iloc[0]["literal_surface"]
     assert post_ct_rec2 == old_ct_rec2, (
         "rec2 ciphertext must remain the old-key value when re-encryption failed"
     )
 
-    # Sidecar lifecycle: the partial rotation retained the outgoing key.
     backup = tmp_path / ".crypto.key.pre-rotate"
     assert backup.exists(), "a partial rotation must retain the outgoing key"
     assert len(backup.read_bytes()) == 32
     assert (backup.stat().st_mode & 0o777) == 0o600
 
-    # A record under the old generation surfaces as a NAMED error, never a
-    # bare empty-message InvalidTag traceback.
     from iai_mcp.hippo import HippoIntegrityError
 
     with pytest.raises(HippoIntegrityError):
         MemoryStore().all_records()
 
-    # Recovery per the printed instruction: recover-prior-key consumes the
-    # sidecar (re-keying rec2 to the current key), then a re-run rotates
-    # fully clean and removes the sidecar.
     monkeypatch.setattr(_crypto_mod, "encrypt_field", original_encrypt)
     from iai_mcp.cli._crypto import cmd_crypto_recover_prior_key
 
@@ -467,10 +440,6 @@ def test_cli_crypto_rotate_no_loss_on_reencrypt_failure(tmp_path, monkeypatch):
 
 
 def test_cli_crypto_rotate_swaps_active_key(tmp_path, monkeypatch):
-    """After cmd_crypto_rotate, the store's active key reference must be the
-    freshly rotated key — not the prior one. The codec primitive constructs an
-    AEAD context per call from store._key(), so the only durable contract is
-    that the key reference itself rotates atomically with the on-disk file."""
     import argparse
 
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -527,7 +496,6 @@ def test_cli_crypto_rotate_refuses_while_daemon_alive(
     import secrets as _secrets
     from pathlib import Path as _Path
 
-    # The daemon serves the HOME store; the preflight applies only there.
     home_store = _Path.home() / ".iai-mcp"
     home_store.mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("IAI_MCP_STORE", raising=False)
@@ -584,9 +552,6 @@ def test_cli_crypto_rotate_env_store_skips_daemon_preflight(
 def test_cli_crypto_rotate_undecryptable_event_has_exit(
     tmp_path, monkeypatch, capsys
 ):
-    """An event no key generation opens must not wedge the key lifecycle:
-    rotate reports it with the redact runbook and retains NO key material
-    for it; redact-undecryptable clears it; the next rotate is clean."""
     import argparse
     import json as _json
     import secrets as _secrets
@@ -683,8 +648,6 @@ def test_cli_crypto_recover_prior_key_multi_generation_file(
     key_path.write_bytes(key_b)
     os.chmod(key_path, 0o600)
 
-    # The needed generation sits LAST, behind an unrelated one — every
-    # block must be tried.
     sidecar = tmp_path / ".crypto.key.pre-rotate"
     sidecar.write_bytes(_secrets.token_bytes(32) + key_a)
     os.chmod(sidecar, 0o600)
@@ -706,9 +669,6 @@ def test_cli_crypto_recover_prior_key_multi_generation_file(
 def test_cli_crypto_redact_rekeys_rows_a_retained_generation_opens(
     tmp_path, monkeypatch, capsys
 ):
-    """Redaction is terminal: a row the retained sidecar still opens must be
-    RE-KEYED to the current key, never replaced with a marker while its key
-    sits on disk one directory entry away."""
     import argparse
     import json as _json
     import secrets as _secrets
@@ -759,15 +719,12 @@ def test_cli_crypto_redact_rekeys_rows_a_retained_generation_opens(
     )
     del store
 
-    # Simulate a partial rotation: current key becomes B, the sidecar
-    # retains A (which still opens the record and the event above).
     key_path.write_bytes(key_b)
     os.chmod(key_path, 0o600)
     sidecar = tmp_path / ".crypto.key.pre-rotate"
     sidecar.write_bytes(key_a)
     os.chmod(sidecar, 0o600)
 
-    # Plus one event genuinely beyond every generation.
     store2 = MemoryStore()
     write_event(store2, kind="probe2", data={"x": 2}, severity="info")
     ev_tbl2 = store2.db.open_table(EVENTS_TABLE)
@@ -788,8 +745,6 @@ def test_cli_crypto_redact_rekeys_rows_a_retained_generation_opens(
     assert rc == 0
     assert out["redacted"] == 0, "the recoverable record must NOT be redacted"
     assert out["records_rekeyed"] == 1
-    # The store writes bookkeeping events of its own under key A; every one
-    # a retained generation opens re-keys, so the floor is 1, not an exact.
     assert out["events_rekeyed"] >= 1
     assert out["events_redacted"] == 1, "only the truly dead event is redacted"
 

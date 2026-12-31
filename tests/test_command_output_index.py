@@ -1,13 +1,3 @@
-"""Opt-in command-output auto-index + structural secret gate.
-
-Hermetic isolation, binding for every test here: IAI_TOOLS_ROOT points at
-a tmp dir (monkeypatch, read at call time) and every index call threads an
-EXPLICIT output_store_root (tmp_path / "tools-output") so the store-
-boundary predicate fires without ever touching the user's real
-~/.iai-mcp store. `default_command_output_store_root()` is never called
-in-process -- `_DEFAULT_IAI_ROOT` is bound to Path.home() at import time.
-"""
-
 from __future__ import annotations
 
 import shutil
@@ -34,9 +24,6 @@ def _execd_bin() -> str:
 @pytest.fixture
 def exec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "iai-tools-root"
-    # AF_UNIX's sun_path is capped at ~104 bytes on macOS -- pytest's own
-    # tmp_path nests several directories deep and overflows that, so the
-    # socket lives in its own short-path directory directly under /tmp.
     sock_dir = Path(tempfile.mkdtemp(prefix="iai-tools-", dir="/tmp"))
     sock_path = sock_dir / ".execd.sock"
     monkeypatch.setenv("IAI_TOOLS_ROOT", str(root))
@@ -50,10 +37,6 @@ def exec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _run_with_retry(run_and_render, *args, **kwargs):
-    """Bounded retry around a known intermittent executor-daemon connect
-    wobble (ConnectionRefused during daemon spawn, tracked separately) --
-    not a defect of this test's own auto-index wiring.
-    """
     last_error: "Exception | None" = None
     for attempt in range(_MAX_CONNECT_RETRIES):
         try:
@@ -109,8 +92,6 @@ def test_secret_shaped_output_refused(exec_env: dict, tmp_path: Path) -> None:
         output_store_root=output_store,
     )
     assert result.get("index_error") is None
-    # stderr.log is empty (echo writes nothing to stderr) and passes the
-    # gate; only the secret-bearing stdout.log is refused.
     assert len(result["refused"]) == 1
     assert "stdout.log" in result["refused"][0]
 

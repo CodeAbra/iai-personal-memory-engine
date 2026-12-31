@@ -1,11 +1,3 @@
-"""execute tool end-to-end through the real resident executor daemon.
-
-Follows tests/test_tools_exec_cli.py's shape: a real subprocess against a
-temp IAI_TOOLS_ROOT/socket, never a live ~/.iai-tools/. Skips (does not
-fail) only when iai_tools_execd truly cannot be found -- this test's whole
-purpose is exercising the real executor, never a stub.
-"""
-
 from __future__ import annotations
 
 import json
@@ -52,9 +44,6 @@ _TEST_IDLE_SECS = 1.0
 @pytest.fixture
 def exec_env(tmp_path: Path):
     root = tmp_path / "iai-tools-root"
-    # AF_UNIX's sun_path is capped at ~104 bytes on macOS -- pytest's own
-    # tmp_path nests several directories deep and overflows that, so the
-    # socket lives in its own short-path directory directly under /tmp.
     sock_dir = Path(tempfile.mkdtemp(prefix="iai-tools-mcp-", dir="/tmp"))
     sock_path = sock_dir / ".execd.sock"
     try:

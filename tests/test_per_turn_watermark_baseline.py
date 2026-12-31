@@ -1,9 +1,3 @@
-"""cmd_session_refresh_if_stale's first-seed branch must baseline the
-per-turn delta from the source_watermark actually SERVED at session start
-(the precache file), not the live store max at this later first-turn call
--- otherwise a gap opened between precache-write and this call is silently
-absorbed into the baseline and can never surface as a delta.
-"""
 from __future__ import annotations
 
 import argparse

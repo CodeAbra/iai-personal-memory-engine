@@ -1,26 +1,3 @@
-//! Structural integrity checker for the B-tree: a single-tree walk over a root
-//! page that verifies the on-disk invariants and returns a list of violations
-//! (empty when clean). Used by tests and as a maintenance diagnostic; it never
-//! panics on a malformed page — a fault is surfaced as an error string.
-//!
-//! Invariant groups:
-//!   1. Page-number bounds — no reference beyond `db_size`
-//!   2. No cycle or double-referenced page in the tree walk
-//!   3. Strictly increasing keys within every node
-//!   4. Interior child count equals key count plus one
-//!   5. All child page numbers within range
-//!   6. All leaves at equal depth
-//!   7. No orphaned pages (every allocated page is reachable, an overflow page,
-//!      or on the freelist)
-//!   8. No page on both the freelist and the live tree
-//!   9. Freelist header count matches the freelist set size
-//!  10. Cross-page leaf keys form one strictly ascending global sequence
-//!  11. Leaf sibling-chain order matches the tree-walk leaf order
-//!  12. Sibling links point within the allocated range
-//!  13-15. Overflow pages are role-disjoint, cycle-free, and in range; the
-//!      reassembled payload length matches the declared length
-//!  16. No page appears in more than one role
-
 use crate::btree::overflow::read_overflow_chain;
 use crate::btree::page::{
     get_sibling, page_kind, read_interior_node, read_leaf_cell_raw, read_leaf_header, PageKind,
@@ -78,8 +55,6 @@ fn walk_overflow_chain(
         ));
         return;
     }
-    // An overlong chain carries at least one whole page more than the declared
-    // payload needs: the surplus pages are reachable but never read back — leaked.
     if collected >= total_len + crate::btree::overflow::OVERFLOW_USABLE {
         errors.push(format!(
             "overflow chain starting at page {first_page}: {collected} bytes exceeds declared {total_len} by a full page (leaked overflow pages)"
@@ -101,18 +76,12 @@ fn walk_overflow_chain(
     }
 }
 
-/// Recursively walk the subtree at `page_no`, returning its leaf depth (or
-/// `None` when a fault prevented reaching leaves).
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn walk_tree(
     pager: &Pager,
     page_no: u32,
     depth: usize,
-    // Inclusive lower / exclusive upper key bound this subtree must fall within,
-    // derived from the ancestor separators (routing uses bisect_right, so a child
-    // holds keys in [keys[i-1], keys[i])). A key outside these bounds is a
-    // separator that misroutes lookups even when leaves stay globally sorted.
     lower: Option<i64>,
     upper: Option<i64>,
     visited: &mut HashSet<u32>,
@@ -243,8 +212,6 @@ fn walk_tree(
 
             let mut leaf_depths: Vec<usize> = Vec::new();
             for (i, &child) in node.children.iter().enumerate() {
-                // child[i] holds keys in [keys[i-1], keys[i]); the outermost
-                // children inherit the parent's own bounds.
                 let child_lower = if i == 0 {
                     lower
                 } else {
@@ -286,20 +253,12 @@ fn walk_tree(
     }
 }
 
-/// A page-role census: the distinct page numbers reachable as B-tree nodes,
-/// reachable as overflow pages, and on the freelist. Used to assert page
-/// conservation (no leak, no double-free) independently of the full checker.
 pub struct PageCensus {
-    /// Distinct B-tree node pages reachable from the root.
     pub tree_nodes: HashSet<u32>,
-    /// Distinct overflow pages reachable from spilled leaf cells.
     pub overflow_pages: HashSet<u32>,
-    /// Distinct pages on the freelist chain.
     pub freelist: HashSet<u32>,
 }
 
-/// Walk the tree and freelist, returning the page-role census for conservation
-/// checks. Does not validate invariants — pair it with [`check_integrity`].
 pub fn page_census(pager: &Pager, root_page_no: u32) -> Result<PageCensus> {
     let db_size = pager.db_size()?;
     let mut visited: HashSet<u32> = HashSet::new();
@@ -326,19 +285,10 @@ pub fn page_census(pager: &Pager, root_page_no: u32) -> Result<PageCensus> {
     })
 }
 
-/// Verify the structural invariants of the tree rooted at `root_page_no`.
-/// Returns a list of violation descriptions (empty when clean).
-///
-/// The orphan-page check treats page 1 (the header) and any page in
-/// `reserved_pages` as structurally valid residents even when they are not
-/// reachable from the tree — the store reserves a small set of fixed pages
-/// (e.g. a root-slot and a meta page) that are not part of a user tree.
 pub fn check_integrity(pager: &Pager, root_page_no: u32) -> Result<Vec<String>> {
     check_integrity_with_reserved(pager, root_page_no, &[])
 }
 
-/// Like [`check_integrity`] but with an explicit set of reserved page numbers
-/// that are exempt from the orphan-page check.
 pub fn check_integrity_with_reserved(
     pager: &Pager,
     root_page_no: u32,
@@ -348,8 +298,6 @@ pub fn check_integrity_with_reserved(
     let mut errors: Vec<String> = Vec::new();
     let db_size = pager.db_size()?;
 
-    // Trailing pages past the recorded db_size are invisible to the orphan scan
-    // (which stops at db_size), so surface them explicitly as a leak signal.
     if let Ok(physical) = pager.physical_page_count() {
         if physical > db_size {
             errors.push(format!(
@@ -387,7 +335,6 @@ pub fn check_integrity_with_reserved(
         &mut overflow_pages,
     );
 
-    // Freelist set (may itself surface corruption).
     let free_set = match freelist_pages(pager) {
         Ok(s) => s,
         Err(e) => {
@@ -396,7 +343,6 @@ pub fn check_integrity_with_reserved(
         }
     };
 
-    // Group 8: freelist disjoint from live tree.
     let overlap: Vec<u32> = visited.intersection(&free_set).copied().collect();
     if !overlap.is_empty() {
         let mut sorted = overlap;
@@ -406,11 +352,6 @@ pub fn check_integrity_with_reserved(
         ));
     }
 
-    // Group 7: no orphaned pages. Page 1 is the header; the tree root may live
-    // anywhere, so the orphan scan covers every page from 2 to db_size and
-    // treats the root's own subtree (visited), overflow pages, and the freelist
-    // as the reachable sets. Other trees' pages would show as orphans, so this
-    // check is meaningful only for a single-tree store (the test scope).
     for page_no in 2..=db_size {
         if !visited.contains(&page_no)
             && !free_set.contains(&page_no)
@@ -423,7 +364,6 @@ pub fn check_integrity_with_reserved(
         }
     }
 
-    // Group 9: freelist header count matches the actual set size.
     let header_count = pager.freelist_count()?;
     if header_count as usize != free_set.len() {
         errors.push(format!(
@@ -432,7 +372,6 @@ pub fn check_integrity_with_reserved(
         ));
     }
 
-    // Group 10: cross-page leaf keys form one strictly ascending sequence.
     let mut all_keys: Vec<i64> = Vec::new();
     for &leaf_no in &leaf_order {
         let page = pager.read_page(leaf_no)?;
@@ -455,7 +394,6 @@ pub fn check_integrity_with_reserved(
         }
     }
 
-    // Groups 11 & 12: sibling chain order and bounds.
     if let Some(&first_leaf) = leaf_order.first() {
         let mut chain: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
@@ -490,7 +428,6 @@ pub fn check_integrity_with_reserved(
         }
     }
 
-    // Groups 13 & 16: overflow pages role-disjoint from tree nodes and freelist.
     let tree_ovf: Vec<u32> = visited.intersection(&overflow_pages).copied().collect();
     if !tree_ovf.is_empty() {
         let mut s = tree_ovf;

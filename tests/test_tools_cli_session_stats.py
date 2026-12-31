@@ -1,5 +1,3 @@
-"""Console-script coverage for `iai-tools session-search` and `iai-tools stats`."""
-
 from __future__ import annotations
 
 import json
@@ -134,7 +132,5 @@ def test_stats_reports_real_counts_and_stays_isolated_under_home_override(tmp_pa
     assert payload["sessions"]["total_events"] == 1
     assert payload["executor"]["run_count"] == 0
 
-    # Isolation post-condition: everything landed under the overridden HOME
-    # and IAI_TOOLS_ROOT, never under the real invoking user's directories.
     assert (tmp_path / ".iai-mcp" / "tools").is_dir()
     assert (tmp_path / "tools-root" / "sessions" / "sess-stats.jsonl").exists()

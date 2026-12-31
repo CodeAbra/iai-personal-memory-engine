@@ -18,14 +18,11 @@ log = logging.getLogger(__name__)
 
 
 LILLI_BSC_DEFAULT_DIM: int = 4096
-"""Default dimensionality for the EPISODIC tier. 4096 bits = 512 bytes per HV."""
 
 
 BSC_ROLE_SEED_PREFIX: str = "tem-role-v1"
-"""Seed prefix for role codebook vectors. Matches tem.py for byte-identical output at D=10000."""
 
 BSC_FILLER_SEED_PREFIX: str = "tem-filler-v1"
-"""Seed prefix for filler hypervectors. Matches tem.py for byte-identical output at D=10000."""
 
 
 BSC_ROLE_VOCABULARY: tuple[str, ...] = (
@@ -51,10 +48,8 @@ BSC_ROLE_VOCABULARY: tuple[str, ...] = (
 
 
 BSC_CAPACITY_DIVISOR: int = 400
-"""Divisor for computing the max bundle pair count per dimension D."""
 
 BSC_SATURATION_WARN_RATIO: float = 0.8
-"""Fraction of max bundle pairs at which to emit a saturation warning event."""
 
 _TELEMETRY_ROLE_SATURATION_KIND: str = "role_saturation_warning"
 
@@ -64,7 +59,6 @@ def _max_bundle_pairs(D: int) -> int:
 
 
 BSC_MAX_BUNDLE_PAIRS: int = _max_bundle_pairs(LILLI_BSC_DEFAULT_DIM)
-"""Default-D hard cap: _max_bundle_pairs(4096) == 10."""
 
 
 TIER_INFO: dict = {
@@ -128,14 +122,12 @@ def bundle(
                 severity="warning",
                 domain="lilli.tiers.bsc",
             )
-        except Exception:  # noqa: BLE001 — telemetry must never crash bundle
+        except Exception:  # noqa: BLE001
             log.warning("role_saturation telemetry emit failed (non-fatal)", exc_info=True)
 
     if n > max_pairs:
         from iai_mcp.lilli.errors import BundleCapacityError
 
-        # Emit-then-raise: the saturation signal must be recorded before raising,
-        # including when no store is threaded through (degrade to a log-only emit).
         if store is not None:
             try:
                 from iai_mcp import events
@@ -153,7 +145,7 @@ def bundle(
                     severity="error",
                     domain="lilli.tiers.bsc",
                 )
-            except Exception:  # noqa: BLE001 — telemetry must never mask the raise
+            except Exception:  # noqa: BLE001
                 log.error(
                     "role_saturation (fatal) telemetry emit failed", exc_info=True
                 )

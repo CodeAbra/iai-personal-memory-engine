@@ -1,7 +1,3 @@
-"""backup() must capture the actual database — the engine store under
-hippo/ with its WAL — not a stale hardcoded file list; rebuildable
-sidecars and transient litter stay out. restore() must hand back a byte-
-identical database."""
 from __future__ import annotations
 
 import tarfile
@@ -21,7 +17,6 @@ def synthetic_store(tmp_path, monkeypatch):
     (hippo / "brain.sqlite3-wal").write_bytes(b"W" * 128)
     (hippo / "brain.sqlite3-shm").write_bytes(b"S" * 64)
     (hippo / ".max-created-at").write_text("2026-07-14T00:00:00+00:00")
-    # Rebuildable + transient: must stay OUT of the archive.
     (hippo / "brain.sqlite3.ro").write_bytes(b"R" * 2048)
     (hippo / "records.hnsw").write_bytes(b"H" * 2048)
     (hippo / "records.colindex").write_bytes(b"C" * 2048)
@@ -87,9 +82,6 @@ def test_backup_warns_when_no_database_present(tmp_path, monkeypatch, caplog):
 
 
 def test_restore_rejects_sibling_prefix_escape(tmp_path):
-    """A member resolving to a SIBLING of the target whose path shares the
-    target string prefix (store -> store-evil) must be rejected: the guard
-    is containment, not string comparison."""
     import io
 
     archive = tmp_path / "evil.tar.gz"

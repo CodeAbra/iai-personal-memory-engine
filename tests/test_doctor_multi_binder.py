@@ -11,13 +11,6 @@ from pathlib import Path
 import pytest
 
 
-# No integration test for two daemons binding one store: the single-owner
-# lifecycle lock makes that state impossible to construct (the second daemon
-# fails the lock and exits before it can bind). The detection path is covered
-# by the _extract_binder_pids and check_g unit tests below, which fabricate
-# lsof output and bind real sockets directly without spawning two daemons.
-
-
 pytestmark = pytest.mark.skipif(
     platform.system() == "Windows",
     reason="POSIX AF_UNIX required (lsof -U + multiprocessing socket binders)",
@@ -97,8 +90,6 @@ def test_extract_binder_pids_ss_handles_empty_output():
 
 
 def test_extract_binder_pids_ss_exact_token_no_false_positive():
-    # A line whose path is a *superset* of the target (e.g. .daemon.sock-old,
-    # .daemon.sock2) must NOT match — substring containment would trigger on these.
     from iai_mcp.doctor import _extract_binder_pids_ss
 
     target = Path("/home/u/.iai-mcp/.daemon.sock")
@@ -111,7 +102,6 @@ def test_extract_binder_pids_ss_exact_token_no_false_positive():
         "paths that contain the target as a substring must not match"
     )
 
-    # The exact target path DOES match.
     exact_line = (
         f'u_str LISTEN 0 5 {target} 8000 * 0 users:(("python3",pid=8000,fd=3))'
     )

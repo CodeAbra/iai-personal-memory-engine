@@ -9,16 +9,12 @@ from iai_mcp.lilli.core.seed import seed_from_str
 
 
 LILLI_FHRR_DIM: int = 10000
-"""Hypervector dimensionality for the FHRR semantic tier."""
 
 FHRR_PHASE_BINS: int = 256
-"""Number of phase quantisation bins (uint8 = 256 bins covering [0, 2pi))."""
 
 FHRR_ROLE_SEED_PREFIX: str = "lilli-fhrr-role"
-"""Namespace prefix used when seeding role hypervectors."""
 
 FHRR_FILLER_SEED_PREFIX: str = "lilli-fhrr-filler"
-"""Namespace prefix used when seeding filler (value) hypervectors."""
 
 TIER_INFO: dict[str, object] = {
     "backend": "fhrr",
@@ -26,7 +22,6 @@ TIER_INFO: dict[str, object] = {
     "bytes_per_hv": 10000,
     "use_case": "semantic",
 }
-"""Tier metadata dictionary consumed by lilli.tier_info() dispatcher."""
 
 _TWO_PI: float = 2.0 * math.pi
 

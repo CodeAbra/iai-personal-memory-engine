@@ -13,16 +13,6 @@ LIFECYCLE_STATE_PATH: Path = Path.home() / ".iai-mcp" / LIFECYCLE_STATE_FILENAME
 
 
 def lifecycle_state_path(store_root: Path | str | None = None) -> Path:
-    """Resolve the lifecycle-state file path under the active store root.
-
-    Single source of truth shared by the daemon writer and every reader so the
-    write side and the read side can never diverge. With no explicit
-    ``store_root``, the ``IAI_MCP_STORE`` environment variable is honored;
-    absent that, the module-level ``LIFECYCLE_STATE_PATH`` is returned as the
-    default — read at call time so it stays the single authoritative default for
-    the home-rooted store. For the default store the resolved path is
-    byte-identical to ``LIFECYCLE_STATE_PATH``.
-    """
     if store_root is not None:
         return Path(store_root) / LIFECYCLE_STATE_FILENAME
     env = os.environ.get("IAI_MCP_STORE")
@@ -46,9 +36,6 @@ class SleepCycleProgress(TypedDict, total=False):
     attempt: int
     last_error: str | None
     started_at: str
-    # The ORIGINAL cycle's t0, pinned on the first save of a fresh cycle and
-    # carried through every resume -- a resumed run must certify only what
-    # steps skipped via resume_step_index actually saw, never a fresh re-read.
     pre_cycle_watermark: str
 
 
@@ -72,8 +59,6 @@ class LifecycleStateRecord(TypedDict):
     crisis_mode_since_ts: NotRequired[str | None]
     essential_variable_consecutive_breaches: NotRequired[int]
     essential_variable_consecutive_clears: NotRequired[int]
-    # Top-level sibling of sleep_cycle_progress -- never nest this there, a
-    # clean-cycle finish nulls that dict on every run and would wipe it.
     consolidated_watermark: NotRequired[str]
 
 

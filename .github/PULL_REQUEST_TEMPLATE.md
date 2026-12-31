@@ -24,8 +24,8 @@
 
 ## Testing
 
-- [ ] `pytest` passes locally
-- [ ] `ruff check src/ tests/` clean
+- [ ] The tests for the changed area pass locally
+- [ ] `ruff check` reports nothing new in the changed files
 - [ ] New tests added for changed behaviour, or rationale below for why not
 
 ## Benchmarks

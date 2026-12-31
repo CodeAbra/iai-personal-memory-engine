@@ -1,9 +1,3 @@
-"""Activation transfer at rank: a graph-reached candidate inherits a decayed
-fraction of its originating seed's cue-cosine. Spread ADMITS structurally
-linked candidates; without the transfer term they are ranked by their own
-cosine alone and drown even when the link is exactly why they are relevant.
-The term is weight-gated: absent weight, ranking must stay byte-identical.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -59,7 +53,6 @@ class TestProvenanceTraversal:
             prov = g.two_hop_neighborhood_with_provenance(
                 [UUID(s2), UUID(s1)], top_k=5
             )
-            # Sorted frontier sweep: the lexicographically first seed wins.
             assert prov[UUID(shared)][:2] == (UUID(min(s1, s2)), 1)
 
     def test_hebbian_path_does_not_carry_transfer(self):
@@ -127,10 +120,6 @@ def linked_setup(tmp_path):
     seed = _make(_one_hot(0), "seed record about warehouse kappa")
     linked = _make(_one_hot(1), "overflow inventory racks in building nine")
     off = _make(_one_hot(2), "cafeteria lasagna rotates on thursdays")
-    # Decoys outrank linked/off on cosine so the top-3 seed cut never
-    # swallows them — a record picked as seed is excluded from spread.
-    # Distinct cosines: a tie would make their relative order flip on the
-    # age-penalty drift between two recall calls.
     decoy_a = _make(_blend(0.55, 3), "decoy record alpha")
     decoy_b = _make(_blend(0.5, 4), "decoy record beta")
     recs = [seed, linked, off, decoy_a, decoy_b]
@@ -184,7 +173,6 @@ class TestTransferTerm:
         monkeypatch.setenv("IAI_MCP_W_SPREAD_ACT", "0")
         off = _recall(store, graph, assignment)
         assert [h.record_id for h in base.hits] == [h.record_id for h in off.hits]
-        # Recency term frozen so both recall calls compare at the same instant.
         for hb, ho in zip(base.hits, off.hits):
             assert ho.score == pytest.approx(hb.score, abs=1e-4)
 
@@ -200,7 +188,6 @@ class TestTransferTerm:
         base_linked = _score_of(base, linked.id)
         boosted_linked = _score_of(boosted, linked.id)
         assert base_linked is not None and boosted_linked is not None
-        # Seed cosine 1.0, one hop: transfer = 0.3 * 1.0 * 0.6.
         assert boosted_linked - base_linked == pytest.approx(0.18, abs=1e-4)
 
         for rid in (seed.id, off.id):

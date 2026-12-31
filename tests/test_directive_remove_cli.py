@@ -1,11 +1,3 @@
-"""`iai directive list` / `iai directive remove <id>` -- the shared retire
-seam (directive_ops.retire_directive), an isatty-gated remove with no
-self-suppliable override, and dual-driver correctness.
-
-Retire = flag flip only: `directive` -> False, `tombstoned_at` stays None,
-the record stays fetchable (searchable/auditable), same contract
-`retrieve.contradict()` and `migrate/_directive_sweep.py` honor.
-"""
 from __future__ import annotations
 
 import argparse
@@ -51,10 +43,6 @@ def _mint(store_root: Path, text: str = "standing directive: reply in English") 
 
 @pytest.fixture(autouse=True)
 def _redirect_home_cache(tmp_path, monkeypatch):
-    """Hermeticity guard: the directive cache is bound at import time from
-    the real home directory -- redirect the module constant to a sentinel
-    that must never be written by these tests, independent of the
-    store-root-derived cache_path retire_directive passes explicitly."""
     import iai_mcp.directive_cache as _directive_cache_mod
 
     sentinel = tmp_path / "MUST_NOT_BE_WRITTEN" / ".directives.cached.md"
@@ -96,9 +84,6 @@ def test_tty_remove_retires_stays_searchable_hermetic_cache(
     short_id = rid.hex[:8]
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
 
-    # capture_turn's own mint-time cache refresh (unrelated to this plan)
-    # also targets the redirected sentinel by default -- clear it so the
-    # assertion below isolates retire_directive's own cache write.
     _redirect_home_cache.unlink(missing_ok=True)
 
     rc = cmd_directive_remove(_args("remove", short_id))
@@ -116,8 +101,6 @@ def test_tty_remove_retires_stays_searchable_hermetic_cache(
     assert rec.directive is False
     assert rid in live_untombstoned_ids
 
-    # Hermetic: the real-home sentinel was never written; the tmp store's
-    # own cache file was.
     assert not _redirect_home_cache.exists()
     assert (store_root / ".directives.cached.md").exists()
 
@@ -154,8 +137,6 @@ def test_non_tty_remove_refuses_and_mutates_nothing(driver, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_no_override_flag_defeats_non_tty_refusal(driver, tmp_path, monkeypatch):
-    """A hypothetical yes/force attribute on args must not be read at all --
-    the isatty refusal has no self-suppliable bypass."""
     _select_driver(driver, monkeypatch)
     store_root = tmp_path / "store"
     store_root.mkdir()
@@ -238,16 +219,11 @@ def test_ambiguous_prefix_distinct_message_mutates_nothing(tmp_path, monkeypatch
 
 
 def test_resolve_directive_short_id_reports_ambiguous_for_shared_prefix(monkeypatch):
-    """Unit-level proof of the real resolve logic's ambiguity branch,
-    independent of the CLI dispatch test above (which mocks resolve
-    entirely)."""
     from uuid import uuid4
 
     fake_rid_a = uuid4()
     fake_rid_b = uuid4()
     shared_prefix = "aa000000"
-    # Force both fake ids to share an 8-char dashless prefix without
-    # depending on real UUID randomness colliding.
     fake_rid_a = UUID(shared_prefix + fake_rid_a.hex[8:])
     fake_rid_b = UUID(shared_prefix + fake_rid_b.hex[8:])
 
@@ -272,9 +248,6 @@ def test_cache_write_targets_store_root_never_home(driver, tmp_path, monkeypatch
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
 
     rid = _mint(store_root)
-    # capture_turn's own mint-time cache refresh also targets the
-    # redirected sentinel by default -- clear it so the assertion below
-    # isolates retire_directive's own cache write.
     _redirect_home_cache.unlink(missing_ok=True)
 
     rc = cmd_directive_remove(_args("remove", rid.hex[:8]))

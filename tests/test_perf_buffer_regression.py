@@ -82,8 +82,8 @@ def test_n1000_emits_records_lance_buffer_flush_events(bench_result_and_store_pa
         "EDGES buffer wiring is fully verified by the 13 unit/static tests in "
         "tests/test_edge_write_buffer.py (call-site flips at boost_edges insert + "
         "add_contradicts_edge, daemon flush at 3 hooks, telemetry event payload "
-        "schema). Bench-driven EDGES exercising is a phase-verification concern "
-        "covered at orchestrator level by N=10000 bench run with explicit edge "
+        "schema). Bench-driven EDGES exercising is "
+        "covered by the N=10000 bench run with explicit edge "
         "writes; see bench/memory_footprint.py docstring."
     )
 )

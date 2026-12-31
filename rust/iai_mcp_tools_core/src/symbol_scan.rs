@@ -1,20 +1,9 @@
-//! Hand-rolled single-line definition scan (no regex, no parser) across
-//! Python, Rust, and TypeScript/JS.
-//!
-//! A single-line scan cannot see comments, strings, or docstrings; the
-//! definition keyword must be the first non-whitespace token on the line
-//! (after stripping a small fixed per-language modifier-prefix list), which
-//! bounds trailing-comment false positives but not full-line comments or
-//! docstrings that themselves start with a definition keyword. Accepted
-//! under the no-parser constraint.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolKind {
     Def,
     Unknown,
 }
 
-/// Selects which per-language matcher `scan_file_for_language` applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     Python,
@@ -24,24 +13,15 @@ pub enum Language {
 
 pub struct SymbolCandidate {
     pub name: String,
-    #[allow(dead_code)] // round-tripped for a later plan's diagnostics; unread by this slice
+    #[allow(dead_code)]
     pub line: u32,
     pub kind: SymbolKind,
 }
 
-/// Rust visibility/async modifiers stripped before the keyword check, in a
-/// fixed order tried every loop iteration -- handles `pub async fn` (two
-/// strips) without needing to special-case modifier ordering.
 const RUST_MODIFIERS: &[&str] = &["pub(crate) ", "pub ", "async "];
 
-/// TS/JS export modifiers stripped before the keyword check. Longest-first
-/// so `export default ` is consumed whole rather than leaving a dangling
-/// `default `.
 const TSJS_MODIFIERS: &[&str] = &["export default ", "export "];
 
-/// Repeatedly strips any matching prefix from `modifiers` until none match.
-/// Bounded: each successful strip consumes at least one character, so the
-/// loop terminates within `line.len()` iterations -- no backtracking.
 fn strip_modifiers<'a>(mut s: &'a str, modifiers: &[&str]) -> &'a str {
     loop {
         let mut stripped_any = false;
@@ -58,9 +38,6 @@ fn strip_modifiers<'a>(mut s: &'a str, modifiers: &[&str]) -> &'a str {
     }
 }
 
-/// Scans forward from the start of `s` for an `[A-Za-z_][A-Za-z0-9_]*`
-/// identifier, skipping leading whitespace. Self-contained -- does not
-/// reach into `tokenize.rs`'s private `find_raw_tokens`.
 fn next_identifier(s: &str) -> Option<String> {
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len();
@@ -79,11 +56,6 @@ fn next_identifier(s: &str) -> Option<String> {
     Some(chars[start..i].iter().collect())
 }
 
-/// An `[A-Za-z_][A-Za-z0-9_]*` identifier anchored at byte offset 0 of `s`
-/// (no leading-whitespace skip, unlike `next_identifier`) -- used by the
-/// arrow-field signal to require the identifier be the line's first token.
-/// Returns the identifier and its byte length (ASCII-only identifier
-/// characters, so byte length equals char count).
 fn leading_identifier(s: &str) -> Option<(String, usize)> {
     let chars: Vec<char> = s.chars().collect();
     if chars.is_empty() || !(chars[0].is_ascii_alphabetic() || chars[0] == '_') {
@@ -98,7 +70,6 @@ fn leading_identifier(s: &str) -> Option<(String, usize)> {
     Some((name, byte_len))
 }
 
-/// Every `[A-Za-z_][A-Za-z0-9_]*` identifier run anywhere in `line`.
 fn extract_all_identifiers(line: &str) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     let n = chars.len();
@@ -119,11 +90,6 @@ fn extract_all_identifiers(line: &str) -> Vec<String> {
     out
 }
 
-/// Object/class-field arrow-method signal: `name: (...) => ...` with no
-/// `const`/`function`/`class` prefix. Bounded to the same-line
-/// colon-then-arrow shape; a colon-bearing construct unrelated to a field
-/// definition that happens to also contain `=>` later on the line is an
-/// accepted false positive under the no-parser constraint.
 fn arrow_field_def(line: &str) -> Option<String> {
     let (name, len) = leading_identifier(line)?;
     let rest = line[len..].trim_start();
@@ -135,11 +101,6 @@ fn arrow_field_def(line: &str) -> Option<String> {
     }
 }
 
-/// Scans one Python line: a line whose first non-whitespace token is
-/// `def ` or `class ` yields ONE `Def` candidate (the identifier following
-/// the keyword); every extracted identifier on any other line is
-/// `Unknown`. A full-line comment or docstring beginning with the keyword
-/// is an accepted false positive (documented at module level, not fixed).
 fn scan_python_line(line: &str, line_no: u32, out: &mut Vec<SymbolCandidate>) {
     let trimmed = line.trim_start();
     for kw in ["def ", "class "] {
@@ -163,9 +124,6 @@ fn scan_python_line(line: &str, line_no: u32, out: &mut Vec<SymbolCandidate>) {
     }
 }
 
-/// Scans one Rust line: modifiers (`pub`, `pub(crate)`, `async`) are
-/// stripped before the keyword check, so `pub fn f`, `pub(crate) struct S`,
-/// and `pub async fn f` all tag Def just like their bare forms.
 fn scan_rust_line(line: &str, line_no: u32, out: &mut Vec<SymbolCandidate>) {
     let trimmed = line.trim_start();
     let stripped = strip_modifiers(trimmed, RUST_MODIFIERS);
@@ -190,12 +148,6 @@ fn scan_rust_line(line: &str, line_no: u32, out: &mut Vec<SymbolCandidate>) {
     }
 }
 
-/// Scans one TypeScript/JS line: `export`/`export default` are stripped
-/// before the keyword check. `const` alone tags Def on the bound
-/// identifier regardless of whether the bound value is function-valued
-/// (pins the `const X = 5` / `const f = () => {}` reading); the arrow
-/// signal is a separate trigger for an object/class-field arrow method
-/// that has no `const` prefix (`foo: () => {}`).
 fn scan_tsjs_line(line: &str, line_no: u32, out: &mut Vec<SymbolCandidate>) {
     let trimmed = line.trim_start();
     let stripped = strip_modifiers(trimmed, TSJS_MODIFIERS);
@@ -240,9 +192,6 @@ fn scan_tsjs_line(line: &str, line_no: u32, out: &mut Vec<SymbolCandidate>) {
     }
 }
 
-/// Scans every line of `text` under the given language's matcher, returning
-/// every candidate found in file order. Bounded, linear single pass -- no
-/// unbounded buffering beyond the already-read file text.
 pub fn scan_file_for_language(text: &str, lang: Language) -> Vec<SymbolCandidate> {
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -305,8 +254,6 @@ mod tests {
 
     #[test]
     fn keyword_not_first_token_is_not_a_def() {
-        // Trailing-comment-style false positive is bounded: the keyword
-        // must be the FIRST non-whitespace token on the line.
         let cands = scan_file_for_language(
             "x = 1  # def not_a_real_def():\n",
             Language::Python,
@@ -381,24 +328,18 @@ mod tests {
 
     #[test]
     fn tsjs_const_binding_tags_def_on_bound_identifier() {
-        // Pinned: `const X = 5` tags Def(X) -- const alone marks any
-        // top-level const binding, function-valued or not.
         let cands = scan_file_for_language("const zebracornCount = 5;\n", Language::TsJs);
         assert!(def_names(&cands).contains(&"zebracornCount"));
     }
 
     #[test]
     fn tsjs_const_arrow_function_tags_def_on_bound_identifier() {
-        // Pinned: `const f = () => {}` tags Def(f) via the const branch,
-        // not the separate arrow-field signal.
         let cands = scan_file_for_language("const zebracornRun = () => {};\n", Language::TsJs);
         assert!(def_names(&cands).contains(&"zebracornRun"));
     }
 
     #[test]
     fn tsjs_object_field_arrow_method_tags_def_via_arrow_signal() {
-        // Pinned: `foo: () => {}` (no const prefix) tags Def(foo) via the
-        // arrow signal -- the object/class-field arrow-method shape.
         let cands = scan_file_for_language("zebracornHandler: () => {},\n", Language::TsJs);
         assert!(def_names(&cands).contains(&"zebracornHandler"));
     }

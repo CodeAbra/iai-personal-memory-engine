@@ -107,7 +107,7 @@ def test_concurrent_append_50_threads(tmp_path):
                 local.append(ulid)
             with ulids_lock:
                 ulids.extend(local)
-        except BaseException as exc:  # pragma: no cover - surfaced via assertion
+        except BaseException as exc:  # pragma: no cover
             errors.append(exc)
 
     threads = [threading.Thread(target=worker, args=(t,)) for t in range(n_threads)]
@@ -220,7 +220,7 @@ def test_overflow_prune_oldest(tmp_path):
 
 def test_verbatim_round_trip_unicode(tmp_path):
     q = CaptureQueue(queue_dir=tmp_path)
-    payload = "Привет, world! 🧠 Δ ∑ — combining é vs é"  # non-English fixture data: ru round-trip under test
+    payload = "Привет, world! 🧠 Δ ∑ — combining é vs é"
 
     q.append(_sample_record(0, surface=payload))
     seen: list[str] = []
@@ -252,7 +252,7 @@ def test_schema_version_mismatch_raises(tmp_path):
     )
     assert q.pending_count() == 1
 
-    def handler(_record: dict) -> None:  # pragma: no cover -- never called
+    def handler(_record: dict) -> None:  # pragma: no cover
         pytest.fail("handler must not be called on schema mismatch")
 
     with pytest.raises(CaptureQueueSchemaError) as excinfo:
@@ -267,7 +267,7 @@ def test_empty_queue_ingest_returns_zero(tmp_path):
 
     handler_called = [False]
 
-    def handler(_record: dict) -> None:  # pragma: no cover -- never called
+    def handler(_record: dict) -> None:  # pragma: no cover
         handler_called[0] = True
 
     n = q.ingest_pending(handler)

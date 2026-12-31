@@ -25,8 +25,6 @@ MODEL_REGISTRY: dict[str, dict] = {
         "query_prefix": "",
         "document_prefix": "",
     },
-    # Opt-in multilingual pack. Mean-pooled with asymmetric E5 prefixes —
-    # serving it CLS-pooled or unprefixed silently degrades every vector.
     "multilingual-e5-small": {
         "hf": "intfloat/multilingual-e5-small",
         "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
@@ -39,7 +37,6 @@ MODEL_REGISTRY: dict[str, dict] = {
 DEFAULT_MODEL_KEY = "bge-small-en-v1.5"
 MULTILINGUAL_MODEL_KEY = "multilingual-e5-small"
 
-#: Languages the multilingual opt-in is benchmarked and gated for.
 SUPPORTED_OPTIN_LANGS: frozenset[str] = frozenset({
     "cs", "de", "es", "fr", "hi", "id", "it",
     "ja", "pt", "ru", "th", "vi", "zh",
@@ -55,13 +52,6 @@ MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024
 
 
 def _configured_model_key() -> str | None:
-    """Model selection from the store config file, never from env.
-
-    The daemon's service environment can carry stale overrides invisibly
-    (a poisoned launchd plist served wrong-generation vectors for weeks);
-    the config file is the one deliberate, inspectable switch. Written by
-    `iai lang` alongside the full re-embed that makes it safe.
-    """
     from iai_mcp.tz import store_config_path
 
     path = store_config_path()
@@ -307,8 +297,6 @@ class Embedder:
         from iai_mcp_native import embed as rust
 
         if key == DEFAULT_MODEL_KEY:
-            # Argless construction keeps the env-override resolution of the
-            # pinned default byte-identical; the identity stamp guards mixing.
             self._model = rust.Embedder()
         else:
             self._model = rust.Embedder(
@@ -367,7 +355,6 @@ class Embedder:
 
 
 def embed_query(embedder, text: str) -> list[float]:
-    """Embed a retrieval cue while preserving compatibility with test doubles."""
     method = getattr(embedder, "embed_query", None)
     if callable(method):
         return method(text)
@@ -375,11 +362,6 @@ def embed_query(embedder, text: str) -> list[float]:
 
 
 def _valid_cue_vec(vec, dim) -> "list[float] | None":
-    """A caller-supplied cue vector is honored only when it can rank:
-    numeric, the store's embed dim, all-finite, nonzero norm. Anything else
-    must fall back to the server-side embed -- degraded dispatchers pad an
-    absent cue with zeros, and a NaN/inf vector sanitizes to zero downstream,
-    which flattens the score head."""
     if vec is None:
         return None
     try:
@@ -402,28 +384,14 @@ EMBED_IDENTITY_META_KEY = "embed_model_identity"
 
 
 def effective_model_identity(embedder: "Embedder") -> str:
-    """The full identity of the vectors this embedder produces.
-
-    Dimension alone cannot distinguish models: two different 384d models
-    produce mutually meaningless vectors, and the native backend honors
-    ``IAI_MCP_EMBED_MODEL_ID``/``IAI_MCP_EMBED_REVISION`` overrides that the
-    Python layer would otherwise never see. The identity string therefore
-    folds in the effective model id, revision, pooling scheme, and dimension.
-    """
     prefix = os.environ.get("IAI_MCP_EMBED_TEXT_PREFIX", "")
     prefix_part = f"|prefix={prefix}" if prefix else ""
     if getattr(embedder, "_backend", "") == "http":
         return f"http:{embedder.model_name}|dim={embedder.DIM}{prefix_part}"
-    # The env override changes what the native backend loads ONLY on the
-    # argless default construction; a registry-selected model is loaded by
-    # explicit spec and ignores the env. The stamp must mirror that exactly,
-    # or it attests to a model the vectors did not come from.
     override = ""
     if getattr(embedder, "model_key", "") == DEFAULT_MODEL_KEY:
         override = os.environ.get("IAI_MCP_EMBED_MODEL_ID", "").strip()
     if override:
-        # An overridden model with no revision env loads the moving HF "main"
-        # ref — record that truthfully rather than pretending it is pinned.
         model_id = override
         revision = os.environ.get("IAI_MCP_EMBED_REVISION", "").strip() or "main"
     else:
@@ -432,8 +400,6 @@ def effective_model_identity(embedder: "Embedder") -> str:
     pool = getattr(embedder, "_pool", "cls") or "cls"
     qp = getattr(embedder, "_query_prefix", "")
     dp = getattr(embedder, "_document_prefix", "")
-    # Appended only when set, so the pinned default's stamp stays
-    # byte-identical to every identity already written to stores.
     asym = (f"|qprefix={qp}" if qp else "") + (f"|dprefix={dp}" if dp else "")
     return (
         f"{model_id}@{revision}|pool={pool}|dim={embedder.DIM}"
@@ -441,38 +407,16 @@ def effective_model_identity(embedder: "Embedder") -> str:
     )
 
 
-#: Every embedder-selection refusal message carries this phrase as the
-#: human-facing runbook pointer; the wire contract clients key on is
-#: errors.ERR_EMBEDDER_REFUSAL, with this phrase only as the legacy
-#: fallback — rewording must still move every carrier together.
 REEMBED_RUNBOOK_HINT = "run the re-embedding migration"
 
 
 class EmbedderConfigError(ValueError):
-    """Embedder selection refused: no embedder can serve this store's
-    vector space (foreign dimension or misconfigured model).
-
-    A dedicated type so the recall surface can fail loudly on THIS error
-    alone — every other pipeline exception keeps its soft degrade path.
-    """
-
+    pass
 
 class EmbedIdentityMismatch(ValueError):
-    """The store's vectors were produced by a different embedder identity.
-
-    A dedicated type so the daemon can refuse boot on THIS error alone —
-    every other config ValueError from the embed layer keeps its normal
-    degrade path instead of crash-looping under the service manager.
-    """
-
+    pass
 
 def _enforce_store_embed_identity(store, embedder: "Embedder", *, allow_mismatch: bool) -> None:
-    # One store, one vector space. The identity is written ONLY by a completed
-    # re-embed migration — never adopted here: on a store whose vectors are
-    # already foreign, an implicit adopt would stamp a false attestation the
-    # guard could never see past. An unstamped store therefore passes
-    # unguarded (legacy tolerance); protection begins at the first stamp.
-    # This is also a pure read — the guard must work on read-only opens.
     db = getattr(store, "db", None)
     if db is None:
         return
@@ -489,21 +433,13 @@ def _enforce_store_embed_identity(store, embedder: "Embedder", *, allow_mismatch
         ).fetchone()
         stored = row["value"] if row is not None else None
     if stored is None:
-        # Unstamped store: nothing to compare against — and the runtime
-        # identity must not even be computed here, because duck-typed test
-        # embedders legitimately lack the attributes it reads.
+        # Unstamped store: nothing to compare against — and the runtime identity must
+        # not even be computed here, because duck-typed test embedders legitimately lack
+        # the attributes it reads.
         return
     if getattr(embedder, "DIM", None) is None:
-        # A stamped store demands verification; an embedder without DIM
-        # cannot have its identity computed (effective_model_identity reads
-        # it unconditionally). Skipping here would fail OPEN — serving
-        # cross-generation rows confidently — so refuse unless the caller
-        # explicitly sanctioned a mismatch.
         if allow_mismatch:
             return
-        # An unverifiable identity on a stamped store is an identity
-        # failure — the type routes it to the daemon's refuse-boot exactly
-        # like a concrete mismatch.
         raise EmbedIdentityMismatch(
             f"store vectors are identity-stamped as {stored!r} but the "
             "runtime embedder declares no dimension, so its identity cannot "
@@ -523,11 +459,6 @@ def _enforce_store_embed_identity(store, embedder: "Embedder", *, allow_mismatch
 
 
 def stamp_store_embed_identity(store, embedder: "Embedder") -> None:
-    """Overwrite the store's recorded vector identity.
-
-    Only a completed re-embed migration may call this — it is the single
-    sanctioned way the identity changes.
-    """
     db = getattr(store, "db", None)
     if db is None:
         return
@@ -535,9 +466,6 @@ def stamp_store_embed_identity(store, embedder: "Embedder") -> None:
     if not isinstance(db, HippoDB):
         return
     if getattr(embedder, "DIM", None) is None:
-        # Refuse BEFORE the identity computation would crash untyped —
-        # a stamp written mid-migration from an unverifiable embedder
-        # would attest to nothing.
         raise EmbedderConfigError(
             "cannot stamp a store from an embedder that declares no "
             f"dimension; {REEMBED_RUNBOOK_HINT} with an embedder whose "
@@ -555,18 +483,12 @@ def stamp_store_embed_identity(store, embedder: "Embedder") -> None:
         db._conn.commit()
 
 
-#: Leaf lock below `_conn_lock` -- the identity guard (which takes
-#: `_conn_lock`) always runs OUTSIDE this lock, never nested under it.
 _embedder_lock = threading.Lock()
 _embedder_cache: dict[tuple, "Embedder"] = {}
 
 
 class _EmbedderBuildNotReady(Exception):
-    """Internal signal: a bounded acquire's build_timeout elapsed while a
-    different caller still holds the build. Never crosses embedder_for_store
-    -- try_embedder_for_store translates it to None so a boot-window recall
-    degrades instead of blocking on a cold construction."""
-
+    pass
 
 def _embedder_construction_key(
     *,
@@ -574,12 +496,6 @@ def _embedder_construction_key(
     model_key: str | None = None,
     http_config: tuple | None = None,
 ) -> tuple:
-    """The exhaustive single-flight cache key.
-
-    Folds every input that changes what Embedder(...) constructs or how
-    effective_model_identity stamps it -- missing one serves a stale
-    instance to a caller expecting a different identity.
-    """
     quantize = _resolve_quantize_mode()
     model_id_env = os.environ.get("IAI_MCP_EMBED_MODEL_ID", "")
     revision_env = os.environ.get("IAI_MCP_EMBED_REVISION", "")
@@ -590,15 +506,6 @@ def _embedder_construction_key(
 
 
 def _build_or_get_shared_embedder(key: tuple, factory, *, timeout: float | None = None):
-    """Double-checked construction: the second concurrent caller for the same
-    key blocks on and shares the first build instead of starting its own.
-
-    Fast path is lock-free (dict.get is atomic under the GIL). A failed
-    build is never cached -- the slot stays empty so the next caller retries
-    fresh. `timeout=None` blocks until the build completes (or fails);
-    a numeric timeout bounds the WAIT, not the build -- a caller that wins
-    the race becomes the builder and still pays the full build cost.
-    """
     inst = _embedder_cache.get(key)
     if inst is not None:
         return inst
@@ -622,13 +529,6 @@ def _build_or_get_shared_embedder(key: tuple, factory, *, timeout: float | None 
 
 
 def _reset_embedder_singleton() -> None:
-    """Test hook: empty the construction cache so the next call rebuilds.
-
-    Import-poison-safe callers must use getattr on the already-bound module
-    -- a test poisons sys.modules["iai_mcp.embed"] with None elsewhere.
-    dict.clear() is atomic under the GIL, so this takes no lock -- an
-    autouse fixture must never block on a build lock a prior test may leak.
-    """
     _embedder_cache.clear()
 
 
@@ -646,7 +546,7 @@ def embedder_for_store(
             raise EmbedderConfigError(
                 f"store uses {target_dim}d embeddings but the configured http "
                 f"provider uses {embedder.DIM}d; {REEMBED_RUNBOOK_HINT} "
-                "before starting IAE with this provider"
+                "before starting iai-mcp with this provider"
             )
         _enforce_store_embed_identity(
             store, embedder, allow_mismatch=allow_identity_mismatch
@@ -662,10 +562,6 @@ def embedder_for_store(
             store, embedder, allow_mismatch=allow_identity_mismatch
         )
         return embedder
-    # The configured model wins whenever its dimension fits the store —
-    # otherwise a dim-keyed table with two 384d entries would silently hand
-    # an e5-stamped store a bge embedder and brick boot on the identity
-    # guard. The English default is the fallback, never the override.
     configured = _configured_model_key()
     if configured is not None:
         configured_dim = int(MODEL_REGISTRY[configured]["dim"])
@@ -673,16 +569,13 @@ def embedder_for_store(
             raise EmbedderConfigError(
                 f"store uses {target_dim}d embeddings but the configured model "
                 f"'{configured}' produces {configured_dim}d; "
-                f"{REEMBED_RUNBOOK_HINT} before starting IAE with this model"
+                f"{REEMBED_RUNBOOK_HINT} before starting iai-mcp with this model"
             )
         key = configured
     else:
         preferred = {384: DEFAULT_MODEL_KEY}
         key = preferred.get(int(target_dim))
     if key == DEFAULT_MODEL_KEY:
-        # With no config the resolver lands on the default anyway; argless
-        # construction keeps this arm byte-identical to every other default
-        # call site (and to the native env-honoring arm).
         cache_key = _embedder_construction_key(provider="native", model_key=key)
         embedder = _build_or_get_shared_embedder(
             cache_key, lambda: Embedder(), timeout=build_timeout
@@ -706,14 +599,10 @@ def embedder_for_store(
                 )
                 break
         if embedder is None:
-            # Same contract as the http branch: a store whose vectors no
-            # registered model can reproduce is refused, never silently
-            # written to in a foreign vector space. (The synthetic-dim
-            # bench harness catches this and hosts its shim embedderless.)
             raise EmbedderConfigError(
                 f"store uses {target_dim}d embeddings but no registered "
                 f"model produces {target_dim}d vectors; "
-                f"{REEMBED_RUNBOOK_HINT} before starting IAE with this store"
+                f"{REEMBED_RUNBOOK_HINT} before starting iai-mcp with this store"
             )
     _enforce_store_embed_identity(
         store, embedder, allow_mismatch=allow_identity_mismatch
@@ -724,14 +613,6 @@ def embedder_for_store(
 def try_embedder_for_store(
     store, *, build_timeout: float, allow_identity_mismatch: bool = False
 ) -> "Embedder | None":
-    """Bounded acquire for the boot-window recall path.
-
-    Shares a full-quality in-flight build within build_timeout and returns
-    it. Returns None ONLY when the build is not ready within build_timeout
-    -- the caller degrades. EmbedIdentityMismatch / config errors are never
-    swallowed by the timeout; they propagate exactly as embedder_for_store
-    raises them.
-    """
     try:
         return embedder_for_store(
             store,

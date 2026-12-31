@@ -57,9 +57,6 @@ def _reset_core_state():
 
 @pytest.fixture(autouse=True)
 def _preload_ready_set():
-    """Default test posture: preload has completed (steady state).
-    Tests that need to simulate an in-flight preload must explicitly clear
-    preload_ready in their body and restore it in a try/finally."""
     from iai_mcp import runtime_graph_cache as _rgc_mod
     _rgc_mod.preload_ready.set()
     yield
@@ -291,7 +288,7 @@ def test_core_cascade_failure_is_silent():
     assert "first_turn_recall" in response
 
 
-def test_m04_regression_fence_cascade_is_read_only():
+def test_regression_fence_cascade_is_read_only():
     observed_results = []
 
     def _recall_side_effect(**kw):
@@ -342,11 +339,6 @@ def test_response_carries_warm_lru_source():
 
 
 def test_first_turn_hook_skips_sync_graph_build_when_preload_not_ready():
-    """When the background preload has not finished, the first-turn recall hook
-    must not issue a synchronous build_runtime_graph call on the request thread.
-    Recall must still complete and return a response.
-    Mirrors the gate added to core/__init__.py _first_turn_recall_hook.
-    """
     from iai_mcp import core as _core
     from iai_mcp import runtime_graph_cache as _rgc_mod
 
@@ -356,7 +348,6 @@ def test_first_turn_hook_skips_sync_graph_build_when_preload_not_ready():
         build_calls.append(args)
         return (None, _make_assignment_with_communities(), None)
 
-    # Ensure preload_ready is clear (preload in flight).
     _rgc_mod.preload_ready.clear()
     try:
         response: dict = {}
@@ -374,23 +365,18 @@ def test_first_turn_hook_skips_sync_graph_build_when_preload_not_ready():
              ):
             _core._first_turn_recall_hook(response, params=params, store=store)
 
-        # build_runtime_graph must NOT be called from the hook while preload is in flight.
         assert not build_calls, (
             "build_runtime_graph must not be called synchronously from _first_turn_recall_hook "
             "while preload_ready is clear (preload still building)"
         )
-        # Recall still responds.
         assert "first_turn_recall" in response, (
             "response must still carry first_turn_recall even when the sync build is skipped"
         )
     finally:
-        # Restore preload_ready so the Event state does not leak across tests.
         _rgc_mod.preload_ready.set()
 
 
 def test_first_turn_hook_allows_sync_graph_build_when_preload_ready():
-    """Steady-state check: when preload_ready is set, the hook may call
-    build_runtime_graph on a cold empty-snapshot path (existing behaviour)."""
     from iai_mcp import core as _core
     from iai_mcp import runtime_graph_cache as _rgc_mod
 

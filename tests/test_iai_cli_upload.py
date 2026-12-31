@@ -1,13 +1,3 @@
-"""Hermetic integration tests for the file-ingestion CLI subcommand.
-
-Covers parser registration, structural anti-pattern guards (the upload
-handler MUST NOT route through the daemon socket because the daemon RPC
-drops source_uuid, and it MUST NOT touch store.insert directly because
-the single capture spine is the only sanctioned write path), clean
-error surfaces for unsupported / missing-dependency extensions, and
-end-to-end functional behaviour (round-trip, idempotency, boilerplate
-dedup, episodic tier, provenance round-trip, on-disk envelope shape).
-"""
 from __future__ import annotations
 
 import argparse
@@ -41,35 +31,21 @@ def _make_args(
 
 
 def _cmd_upload_source() -> str:
-    """Return the source body of the cmd_upload function as a string.
-
-    Slices from the `def cmd_upload` line to the next top-level `def` so
-    the textual / regex guards inspect ONLY the upload handler body.
-    """
     src = _IAI_CLI_PATH.read_text(encoding="utf-8")
     start = src.find("\ndef cmd_upload(")
     if start == -1:
         return ""
-    # Find the next top-level def after the start.
     after = src.find("\ndef ", start + 1)
     return src[start : after if after != -1 else len(src)]
 
 
-# ---------------------------------------------------------------------------
-# Parser & dependency declaration
-# ---------------------------------------------------------------------------
-
 def test_cmd_upload_registered():
-    """`iai upload <path>` must be a registered subparser whose default
-    `func` resolves to the cmd_upload callable, with --json + --session-id
-    defaults wired to (False, None) so callers can omit them.
-    """
     from iai_mcp.iai_cli import _build_parser
 
     if not hasattr(__import__("iai_mcp.iai_cli", fromlist=["cmd_upload"]), "cmd_upload"):
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
-    from iai_mcp.iai_cli import cmd_upload  # noqa: F401 (imported for identity check below)
+    from iai_mcp.iai_cli import cmd_upload  # noqa: F401
 
     parser = _build_parser()
     ns = parser.parse_args(["upload", "x.txt"])
@@ -82,15 +58,7 @@ def test_cmd_upload_registered():
 
 
 def test_pypdf_declared_in_pyproject():
-    """`pypdf>=4.0` must live in the runtime `[project] dependencies`
-    array (NOT in an optional-extras table), because the file-ingestion
-    .pdf branch lazy-imports it at runtime.
-    """
     text = _PYPROJECT_PATH.read_text(encoding="utf-8")
-    # Find the [project] dependencies array. A bare `dependencies =` key
-    # exists only in the [project] table (optional-dependencies tables use
-    # named extras), so anchoring on the key alone stays correct even when
-    # earlier [project] keys hold inline tables/arrays (authors = [{...}]).
     m = re.search(
         r"^dependencies\s*=\s*\[(?P<arr>.*?)^\]",
         text,
@@ -104,33 +72,17 @@ def test_pypdf_declared_in_pyproject():
     )
 
 
-# ---------------------------------------------------------------------------
-# Structural anti-pattern guards
-# ---------------------------------------------------------------------------
-
 def test_no_parallel_write_path():
-    """The upload handler must NOT call store.insert directly — the only
-    sanctioned write path is through the capture spine (capture_turn).
-    A direct insert would bypass the dedup / idempotency gate and the
-    shared provenance shape.
-
-    Enforced by BOTH an AST walk and a textual regex; either signal is
-    enough to fail the build.
-    """
     body = _cmd_upload_source()
     if not body:
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
-    # Textual fallback first — catches `store.insert(` regardless of
-    # whether the local symbol is `store` or aliased.
     textual_hits = re.findall(r"\bstore\.insert\s*\(", body)
     assert not textual_hits, (
         f"cmd_upload must not call store.insert directly "
         f"(found {len(textual_hits)} hit(s) in body)"
     )
 
-    # AST walk — parse the function body and reject any Call whose
-    # function attribute ends in `.insert`.
     tree = ast.parse(body.lstrip())
     upload_def = None
     for node in ast.walk(tree):
@@ -151,14 +103,9 @@ def test_no_parallel_write_path():
 
 
 def test_no_daemon_rpc_capture():
-    """The upload handler must NOT route chunks through the daemon RPC
-    `memory_capture` — that RPC handler at `core/__init__.py` drops
-    `source_uuid`, defeating the content-hash idempotency contract.
-    Upload is in-process by construction.
-    """
     body = _cmd_upload_source()
     if not body:
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
     forbidden_double = '_send_jsonrpc_request("memory_capture"'
     forbidden_single = "_send_jsonrpc_request('memory_capture'"
@@ -172,18 +119,11 @@ def test_no_daemon_rpc_capture():
     )
 
 
-# ---------------------------------------------------------------------------
-# Clean-defer and missing-dependency error surfaces
-# ---------------------------------------------------------------------------
-
 def test_unsupported_suffix_clean_exit(tmp_path):
-    """`.docx` upload exits 1 with a clear stderr message naming the
-    deferred suffix and the v1-supported extensions.
-    """
     from iai_mcp import iai_cli
 
     if not hasattr(iai_cli, "cmd_upload"):
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
     fixture = tmp_path / "doc.docx"
     fixture.write_bytes(b"PK\x03\x04 stub bytes - a truncated, unparsable container")
@@ -199,19 +139,14 @@ def test_unsupported_suffix_clean_exit(tmp_path):
 
 
 def test_pypdf_missing_clean_error(monkeypatch, tmp_path):
-    """When pypdf is unimportable, a `.pdf` upload exits 1 with stderr
-    pointing at the missing module and the pip install hint, instead of
-    propagating an opaque ImportError to the user.
-    """
     from iai_mcp import iai_cli
 
     if not hasattr(iai_cli, "cmd_upload"):
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
     fixture = tmp_path / "doc.pdf"
     fixture.write_bytes(b"%PDF-1.4\n%stub for suffix dispatch - never parsed")
 
-    # Force the lazy `from pypdf import PdfReader` branch to ImportError.
     monkeypatch.setitem(sys.modules, "pypdf", None)
 
     err = io.StringIO()
@@ -225,14 +160,10 @@ def test_pypdf_missing_clean_error(monkeypatch, tmp_path):
 
 
 def test_empty_file_clean_exit(tmp_path):
-    """An empty .txt file exits 1 with a clean "no extractable text" or
-    equivalent message — the upload handler must not crash with an
-    opaque chunker error or commit zero records silently.
-    """
     from iai_mcp import iai_cli
 
     if not hasattr(iai_cli, "cmd_upload"):
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
     fixture = tmp_path / "empty.txt"
     fixture.write_text("", encoding="utf-8")
@@ -243,26 +174,19 @@ def test_empty_file_clean_exit(tmp_path):
 
     assert rc == 1
     msg = err.getvalue().lower()
-    # Acceptable phrasings: "no extractable text", "too short", "no chunks"
     assert any(phrase in msg for phrase in (
         "no extractable text", "too short", "no chunks",
     )), f"expected a clean empty-input message in stderr, got: {msg!r}"
 
 
 def test_pdf_malformed_clean_exit(tmp_path):
-    """A structurally-invalid PDF exits 1 with a clean stderr message
-    instead of propagating a raw pypdf traceback to the user.
-    Mirrors test_empty_file_clean_exit but exercises the PDF parse path.
-    """
     pytest.importorskip("pypdf")
 
     from iai_mcp import iai_cli
 
     if not hasattr(iai_cli, "cmd_upload"):
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
-    # Header-only PDF: the bare %PDF-1.7 prefix is syntactically invalid;
-    # pypdf raises PyPdfError which the parser now wraps as ValueError.
     fixture = tmp_path / "bad.pdf"
     fixture.write_bytes(b"%PDF-1.7\n")
 
@@ -275,27 +199,20 @@ def test_pdf_malformed_clean_exit(tmp_path):
     assert "upload failed" in msg.lower(), (
         f"expected 'upload failed' in stderr, got: {msg!r}"
     )
-    # Must NOT be a raw pypdf traceback (no PdfStreamError / PyPdfError class name).
     assert "PdfStreamError" not in msg and "PyPdfError" not in msg and "PdfReadError" not in msg, (
         f"raw pypdf traceback leaked to user: {msg!r}"
     )
 
 
 def test_upload_extracted_chars_cap(monkeypatch, tmp_path):
-    """When extracted text exceeds IAI_UPLOAD_MAX_CHARS the upload must exit 1
-    with a clear 'too large' message and produce zero store writes.
-    The cap is set to a low value via env so the test does not need a huge file.
-    """
     from iai_mcp import iai_cli
 
     if not hasattr(iai_cli, "cmd_upload"):
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
-    # Set a tiny cap so a small file triggers it.
     monkeypatch.setenv("IAI_UPLOAD_MAX_CHARS", "10")
 
     fixture = tmp_path / "large.txt"
-    # 100 chars — over the 10-char cap.
     fixture.write_text("a" * 100, encoding="utf-8")
 
     err = io.StringIO()
@@ -310,17 +227,11 @@ def test_upload_extracted_chars_cap(monkeypatch, tmp_path):
 
 
 def test_upload_chunk_count_cap(monkeypatch, tmp_path):
-    """When the number of chunks exceeds IAI_UPLOAD_MAX_CHUNKS the upload must
-    exit 1 with a clear 'exceeds' / cap message and produce zero store writes.
-    The cap is set to 1 via env so any multi-chunk file triggers it.
-    """
     from iai_mcp import iai_cli
 
     if not hasattr(iai_cli, "cmd_upload"):
-        pytest.fail("cmd_upload not yet implemented")
+        pytest.fail("iai_cli has no cmd_upload")
 
-    # A 600-word file produces ~3 chunks with default settings.
-    # Cap at 1 to force the limit to fire.
     monkeypatch.setenv("IAI_UPLOAD_MAX_CHUNKS", "1")
 
     fixture = tmp_path / "many_chunks.txt"
@@ -337,36 +248,20 @@ def test_upload_chunk_count_cap(monkeypatch, tmp_path):
     )
 
 
-# ---------------------------------------------------------------------------
-# Functional integration: round-trip, idempotency, dedup, tier, provenance,
-# on-disk envelope inheritance from the shared encrypt chokepoint.
-# ---------------------------------------------------------------------------
-
 def _open_store_for_read():
-    """Open a MemoryStore over the autouse hermetic root.
-
-    The autouse `_hermetic_default_paths` fixture patches `HOME` and
-    `DEFAULT_STORAGE_PATH` to a tmp root; opening with no arg picks it up.
-    """
     from iai_mcp.store import MemoryStore
     return MemoryStore()
 
 
 def _read_all_records(store):
-    """Return every record in the store via the public `all_records` helper."""
     return list(store.all_records())
 
 
 def _drop_color(stdout: str) -> str:
-    """Strip ANSI color codes so substring asserts work in a TTY-less buf."""
     return re.sub(r"\x1b\[[0-9;]*m", "", stdout)
 
 
 def test_upload_txt_round_trip(monkeypatch, tmp_path):
-    """End-to-end happy path: a small .txt produces non-zero inserts and the
-    stored records carry `source:"upload"` provenance reachable via the
-    standard store read path.
-    """
     from iai_mcp import iai_cli
 
     fixture = tmp_path / "sample.txt"
@@ -402,18 +297,9 @@ def test_upload_txt_round_trip(monkeypatch, tmp_path):
 
 
 def test_re_upload_is_idempotent(monkeypatch, tmp_path):
-    """Uploading the same file twice — the second run must insert ZERO new
-    records and reinforce every chunk that the first run inserted, courtesy
-    of the deterministic session_id + content-hash source_uuid.
-    """
     from iai_mcp import iai_cli
 
     fixture = tmp_path / "idem.txt"
-    # Chunks must be mutually DISSIMILAR (distinct topics), not merely
-    # SHA-unique: near-identical numbered sentences sail past exact dedup but
-    # trip the semantic near-dup gate (cos >= 0.95), which legitimately
-    # reinforces instead of inserting — and the cross-run count equality
-    # below only holds when every first-run chunk actually inserts.
     topics = [
         "Radio telescopes map hydrogen clouds across the spiral arms of "
         "distant galaxies while astronomers catalog pulsar timing anomalies.",
@@ -474,16 +360,8 @@ def test_re_upload_is_idempotent(monkeypatch, tmp_path):
 
 
 def test_boilerplate_dedup(monkeypatch, tmp_path):
-    """Two files sharing a substantial boilerplate header dedup the
-    shared chunks (reinforce on second upload) while inserting the
-    unique body chunks. Mirrors the real-world "company header on top of
-    every document" use case.
-    """
     from iai_mcp import iai_cli
 
-    # Header sized to span at least the first full ~256-token chunk plus
-    # the overlap window of the second chunk, so chunk 0 is guaranteed
-    # byte-identical across both files regardless of body content.
     header = "COMPANY HEADER. " * 400
     file_a = tmp_path / "doc_a.txt"
     file_a.write_text(header + "first body unique to A. " * 80, encoding="utf-8")
@@ -514,10 +392,6 @@ def test_boilerplate_dedup(monkeypatch, tmp_path):
 
 
 def test_provenance_round_trip(monkeypatch, tmp_path):
-    """The encrypted provenance column round-trips: the second entry on
-    every uploaded chunk's stored provenance is the `{source, filename,
-    chunk_index}` dict supplied by the upload handler.
-    """
     from iai_mcp import iai_cli
 
     fixture = tmp_path / "prov.txt"
@@ -560,9 +434,6 @@ def test_provenance_round_trip(monkeypatch, tmp_path):
 
 
 def test_tier_is_episodic(monkeypatch, tmp_path):
-    """Every uploaded chunk lands as `tier="episodic"`. Filter by the
-    upload provenance tag to scope to records this test created.
-    """
     from iai_mcp import iai_cli
 
     fixture = tmp_path / "tier.txt"
@@ -596,12 +467,6 @@ def test_tier_is_episodic(monkeypatch, tmp_path):
 
 
 def test_uploaded_chunks_are_zstd_compressed(monkeypatch, tmp_path):
-    """The shared crypto.encrypt_field chokepoint wraps every fresh write
-    with a zstd version-byte envelope. Verify that an uploaded chunk's
-    on-disk `provenance_json` column carries the outer wire prefix and
-    that decrypt yields a JSON list (the inner version byte routing is
-    handled by decrypt_field itself).
-    """
     from tests._store_raw import open_store_raw
 
     try:
@@ -624,7 +489,6 @@ def test_uploaded_chunks_are_zstd_compressed(monkeypatch, tmp_path):
 
     store = _open_store_for_read()
     try:
-        # Locate one uploaded record id (in-process).
         records = _read_all_records(store)
         upload_records = [
             r for r in records
@@ -640,8 +504,6 @@ def test_uploaded_chunks_are_zstd_compressed(monkeypatch, tmp_path):
     finally:
         store.close()
 
-    # Read the raw provenance_json column directly from the store, bypassing
-    # the store's decrypt path so we can assert the on-disk wire prefix.
     conn = open_store_raw(db_path)
     try:
         row = conn.execute(
@@ -658,8 +520,6 @@ def test_uploaded_chunks_are_zstd_compressed(monkeypatch, tmp_path):
         f"prefix; got: {prov_ct[:40]!r}"
     )
 
-    # Decrypt round-trips through the codec; the result is a JSON list of
-    # provenance entries. (decrypt_field handles the inner version byte.)
     plain = decrypt_field(prov_ct, key, associated_data=str(rec_id).lower().encode("ascii"))
     assert plain.startswith("["), (
         f"decrypted provenance must be a JSON list, got: {plain[:40]!r}"

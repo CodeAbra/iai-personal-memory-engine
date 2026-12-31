@@ -1,12 +1,3 @@
-"""Regression tests for the aggregate RO pager footprint ceiling.
-
-`resolve_ro_slot_cache_kib` clamps the per-slot RO pager cache so that
-`per_slot_kib * pool_size` cannot exceed `RO_AGGREGATE_CEILING_KIB`, closing
-the gap where `IAI_MCP_RO_CONN_CACHE_SIZE_KIB` and `IAI_MCP_RO_POOL_SIZE` are
-independently operator-configurable. Above `pool_size` roughly 64, the
-per-slot `MIN_CACHE_KIB` floor wins over the aggregate ceiling instead of
-resolving toward 0 (which the engine reads as an unbounded cache).
-"""
 from __future__ import annotations
 
 import logging
@@ -31,7 +22,6 @@ def test_default_pool_size_yields_unclamped_default_per_slot_kib(monkeypatch):
 
 
 def test_oversized_env_value_is_clamped_to_keep_aggregate_bounded(monkeypatch):
-    # 64 MiB/slot * 8 slots would be 512 MiB, well past the ceiling.
     monkeypatch.setenv("IAI_MCP_RO_CONN_CACHE_SIZE_KIB", "65536")
     result = resolve_ro_slot_cache_kib(_DEFAULT_POOL_SIZE)
     assert result * _DEFAULT_POOL_SIZE <= RO_AGGREGATE_CEILING_KIB
@@ -72,10 +62,6 @@ def test_default_env_never_drops_below_floor(monkeypatch, pool_size):
 
 
 def test_warns_when_aggregate_over_budget_even_at_floor(monkeypatch, caplog):
-    # per_slot_ceiling (2048) < resolved (4096, itself the MIN_CACHE_KIB
-    # floor of a sub-floor env request) -- the floor and the ceiling clamp
-    # to the same returned value, but the aggregate is still over budget
-    # and must still warn.
     monkeypatch.setenv("IAI_MCP_RO_CONN_CACHE_SIZE_KIB", "1024")
     with caplog.at_level(logging.WARNING, logger="iai_mcp.lillibrain.constants"):
         result = resolve_ro_slot_cache_kib(128)

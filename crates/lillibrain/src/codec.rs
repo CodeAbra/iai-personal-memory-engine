@@ -1,47 +1,14 @@
-//! Variable-length integer codec and serial-type record encoder/decoder.
-//!
-//! Implements the variable-length integer (varint) format used by the B-tree
-//! leaf cell payloads, plus a serial-type record format: a varint header size,
-//! one serial-type code per column, then tightly packed column bodies.
-//!
-//! Every function here is pure: no I/O, no shared state. The B-tree's cell
-//! framing and the row serialization above the storage seam both build on it.
-//!
-//! Blob columns round-trip byte-for-byte. A stored blob is an opaque slice of
-//! bytes — it is never decoded, trimmed, normalized, or re-wrapped on the way
-//! out; the exact input bytes are returned, including embedded NUL bytes,
-//! multi-byte UTF-8 sequences, and trailing whitespace.
-
 use crate::error::{Result, StoreError};
 
-/// A decoded record column value.
-///
-/// `Blob` is the opaque-bytes carrier: its contents are returned exactly as
-/// stored, with no interpretation. `Text` decodes a UTF-8 column to a string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    /// A NULL column (zero body bytes).
     Null,
-    /// A signed 64-bit integer column.
     Int(i64),
-    /// An IEEE-754 double-precision column.
     Float(f64),
-    /// A UTF-8 text column.
     Text(String),
-    /// An opaque byte column, returned verbatim.
     Blob(Vec<u8>),
 }
 
-// ---------------------------------------------------------------------------
-// Varint encode / decode
-// ---------------------------------------------------------------------------
-
-/// Encode an integer as a 1-to-9-byte varint.
-///
-/// Negative values are masked to 64-bit unsigned first. Bytes 1 through 8 each
-/// carry seven payload bits, most-significant first, with the high bit set as a
-/// continuation flag. The ninth byte (only present for the largest values)
-/// carries a full eight payload bits with no continuation flag.
 pub fn encode_varint(value: i64) -> Vec<u8> {
     let mut v = value as u64;
 
@@ -67,15 +34,11 @@ pub fn encode_varint(value: i64) -> Vec<u8> {
 
     let mut buf = vec![0u8; n];
     if n < 9 {
-        // N bytes: seven-bit groups from the low end up, stored MSB-first with
-        // continuation bits on every byte but the last.
         for i in (0..n).rev() {
             buf[i] = ((v & 0x7F) as u8) | if i < n - 1 { 0x80 } else { 0 };
             v >>= 7;
         }
     } else {
-        // Nine-byte case: the last byte takes a full eight bits; the first eight
-        // each take seven bits with the continuation flag set.
         buf[8] = (v & 0xFF) as u8;
         v >>= 8;
         for i in (0..8).rev() {
@@ -86,10 +49,6 @@ pub fn encode_varint(value: i64) -> Vec<u8> {
     buf
 }
 
-/// Decode a varint starting at `data[offset]`.
-///
-/// Returns `(value, bytes_consumed)`. Fails when the buffer ends before the
-/// continuation-bit run terminates.
 pub fn decode_varint(data: &[u8], offset: usize) -> Result<(i64, usize)> {
     let mut value: u64 = 0;
     for i in 0..9 {
@@ -111,28 +70,6 @@ pub fn decode_varint(data: &[u8], offset: usize) -> Result<(i64, usize)> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Serial-type record encode / decode
-// ---------------------------------------------------------------------------
-//
-// Record layout:
-//   varint(header_size)            — total bytes in the header, includes itself
-//   varint(serial_type_1) ...      — one serial-type code per column
-//   <body_1> <body_2> ...          — column bodies, tightly packed
-//
-// Serial-type codes:
-//   0          NULL                (zero body bytes)
-//   1          signed 8-bit integer
-//   2          signed 16-bit integer
-//   4          signed 32-bit integer
-//   6          signed 64-bit integer
-//   7          IEEE-754 double
-//   8          integer 0           (zero body bytes)
-//   9          integer 1           (zero body bytes)
-//   N>=12 even TEXT of (N-12)/2 bytes
-//   N>=13 odd  BLOB of (N-13)/2 bytes
-
-/// Return the serial-type code for a value.
 fn serial_type_for(value: &Value) -> i64 {
     match value {
         Value::Null => 0,
@@ -157,7 +94,6 @@ fn serial_type_for(value: &Value) -> i64 {
     }
 }
 
-/// Return the body bytes for a value given its serial type.
 fn body_for(value: &Value, serial_type: i64) -> Vec<u8> {
     match value {
         Value::Null => Vec::new(),
@@ -174,7 +110,6 @@ fn body_for(value: &Value, serial_type: i64) -> Vec<u8> {
     }
 }
 
-/// Return the number of body bytes a serial-type code consumes.
 fn body_size(serial_type: i64) -> Result<usize> {
     let sz = match serial_type {
         0 | 8 | 9 => 0,
@@ -193,7 +128,6 @@ fn body_size(serial_type: i64) -> Result<usize> {
     Ok(sz)
 }
 
-/// Encode a column list as a serial-type record.
 pub fn encode_record(values: &[Value]) -> Vec<u8> {
     let serial_types: Vec<i64> = values.iter().map(serial_type_for).collect();
 
@@ -202,8 +136,6 @@ pub fn encode_record(values: &[Value]) -> Vec<u8> {
         type_bytes.extend_from_slice(&encode_varint(*st));
     }
 
-    // The header_size field counts itself; iterate to a fixed point because the
-    // varint width of header_size depends on header_size.
     let mut header_size_varint = encode_varint((encode_varint(0).len() + type_bytes.len()) as i64);
     for _ in 0..3 {
         let candidate = (header_size_varint.len() + type_bytes.len()) as i64;
@@ -224,11 +156,6 @@ pub fn encode_record(values: &[Value]) -> Vec<u8> {
     out
 }
 
-/// Decode a serial-type record starting at `data[offset]`.
-///
-/// Returns `(values, bytes_consumed)`. Blob columns are returned as exact byte
-/// copies of their on-record slice — no normalization. Fails on a malformed
-/// header or a body that runs past the buffer.
 pub fn decode_record(data: &[u8], offset: usize) -> Result<(Vec<Value>, usize)> {
     let start = offset;
     let (header_size, n) = decode_varint(data, offset)?;
@@ -261,8 +188,6 @@ pub fn decode_record(data: &[u8], offset: usize) -> Result<(Vec<Value>, usize)> 
     Ok((values, body_offset - start))
 }
 
-/// Compute the record's header-end offset (`start + header_size`), failing with a
-/// typed error when the addition overflows or the header runs past the buffer.
 fn checked_header_end(start: usize, header_size: i64, data_len: usize) -> Result<usize> {
     if header_size < 0 {
         return Err(StoreError::Integrity {
@@ -283,20 +208,8 @@ fn checked_header_end(start: usize, header_size: i64, data_len: usize) -> Result
     Ok(header_end)
 }
 
-/// Decode the serial-type record at `data[offset]`, materializing ONLY the columns
-/// whose index is `true` in `wanted`; every other column's body is skipped (its
-/// size is read from the header and the offset advanced without copying the body)
-/// and returned as `Value::Null` placeholder.
-///
-/// This is a read-side projection: a column the caller did not request is never
-/// decoded, so a wide row whose large BLOB columns are unwanted is read without
-/// copying those bytes. For every requested column the decoded value is identical
-/// to [`decode_record`] — the two share `decode_cell`, so a requested column round
-/// trips byte-for-byte. A `Null` returned for an unwanted column is a placeholder,
-/// never a stored value; the caller must not read unrequested positions.
-///
-/// `wanted` shorter than the record's column count treats the missing tail as
-/// unwanted; longer than the column count ignores the surplus flags.
+/// A `Null` returned for an unwanted column is a placeholder, never a stored value; the caller
+/// must not read unrequested positions.
 pub fn decode_record_columns(data: &[u8], offset: usize, wanted: &[bool]) -> Result<Vec<Value>> {
     let start = offset;
     let (header_size, n) = decode_varint(data, offset)?;
@@ -332,12 +245,7 @@ pub fn decode_record_columns(data: &[u8], offset: usize, wanted: &[bool]) -> Res
     Ok(values)
 }
 
-/// Decode one cell of serial type `st` (body size `sz`) at `data[body_offset]`.
-/// The single source of truth for per-type body interpretation, shared by the
-/// full-row and projected decoders so a requested column is identical on both.
 fn decode_cell(st: i64, sz: usize, data: &[u8], body_offset: usize) -> Result<Value> {
-    // The slice end is computed with a checked add so a body size that would wrap
-    // the offset becomes a typed error rather than a panic on the range itself.
     let body_end = |len: usize| -> Result<usize> {
         body_offset
             .checked_add(len)
@@ -402,10 +310,6 @@ mod tests {
 
     #[test]
     fn decode_record_columns_matches_full_decode_for_wanted() {
-        // A wide row with a large BLOB in the middle: requesting only a subset of
-        // columns must return those columns byte-identically to the full decode,
-        // and Null for the skipped ones — including when the skipped column is the
-        // large blob and when a wanted column follows it.
         let row = vec![
             Value::Int(7),
             Value::Text("id-cafe".to_string()),
@@ -416,7 +320,6 @@ mod tests {
         let bytes = encode_record(&row);
         let full = decode_record(&bytes, 0).unwrap().0;
 
-        // Want columns 0, 1, 3, 4 (skip the big blob at 2).
         let wanted = [true, true, false, true, true];
         let proj = decode_record_columns(&bytes, 0, &wanted).unwrap();
         assert_eq!(proj.len(), full.len());
@@ -429,7 +332,6 @@ mod tests {
         );
         assert_eq!(proj[4], full[4]);
 
-        // Wanting the blob returns it byte-for-byte.
         let want_blob = [false, false, true, false, false];
         let pb = decode_record_columns(&bytes, 0, &want_blob).unwrap();
         assert_eq!(pb[2], full[2]);
@@ -531,8 +433,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(400))]
 
-        // For any row and any wanted mask, the projected decode equals the full
-        // decode on every wanted column and is Null on every unwanted column.
         #[test]
         fn projected_decode_agrees_with_full(
             row in prop::collection::vec(any_value(), 0..12),

@@ -1,5 +1,3 @@
-"""Unit coverage for the pure lexical epistemic-status classifier."""
-
 from __future__ import annotations
 
 import pytest

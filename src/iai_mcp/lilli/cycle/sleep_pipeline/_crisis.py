@@ -10,14 +10,8 @@ from iai_mcp.lilli.cycle.sleep_pipeline import SleepStep
 
 logger = logging.getLogger(__name__)
 
-#: Community ids per clear UPDATE: large enough to keep the statement count
-#: low, small enough to keep each bound IN-list bounded.
 _UPDATE_BATCH = 500
 
-#: Row ids per single-commit transaction of the reassignment updates. Each
-#: commit is an F_FULLFSYNC on macOS, so the reassignment batches its
-#: distinct-per-row community writes under one commit per chunk, and the
-#: chunk boundary is where interrupt checks keep the step deferrable.
 _TXN_CHUNK = 2000
 
 _UUID_RE = re.compile(
@@ -29,17 +23,6 @@ _UUID_RE = re.compile(
 def step_crisis_recluster(
     self, interrupt_check: Callable[[], bool] | None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Drop the smallest community quartile and re-run Leiden.
-
-    Deferral note: a resumed pass re-runs from the top against the mutated
-    landscape and drops another (shrinking) quartile — bounded and
-    non-corrupting (community_id is derived data a completed pass fully
-    rewrites), but repeated defers erode communities faster than one pass
-    would. The drop phase nulls each dropped community's members per batch;
-    a record assigned to a dropped community after its batch keeps its
-    community_id until the reassignment (or the next pass) rewrites it —
-    same derived-data argument, no corruption.
-    """
     if self._check_interrupt(
         SleepStep.CRISIS_RECLUSTER, 0, interrupt_check,
     ):
@@ -58,10 +41,6 @@ def step_crisis_recluster(
     from iai_mcp.store import RECORDS_TABLE
     tbl = self._store.db.open_table(RECORDS_TABLE)
 
-    # Size communities with a single grouped count instead of materializing the
-    # full record corpus. Only community_id is needed here, and the aggregate
-    # is O(#communities). Run under the table connection lock, matching the
-    # count-rows discipline (every execute/fetch pair guarded).
     sizing_sql = (
         "SELECT community_id, COUNT(*) AS n FROM records "
         "WHERE community_id IS NOT NULL "
@@ -88,8 +67,6 @@ def step_crisis_recluster(
     if size_rows:
         total_communities = len(size_rows)
         n_to_drop = int(total_communities * drop_quartile)
-        # Non-UUID community ids never reach a WHERE clause, and the count
-        # reports only what a real pass would actually null.
         drop_ids = [
             row[0] for row in size_rows[:n_to_drop]
             if _UUID_RE.fullmatch(str(row[0]))
@@ -97,11 +74,6 @@ def step_crisis_recluster(
         communities_dropped = len(drop_ids)
 
         if drop_ids and not dry_run:
-            # Null each dropped community's members with one bound-parameter
-            # IN-UPDATE per batch. The engine serves `community_id IN (?, ...)`
-            # through the col-index, so no resolve-then-point-update round trip
-            # is needed; each batch commits under one transaction and the batch
-            # boundary is where the interrupt check keeps the step deferrable.
             from iai_mcp.hippo import _txn
             chunk_idx = 1
             for i in range(0, len(drop_ids), _UPDATE_BATCH):
@@ -188,14 +160,6 @@ def step_crisis_recluster(
                         _uuid_to_int[_comm_uuid] = _next_int
                         _next_int += 1
                     partition[_node_uuid] = _uuid_to_int[_comm_uuid]
-                # Id point-lookup updates in chunked single-commit
-                # transactions (see _TXN_CHUNK) — chunks cross community
-                # boundaries, so a fragmented partition of thousands of
-                # small communities costs the same as a compact one.
-                # Interrupt checks between chunks keep the step deferrable —
-                # and a FAILING interrupt bookkeeping must defer too, never
-                # fall into the broad Leiden handler and report a completed
-                # pass over a half-reassigned corpus.
                 new_uuids: dict[int, str] = {}
                 pairs: list[tuple[str, str]] = []
                 for node, lbl in partition.items():
@@ -210,7 +174,7 @@ def step_crisis_recluster(
                             SleepStep.CRISIS_RECLUSTER, chunk_idx,
                             interrupt_check,
                         )
-                    except Exception:  # noqa: BLE001 -- bookkeeping failure defers
+                    except Exception:  # noqa: BLE001
                         logger.warning(
                             "crisis_recluster interrupt bookkeeping "
                             "failed", exc_info=True,
@@ -230,7 +194,7 @@ def step_crisis_recluster(
                 if interrupted:
                     return False, {}
                 new_community_count = len(new_uuids)
-            except Exception as exc:  # noqa: BLE001 -- Leiden/graph rebuild
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("crisis_recluster Leiden rebuild failed: %s", exc, exc_info=True)
 
     if not dry_run:

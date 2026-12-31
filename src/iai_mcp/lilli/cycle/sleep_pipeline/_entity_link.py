@@ -20,7 +20,7 @@ def step_entity_link(
 
     try:
         result = mine_entity_edges(self._store)
-    except Exception as exc:  # noqa: BLE001 -- enrichment step must never fail the cycle
+    except Exception as exc:  # noqa: BLE001
         logger.warning("entity_link step degraded: %s", exc)
         return True, {"entity_link_error": type(exc).__name__}
     return True, result

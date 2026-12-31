@@ -1,8 +1,3 @@
-"""Hermetic regression tests for the turn-capture ceiling.
-
-Verifies that a transcript with more than 200 turns is captured in full
-and that re-running capture on the same transcript inserts no duplicates.
-"""
 from __future__ import annotations
 
 import json
@@ -19,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 SESSION_ID = "sess-test"
-_N_TURNS = 250  # deliberately above the old 200-turn cap
+_N_TURNS = 250
 
 
 @pytest.fixture
@@ -41,10 +36,6 @@ def _open_store():
 
 
 def _make_transcript(path: Path, n_turns: int = _N_TURNS) -> Path:
-    """Write a JSONL transcript with n_turns alternating user/assistant turns.
-
-    Each turn gets a distinct UUID so the idem key uses source_uuid.
-    """
     transcript_path = path / "transcript.jsonl"
     lines = []
     base_ts = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -67,7 +58,6 @@ def _make_transcript(path: Path, n_turns: int = _N_TURNS) -> Path:
 
 
 def _count_episodic_records(store) -> int:
-    """Return the number of active episodic records in the store."""
     with store.db._conn_lock:
         row = store.db._conn.execute(
             "SELECT COUNT(*) FROM records"
@@ -77,12 +67,7 @@ def _count_episodic_records(store) -> int:
     return int(row[0]) if row else 0
 
 
-# ---------------------------------------------------------------------------
-# Task 0 tests — these MUST FAIL before the ceiling is raised (RED gate)
-# ---------------------------------------------------------------------------
-
 def test_capture_transcript_beyond_200(iai_home, tmp_path):
-    """capture_transcript must store all 250 turns, not just the first 200."""
     from iai_mcp.capture import capture_transcript
 
     transcript = _make_transcript(tmp_path)
@@ -97,14 +82,12 @@ def test_capture_transcript_beyond_200(iai_home, tmp_path):
         f"this violates the lossless verbatim-recall invariant."
     )
 
-    # Spot-check verbatim: turn 250 (the last one) must be in the store.
     last_turn_text = f"Turn {_N_TURNS} — assistant text for ceiling test"
     db_count = _count_episodic_records(store)
     assert db_count >= _N_TURNS, (
         f"Store holds only {db_count} episodic records; expected at least {_N_TURNS}."
     )
 
-    # Confirm literal_surface is verbatim for a turn past the old cap.
     all_records = store.all_records()
     late_records = [
         r for r in all_records
@@ -117,7 +100,6 @@ def test_capture_transcript_beyond_200(iai_home, tmp_path):
 
 
 def test_deferred_capture_beyond_200(iai_home, tmp_path):
-    """write_deferred_captures must write all 250 turns to the deferred file."""
     from iai_mcp.capture import write_deferred_captures
 
     transcript = _make_transcript(tmp_path)
@@ -130,7 +112,6 @@ def test_deferred_capture_beyond_200(iai_home, tmp_path):
     assert out_path.exists(), f"Deferred capture file not created at {out_path}"
     lines = out_path.read_text(encoding="utf-8").splitlines()
 
-    # First line is the header; the rest are turn events.
     events = [json.loads(ln) for ln in lines[1:] if ln.strip()]
     assert len(events) == _N_TURNS, (
         f"Expected {_N_TURNS} deferred events; got {len(events)}. "
@@ -139,13 +120,11 @@ def test_deferred_capture_beyond_200(iai_home, tmp_path):
 
 
 def test_capture_idempotent_after_cap_raise(iai_home, tmp_path):
-    """Re-running capture on the same transcript adds zero new records (SHA256 dedup)."""
     from iai_mcp.capture import capture_transcript
 
     transcript = _make_transcript(tmp_path)
     store = _open_store()
 
-    # First pass — capture all turns.
     counts_first = capture_transcript(store, transcript, session_id=SESSION_ID)
     total_first = counts_first["inserted"] + counts_first["reinforced"]
     assert total_first == _N_TURNS, (
@@ -155,7 +134,6 @@ def test_capture_idempotent_after_cap_raise(iai_home, tmp_path):
 
     count_after_first = _count_episodic_records(store)
 
-    # Second pass — must add zero new records.
     counts_second = capture_transcript(store, transcript, session_id=SESSION_ID)
     count_after_second = _count_episodic_records(store)
 
@@ -172,10 +150,6 @@ def test_capture_idempotent_after_cap_raise(iai_home, tmp_path):
 
 
 def test_capture_turn_concurrent_drains_do_not_duplicate(iai_home, tmp_path):
-    """Concurrent capture_turn() calls for the same turn (simulating the daemon
-    draining several Stop-hook full-transcript replays on separate
-    asyncio.to_thread workers at once) must serialize the dedup
-    check-then-insert and produce exactly one record."""
     import threading
     import time as _time
 
@@ -197,7 +171,7 @@ def test_capture_turn_concurrent_drains_do_not_duplicate(iai_home, tmp_path):
         with state_lock:
             in_flight += 1
             max_in_flight = max(max_in_flight, in_flight)
-        _time.sleep(0.05)  # widen the race window the bug needed
+        _time.sleep(0.05)
         try:
             return original_find(tag)
         finally:
@@ -244,14 +218,7 @@ def test_capture_turn_concurrent_drains_do_not_duplicate(iai_home, tmp_path):
     assert count == 1, f"Expected exactly 1 episodic record in the store, found {count}"
 
 
-# ---------------------------------------------------------------------------
-# Additive `provenance_extra` kwarg on capture_turn
-# ---------------------------------------------------------------------------
-
 def test_provenance_extra_additive_kwarg(iai_home):
-    """capture_turn(..., provenance_extra=D) appends D as a second entry
-    after the spine's {ts, cue, session_id, role} entry — ordered, length 2.
-    """
     from uuid import UUID
 
     from iai_mcp.capture import capture_turn
@@ -281,9 +248,6 @@ def test_provenance_extra_additive_kwarg(iai_home):
 
 
 def test_existing_callers_behavior_unchanged(iai_home):
-    """capture_turn without provenance_extra writes exactly one provenance
-    entry, byte-identical to the pre-extension shape.
-    """
     from uuid import UUID
 
     from iai_mcp.capture import capture_turn
@@ -310,18 +274,7 @@ def test_existing_callers_behavior_unchanged(iai_home):
     )
 
 
-# ---------------------------------------------------------------------------
-# capture_turn embeds message content, not the positional cue label
-# ---------------------------------------------------------------------------
-
 def _write_deferred_backlog(home: Path, session_id: str, events: list[dict]) -> Path:
-    """Write a drainable deferred-capture backlog file (header + events).
-
-    Mirrors the on-disk shape ``write_deferred_captures`` produces: a JSONL file
-    whose first line is the version-1 header and whose remaining lines are turn
-    events. The filename has the plain ``.jsonl`` suffix (no ``.live`` /
-    ``.processing`` marker) so ``drain_deferred_captures`` claims it.
-    """
     deferred_dir = home / ".iai-mcp" / ".deferred-captures"
     deferred_dir.mkdir(parents=True, exist_ok=True)
     out_path = deferred_dir / f"{session_id}-backlog.jsonl"
@@ -339,23 +292,6 @@ def _write_deferred_backlog(home: Path, session_id: str, events: list[dict]) -> 
 
 
 def test_drain_writes_new_turn_pending_without_embedding(iai_home, monkeypatch):
-    """The in-daemon drain must NOT embed during the drain, and MUST reinforce a
-    duplicate.
-
-    A backlog drain is decoupled from embedding: every genuinely-new turn is
-    written as a pending (un-embedded) row — the drain is a sequence of cheap
-    SQLite writes whose resident-memory cost does not grow with the backlog size.
-    The real vector is filled later by the bounded deferred-embed pass. A
-    duplicate is detected by its idem-tag before any write, skipped, AND the
-    pre-existing record is reinforced once — re-seeing a turn is a
-    memory-strengthening signal.
-
-    This test inserts one episodic record (so its idem-tag exists), then drains a
-    backlog containing that SAME turn (duplicate) plus one genuinely-new turn, and
-    asserts: the embedder is NEVER invoked during the drain, the new turn lands as
-    a pending row (recall-findable immediately), and the pre-existing record is
-    reinforced exactly once.
-    """
     from iai_mcp.capture import capture_turn, drain_deferred_captures
     from iai_mcp.embed import Embedder
     from iai_mcp.store import MemoryStore
@@ -370,7 +306,6 @@ def test_drain_writes_new_turn_pending_without_embedding(iai_home, monkeypatch):
     new_ts = "2026-07-02T00:01:00Z"
     new_text = "Genuinely new turn that has never been embedded or stored"
 
-    # Seed the store with the duplicate turn so its idem-tag exists.
     seed = capture_turn(
         store,
         cue=f"session {SESSION_ID} turn 1",
@@ -385,8 +320,6 @@ def test_drain_writes_new_turn_pending_without_embedding(iai_home, monkeypatch):
     count_before = _count_episodic_records(store)
     seed_id = seed["record_id"]
 
-    # Spy on the embedder: it must NOT be invoked at all during the drain — the
-    # whole point of the two-phase drain is that no embed runs synchronously.
     seen: list[str] = []
     real_embed = Embedder.embed
 
@@ -396,8 +329,6 @@ def test_drain_writes_new_turn_pending_without_embedding(iai_home, monkeypatch):
 
     monkeypatch.setattr(Embedder, "embed", spy_embed)
 
-    # Spy on reinforcement to prove the duplicate strengthens the pre-existing
-    # record (and to count how many times it is reinforced).
     reinforced_ids: list[str] = []
     real_reinforce = MemoryStore.reinforce_record
 
@@ -429,14 +360,10 @@ def test_drain_writes_new_turn_pending_without_embedding(iai_home, monkeypatch):
 
     counts = drain_deferred_captures(store)
 
-    # The drain embedded nothing — neither the duplicate nor the new turn. The
-    # new turn's vector is deferred to the bounded deferred-embed pass.
     assert seen == [], (
         f"the drain must not embed any turn — two-phase capture defers all "
         f"embedding; saw {seen!r}. counts={counts!r}"
     )
-    # The duplicate was reinforced (not silently dropped): the memory-strengthening
-    # signal survives the drain even with no embed.
     assert counts["events_reinforced"] >= 1, (
         f"duplicate must be reinforced, not silently skipped; counts={counts!r}"
     )
@@ -448,15 +375,10 @@ def test_drain_writes_new_turn_pending_without_embedding(iai_home, monkeypatch):
         f"the new turn must be inserted; counts={counts!r}"
     )
 
-    # The new record is actually in the store as a pending row; the duplicate
-    # added nothing.
     count_after = _count_episodic_records(store)
     assert count_after == count_before + 1, (
         f"exactly one new record expected; before={count_before} after={count_after}"
     )
-    # The new turn landed as a pending (un-embedded) row, and the seed row from
-    # capture_turn stayed fully embedded — so exactly one pending row exists, and
-    # it is recall-findable verbatim by its idem tag (encryption-independent).
     with store.db._conn_lock:
         pending_count = store.db._conn.execute(
             "SELECT COUNT(*) FROM records"
@@ -476,13 +398,6 @@ def test_drain_writes_new_turn_pending_without_embedding(iai_home, monkeypatch):
 
 
 def test_drain_reinforces_repeated_duplicate_at_most_once(iai_home, monkeypatch):
-    """A tag repeated many times in one backlog reinforces at most ONCE.
-
-    A crash-rotated backlog can repeat the same turn tens of thousands of times.
-    The drain must collapse all of those repeats to a single reinforcement so the
-    Hebbian signal is not inflated by the size of the backlog (the ``seen_this_run``
-    set protection). The embed must never run for any of the repeats.
-    """
     from iai_mcp.capture import capture_turn, drain_deferred_captures
     from iai_mcp.embed import Embedder
     from iai_mcp.store import MemoryStore
@@ -506,7 +421,6 @@ def test_drain_reinforces_repeated_duplicate_at_most_once(iai_home, monkeypatch)
     assert seed["status"] == "inserted", seed
     seed_id = seed["record_id"]
 
-    # The embedder must never see the duplicate text, no matter how many repeats.
     real_embed = Embedder.embed
 
     def spy_embed(self, text):
@@ -544,7 +458,6 @@ def test_drain_reinforces_repeated_duplicate_at_most_once(iai_home, monkeypatch)
 
     counts = drain_deferred_captures(store)
 
-    # The whole repeat-backlog collapses to exactly one reinforcement.
     assert reinforced_ids == [seed_id], (
         f"a {repeats}x-repeated duplicate must reinforce exactly once; "
         f"reinforced_ids={reinforced_ids!r}, seed_id={seed_id!r}"
@@ -553,25 +466,16 @@ def test_drain_reinforces_repeated_duplicate_at_most_once(iai_home, monkeypatch)
         f"events_reinforced must be exactly 1 for the whole repeat-backlog; "
         f"counts={counts!r}"
     )
-    # Every repeat after the first is collapsed by seen_this_run.
     assert counts["events_skipped_existing"] == repeats - 1, (
         f"the {repeats - 1} extra repeats must be collapsed under "
         f"events_skipped_existing; counts={counts!r}"
     )
     assert counts["events_inserted"] == 0, (
-        f"nothing genuinely-new in this backlog; counts={counts!r}"
+        f"nothing new in this backlog; counts={counts!r}"
     )
 
 
 def test_capture_turn_embeds_content_not_cue(iai_home, monkeypatch):
-    """capture_turn must embed the message text, never the cue.
-
-    Transcript drains pass a positional cue ("session <id> turn <n>") as a
-    provenance label. Embedding the cue instead of the content collapses the
-    stored vector space and destroys semantic recall: every record gets a
-    near-identical label-embedding. This test pins the contract — the embedder
-    must see the real content string.
-    """
     from iai_mcp.capture import capture_turn
     from iai_mcp.embed import Embedder
 

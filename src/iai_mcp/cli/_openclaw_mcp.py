@@ -1,11 +1,3 @@
-"""OpenClaw wiring: MCP server registration only.
-
-OpenClaw exposes no shell hooks — context injection needs a TypeScript
-plugin, which this package does not ship yet. What works today is its
-native MCP support: registering the bundled wrapper in
-`~/.openclaw/openclaw.json` gives memory_recall / memory_capture as
-callable tools. Tools-on-request, not ambient — the installer says so.
-"""
 from __future__ import annotations
 
 import json
@@ -28,8 +20,7 @@ def _openclaw_config() -> Path:
 
 
 def _load_config(path: Path) -> "dict | None":
-    """None means the file exists but is unreadable/unparseable — callers
-    must refuse to rewrite it, or foreign servers would be silently lost."""
+    """None means the file exists but is unreadable/unparseable — callers must refuse to rewrite it, or foreign servers would be silently lost."""
     if not path.exists():
         return {}
     try:

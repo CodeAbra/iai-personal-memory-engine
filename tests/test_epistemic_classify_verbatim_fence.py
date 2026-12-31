@@ -1,8 +1,3 @@
-"""Structural proof that the epistemic classifier never touches stored
-verbatim content. AST-based rather than a text grep -- line numbers and
-surrounding prose drift, an AST walk does not.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -67,8 +62,6 @@ def test_classifier_module_imports_nothing_from_capture_store_embed():
 
 
 def test_classifier_module_never_writes_an_attribute():
-    """Pure metadata computation: no object mutation anywhere in the
-    module (no `x.attr = value` or `x.attr += value` assignment target)."""
     tree = _parse(_CLASSIFY_MODULE)
     hits = [
         node for node in ast.walk(tree)
@@ -99,11 +92,6 @@ def _classify_call_sites(node: ast.AST) -> list[ast.Call]:
 
 
 def test_capture_turn_binds_classify_result_only_to_epistemic_status():
-    """The classifier return value is only ever bound to the local
-    `epistemic_status` name, never interpolated into or assigned to
-    `text` -- this discharges the verbatim-untouched invariant
-    structurally rather than by convention. Covers both plain and
-    augmented (`+=`) assignment shapes."""
     tree = _parse(_CAPTURE_MODULE)
     func = _find_function(tree, "capture_turn")
 

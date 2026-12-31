@@ -1,23 +1,3 @@
-"""Committed regression fence: the records table's warm `IdIndex` and
-`OrderedColIndex` must survive a write-generation-move refresh instead of
-being dropped and lazily full-rebuilt on the next indexed read.
-
-Seeds a deterministic synthetic native store through the PRODUCTION `records`
-DDL (mirroring src/iai_mcp/hippo/_table.py, including every declared index),
-so `catalog_col_index_columns` and `catalog_ordered_index_column` land in the
-same state production hits. `created_at` is the ordered column real recall
-traffic queries (`ORDER BY created_at DESC LIMIT k`, confirmed against
-src/iai_mcp/hippo/_recall.py) and is backed by the non-partial
-`idx_records_created_at` declared index.
-
-Cost is measured with `cells_visited_count()` — NEVER `full_scan_count()`
-(the streaming scan path is deliberately uncounted there) and NEVER
-`id_ready`/an is-built flag (sampled after `execute()`, so a costly lazy
-rebuild reports identically to a real adoption). Every cost assertion is
-paired with a completeness twin: a row committed immediately before the
-refresh must be returned by the post-refresh read, for both a single-row
-write and a top-level executemany-bulk write.
-"""
 from __future__ import annotations
 
 import os
@@ -140,9 +120,6 @@ def store(tmp_path):
 
 
 def test_id_and_ordered_stay_warm_across_single_row_write_and_refresh(store) -> None:
-    """Single-row INSERT + COMMIT: id and ordered reads stay O(LIMIT)/O(1)
-    post-refresh, with the just-committed row present in both (completeness).
-    """
     from iai_mcp_native import engine
 
     path, rw = store
@@ -194,10 +171,6 @@ def test_id_and_ordered_stay_warm_across_single_row_write_and_refresh(store) -> 
 
 
 def test_id_and_ordered_stay_warm_across_executemany_bulk_write_and_refresh(store) -> None:
-    """Top-level executemany bulk INSERT: id and ordered reads stay
-    O(LIMIT)/O(1) post-refresh, with every bulk-inserted row visible
-    (the reproduced P3 gap this plan closes — a bulk INSERT with no open
-    transaction must still advance col_generation)."""
     from iai_mcp_native import engine
 
     path, rw = store
@@ -244,13 +217,11 @@ def test_id_and_ordered_stay_warm_across_executemany_bulk_write_and_refresh(stor
 
 
 def test_writer_side_publish_and_maintenance_stay_bounded(store) -> None:
-    """Bounded WRITER-side cost: publishing/maintaining the ordered component
-    after a single-row commit on a warmed store does not scan O(corpus)."""
     path, rw = store
     from iai_mcp_native import engine
 
     ro = engine.Connection.open_read_only(str(path), 384)
-    ro.execute(_ORDERED_SQL, []).fetchall()  # registers reader demand
+    ro.execute(_ORDERED_SQL, []).fetchall()
 
     rw.execute(_ID_SQL, ["id-000001", "id-000002", "id-000003"]).fetchall()
     rw.execute(_ORDERED_SQL, []).fetchall()
@@ -266,8 +237,6 @@ def test_writer_side_publish_and_maintenance_stay_bounded(store) -> None:
 
 
 def test_concurrent_reader_never_observes_a_torn_view_across_refresh(store) -> None:
-    """A reader issuing id/ordered SELECTs while a generation-move + refresh
-    runs on another thread must never observe a torn or non-monotonic view."""
     path, rw = store
     from iai_mcp_native import engine
 
@@ -285,7 +254,7 @@ def test_concurrent_reader_never_observes_a_torn_view_across_refresh(store) -> N
                 rows = ro.execute(_ORDERED_SQL, []).fetchall()
                 seen_counts.append(len(rows))
                 ro.execute(_ID_SQL, ["id-000001", "id-000002", "id-000003"]).fetchall()
-        except Exception as exc:  # noqa: BLE001 -- surfaced via `errors`
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     def writer_loop() -> None:

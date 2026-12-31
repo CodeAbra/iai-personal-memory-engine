@@ -19,7 +19,7 @@ def _isolate_stc_env(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
 
-def test_T1_stcconfig_is_frozen_dataclass_with_four_typed_fields() -> None:
+def test_stcconfig_is_frozen_dataclass_with_four_typed_fields() -> None:
     assert dataclasses.is_dataclass(StcConfig)
     field_names = [f.name for f in dataclasses.fields(StcConfig)]
     assert field_names == [
@@ -40,7 +40,7 @@ def test_T1_stcconfig_is_frozen_dataclass_with_four_typed_fields() -> None:
     assert cfg.strong_event_types == frozenset({"memory_capture"})
     assert cfg.dry_run is False
 
-def test_T1_stcconfig_is_immutable_frozen() -> None:
+def test_stcconfig_is_immutable_frozen() -> None:
     cfg = StcConfig(
         peri_event_buffer_size=20,
         peri_event_window_sec=1800,
@@ -50,7 +50,7 @@ def test_T1_stcconfig_is_immutable_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         cfg.peri_event_buffer_size = 99  # type: ignore[misc]
 
-def test_T2_defaults_when_no_env_vars_set_under_pytest() -> None:
+def test_defaults_when_no_env_vars_set_under_pytest() -> None:
     cfg = _load_stc_config()
     assert cfg.peri_event_buffer_size == 20
     assert cfg.peri_event_window_sec == 1800
@@ -59,14 +59,14 @@ def test_T2_defaults_when_no_env_vars_set_under_pytest() -> None:
     })
     assert cfg.dry_run is True
 
-def test_T2_explicit_dry_run_false_overrides_pytest_default(
+def test_explicit_dry_run_false_overrides_pytest_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_STC_DRY_RUN", "false")
     cfg = _load_stc_config()
     assert cfg.dry_run is False
 
-def test_T2_dry_run_vocab_accepts_synonyms(
+def test_dry_run_vocab_accepts_synonyms(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for v in ("true", "1", "yes", "on", "TRUE", "Yes"):
@@ -76,7 +76,7 @@ def test_T2_dry_run_vocab_accepts_synonyms(
         monkeypatch.setenv("IAI_MCP_STC_DRY_RUN", v)
         assert _load_stc_config().dry_run is False
 
-def test_T2_strong_event_types_csv_strip_and_lowercase(
+def test_strong_event_types_csv_strip_and_lowercase(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(
@@ -89,7 +89,7 @@ def test_T2_strong_event_types_csv_strip_and_lowercase(
     })
     assert isinstance(cfg.strong_event_types, frozenset)
 
-def test_T2_call_on_demand_rereads_env_between_calls(
+def test_call_on_demand_rereads_env_between_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_PERI_EVENT_BUFFER_SIZE", "5")
@@ -116,9 +116,6 @@ def test_T2_call_on_demand_rereads_env_between_calls(
         ("IAI_MCP_STC_DRY_RUN", "banana"),
         ("IAI_MCP_STC_DRY_RUN", "maybe"),
     ],
-    # Explicit printable ids: the "  ,  " value would otherwise put raw
-    # spaces into the test id, which desyncs xdist's cross-process
-    # bookkeeping.
     ids=[
         "buffer-not-int", "buffer-zero", "buffer-negative", "buffer-1001",
         "buffer-huge", "window-not-int", "window-zero", "window-negative",
@@ -127,7 +124,7 @@ def test_T2_call_on_demand_rereads_env_between_calls(
         "dryrun-maybe",
     ],
 )
-def test_T2_R5_invalid_env_var_raises_ValueError_naming_the_var(
+def test_invalid_env_var_raises_ValueError_naming_the_var(
     monkeypatch: pytest.MonkeyPatch, env_var: str, bad_value: str,
 ) -> None:
     monkeypatch.setenv(env_var, bad_value)

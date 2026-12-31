@@ -1,4 +1,3 @@
-"""Temporal recall surface: time-travel by as_of (records) and changed_since (events)."""
 from __future__ import annotations
 
 import json
@@ -52,7 +51,6 @@ def _zero_vec() -> list[float]:
 
 
 def test_memory_temporal_recall_no_args(hermetic_store):
-    """No temporal args: dict shape returned with empty hits and empty changed_since_events."""
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.store import MemoryStore
 
@@ -64,13 +62,11 @@ def test_memory_temporal_recall_no_args(hermetic_store):
     assert "changed_since_events" in result
     assert result["hits"] == []
     assert result["changed_since_events"] == []
-    # _scope is absent or None when no temporal args were passed
     scope = result.get("_scope")
     assert scope is None
 
 
 def test_as_of_committed_by_time(hermetic_store):
-    """as_of(yesterday) excludes today's record; as_of(today + 1h) includes it."""
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.store import MemoryStore
 
@@ -105,7 +101,6 @@ def test_as_of_committed_by_time(hermetic_store):
 
 
 def test_changed_since_returns_insert_event(hermetic_store):
-    """changed_since(yesterday) returns a record_inserted event written today."""
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.events import write_event
     from iai_mcp.store import MemoryStore
@@ -131,13 +126,10 @@ def test_changed_since_returns_insert_event(hermetic_store):
 
 
 def test_flush_at_entry_visible(hermetic_store):
-    """Buffered (un-flushed) events become visible to the temporal query."""
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.events import write_event
     from iai_mcp.store import MemoryStore
 
-    # The autouse autoflush fixture in conftest hooks insert(); for write_event we
-    # use buffered=True directly and rely on the dispatch branch flushing at entry.
     os.environ["IAI_MCP_TEST_NO_AUTOFLUSH"] = "1"
     try:
         store = MemoryStore(path=hermetic_store)
@@ -166,7 +158,6 @@ def test_flush_at_entry_visible(hermetic_store):
 
 @pytest.mark.live
 def test_daemon_down_direct_rail(tmp_path, monkeypatch):
-    """Daemon-down: `iai temporal-recall --json --as-of <iso> --limit 5 <cue>` exits 0 with _source direct-store."""
     fake_home = tmp_path / "home"
     fake_home.mkdir(parents=True, exist_ok=True)
     store_root = tmp_path / "store"
@@ -214,13 +205,10 @@ def test_daemon_down_direct_rail(tmp_path, monkeypatch):
 
 
 def test_as_of_mixed_separator_corpus(hermetic_store):
-    """Mixed T-form and space-form created_at rows: as_of correctly filters both."""
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=hermetic_store)
-    # Touch the records table so the schema exists, then write two rows by direct SQL
-    # with deliberately divergent created_at TEXT shapes (T-form and space-form).
     _ = store.db.open_table("records")
     db = store.db
 
@@ -264,7 +252,6 @@ def test_as_of_mixed_separator_corpus(hermetic_store):
 
 
 def test_changed_since_strict_gt_semantics(hermetic_store):
-    """changed_since uses strict > (not >=): boundary equals returns 0; boundary-1us returns the event."""
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.events import query_events, write_event
     from iai_mcp.store import MemoryStore
@@ -272,7 +259,6 @@ def test_changed_since_strict_gt_semantics(hermetic_store):
     store = MemoryStore(path=hermetic_store)
     write_event(store, kind="record_inserted", data={"x": 1}, severity="info")
 
-    # Read back the ts of the event we just wrote
     rows = query_events(store, kind="record_inserted")
     assert len(rows) >= 1
     ts_val = rows[0]["ts"]
@@ -281,7 +267,6 @@ def test_changed_since_strict_gt_semantics(hermetic_store):
     if ts_val.tzinfo is None:
         ts_val = ts_val.replace(tzinfo=timezone.utc)
 
-    # Boundary equal: strict > drops it -> 0 events
     out_eq = core_dispatch(
         store,
         "memory_temporal_recall",
@@ -290,7 +275,6 @@ def test_changed_since_strict_gt_semantics(hermetic_store):
     eq_events = out_eq.get("changed_since_events", [])
     assert all(ev.get("kind") != "record_inserted" or ev.get("data", {}).get("x") != 1 for ev in eq_events)
 
-    # Boundary - 1us: strict > keeps it
     earlier = ts_val - timedelta(microseconds=1)
     out_lt = core_dispatch(
         store,
@@ -305,7 +289,6 @@ def test_changed_since_strict_gt_semantics(hermetic_store):
 
 
 def test_changed_since_bypasses_events_query_whitelist(hermetic_store):
-    """Temporal recall sees non-whitelisted event kinds; events_query still rejects them."""
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.events import write_event
     from iai_mcp.store import MemoryStore
@@ -333,7 +316,6 @@ def test_changed_since_bypasses_events_query_whitelist(hermetic_store):
 
 
 def test_normalize_ts_helper_handles_mixed_formats():
-    """_normalize_ts_for_compare canonicalises T-form, space-form, Z-suffix, and aware datetimes."""
     from iai_mcp.store._store import _normalize_ts_for_compare
 
     t_form = _normalize_ts_for_compare("2026-06-17T09:14:29.542755+00:00")
@@ -353,22 +335,6 @@ def test_normalize_ts_helper_handles_mixed_formats():
 
 
 def test_as_of_same_day_boundary(hermetic_store):
-    """Same-UTC-date rows hours apart: as_of correctly excludes a future row and includes a past row.
-
-    This is the bug reproduced by the review: when created_at is stored in space-form and
-    as_of is T-form, same-date rows compare as <= the boundary regardless of actual time.
-    The fix wraps both sides in SQLite datetime() so the separator byte is irrelevant.
-
-    SQLite datetime() truncates to second resolution; the boundary tests use hour-apart and
-    second-apart timestamps. Sub-second (µs) precision at the boundary is not a meaningful
-    production invariant and is not tested here.
-
-    Tests:
-    - past (10:00) included in as_of=12:00
-    - future (14:00) excluded from as_of=12:00
-    - boundary-equal (12:00:00) included in as_of=12:00:00 (inclusive bound)
-    - T+1s (12:00:01) excluded from as_of=12:00:00
-    """
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.store import MemoryStore
 
@@ -388,8 +354,6 @@ def test_as_of_same_day_boundary(hermetic_store):
     after_1s  = base + timedelta(seconds=1)
 
     def _insert_raw(row_id: str, ts: datetime) -> None:
-        # Store in space-form (mimicking Python's sqlite3 datetime adapter) to
-        # exercise the separator-mismatch scenario the fix must handle.
         ts_str = str(ts)
         with db._conn_lock:
             db._conn.execute(
@@ -422,10 +386,6 @@ def test_as_of_same_day_boundary(hermetic_store):
 
 
 def test_as_of_tombstoned_after_t_appears(hermetic_store):
-    """WR-01: a record tombstoned AFTER as_of still appears in the as_of view (it existed then).
-
-    A record tombstoned BEFORE as_of does NOT appear.
-    """
     from iai_mcp.core import dispatch as core_dispatch
     from iai_mcp.store import MemoryStore
 
@@ -434,9 +394,7 @@ def test_as_of_tombstoned_after_t_appears(hermetic_store):
     db = store.db
 
     base = datetime(2026, 6, 23, 12, 0, 0, tzinfo=timezone.utc)
-    # row that existed at 10:00, tombstoned at 15:00 — must appear in as_of=12:00 view
     existed_then_id   = "eeee0000-0000-0000-0000-000000000005"
-    # row that existed at 10:00, tombstoned at 10:30 — must NOT appear in as_of=12:00 view
     gone_before_t_id  = "ffff0000-0000-0000-0000-000000000006"
 
     existed_ts   = datetime(2026, 6, 23, 10, 0, 0, tzinfo=timezone.utc)

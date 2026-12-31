@@ -1,12 +1,3 @@
-"""REM must actually run after a clean sleep cycle.
-
-The nightly insight pathway died when its only call site was dropped in a
-refactor: run_rem_cycle stayed imported but never called, so rem_cycle events
-and the overnight digest froze. These tests pin the re-wired pass: it fires
-when due, spaces routine cycles, honors a fresh force-rem, respects the
-kill-switch, and folds its result into the pending digest.
-"""
-
 from __future__ import annotations
 
 import asyncio

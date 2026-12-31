@@ -44,29 +44,15 @@ DECAY_GRACE_DAYS: int = 90
 DECAY_BASE: float = 0.9
 CLUSTER_MIN_SIZE: int = 3
 HEAVY_LTP_DELTA: float = 0.05
-#: Edge kinds that carry real record-to-record connectivity. Consolidation
-#: clusters over ALL of them: waking co-activation (hebbian), encoding-time
-#: similarity residue (pattern_separation_seed), and sleep replay. Clustering
-#: over hebbian alone starves the minter — a store whose hebbian edges are
-#: only canonical self-loops yields zero clusters forever.
 CLUSTER_EDGE_TYPES: tuple[str, ...] = (
     "hebbian",
     "pattern_separation_seed",
     "hebbian_cluster_replay",
 )
 CLUSTER_EDGE_MIN_WEIGHT: float = 0.05
-#: Per-cycle mint cap: a first run over a mature corpus finds thousands of
-#: communities; minting them all in one cycle floods the semantic tier and
-#: the cycle budget. Largest communities first; the rest mature next cycles.
 MAX_SUMMARIES_PER_CYCLE: int = 50
-#: A community already covered >= this fraction by an existing summary is
-#: skipped unless it regrew past CLUSTER_REGROWTH_RATIO of the covered size.
 CLUSTER_COVERAGE_SKIP: float = 0.6
 CLUSTER_REGROWTH_RATIO: float = 1.5
-#: Clusters past this size are stamped with a community id but NOT
-#: summarized — a five-snippet summary of hundreds of records is noise, and
-#: an unpartitionable (flat-fallback) giant must not become a mega-summary
-#: that then coverage-blocks finer minting inside it forever.
 CLUSTER_MAX_SUMMARY_MEMBERS: int = 200
 
 
@@ -106,10 +92,6 @@ def should_run_heavy(
     return True, ""
 
 
-#: Edges applied per transaction. One commit (one write-generation bump, one
-#: index publication at most) per chunk instead of per edge; small enough
-#: that a chunk lands in ~a second and the step yields to a foreground read
-#: within one chunk.
 DECAY_CHUNK_EDGES = 400
 
 
@@ -131,10 +113,6 @@ def _decay_edges(
         "pattern_separation_seed",
         "hebbian_cluster_replay",
     )
-    # Plan first (pure compute off every lock), apply in chunked transactions
-    # second. Applied edges get updated_at=now, so a deferred run resumes for
-    # free: the grace-window check skips them on the next pass — the step is
-    # restart-idempotent without a persisted cursor.
     updates: list[tuple[str, str, str, float]] = []
     prunes: list[tuple[str, str, str]] = []
     hebbian = df[df["edge_type"].isin(decayable_kinds)]
@@ -231,9 +209,9 @@ def _connective_edges(edges_df) -> list[tuple[UUID, UUID, float]]:
     return out
 
 
-#: A connected component larger than this is partitioned with community
-#: detection instead of being consolidated whole — one transitive-similarity
-#: mega-component must not become a single mega-summary.
+# A connected component larger than this is partitioned with community detection instead of
+# being consolidated whole — one transitive-similarity mega-component must not become a single
+# mega-summary.
 CLUSTER_PARTITION_THRESHOLD: int = 200
 
 
@@ -292,9 +270,6 @@ def _build_consolidation_clusters(
     records_by_id: "dict[UUID, MemoryRecord]",
     edges_df=None,
 ) -> list[list[UUID]]:
-    """Cluster the connective graph: connected components are the clusters;
-    a component past CLUSTER_PARTITION_THRESHOLD is split by community
-    detection so transitive similarity chains cannot merge everything."""
     if edges_df is None:
         edges_df = store.db.open_table(EDGES_TABLE).to_pandas()
     edges = _connective_edges(edges_df)
@@ -321,7 +296,7 @@ def _build_consolidation_clusters(
             continue
         try:
             parts = _partition_giant_component(component, kept, records_by_id)
-        except Exception:  # noqa: BLE001 -- fall back to the whole component
+        except Exception:  # noqa: BLE001
             parts = [component]
         clusters.extend(p for p in parts if len(p) >= CLUSTER_MIN_SIZE)
     clusters.sort(key=lambda m: (-len(m), str(min(m))))
@@ -329,8 +304,6 @@ def _build_consolidation_clusters(
 
 
 def _live_records_by_id(store: MemoryStore) -> "dict[UUID, MemoryRecord]":
-    """Live (non-tombstoned) records only. MemoryRecord does not carry the
-    tombstone column, so liveness comes from a narrow id query."""
     live_ids: set[str] = set()
     try:
         with store.db._conn_lock:
@@ -338,7 +311,7 @@ def _live_records_by_id(store: MemoryStore) -> "dict[UUID, MemoryRecord]":
                 "SELECT id FROM records WHERE tombstoned_at IS NULL"
             ).fetchall()
         live_ids = {str(row["id"]) for row in rows}
-    except Exception:  # noqa: BLE001 -- fall back to the unfiltered view
+    except Exception:  # noqa: BLE001
         return {r.id: r for r in store.all_records()}
     return {
         r.id: r for r in store.all_records() if str(r.id) in live_ids
@@ -365,10 +338,6 @@ def _tier0_schema_surfacing(store: MemoryStore) -> list[dict]:
         except (TypeError, json.JSONDecodeError):
             tags = []
         for t in tags:
-            # idem: tags are per-record idempotency hashes and entity:
-            # tags are per-record name anchors; a "pattern" over either
-            # is noise that only surfaces when duplicates/tombstones
-            # inflate its count.
             if t.startswith(("raw:", "domain:", "idem:", "entity:")):
                 continue
             tag_counts[t] = tag_counts.get(t, 0) + 1
@@ -425,12 +394,10 @@ def _create_semantic_summary(
         tags=["semantic", "cls_summary"],
         language=language,
     )
-    # Must extend tags before generate_aaak_index below -- the AAAK entity
-    # field is read from record.tags at generation time.
     try:
         from iai_mcp.entity_anchors import entity_tags
         extracted_entity_tags = entity_tags(summary_text)
-    except Exception as exc:  # noqa: BLE001 -- mint fail-safe, mirrors capture.py
+    except Exception as exc:  # noqa: BLE001
         log.debug("mint_entity_anchor_extraction_failed: %s", exc)
         extracted_entity_tags = []
     summary.tags.extend(extracted_entity_tags)
@@ -440,20 +407,12 @@ def _create_semantic_summary(
     summary.aaak_index = generate_aaak_index(summary)
     store.insert(summary)
 
-    # insert may dedup-fold the summary into an existing near-identical
-    # record, rewriting summary.id to the survivor — edges must bind to the
-    # id that actually lives in the table, never the pre-insert uuid.
     if summary.id != summary_id:
-        # Raise-only, union-only -- never a lowering write on fold.
         store.raise_salience_level_if_higher(summary.id, summary.salience_level)
         tags_changed = store.add_tags(summary.id, extracted_entity_tags)
         if tags_changed:
             survivor = store.get(summary.id)
             if survivor is not None:
-                # aaak.py's 16-entity cap keeps the first 16 tags in list
-                # order; add_tags appends new ones at the end, so the just-
-                # unioned entities must be moved ahead of the survivor's
-                # pre-existing entity tags here or the cap can drop them.
                 new_entity_tags = [
                     t for t in extracted_entity_tags if t.startswith("entity:")
                 ]
@@ -470,9 +429,8 @@ def _create_semantic_summary(
             edge_type="consolidated_from",
             delta=1.0,
         )
-        # Coverage edges are the summary's provenance ledger — they must
-        # never sit in the crash-vulnerable edge buffer waiting for a
-        # threshold flush.
+        # Coverage edges are the summary's provenance ledger — they must never sit in
+        # the crash-vulnerable edge buffer waiting for a threshold flush.
         from iai_mcp.store import flush_edge_buffer
 
         flush_edge_buffer(store)
@@ -498,8 +456,6 @@ def _persist_tier1_schemas(
             store, budget=budget, rate=rate,
             llm_enabled=llm_enabled,
         )
-        # One keeper scan for the whole candidate loop — per-candidate corpus
-        # rescans starve every other store consumer for the induction run.
         keeper_map = build_pattern_keeper_map(store) if candidates else {}
         for cand in candidates:
             if cand.status == "auto":
@@ -520,8 +476,6 @@ def _persist_tier1_schemas(
 def _existing_summary_members(
     edges_df, semantic_ids: "set[UUID]",
 ) -> "dict[UUID, set[UUID]]":
-    """summary_id -> source-record ids it consolidated. Edge writes canonicalize
-    pair order, so the summary side is identified by tier, not by src position."""
     out: dict[UUID, set[UUID]] = {}
     if edges_df.empty:
         return out
@@ -542,9 +496,6 @@ def _cluster_already_summarized(
     member_set: "set[UUID]",
     summaries: "dict[UUID, set[UUID]]",
 ) -> bool:
-    """A community mostly covered by an existing summary is re-minted only
-    after it regrows past CLUSTER_REGROWTH_RATIO of the covered size —
-    otherwise every cycle would re-summarize every stable cluster."""
     if not member_set:
         return True
     for covered in summaries.values():
@@ -562,13 +513,6 @@ def _persist_community_assignment(
     clusters: "list[list[UUID]]",
     records_by_id: "dict[UUID, MemoryRecord]",
 ) -> int:
-    """Stamp each clustered record with its community id (id = min member,
-    stable across cycles for an unchanged community). Partial-column
-    merge_insert touches ONLY community_id + aaak_index — the stored index
-    embeds the room, so it must be regenerated in the same write or it
-    freezes at R:unknown from mint. Returns a read-back-verified count:
-    writes are sample-checked against the table, and a failed sample
-    reports zero rather than claiming the attempt as fact."""
     from iai_mcp.aaak import generate_aaak_index
 
     updates: list[dict] = []
@@ -599,7 +543,7 @@ def _persist_community_assignment(
                 ).fetchone()
                 if row is None or str(row["community_id"] or "") != u["community_id"]:
                     return 0
-    except Exception:  # noqa: BLE001 -- verification failure must not crash the pass
+    except Exception:  # noqa: BLE001
         return 0
     return len(updates)
 
@@ -610,13 +554,11 @@ def _process_cluster_summaries(store: MemoryStore) -> int:
     from iai_mcp.lilli.cycle.sleep_pipeline import MAX_PAIRS_PER_CLUSTER
     from iai_mcp.store._buffers import flush_edge_buffer, flush_record_buffer
 
-    # Read-your-writes: the coverage dedup reads consolidated_from edges from
-    # the table, so buffered writes from a prior pass must land first.
     flush_record_buffer(store)
     flush_edge_buffer(store)
     edges_df = store.db.open_table(EDGES_TABLE).to_pandas()
-    # Tombstoned records must not cluster, must not seed summary text, and a
-    # tombstoned summary must not coverage-block re-minting of its cluster.
+    # Tombstoned records must not cluster, must not seed summary text, and a tombstoned
+    # summary must not coverage-block re-minting of its cluster.
     records_by_id = _live_records_by_id(store)
     clusters = _build_consolidation_clusters(store, records_by_id, edges_df)
     if not clusters:
@@ -627,14 +569,10 @@ def _process_cluster_summaries(store: MemoryStore) -> int:
     summaries = _existing_summary_members(edges_df, semantic_ids)
     try:
         stamped = _persist_community_assignment(store, clusters, records_by_id)
-    except Exception:  # noqa: BLE001 -- stamping is auxiliary to minting
+    except Exception:  # noqa: BLE001
         stamped = 0
     summaries_created = 0
     summaries_folded = 0
-    # Accumulate every cluster's intra-cluster pairs and potentiate them in ONE
-    # boost_edges call after the loop. Issuing a separate boost_edges per cluster
-    # re-materializes and re-scans the entire edges table once per cluster, which
-    # grinds for minutes at scale; a single batched write does it once.
     all_pairs: list[tuple[UUID, UUID]] = []
     skipped_oversize = 0
     for cluster_ids in clusters:
@@ -659,18 +597,14 @@ def _process_cluster_summaries(store: MemoryStore) -> int:
             store, cluster_recs, summary_text, dom_lang
         )
         summaries[summary_id] = {r.id for r in cluster_recs}
-        # A fold means the knowledge already existed — the survivor gained
-        # this cluster's coverage, but no new semantic record was born, and
-        # telemetry must not claim one.
+        # A fold means the knowledge already existed — the survivor gained this
+        # cluster's coverage, but no new semantic record was born, and telemetry must
+        # not claim one.
         if folded:
             summaries_folded += 1
         else:
             summaries_created += 1
 
-        # Cap the per-cluster pairing. combinations over the nodes of a connected
-        # component is O(k^2); a single large community would otherwise expand
-        # into millions of pairs and exhaust memory. The cap bounds the work per
-        # cluster while still potentiating a representative sample of its edges.
         cluster_pairs = list(
             islice(combinations(cluster_ids, 2), MAX_PAIRS_PER_CLUSTER)
         )

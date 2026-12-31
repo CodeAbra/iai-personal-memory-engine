@@ -1,9 +1,3 @@
-"""End-to-end tracer for the xref lane: a real cross-file reference (one
-file importing a symbol defined in another) resolves through
-`search_xref`, with the referenced definition file appended after the
-base ranked hits -- never evicting one of them.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -41,9 +35,6 @@ def test_search_xref_appends_referenced_definition_file_after_base_hits_without_
     xref_indexed = index_xref(files, store_root=xref_store_root)
     assert xref_indexed == 2
 
-    # A query that only overlaps importer_file.py's content: without the
-    # xref injection, def_file.py shares zero tokens with this query and
-    # would not appear in the ranked output at all.
     hits = search_xref(
         "lighthouse beacon signal pattern seven",
         k=10,

@@ -135,19 +135,12 @@ def _prime_structural_cache(store) -> None:
     _rgc.save(store, assignment, rc)
 
 
-# ANN top-200 ranking on near-tied cosines carries legitimate run-to-run
-# noise; a drop within this absolute band is not treated as a regression.
 RECALL_AT_200_EPSILON = 0.02
 
 
 def diff_recall_quality_baseline_entry(
     fresh: dict, committed: dict, epsilon: float = RECALL_AT_200_EPSILON,
 ) -> list[str]:
-    """Diff one recall-quality baseline entry (the ``n1k``/``n10k`` shape:
-    ``reference_cues``, ``recall_at_200``, ``two_hop_gold_reachable_via_2hop``,
-    ``two_hop_gold_outside_ann_top200``, ``small_k_ef_blast_radius``) against
-    the previously committed values. Returns a list of violation strings --
-    empty means no regression. Never mutates either argument."""
     violations: list[str] = []
 
     committed_cues_by_label = {

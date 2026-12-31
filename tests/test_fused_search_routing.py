@@ -1,10 +1,3 @@
-"""Routing test for `search_fused`: base lanes pass through the
-`_normalize_hit_path` choke point before fusion, and the query-embed
-subprocess fires ONLY when the gate reports the base fused top result is
-weak. The native extension and the embed subprocess are both mocked --
-this test needs no extension rebuild and no brain load.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -15,12 +8,6 @@ from iai_mcp.tools import _normalize_hit_path, search_fused, search_fused_detail
 
 
 class _FakeNative:
-    """Minimal stand-in for iai_mcp_tools_core: `search`/`search_symbol`/
-    `search_xref` return fixed fixtures, `rrf_merge` mirrors the real RRF
-    math closely enough to exercise the routing path, and `gate_is_weak`
-    is scripted so a test can force either branch deterministically.
-    """
-
     def __init__(self, whole, symbol, xref, weak, *, vector_error: "Exception | None" = None):
         self._whole = whole
         self._symbol = symbol
@@ -136,10 +123,6 @@ def test_search_fused_invokes_embed_subprocess_only_when_gate_fires(monkeypatch)
 
 
 def test_search_fused_degrades_to_base_lanes_when_vector_lane_errors(monkeypatch, capsys) -> None:
-    """A stale vector store (dimension mismatch after an embedder change)
-    must not take down the whole fused query -- the gate fires precisely
-    when base results are weakest, so search_fused falls back to
-    base-lanes-only and warns to stderr instead of propagating."""
     fake = _FakeNative(
         whole=[("a.py", 5.0)],
         symbol=[],
@@ -164,13 +147,10 @@ def test_search_fused_degrades_to_base_lanes_when_vector_lane_errors(monkeypatch
     assert detailed["vector_lane"] == "degraded"
     assert detailed["reason"] == "index_dimension_mismatch"
     assert any(path == "a.py" for path, _ in detailed["hits"])
-    capsys.readouterr()  # drain the second call's stderr warning
+    capsys.readouterr()
 
 
 def test_search_fused_degrades_when_embed_worker_itself_fails(monkeypatch, capsys) -> None:
-    """A failing query-embed subprocess (not a stale vector store) must
-    degrade the same way -- distinguishable by `reason`, never conflated
-    with an index dimension mismatch."""
     fake = _FakeNative(
         whole=[("a.py", 5.0)],
         symbol=[],
@@ -196,11 +176,6 @@ def test_search_fused_degrades_when_embed_worker_itself_fails(monkeypatch, capsy
 
 
 def test_search_fused_xref_lane_is_derived_not_verbatim(monkeypatch) -> None:
-    """The xref lane must be the SET DIFFERENCE beyond the whole-file base
-    hits, not `search_xref`'s full output -- verified by checking the gate
-    receives a base fusion where the injected-only row (`injected.py`) was
-    fused as a genuinely separate lane contribution, not merely re-counted
-    from the whole-file lane."""
     fake = _FakeNative(
         whole=[("a.py", 5.0), ("b.py", 3.0)],
         symbol=[],
@@ -217,9 +192,5 @@ def test_search_fused_xref_lane_is_derived_not_verbatim(monkeypatch) -> None:
     paths = [p for p, _ in hits]
 
     assert "injected.py" in paths
-    # a.py/b.py are stripped from the xref lane by derivation (they are
-    # already in the whole-file base lane); injected.py becomes the xref
-    # lane's OWN rank-1 entry, not a rank-3 entry copied from the raw
-    # search_xref output -- confirms the derivation, not verbatim feed.
     injected_score = dict(hits)["injected.py"]
     assert abs(injected_score - 1.0 / (60.0 + 1.0)) < 1e-9

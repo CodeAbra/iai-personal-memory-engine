@@ -220,12 +220,6 @@ def test_resolver_honors_iai_mcp_store_env(tmp_path, monkeypatch):
 
 
 def test_writer_and_reader_agree_for_relocated_store(tmp_path, monkeypatch):
-    """The asleep-skip latency optimization fires only when the daemon write
-    side and the CLI read side resolve to the same file. Simulate a non-default
-    store root: write the state via the resolver (daemon side), read via the
-    resolver (CLI side), and assert they reference the SAME file and the read
-    sees the written SLEEP state.
-    """
     from iai_mcp.lifecycle_state import (
         lifecycle_state_path,
         load_state,
@@ -237,13 +231,11 @@ def test_writer_and_reader_agree_for_relocated_store(tmp_path, monkeypatch):
     relocated = tmp_path / "relocated-store"
     monkeypatch.setenv("IAI_MCP_STORE", str(relocated))
 
-    # Daemon write side resolves the path from the store root.
     write_path = lifecycle_state_path(relocated)
     record = default_state()
     record["current_state"] = LifecycleState.SLEEP.value
     save_state(record, write_path)
 
-    # CLI read side resolves the path from the same env-driven store root.
     read_path = lifecycle_state_path()
     assert read_path == write_path, (
         "writer and reader diverged for a relocated store -- the asleep-skip "

@@ -1,13 +1,3 @@
-"""Live-daemon per-turn latency A/B for the assistant-tail counter-evidence
-lane: capture-path added cost (ON minus OFF) against a stated ceiling, and
-memory_recall p95 unchanged. Each arm spawns its OWN isolated daemon
-subprocess (off-switch env set only in the OFF arm's subprocess env) -- the
-user's live/production daemon is never touched, restarted, or read.
-
-Ordering: the hermetic in-process capture-path delta already ran in
-test_foresight_pack.py::test_three_lane_added_latency_report -- this live
-measurement runs after that hermetic bound, never before it.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -22,21 +12,11 @@ from iai_mcp.foresight import FORESIGHT_ASSISTANT_TAIL_OFF_ENV
 
 pytestmark = pytest.mark.live
 
-# Stated per-turn capture-path budget: refresh_pack's assistant-tail lane
-# runs synchronously inside the memory_capture RPC, so its added cost must
-# stay under this p95 delta versus the byte-identical lane-off baseline
-# (off-switch-integrity: primary cap 4, ANN window 20, unchanged).
-# Hermetic sanity check before this live run
-# (test_foresight_pack.py::test_three_lane_added_latency_report): primary+
-# derived+tail delta ~97ms -- comfortably under.
 CAPTURE_ADDED_P95_CEILING_MS = 250.0
 
-# The lane never touches memory_recall; this is the pre-existing warm-recall
-# SLA (test_warm_recall_prodscale_isolated_daemon.py::_WARM_SLA_SEC), not a
-# new bound -- recall p95 with the lane ON must stay inside it.
 RECALL_P95_SLA_MS = 1000.0
 
-_N_CAPTURE_REPS = 8  # first sample discarded as cold; p95 over the remaining warm reps
+_N_CAPTURE_REPS = 8
 _N_RECALL_REPS = 6
 
 _TAIL_SESSION = "live-latency-tail-session"
@@ -160,7 +140,6 @@ def test_assistant_tail_capture_added_latency_and_recall_sla_unchanged(tmp_path,
         except StopIteration:
             pass
 
-    # Warm repeats only: drop the first (cold, model/index warmup) sample.
     off_warm = off_samples[1:]
     on_warm = on_samples[1:]
 

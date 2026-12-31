@@ -1,7 +1,3 @@
-"""`iai-mcp cowork status` must ground every tier in evidence this tool did
-not write itself: Desktop's own session records and hook-written receipt log
-lines. This file pins the two read-only readers, the pure tier engine, and
-the rewritten status command end to end."""
 from __future__ import annotations
 
 import argparse
@@ -45,12 +41,6 @@ def test_read_desktop_sessions_classifies_both_shapes(tmp_path):
 
 
 def test_read_desktop_sessions_prefers_cli_session_id_on_code_shape(tmp_path):
-    """Real Desktop data (verified live on this machine) shows a
-    code-shaped record's own "sessionId" field carries a "local_" prefix
-    that never matches the transcript-sweep session id (the ".jsonl"
-    filename stem) -- but every record's "cliSessionId" field, when
-    present, does. This must be preferred regardless of "code" vs "agent"
-    classification, or a real local session can never cross-reference."""
     from iai_mcp.cli._cowork import _read_desktop_sessions
 
     paths = build_desktop_tree(tmp_path, layout="current")
@@ -58,20 +48,20 @@ def test_read_desktop_sessions_prefers_cli_session_id_on_code_shape(tmp_path):
     code_home = paths["code_session_home"]
     code_home.mkdir(parents=True, exist_ok=True)
     record = {
-        "sessionId": "local_9a0c2866-789f-4e98-b79e-6c41fa492c73",
-        "cliSessionId": "9a0c2866-789f-4e98-b79e-6c41fa492c73",
+        "sessionId": "local_11111111-2222-4333-8444-555555555555",
+        "cliSessionId": "11111111-2222-4333-8444-555555555555",
         "cwd": "/tmp/proj",
         "createdAt": when.isoformat(),
         "lastActivityAt": when.isoformat(),
     }
-    (code_home / "local_9a0c2866-789f-4e98-b79e-6c41fa492c73.json").write_text(
+    (code_home / "local_11111111-2222-4333-8444-555555555555.json").write_text(
         json.dumps(record), encoding="utf-8"
     )
 
     sessions = _read_desktop_sessions([paths["base"]])
     assert len(sessions) == 1
     assert sessions[0].kind == "code"
-    assert sessions[0].id == "9a0c2866-789f-4e98-b79e-6c41fa492c73"
+    assert sessions[0].id == "11111111-2222-4333-8444-555555555555"
 
 
 def test_read_desktop_sessions_skips_invalid_ids(tmp_path):
@@ -121,9 +111,6 @@ def test_read_hook_receipts_returns_all_channels(tmp_path):
 
 
 def test_read_hook_receipts_accepts_transcript_sweep_log_kind(tmp_path):
-    """Mirrors the exact line grammar iai_mcp.transcript_sweep._append_receipt
-    writes -- reusing the shared field regexes unchanged, only the log-name
-    and receipt-kind registries are extended."""
     from iai_mcp.cli._cowork import _read_hook_receipts
 
     iai_home = tmp_path / "iai-home"
@@ -223,10 +210,6 @@ def test_agent_channel_state_not_installed_without_flag_or_receipts():
 
 
 def test_agent_channel_state_active_regardless_of_unconfirmed_build():
-    """The build-version disqualifier is dropped for this channel: the sweep
-    reads transcript files present on every Desktop build. An unconfirmed
-    or unrecognized build string must not block ACTIVE, and is carried
-    through only as informational output."""
     import iai_mcp.cli._cowork as cowork
     from iai_mcp.cli._cowork import DesktopSession, HookReceipt
 
@@ -301,10 +284,6 @@ def test_agent_channel_state_active_requires_known_session_id():
 
 
 def test_agent_channel_state_active_requires_activity_window():
-    """Also pins the backstop-only capture case: a receipt written hours
-    after lastActivityAt (as a nightly sleep-pipeline backstop pass would
-    write it, rather than the awake courier) falls outside the tolerance
-    and must not read ACTIVE."""
     import iai_mcp.cli._cowork as cowork
     from iai_mcp.cli._cowork import DesktopSession, HookReceipt
 
@@ -378,9 +357,6 @@ def cowork_status_env(tmp_path, monkeypatch):
 
 
 def _write_transcript_sweep_receipt(iai_home: Path, *, session_id: str, when: datetime) -> None:
-    """Writes the exact line grammar iai_mcp.transcript_sweep._append_receipt
-    produces, without importing the daemon-facing spool machinery that
-    function depends on."""
     logs_dir = iai_home / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = logs_dir / f"transcript-sweep-{when:%Y-%m-%d}.log"
@@ -419,7 +395,7 @@ def test_status_not_installed_scheduler_capable_still_suggests_install(
     assert "next: run: iai-mcp cowork install" in out
 
 
-def test_status_not_installed_no_scheduler_gives_honest_message(
+def test_status_not_installed_no_scheduler_says_so(
     cowork_status_env, monkeypatch, capsys
 ):
     import iai_mcp.cli._cowork as cowork

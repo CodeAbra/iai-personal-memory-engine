@@ -27,15 +27,6 @@ RUNNING_AGENT_ID_MAX_CHARS: int = 64
 
 
 def daemon_state_path(store_root: Path | str | None = None) -> Path:
-    """Resolve the daemon runtime-state file path under the active store root.
-
-    Mirrors ``lifecycle_state_path``: an explicit ``store_root`` wins; absent
-    that, the ``IAI_MCP_STORE`` environment variable is honored (read at call
-    time, so every caller of ``load_state``/``save_state`` picks up the
-    currently active store without a signature change); absent both, the
-    module-level ``STATE_PATH`` is returned as the home-rooted default,
-    keeping default resolution byte-identical to the pre-existing constant.
-    """
     if store_root is not None:
         return Path(store_root) / DAEMON_STATE_FILENAME
     env = os.environ.get("IAI_MCP_STORE")
@@ -54,10 +45,6 @@ def load_state() -> dict:
         return {}
 
 
-# Re-entrant per-process guard over the cross-process flock: update_state
-# holds the lock across its load-mutate-save, and its inner save_state call
-# must not re-acquire the flock through a second fd (same-process flock on a
-# fresh fd blocks against itself).
 import threading
 
 _state_mutex = threading.RLock()
@@ -99,10 +86,6 @@ def _state_write_lock() -> Iterator[None]:
 
 
 def save_state(state: dict) -> None:
-    # Whole-dict replace: legal ONLY for a dict loaded moments ago (boot,
-    # tests) or under update_state's lock. A long-held dict saved here
-    # silently erases every key another writer persisted since that dict
-    # was loaded — concurrent writers must go through update_state.
     with _state_write_lock():
         target = daemon_state_path()
         fd, tmp = tempfile.mkstemp(
@@ -126,10 +109,6 @@ def save_state(state: dict) -> None:
 
 
 def update_state(mutator: Callable[[dict], None]) -> dict:
-    # The one safe write path under concurrency: EX-flock (cross-process,
-    # daemon + CLI), fresh load, targeted mutation, save. Mutators must touch
-    # only their own keys. load_state/save_state stay the patchable seams —
-    # tests that stub them see every update_state write.
     with _state_write_lock():
         state = load_state()
         mutator(state)
@@ -293,9 +272,6 @@ def _sanitize_registry_field(value: object, max_chars: int) -> str:
 
 
 def _sanitize_agent_id(value: object) -> str:
-    """Tighter than _sanitize_registry_field: this value becomes a dict key
-    (register_running_agent) and a key lookup (complete_running_agent), so
-    both sides must derive the same bound key from the same raw id."""
     if not isinstance(value, str):
         return ""
     normalized = "".join(char for char in value if char.isalnum() or char in "-_")
@@ -362,8 +338,6 @@ def register_running_agent(
         return
 
     def _mutate(state: dict) -> None:
-        # setdefault + targeted key mutation inside update_state's lock —
-        # never save_state on a dict loaded outside this mutator.
         agents = state.setdefault("running_agents", {})
         agents[safe_agent_id] = {
             "role": _sanitize_registry_field(role, RUNNING_AGENT_ROLE_MAX_CHARS),
@@ -381,8 +355,6 @@ def register_running_agent(
 
 
 def complete_running_agent(agent_id: str) -> None:
-    # Same bound key derivation as register_running_agent -- the id an agent
-    # is registered with must be the id it completes with.
     safe_agent_id = _sanitize_agent_id(agent_id)
     if not safe_agent_id:
         return

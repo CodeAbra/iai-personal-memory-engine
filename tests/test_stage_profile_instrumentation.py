@@ -23,12 +23,6 @@ EXPECTED_STAGES = {
     "spread", "degree", "reachable_count", "rank", "hit_assembly",
     "scored_count",
 }
-# Zero-incremental-perf_counter() stages: pool_collection and centrality
-# each reuse a pre-existing UNCONDITIONAL timer (already runs regardless of
-# IAI_MCP_STAGE_PROFILE for the recall_timing telemetry sample), so turning
-# the flag on adds only a dict write, no new perf_counter() call.
-# reachable_count and scored_count record an already-computed size/count,
-# never a timer at all.
 _STAGE_TIMER_CALL_PAIRS = len(
     EXPECTED_STAGES
     - {"pool_collection", "centrality", "reachable_count", "scored_count"}
@@ -90,20 +84,12 @@ def test_stage_profile_on_reports_real_non_fabricated_timings(tmp_path, monkeypa
             timings["spread"] / total,
             timings["rank"] / total,
         )
-        # The bug this guards against: bench/neural_map.py used to fabricate
-        # seeds/spread/rank as an exact 0.2/0.3/0.5 split of a leftover
-        # remainder rather than measuring them. Real per-stage timings must
-        # not reproduce that exact ratio.
         assert ratios != pytest.approx((0.2, 0.3, 0.5), abs=1e-6)
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_stage_profile_off_adds_zero_timer_calls_and_zero_dict_writes(tmp_path, monkeypatch, driver):
     _select_driver(driver, monkeypatch)
-    # Deterministic call-count comparison: the recall_timing telemetry sample
-    # (default 10%) advances global random state and would otherwise make
-    # the off-vs-on perf_counter() call delta non-reproducible across the
-    # two calls below.
     monkeypatch.setenv("IAI_MCP_RECALL_SAMPLE_RATE", "0")
 
     store = _build_store(tmp_path, N_RECORDS)
@@ -134,11 +120,6 @@ def test_stage_profile_off_adds_zero_timer_calls_and_zero_dict_writes(tmp_path, 
             monkeypatch.setattr(_pipeline_mod.time, "perf_counter", real_perf_counter)
         return call_count["n"]
 
-    # Warm-up call (untimed, flag off): recall_for_response has its own
-    # one-shot caching (centrality resolution, pool normalization) that
-    # would otherwise change the perf_counter() call count between the
-    # first and second call regardless of the stage-profile flag. Warming
-    # the cache first makes the two measured calls below comparable.
     _run(stage_profile_on=False)
 
     off_count = _run(stage_profile_on=False)
@@ -147,8 +128,4 @@ def test_stage_profile_off_adds_zero_timer_calls_and_zero_dict_writes(tmp_path, 
     on_count = _run(stage_profile_on=True)
     assert set(_pipeline_mod._last_stage_timings_ms.keys()) == EXPECTED_STAGES
 
-    # Flag off must add exactly zero of the stage-timer perf_counter() calls
-    # (each of the six stages calls perf_counter() twice, start and end);
-    # every perf_counter() call the off-path performs belongs to pre-existing,
-    # unconditional instrumentation elsewhere in the recall path.
     assert on_count - off_count == _STAGE_TIMER_CALL_PAIRS, (off_count, on_count)

@@ -7,8 +7,8 @@ from uuid import UUID, uuid4
 
 import numpy as np
 import scipy.sparse
-from numba import njit
 
+from iai_mcp._numba import njit
 from iai_mcp.community import CommunityAssignment, _flat_assignment
 from iai_mcp.mosaic_lineage import (
     LineageEvent,
@@ -236,12 +236,6 @@ def run_mosaic(
         if super_n <= 1:
             break
 
-        # Budget check at the BOTTOM of the level: the base level always
-        # completes (its local move carries the primary structure), and a
-        # timeout means "stop refining", never "discard the structure" — the
-        # partition built so far finalizes below. The old top-of-loop check
-        # returned flat on timeout, which threw away a strong partition on
-        # every large-corpus run.
         if time.monotonic() - t_start > WALL_TIME_HARD_CAP_S:
             break
 
@@ -318,9 +312,6 @@ def run_mosaic(
         )
     )
 
-    # An all-singleton final partition means the local move accepted nothing:
-    # no realized structure, and materializing one centroid per node would be
-    # pure waste. Flat is the honest answer for exactly this case.
     if k_final >= n:
         return _flat_fallback(graph, prior)
 
@@ -435,12 +426,6 @@ def compute_delta_q_cpm(
     for off in range(start, end):
         j = indices[off]
         if j == node_idx:
-            # A self-loop is node i's own internal mass, not a link to "current
-            # community without i" — it belongs in k_i / sigma_tot (degree), not
-            # the links-to-community sums. At aggregated levels every merged
-            # internal edge becomes such a self-loop, so counting it here would
-            # over-state the cost of leaving and make super-nodes artificially
-            # sticky to their current community.
             continue
         w = data[off]
         comm_j = partition[j]
@@ -868,11 +853,6 @@ def _super_level_merge(
     _ = seed
     _ = max_iter
 
-    # Aggregate the inter-community weights ONCE (O(E)); every merge decision
-    # then reads the super-graph instead of rescanning all nodes per candidate
-    # pair. The previous shape — an O(n·d) scan per (ci, cj) pair with a full
-    # restart after every accepted merge — was quadratic-and-worse in the
-    # community count and unusable at corpus scale (thousands of communities).
     adj: dict[int, dict[int, float]] = {}
     sizes: dict[int, int] = {}
     for u in range(n):
@@ -894,8 +874,6 @@ def _super_level_merge(
         for ci in sorted(alive):
             if ci not in alive:
                 continue
-            # Only adjacent communities can gain edge mass from a merge; the
-            # best positive-ΔQ neighbor (ties break on the lower label) wins.
             best_dq = EPSILON
             best_cj = -1
             for cj, w_ij in sorted(adj.get(ci, {}).items()):
@@ -1216,10 +1194,6 @@ def multi_objective_gamma_tuner(
         s_ratio = float(compute_singleton_ratio(p_test))
         n_communities = int(len(np.unique(p_test)))
         connected_ok = bool(all_communities_connected(csr, p_test))
-        # Secondary criteria RANK candidates; only the modularity floor gates
-        # structure-vs-flat. A candidate clearing every secondary bar is
-        # preferred, but a strong-Q candidate that misses one must still beat
-        # flat — flat disables the community gate outright.
         hard_satisfied = (
             q >= targets["q_min"]
             and s_ratio < targets["singleton_ratio_max"]
@@ -1243,9 +1217,6 @@ def multi_objective_gamma_tuner(
                 best_gamma = gamma_f
 
     if not any_satisfied and candidate_stats:
-        # No candidate cleared every secondary bar: prefer the best composite
-        # among those with real structure (Q at/above the floor); fall back to
-        # the global best composite only when nothing reached the floor.
         structured = {
             g: candidate_scores[g]
             for g, st in candidate_stats.items()

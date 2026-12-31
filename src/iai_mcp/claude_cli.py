@@ -23,10 +23,6 @@ DAILY_QUOTA_BUDGET_PCT: float = 0.01
 WEEKLY_BUFFER_PCT: float = 0.07
 ESTIMATED_DAILY_TOKEN_CEILING: int = 1_000_000
 CREDENTIALS_PATH: Path = Path.home() / ".claude" / ".credentials.json"
-# On macOS, Claude Code stores OAuth credentials in the login Keychain rather
-# than CREDENTIALS_PATH, so the file is absent on a normal desktop-app /
-# `claude /login` setup. This generic-password item holds the same
-# `{"claudeAiOauth": {...}}` payload and is used as a fallback.
 KEYCHAIN_SERVICE: str = "Claude Code-credentials"
 BUDGET_STATE_KEY: str = "claude_budget"
 
@@ -39,14 +35,6 @@ _REQUIRED_SCOPE: str = "user:inference"
 
 
 def _read_keychain_credentials() -> dict | None:
-    """Best-effort read of Claude Code's macOS Keychain credentials item.
-
-    Claude Code on macOS keeps OAuth credentials in the login Keychain instead
-    of CREDENTIALS_PATH, so the file is absent on a normal desktop-app /
-    ``claude /login`` setup. The generic-password item holds the same
-    ``{"claudeAiOauth": {...}}`` payload. Returns None when unavailable
-    (non-macOS, item absent, or the user denies the Keychain prompt).
-    """
     if sys.platform != "darwin":
         return None
     try:
@@ -74,7 +62,6 @@ def verify_credentials_subscription() -> dict:
         except (OSError, json.JSONDecodeError) as exc:
             return {"ok": False, "reason": "credentials_unreadable", "error": str(exc)}
     else:
-        # macOS keeps credentials in the Keychain, not the JSON file.
         data = _read_keychain_credentials()
     if data is None:
         return {"ok": False, "reason": "credentials_file_missing"}
@@ -204,18 +191,13 @@ class BudgetTracker:
 
 
 def _ensure_user_identity(env: dict[str, str]) -> dict[str, str]:
-    """Fill USER/LOGNAME when the service-manager environment lacks them:
-    the claude CLI's OAuth refresh needs the user identity to reach the
-    login-Keychain credential item, and a launchd child without it fails
-    every call with a login/refresh error."""
     if env.get("USER") and env.get("LOGNAME"):
         return env
     try:
         import pwd
 
-        # Keychain ACLs grade against the EFFECTIVE uid.
         name = pwd.getpwuid(os.geteuid()).pw_name
-    except Exception:  # noqa: BLE001 -- identity fill is best-effort (non-POSIX)
+    except Exception:  # noqa: BLE001
         return env
     if not env.get("USER"):
         env["USER"] = name
@@ -236,33 +218,19 @@ def _scrubbed_env() -> dict[str, str]:
 
 
 def _bare_mode_enabled() -> bool:
-    """Whether to pass ``--bare`` to ``claude`` for consolidation calls.
-
-    ``--bare`` keeps the daemon's own ``claude -p`` calls from triggering hooks,
-    auto-memory, etc., and is the default. On some macOS setups (credentials in
-    the Keychain), ``claude --bare -p`` reports ``Not logged in`` while a plain
-    ``claude -p`` authenticates normally; such users can set
-    ``IAI_MCP_CLAUDE_BARE=0`` to drop the flag.
-    """
     val = os.environ.get("IAI_MCP_CLAUDE_BARE", "1").strip().lower()
     return val not in ("0", "false", "no", "off")
 
 
 def _resolve_claude_bin() -> str:
-    """Find the claude binary in environments that lack the user's PATH.
-
-    The daemon runs under the service manager (launchd/systemd) with a
-    minimal PATH, so a bare "claude" raises FileNotFoundError there while
-    the same call works from any shell. Resolution order: explicit
-    CLAUDE_BIN, the current PATH, then the standard install locations.
-    """
     import shutil
     from pathlib import Path
 
     explicit = os.environ.get("CLAUDE_BIN")
     if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("claude")
+        return os.path.abspath(explicit)
+    entries = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    found = shutil.which("claude", path=os.pathsep.join(filter(os.path.isabs, entries)))
     if found:
         return found
     for candidate in (
@@ -276,6 +244,10 @@ def _resolve_claude_bin() -> str:
     return "claude"
 
 
+def _neutral_subprocess_cwd() -> str:
+    return str(Path.home())
+
+
 def _build_cmd(prompt: str, model: str, *, bare: "bool | None" = None) -> list[str]:
     if bare is None:
         bare = _bare_mode_enabled()
@@ -283,9 +255,9 @@ def _build_cmd(prompt: str, model: str, *, bare: "bool | None" = None) -> list[s
     if bare:
         cmd.append("--bare")
     else:
-        # Without --bare the CLI runs the user's hooks; a daemon call must
-        # never fire them — a Stop hook feeding captures back into the
-        # store turns every nightly call into a memory write.
+        # Without --bare the CLI runs the user's hooks; a daemon call must never fire
+        # them — a Stop hook feeding captures back into the store turns every nightly
+        # call into a memory write.
         cmd += ["--settings", json.dumps({"disableAllHooks": True})]
     cmd += [
         "-p",
@@ -307,12 +279,6 @@ _NOT_LOGGED_IN_MARKER = "Not logged in"
 
 
 def _error_result_detail(stdout: bytes) -> str:
-    """The CLI's error text from a failed invocation's stdout JSON.
-
-    The real payload front-loads a large usage block, so a fixed-size
-    prefix of raw stdout can end before the result field — the error text
-    must come from the parsed field, not a truncation.
-    """
     try:
         data = json.loads(stdout or b"")
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -323,8 +289,6 @@ def _error_result_detail(stdout: bytes) -> str:
 
 
 def _bare_login_failure(result: dict) -> bool:
-    """A --bare invocation that cannot see the login (macOS Keychain
-    credentials) — the one failure shape the non-bare retry can cure."""
     if result.get("ok"):
         return False
     blob = " ".join(
@@ -348,7 +312,7 @@ async def _terminate_then_kill(proc, grace_sec: float) -> None:
             return
         try:
             await asyncio.wait_for(proc.wait(), timeout=KILL_WAIT_SEC)
-        except (asyncio.TimeoutError, Exception):  # noqa: BLE001 -- best-effort
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
             pass
 
 
@@ -357,9 +321,6 @@ async def invoke_claude_once(
     *,
     model: str = "haiku",
 ) -> dict:
-    """One claude call; a --bare attempt that reports "Not logged in"
-    (Keychain-credential setups never authenticate under --bare) retries
-    once without the flag — hooks stay disabled via --settings there."""
     bare = _bare_mode_enabled()
     result = await _invoke_claude_attempt(prompt, model, bare=bare)
     if bare and _bare_login_failure(result):
@@ -375,6 +336,8 @@ async def _invoke_claude_attempt(
     bare: bool,
 ) -> dict:
     env = _scrubbed_env()
+    neutral_cwd = _neutral_subprocess_cwd()
+    env["PWD"] = neutral_cwd
     cmd = _build_cmd(prompt, model, bare=bare)
 
     proc = await asyncio.create_subprocess_exec(
@@ -383,6 +346,7 @@ async def _invoke_claude_attempt(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        cwd=neutral_cwd,
     )
 
     try:
@@ -435,8 +399,8 @@ async def _invoke_claude_attempt(
         }
 
     if data.get("is_error"):
-        # A zero-exit error result must never flow onward as a success —
-        # its result text would be minted as a stored insight.
+        # A zero-exit error result must never flow onward as a success — its result text
+        # would be minted as a stored insight.
         return {
             "ok": False,
             "reason": "error_result",
@@ -457,7 +421,7 @@ async def _invoke_claude_attempt(
             BudgetTracker(state).disable_claude(
                 reason=f"api_billing_detected cost_usd={cost_usd}",
             )
-        except Exception:  # noqa: BLE001 -- tripwire must not re-raise
+        except Exception:  # noqa: BLE001
             pass
         return {
             "ok": False,
@@ -483,7 +447,6 @@ def invoke_claude_sync(
     model: str = "haiku",
     timeout_sec: float | None = None,
 ) -> dict:
-    """Synchronous variant; same --bare login fallback as invoke_claude_once."""
     bare = _bare_mode_enabled()
     result = _invoke_claude_attempt_sync(
         prompt, model, timeout_sec=timeout_sec, bare=bare,
@@ -504,17 +467,20 @@ def _invoke_claude_attempt_sync(
     bare: bool,
 ) -> dict:
     env = _scrubbed_env()
+    neutral_cwd = _neutral_subprocess_cwd()
+    env["PWD"] = neutral_cwd
     cmd = _build_cmd(prompt, model, bare=bare)
     wall = timeout_sec if timeout_sec is not None else CLAUDE_TIMEOUT_SEC
 
     try:
-        completed = subprocess.run(  # noqa: S603 -- argv list, no shell
+        completed = subprocess.run(  # noqa: S603
             cmd,
             input=b"",
             capture_output=True,
             env=env,
             timeout=wall,
             check=False,
+            cwd=neutral_cwd,
         )
     except subprocess.TimeoutExpired:
         return {
@@ -551,8 +517,8 @@ def _invoke_claude_attempt_sync(
         }
 
     if data.get("is_error"):
-        # A zero-exit error result must never flow onward as a success —
-        # its result text would be minted as a stored insight.
+        # A zero-exit error result must never flow onward as a success — its result text
+        # would be minted as a stored insight.
         return {
             "ok": False,
             "reason": "error_result",
@@ -573,7 +539,7 @@ def _invoke_claude_attempt_sync(
             BudgetTracker(state).disable_claude(
                 reason=f"api_billing_detected cost_usd={cost_usd}",
             )
-        except Exception:  # noqa: BLE001 -- tripwire must not re-raise
+        except Exception:  # noqa: BLE001
             pass
         return {
             "ok": False,

@@ -1,13 +1,3 @@
-"""Cursor hook wiring: core scripts plus a session-recall envelope wrapper.
-
-Cursor registers hooks in `~/.cursor/hooks.json`
-(`{"version": 1, "hooks": {"<event>": [{"command": ...}]}}`) and its hook
-payloads already carry `session_id` and `transcript_path`, so the core
-capture scripts run unchanged. Only session-start injection needs the
-wrapper: Cursor expects `{"additional_context": ...}` on stdout, not raw
-markdown. `beforeSubmitPrompt` cannot inject, so per-turn recall is not
-wired on this host — the working-tier slice would be silently discarded.
-"""
 from __future__ import annotations
 
 import json
@@ -47,8 +37,7 @@ def _cursor_paths() -> "tuple[Path, Path]":
 
 
 def _load_hooks_json(path: Path) -> "dict | None":
-    """None means the file exists but is unreadable/unparseable — callers
-    must refuse to rewrite it, or foreign entries would be silently lost."""
+    """None means the file exists but is unreadable/unparseable — callers must refuse to rewrite it, or foreign entries would be silently lost."""
     if not path.exists():
         return {}
     try:

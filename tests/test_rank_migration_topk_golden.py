@@ -1,24 +1,3 @@
-"""Golden top-k over the synthetic production-shaped cue set.
-
-Records today's ranker's top-k (k=10) for every cue in the synthetic corpus
-(``tests/_synthetic_cue_corpus``) and asserts the current ranker still
-matches it, tie-tolerantly, using the same comparator the recall-scoring
-differential harness already ships (``tests/test_exact_authority_index.py``).
-
-Record identity is a POSITION in the corpus build order, never the raw
-per-run UUID: ``build_corpus_records`` mints a fresh ``uuid4()`` per record on
-every call, so a golden keyed on raw ids could never replay against a later
-run's freshly-built corpus. The topic/sentence iteration order is a static
-list, so positional identity is stable across runs and across processes.
-
-A missing golden file is a hard failure, not a silent re-record: set
-``IAI_MCP_RECORD_RANK_GOLDEN=1`` to intentionally (re-)record
-``tests/data/rank_migration_topk_golden.json``, otherwise the test always
-only asserts. Without that gate, a missing file on some future (e.g.
-post-retirement) tree would regenerate the golden from whatever ranker is
-current and pass trivially -- exactly the failure mode this file exists to
-catch.
-"""
 from __future__ import annotations
 
 import json
@@ -67,16 +46,6 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 
 
 def _freeze_age_penalty(monkeypatch: pytest.MonkeyPatch, records: list) -> None:
-    """Freeze the one clock-reading score term to an anchor derived from the
-    corpus's OWN timestamps, never `datetime.now()` at test-setup time: the
-    gap between corpus-build time and freeze time is itself wall-clock
-    dependent (embedder cache warmth, host load), and at this comparator's
-    1e-6 tolerance a multi-second gap is large enough to flip a near-tied
-    score pair -- observed directly this session (`expected=0.750904
-    got=0.750903`, diff `1.0000000000287557e-06`, over tol by one ULP-scale
-    step). Anchoring to the corpus's own max `created_at` makes every age
-    delta a pure function of the corpus in hand, reproducible independent of
-    how long the build took."""
     frozen_now = max(r.created_at for r in records)
 
     def _frozen(created_at: datetime) -> float:
@@ -99,7 +68,6 @@ def _build_store_and_labels(
 
     embedder = Embedder()
     records = build_corpus_records(seed=_SEED, embedder=embedder)
-    # Positional label -- stable across runs; the raw uuid4() id is not.
     id_to_label = {str(rec.id): idx for idx, rec in enumerate(records)}
 
     store = MemoryStore(path=tmp_path / "store")
@@ -146,11 +114,6 @@ def _load_or_record_golden(actual: "dict[str, list]") -> "dict[str, list]":
     if _GOLDEN_PATH.exists():
         with _GOLDEN_PATH.open("r", encoding="utf-8") as fh:
             return json.load(fh)
-    # Absence must never silently re-record against whatever tree happens to
-    # be checked out -- a missing file on the post-retirement tree would
-    # otherwise regenerate the golden from the CANDIDATE ranker and pass
-    # trivially, defeating the whole point of a frozen before-number. Opt in
-    # explicitly to (re-)record.
     if os.environ.get(_RECORD_ENV_VAR) != "1":
         raise AssertionError(
             f"golden file absent at {_GOLDEN_PATH}; set {_RECORD_ENV_VAR}=1 "
@@ -164,19 +127,12 @@ def _load_or_record_golden(actual: "dict[str, list]") -> "dict[str, list]":
 
 
 def _assert_no_owner_store_content(golden: "dict[str, list]") -> None:
-    """The committed golden is over the synthetic corpus only: every label is
-    a small non-negative int (a corpus position), never a real UUID/string
-    surface, so the file cannot leak owner store content. Folded into the
-    single test below (not a standalone test) so it never depends on
-    execution order against the record-or-load step."""
     assert golden, "golden file must not be empty"
     for entry in golden.values():
         assert isinstance(entry["cue_text"], str)
         for label, score in entry["top_k"]:
             assert isinstance(label, int) and label >= 0
             assert isinstance(score, (int, float))
-            # A UUID string would never parse as int -- structural guard that
-            # a future edit cannot silently swap positional labels for ids.
             with pytest.raises(ValueError):
                 UUID(str(label))
 

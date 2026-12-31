@@ -1,13 +1,5 @@
-//! Verbatim byte round-trip checks for the record codec.
-//!
-//! The stored blob is opaque ciphertext from the engine's view. These checks
-//! prove that a blob is returned byte-for-byte: embedded NUL bytes, multi-byte
-//! UTF-8 (emoji, CJK), right-to-left marks, and trailing whitespace all survive
-//! an encode/decode round-trip with raw-slice equality.
-
 use lillibrain::codec::{decode_record, encode_record, Value};
 
-/// Encode a single blob column, decode it, and return the recovered bytes.
 fn blob_roundtrip(payload: &[u8]) -> Vec<u8> {
     let enc = encode_record(&[Value::Blob(payload.to_vec())]);
     let (dec, consumed) = decode_record(&enc, 0).unwrap();
@@ -39,7 +31,6 @@ fn blob_with_cjk_is_verbatim() {
 
 #[test]
 fn blob_with_rtl_marks_is_verbatim() {
-    // Arabic + Hebrew interleaved with explicit RTL/LTR override marks.
     let payload = "\u{202B}مرحبا\u{200F}שלום\u{202C}world".as_bytes();
     assert_eq!(blob_roundtrip(payload), payload);
 }

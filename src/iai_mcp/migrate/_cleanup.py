@@ -71,8 +71,6 @@ def cleanup_schema_duplicates(
         keepers.append(recs_sorted[0])
         duplicates.extend(recs_sorted[1:])
 
-    # Noise schemas: a pattern referencing an idem hash can never generalize
-    # past its one record — prune them regardless of duplication.
     noise: list[MemoryRecord] = []
     pruned_ids = {d.id for d in duplicates}
     keeper_ids = {k.id for k in keepers}
@@ -226,14 +224,6 @@ def cleanup_idem_duplicates(
     apply: bool = False,
     store_path: "Path | None" = None,
 ) -> dict:
-    """Collapse live records sharing one idempotency key down to the earliest.
-
-    The idem tag is the exact-key identity of a captured turn; two live
-    records with the same key are the same event stored twice (historical
-    check-then-insert races and tag-index holes). The keeper is the earliest
-    copy; the rest are tombstoned — content is preserved byte-identical in
-    the keeper, so the verbatim invariant holds.
-    """
     import json as _json
     import shutil
     from datetime import datetime, timezone
@@ -290,17 +280,17 @@ def cleanup_idem_duplicates(
                 log.warning("idem dedup tombstone failed for %s: %s", rid, exc)
         try:
             store._invalidate_corpus_count("active")
-        except Exception:  # noqa: BLE001 -- count cache refresh is best-effort
+        except Exception:  # noqa: BLE001
             pass
         _inv_x = getattr(store, "invalidate_exact_index", None)
         if callable(_inv_x):
-            _inv_x()  # no-raise contract; see MemoryStore.invalidate_exact_index
+            _inv_x()
         buf = getattr(store, "_recency_buffer", None)
         if buf is not None:
             for rid in tombstoned_ids:
                 try:
                     buf.evict(str(rid))
-                except Exception as exc:  # noqa: BLE001 -- eviction is best-effort
+                except Exception as exc:  # noqa: BLE001
                     log.debug("recency buffer evict failed for %s: %s", rid, exc)
 
     summary = {
@@ -324,8 +314,6 @@ def cleanup_idem_duplicates(
 
 
 CONSOLIDATION_BACKFILL_OVERSIZE = 200
-"""Communities past this size are never claimed wholesale — mirrors the
-minting-side oversize skip (mega-clusters are stamped, not compressed)."""
 
 _BACKFILL_BATCH = 500
 
@@ -336,16 +324,6 @@ def backfill_consolidated_edges(
     apply: bool = False,
     store_path: "Path | None" = None,
 ) -> dict:
-    """Re-link live semantic summaries to their source moments.
-
-    A summary's consolidated_from edges are its coverage ledger; historical
-    edge loss left old summaries anchored to a fraction of their cluster.
-    Expansion is structural only: a summary anchored by at least one
-    surviving edge into a community claims that community's remaining live
-    episodic members. Summaries with zero surviving anchors are counted but
-    never guessed at — they re-cover naturally when their cluster re-mints
-    and dedup-folds into them.
-    """
     import shutil
     from datetime import datetime, timezone
 
@@ -370,8 +348,6 @@ def backfill_consolidated_edges(
             "SELECT src, dst FROM edges WHERE edge_type = 'consolidated_from'"
         ).fetchall()
 
-    # Edge rows carry no direction (pair order is canonicalized on write) —
-    # the summary side is identified by tier, never by column.
     anchors_of: dict[str, set[str]] = {}
     for row in edge_rows:
         a, b = str(row["src"]), str(row["dst"])

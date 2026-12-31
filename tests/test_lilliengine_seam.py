@@ -1,17 +1,3 @@
-"""The Hippo storage-connection seam routes to the Rust engine under the driver flag.
-
-Asserts that ``_open_storage_connection`` returns the Rust ``engine.Connection``
-when ``LILLI_STORAGE_DRIVER=lilli`` (Shape 1), that the connection is registered
-so the daemon-down raw path resolves it and calls ``raw_conn(read_only=)`` on it,
-that a read-only raw adapter blocks writes with the stdlib error, that the
-default stdlib branch still returns a ``sqlite3.Connection``, and that the Python
-``LilliBrainConnection`` stays intact as the parity reference.
-
-Also asserts that a registry-hit read-only open uses a dedicated lock-free handle
-(``engine.Connection.open_read_only``) rather than borrowing the live writer
-connection's shared mutex — so a heavy read scan does not contend with the
-writer during concurrent operation.
-"""
 from __future__ import annotations
 
 import os
@@ -99,14 +85,6 @@ def test_lillibrain_connection_stays_intact():
 
 
 def test_get_lilli_raw_conn_ro_registry_hit_uses_dedicated_open_read_only(lilli_driver):
-    """A registry-hit read-only open must use a dedicated lock-free engine handle.
-
-    When the store's writer connection is live in the registry, calling
-    get_lilli_raw_conn with read_only=True must open an independent connection
-    via engine.Connection.open_read_only — NOT borrow the shared writer handle
-    via conn.raw_conn(read_only=True).  That distinction eliminates mutex
-    contention between a long read scan and concurrent writer operations.
-    """
     from iai_mcp_native import engine as _engine
 
     import iai_mcp.lillibrain.connection as _conn_mod
@@ -115,7 +93,6 @@ def test_get_lilli_raw_conn_ro_registry_hit_uses_dedicated_open_read_only(lilli_
         get_lilli_raw_conn,
     )
 
-    # Open a store so the path is registered (live writer in the registry).
     path = _path()
     writer_conn, _owns = _open_storage_connection(path, embed_dim=384, cached_statements=128)
     writer_conn.execute("CREATE TABLE t (id TEXT PRIMARY KEY)")
@@ -130,9 +107,6 @@ def test_get_lilli_raw_conn_ro_registry_hit_uses_dedicated_open_read_only(lilli_
         open_ro_called.append(p)
         return real_open_read_only(p, flags)
 
-    # Intercept get_lilli_engine_conn to return a proxy that records raw_conn
-    # calls — the Rust extension type's raw_conn is read-only and cannot be
-    # monkey-patched directly, so the proxy wraps it at the Python layer.
     real_get_lilli_engine_conn = _conn_mod.get_lilli_engine_conn
 
     def spying_get_lilli_engine_conn(p: str):
@@ -141,13 +115,6 @@ def test_get_lilli_raw_conn_ro_registry_hit_uses_dedicated_open_read_only(lilli_
             return None
 
         class _WriterProxy:
-            """Transparent proxy around the writer engine connection.
-
-            Forwards every attribute access to the underlying Rust object and
-            records whether raw_conn is invoked with read_only=True, which is
-            the writer-mutex-sharing path this test must rule out.
-            """
-
             def raw_conn(self, *, read_only: bool = False):
                 if read_only:
                     writer_raw_conn_called_ro.append(True)
@@ -170,15 +137,12 @@ def test_get_lilli_raw_conn_ro_registry_hit_uses_dedicated_open_read_only(lilli_
     assert isinstance(raw, _OwnedEngineRawConn), (
         "registry-hit RO must return _OwnedEngineRawConn (dedicated open)"
     )
-    # The dedicated open_read_only path must have been called.
     assert open_ro_called, (
         "engine.Connection.open_read_only was not called on registry-hit read_only=True"
     )
-    # The writer's raw_conn must NOT have been called with read_only=True.
     assert not writer_raw_conn_called_ro, (
         "writer conn.raw_conn(read_only=True) was called — this shares the writer mutex"
     )
-    # The returned adapter must still read committed rows correctly.
     rows = raw.execute("SELECT id FROM t").fetchall()
     assert len(rows) == 1
     assert rows[0]["id"] == "hello"

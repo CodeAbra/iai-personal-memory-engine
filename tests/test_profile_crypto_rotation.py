@@ -1,11 +1,3 @@
-"""Durability of the encrypted profile blob across a key-file rotation and
-the recover-prior-key path.
-
-Assertions read the decrypted blob or the raw ``_hippo_meta`` row directly --
-never through ``profile_get``, which returns a registry default and would
-make "the blob rotated" indistinguishable from "the blob never existed".
-"""
-
 from __future__ import annotations
 
 import os
@@ -64,11 +56,6 @@ def _minimal_record(literal: str, embedding: list[float] | None = None) -> Memor
     )
 
 
-# ---------------------------------------------------------------------------
-# 1. Rotation round-trip -- pins and knobs decrypt under the new key.
-# ---------------------------------------------------------------------------
-
-
 def test_reencrypt_profile_blob_round_trips_through_a_rotation(tmp_path) -> None:
     store = MemoryStore(path=tmp_path)
     knobs = {"literal_preservation": "loose", "monotropism_depth": {"alice": 0.7}}
@@ -85,11 +72,10 @@ def test_reencrypt_profile_blob_round_trips_through_a_rotation(tmp_path) -> None
 
     raw = _read_raw_meta(store)
     assert is_encrypted(raw)
-    # the row must open under the NEW key -- old_key must no longer work
     try:
         decrypt_field(raw, old_key, associated_data=b"profile_state")
         old_key_still_opens = True
-    except Exception:  # noqa: BLE001 -- any failure proves the old key is dead
+    except Exception:  # noqa: BLE001
         old_key_still_opens = False
     assert not old_key_still_opens, "re-encrypted blob must not open under the retired key"
 
@@ -100,12 +86,6 @@ def test_reencrypt_profile_blob_round_trips_through_a_rotation(tmp_path) -> None
     assert blob["pins"] == pins
 
 
-# ---------------------------------------------------------------------------
-# 2. A blob no supplied key opens is left byte-identical and reported
-#    stranded -- the ciphertext must never be overwritten with a placeholder.
-# ---------------------------------------------------------------------------
-
-
 def test_reencrypt_profile_blob_leaves_unopenable_blob_untouched(tmp_path) -> None:
     store = MemoryStore(path=tmp_path)
     save_profile_state(
@@ -114,8 +94,6 @@ def test_reencrypt_profile_blob_leaves_unopenable_blob_untouched(tmp_path) -> No
     raw_before = _read_raw_meta(store)
     assert is_encrypted(raw_before)
 
-    # simulate the pre-fix gap: the key file rotates but the blob is never
-    # re-encrypted, so it strands under the retired key
     new_key = store._crypto_key_wrapper.rotate()
     store._crypto_key = new_key
 
@@ -136,13 +114,6 @@ def test_reencrypt_profile_blob_reports_absent_for_missing_row(tmp_path) -> None
     assert _read_raw_meta(store) is None
 
 
-# ---------------------------------------------------------------------------
-# 3. The save-guard sidecars an unreadable blob instead of destroying it --
-#    exercised from the rotation angle: the blob strands under a retired
-#    key exactly as it would after an unrotated `cmd_crypto_rotate`.
-# ---------------------------------------------------------------------------
-
-
 def test_save_guard_sidecars_a_blob_stranded_by_a_rotation_gap(tmp_path) -> None:
     from iai_mcp.events import query_events
     from iai_mcp.lilli.profile.persistence import PROFILE_META_ORPHAN_KEY
@@ -154,8 +125,6 @@ def test_save_guard_sidecars_a_blob_stranded_by_a_rotation_gap(tmp_path) -> None
 
     new_key = store._crypto_key_wrapper.rotate()
     store._crypto_key = new_key
-    # the blob is left under the retired key -- the profile_state row is
-    # now unreadable under the current key, matching the pre-fix gap
 
     assert (
         save_profile_state(store, knobs={"masking_off": True}, posterior={}, pins={})
@@ -179,13 +148,6 @@ def test_save_guard_sidecars_a_blob_stranded_by_a_rotation_gap(tmp_path) -> None
     assert blob["knobs"]["masking_off"] is True
 
 
-# ---------------------------------------------------------------------------
-# 4. The recover-prior-key path re-keys the blob on the real
-#    needs_prior == 0 scenario: records already decrypt under the current
-#    key, only the profile blob strands under a retained generation.
-# ---------------------------------------------------------------------------
-
-
 def test_recover_prior_key_rekeys_profile_blob_on_needs_prior_zero(tmp_path: Path) -> None:
     root = tmp_path / "recover-profile"
     root.mkdir()
@@ -205,8 +167,6 @@ def test_recover_prior_key_rekeys_profile_blob_on_needs_prior_zero(tmp_path: Pat
     os.chmod(kpath, 0o600)
     store_b = MemoryStore(path=root, user_id="default")
 
-    # a record written under the NEW key file -- it is already current, so
-    # the record-level pre-check finds nothing needing the prior key
     rec = _minimal_record("alice-recover-control")
     store_b.insert(rec)
     flush_record_buffer(store_b)
@@ -228,12 +188,6 @@ def test_recover_prior_key_rekeys_profile_blob_on_needs_prior_zero(tmp_path: Pat
     assert blob is not None
     assert blob["knobs"] == knobs
     assert blob["pins"] == pins
-
-
-# ---------------------------------------------------------------------------
-# 5-6. Wiring: a full `cmd_crypto_rotate` run must actually call the helper
-#    -- deleting the wiring (not just the helper) must fail these.
-# ---------------------------------------------------------------------------
 
 
 def test_cmd_crypto_rotate_carries_profile_blob_to_new_key(tmp_path, monkeypatch, capsys) -> None:
@@ -289,9 +243,6 @@ def test_cmd_crypto_rotate_reports_stranded_profile_and_keeps_sidecar(
     raw_before = _read_raw_meta(store_a)
     del store_a
 
-    # the key file rotates to a fresh generation WITHOUT re-encrypting the
-    # blob -- an untracked prior generation the sidecar never retained,
-    # reproducing a blob stranded from an earlier rotation
     key_b = secrets.token_bytes(32)
     key_path.write_bytes(key_b)
     os.chmod(key_path, 0o600)

@@ -1,8 +1,3 @@
-"""The live-state block delivers unconditionally under every wake depth,
-including minimal -- no depth gate suppresses the current focal goal or the
-immediate next action.
-"""
-
 from __future__ import annotations
 
 import pytest

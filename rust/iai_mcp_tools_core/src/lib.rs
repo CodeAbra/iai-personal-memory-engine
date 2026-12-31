@@ -1,10 +1,3 @@
-//! iai_mcp_tools_core -- brain-independent whole-file lexical search engine.
-//!
-//! Owns its own on-disk segment format, tokenizer, and BM25 ranking, copied
-//! by shape (never by dependency) from iai_mcp_vec_core/iai_mcp_rank_core so
-//! this crate carries zero link-time coupling to any brain crate. Ships as
-//! its own cdylib wheel module, mounted independently of iai_mcp_native.
-
 mod ast_compaction;
 mod ast_index;
 mod ast_segment;
@@ -40,9 +33,6 @@ use pyo3::exceptions::PyRuntimeError;
 #[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
 
-/// Tokenizes every given path's content into ONE new immutable segment
-/// and publishes it under `store_root`, appending to (never overwriting)
-/// whatever segments are already there.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn index_paths(store_root: String, paths: Vec<String>) -> PyResult<()> {
@@ -51,9 +41,6 @@ fn index_paths(store_root: String, paths: Vec<String>) -> PyResult<()> {
     index::append_batch(&store_root, &paths).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Loads every active segment under `store_root` and returns up to `k`
-/// (path, score) hits ranked by summed BM25 read through the resident
-/// global term-stat table, highest score first.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn search(store_root: String, query: String, k: usize) -> PyResult<Vec<(String, f64)>> {
@@ -61,12 +48,6 @@ fn search(store_root: String, query: String, k: usize) -> PyResult<Vec<(String, 
     index::search(&store_root, &query, k).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Returns `(n_files, generation)` for the whole-file manifest under
-/// `store_root`, read fresh off disk on every call -- never cached, never
-/// re-derived by counting segments. `n_files` is `file_index.len()`: files
-/// ever indexed and not since tombstoned/superseded by a re-index -- NOT
-/// necessarily files still present on disk (a path deleted without a
-/// re-index still counts; neither this nor compaction checks disk state).
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn manifest_stats(store_root: String) -> PyResult<(u64, u64)> {
@@ -74,10 +55,6 @@ fn manifest_stats(store_root: String) -> PyResult<(u64, u64)> {
     index::manifest_stats(&store_root).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Same ranking as `search`, plus `(n_files, generation)` read off the
-/// SAME manifest load the hits came from -- callers that must pair a
-/// scope claim with these exact hits (never a second, independently-timed
-/// manifest read) use this instead of `search` + `manifest_stats`.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn search_with_scope(store_root: String, query: String, k: usize) -> PyResult<(Vec<(String, f64)>, u64, u64)> {
@@ -85,15 +62,6 @@ fn search_with_scope(store_root: String, query: String, k: usize) -> PyResult<(V
     index::search_with_scope(&store_root, &query, k).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Scans every given path's Python def/class lines into ONE new immutable
-/// symbol segment and publishes it under `store_root` (the symbol lane's
-/// own subdir), appending to whatever symbol segments are already there.
-/// The symbol lane reads each batch file once for its own build -- it does
-/// not touch the frozen whole-file `Segment::build` signature. A single-
-/// read fan-out (read each batch file's bytes once and feed BOTH the
-/// whole-file tokenizer and the symbol scanner) is the durable follow-up
-/// optimization, deferred here because it would require touching that
-/// frozen signature.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn index_symbols(store_root: String, paths: Vec<String>) -> PyResult<()> {
@@ -103,9 +71,6 @@ fn index_symbols(store_root: String, paths: Vec<String>) -> PyResult<()> {
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Loads every active symbol segment under `store_root` and returns up to
-/// `k` (path, score) hits ranked by the exact-name/kind tier, Def-owning
-/// files ranked above Unknown-mention files.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn search_symbol(store_root: String, query: String, k: usize) -> PyResult<Vec<(String, f64)>> {
@@ -114,9 +79,6 @@ fn search_symbol(store_root: String, query: String, k: usize) -> PyResult<Vec<(S
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Returns `(n_files, generation)` for the symbol manifest under
-/// `store_root` -- the symbol lane's OWN manifest, independent of the
-/// whole-file lane's.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn symbol_manifest_stats(store_root: String) -> PyResult<(u64, u64)> {
@@ -124,8 +86,6 @@ fn symbol_manifest_stats(store_root: String) -> PyResult<(u64, u64)> {
     symbol_index::manifest_stats(&store_root).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Symbol-lane counterpart of `search_with_scope` -- same single-load
-/// rationale, the symbol store's own manifest.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn search_symbol_with_scope(store_root: String, query: String, k: usize) -> PyResult<(Vec<(String, f64)>, u64, u64)> {
@@ -134,20 +94,6 @@ fn search_symbol_with_scope(store_root: String, query: String, k: usize) -> PyRe
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Indexes `paths` into BOTH lanes in the fixed lockstep write order:
-/// the whole-file lane publishes first (its own atomic rename), then the
-/// symbol lane (its own atomic rename) -- never the reverse. Each lane's
-/// manifest carries its own generation counter, incremented on every
-/// publish; the two lanes have INDEPENDENT doc-slot spaces (different
-/// corpora -- whole files vs symbol names), so no consumer ever joins
-/// postings across the two lanes and a torn cross-lane read is impossible
-/// by construction. The generation stamp is therefore a skew DETECTOR (a
-/// caller that reads both lanes can observe a batch skew after a crash
-/// between the two publishes), never a cross-lane joiner. A crash after
-/// the whole-file publish but before the symbol publish leaves the
-/// symbol lane exactly one batch behind -- loadable and untorn (its own
-/// publish is atomic) -- and the next call to this function converges
-/// both lanes to the same batch.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn index_both(store_root: String, symbol_store_root: String, paths: Vec<String>) -> PyResult<()> {
@@ -161,13 +107,6 @@ fn index_both(store_root: String, symbol_store_root: String, paths: Vec<String>)
     Ok(())
 }
 
-/// Indexes `paths` into all THREE lanes in the fixed lockstep write
-/// order: whole-file, then symbol, then xref -- extends `index_both`'s
-/// skew-detector-not-joiner posture by one more publish, never reorders
-/// the first two. Each lane's own atomic rename keeps a crash mid-
-/// sequence loadable and untorn; a subsequent call converges all three
-/// lanes to the same batch. `index_both` is kept as-is for callers that
-/// only need the first two lanes.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn index_all(
@@ -189,10 +128,6 @@ fn index_all(
     Ok(())
 }
 
-/// Scans exactly the given paths for the one recognized cross-file
-/// import shape and publishes ONE new immutable edge segment under
-/// `store_root` (the xref lane's own subdir, never the whole-file or
-/// symbol store roots).
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn index_xref(store_root: String, paths: Vec<String>) -> PyResult<()> {
@@ -202,12 +137,6 @@ fn index_xref(store_root: String, paths: Vec<String>) -> PyResult<()> {
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Runs the whole-file BM25 search over `store_root`, then looks up every
-/// file the xref lane under `xref_store_root` links to a hit. A base hit
-/// is never evicted or reordered by injection: the result holds up to `k`
-/// (path, score) pairs when nothing was injected, and may hold more than
-/// `k` when at least one file was injected, since injected rows are
-/// appended after every base hit rather than displacing one.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn search_xref(
@@ -222,9 +151,6 @@ fn search_xref(
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Maps an edge's `XrefKind` to the lowercase label the Python glue and
-/// every downstream response render -- the sole conversion point, so a
-/// future `XrefKind` variant is caught here at compile time.
 #[cfg(feature = "extension-module")]
 fn xref_kind_label(kind: xref_scan::XrefKind) -> &'static str {
     match kind {
@@ -234,10 +160,6 @@ fn xref_kind_label(kind: xref_scan::XrefKind) -> &'static str {
     }
 }
 
-/// From-symbol reverse lookup: every edge (Import or Call, resolved or
-/// not) whose reference name is `name`, exhaustive over every currently
-/// loaded xref segment under `xref_store_root` -- no top-k truncation.
-/// Each row is `(from_path, to_path_or_none, kind_label)`.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn definitions_for_reference(
@@ -256,12 +178,6 @@ fn definitions_for_reference(
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Scans every file in the whole-file manifest under `store_root` for the
-/// exact byte sequence `literal` -- no case-folding, no tokenizer, no
-/// regex. Returns `(hits, files_scanned, files_unreadable, files_truncated,
-/// n_files, generation)`; `hits` is (absolute path, 1-based first-match
-/// line). See `exact_scan::scan`'s doc for the three-way per-file bucket
-/// accounting this proof-of-absence depends on.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn scan_literal(
@@ -281,35 +197,18 @@ fn scan_literal(
     ))
 }
 
-/// The literal scanner's per-file bounded-read cap, in bytes -- the SAME
-/// constant `snippet::extract_snippet` reuses for its own bounded re-read
-/// (`snippet::MAX_SNIPPET_READ_BYTES`), never a second cap invented for
-/// this lane. Exposed so Python can assert it stays >= the index-time
-/// admission cap (`study.STUDY_DIR_MAX_FILE_BYTES`) as a live regression
-/// guard, rather than mirroring the value as a second, driftable constant.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn literal_scan_read_cap_bytes() -> u64 {
     snippet::MAX_SNIPPET_READ_BYTES
 }
 
-/// One file's already-`ast.parse`d facts, deserialized from the JSON
-/// `ast_facts.py` hands across this seam -- mirrors `session_capture`'s
-/// own `hook_json: String` + `serde_json::from_str` pattern. Rust never
-/// parses Python source; it only shapes and persists what Python already
-/// walked.
 #[cfg(feature = "extension-module")]
 #[derive(serde::Deserialize)]
 struct AstFactsInput {
     files: Vec<ast_segment::FileFacts>,
 }
 
-/// Publishes ONE new AST fact segment under `ast_store_root` (the AST
-/// lane's own subdir, never the whole-file/symbol/xref store roots) from
-/// `facts_json`. Called as a 4th step AFTER the Python-side
-/// `iai_mcp.tools.index_all` wrapper's Rust `index_all` call returns --
-/// Python must run `ast.parse` before this seam is ever reached, so this
-/// publish cannot be folded into the 3-lane `index_all` above.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn index_ast_facts(store_root: String, facts_json: String) -> PyResult<()> {
@@ -319,12 +218,6 @@ fn index_ast_facts(store_root: String, facts_json: String) -> PyResult<()> {
     ast_index::append_batch(&root, input.files).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Returns the subset of `paths` whose current content hash is absent
-/// from or differs from the AST manifest's own `file_index` -- the
-/// pre-`ast.parse` staleness gate. A path is compared by exact string
-/// equality against `file_index`'s keys (the same already-resolved
-/// absolute-path form the Python glue always hands in), never re-derived
-/// or normalized here.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn stale_paths(ast_store_root: String, paths: Vec<String>) -> PyResult<Vec<String>> {
@@ -332,9 +225,6 @@ fn stale_paths(ast_store_root: String, paths: Vec<String>) -> PyResult<Vec<Strin
     ast_index::stale_paths(&root, &paths).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// `(n_files, generation)` for the AST manifest under `ast_store_root`,
-/// read fresh off disk on every call -- mirrors `manifest_stats` (the
-/// whole-file lane's own accessor).
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn ast_manifest_stats(ast_store_root: String) -> PyResult<(u64, u64)> {
@@ -342,13 +232,6 @@ fn ast_manifest_stats(ast_store_root: String) -> PyResult<(u64, u64)> {
     ast_index::manifest_stats(&root).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Looks up `name` as referenced from `from_path` against the AST lane's
-/// own manifest, read fresh from disk. Returns `(status, path, line)`:
-/// `status` is one of `"resolved"`/`"unresolved"`/`"not_indexed"`/
-/// `"parse_error"` -- never a silent empty. `path`/`line` are set only
-/// when `status == "resolved"`. The Python glue additionally computes
-/// `"unsupported_language"` before this is ever called, for a
-/// non-Python `from_path`.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn goto_definition(
@@ -369,14 +252,6 @@ fn goto_definition(
     })
 }
 
-/// Reverse of `goto_definition`: every reference to `name` defined in
-/// `def_path`, against the AST lane's own manifest, read fresh from
-/// disk. Returns `(status, rows)`: `status` is one of `"hits"`/
-/// `"no_references"`/`"not_indexed"`/`"parse_error"` -- never a silent
-/// empty. `rows` holds `(path, row_status)` pairs, `row_status` one of
-/// `"resolved"`/`"unresolved"`, populated only when `status == "hits"`.
-/// The Python glue additionally computes `"unsupported_language"` before
-/// this is ever called, for a non-Python `def_path`.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn find_references(
@@ -406,10 +281,6 @@ fn find_references(
     })
 }
 
-/// Classifies `hook_json` and, if it maps to a category, appends the
-/// resulting event to the session's own JSONL file under `store_root`. A
-/// hook payload that classify rejects (unmatched or malformed) is a no-op,
-/// never an error.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn session_capture(store_root: String, hook_json: String) -> PyResult<()> {
@@ -424,9 +295,6 @@ fn session_capture(store_root: String, hook_json: String) -> PyResult<()> {
     Ok(())
 }
 
-/// Returns every matching event in `session_id`'s file as its raw JSONL
-/// line, for the Python side to `json.loads`. An invalid `session_id`
-/// yields an empty list, never an error.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (store_root, session_id, substring=None, category=None, since=None, until=None))]
@@ -453,8 +321,6 @@ fn session_query(
         .collect()
 }
 
-/// Loads every event in `session_id`'s file (the I/O lives here, in the
-/// pyfunction) and renders it through the pure `build_snapshot`.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn session_snapshot(store_root: String, session_id: String) -> PyResult<String> {
@@ -464,10 +330,6 @@ fn session_snapshot(store_root: String, session_id: String) -> PyResult<String> 
     Ok(session::snapshot::build_snapshot(&events))
 }
 
-/// No I/O: deserializes `events_json` (one JSON array of event objects, the
-/// same shape `session_query` returns) and renders it directly through the
-/// pure `build_snapshot` -- lets the Python side test the snapshot builder
-/// against an in-memory fixture without touching a store.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn session_snapshot_from_events(events_json: String) -> PyResult<String> {
@@ -476,11 +338,6 @@ fn session_snapshot_from_events(events_json: String) -> PyResult<String> {
     Ok(session::snapshot::build_snapshot(&events))
 }
 
-/// Rebuilds the tools-owned exact-cosine vector segment under `store_root`
-/// from `vectors`/`paths`/`truncated_flags` (row-aligned, same length).
-/// Unlike the lexical/symbol/xref lanes this OVERWRITES the store's single
-/// segment on every call -- there is no append-per-batch segment set for
-/// this lane, see vec_index's module doc.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn index_vectors(
@@ -494,13 +351,6 @@ fn index_vectors(
         .map_err(PyRuntimeError::new_err)
 }
 
-/// Loads the tools-owned exact-cosine vector segment under `store_root`
-/// and returns up to `k` (path, score) hits ranked by cosine similarity,
-/// highest first. `query_vector` arrives pre-embedded from the caller --
-/// this function never touches the brain embedder. A missing store
-/// returns an empty result; a store built at a different embedding
-/// dimension raises instead of silently returning empty (see
-/// vec_index::search_vector's module doc).
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn search_vector(
@@ -512,10 +362,6 @@ fn search_vector(
     vec_index::search_vector(&store_root, &query_vector, k).map_err(PyRuntimeError::new_err)
 }
 
-/// Re-reads `path` (already a path a prior search hit returned -- never a
-/// raw query-supplied path) and returns the bounded matching-line window:
-/// `(line_start_1based, line_end_1based, snippet_text, elided_lines)`. See
-/// `snippet::extract_snippet`'s doc for the selection and bounding rules.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn extract_snippet(
@@ -527,19 +373,12 @@ fn extract_snippet(
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// RRF (K=60) combine over `lanes` -- each lane already rank-ordered
-/// (index 0 == rank 1) and pre-normalized by the caller to the same join
-/// key. Pure function, no I/O; see fusion's module doc for the dedup-
-/// and-sum contract.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 fn rrf_merge(lanes: Vec<Vec<String>>) -> Vec<(String, f64)> {
     fusion::rrf_merge(&lanes)
 }
 
-/// True when `base_fused`'s top score is weak -- below `threshold`, or
-/// the module's default when `threshold` is omitted. `base_fused` must
-/// already be sorted by score descending (the `rrf_merge` contract).
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (base_fused, threshold=None))]

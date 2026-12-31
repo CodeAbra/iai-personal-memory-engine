@@ -1,5 +1,3 @@
-"""Response DTO serializers (hit/payload -> JSON dict)."""
-
 from __future__ import annotations
 
 

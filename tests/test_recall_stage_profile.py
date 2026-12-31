@@ -20,8 +20,6 @@ from iai_mcp.embed import Embedder
 from iai_mcp.store import MemoryStore
 from iai_mcp.types import EMBED_DIM, MemoryRecord
 
-# Opt-in maintenance path: a normal run diffs fresh-vs-committed and fails
-# on regression instead of silently resetting the baseline.
 _UPDATE_BASELINE_ENV = "IAI_MCP_UPDATE_BASELINE"
 
 RNG_SEED = 20260601
@@ -361,14 +359,6 @@ def build_gate_b_reference_store(
     cue_vec_generic: list[float],
     cue_vec_specific: list[float],
 ) -> "tuple[MemoryStore, dict[str, UUID]]":
-    """Build the exact reference store this module's fixture-producing test
-    seeds, at the given record count. Any consumer of the committed
-    recall_quality_baseline.json fixture must build from THIS function --
-    a differently-shaped reference store (different gold-record graph
-    degree, different filler count) changes graph-based ranking and makes
-    a fresh-vs-committed diff compare two different systems, not the same
-    system at two points in time. Returns the store and the stable gold
-    UUIDs by role."""
     store_root.mkdir(parents=True, exist_ok=True)
     store = MemoryStore(str(store_root))
 
@@ -693,9 +683,6 @@ def test_ef_k_linchpin_and_gate_b_fixture(tmp_path, monkeypatch):
             f"Two-hop gold not reachable via 2-hop at {n_label} -- seeding failed"
         )
 
-    # Load the OLD on-disk fixture BEFORE any overwrite: a diff against
-    # freshly-written data would always compare fresh-vs-itself and could
-    # never fail on a real regression.
     old_fixture: dict | None = None
     if FIXTURE_PATH.exists():
         with open(FIXTURE_PATH) as f:

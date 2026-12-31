@@ -12,9 +12,6 @@ from iai_mcp.cli import _antigravity_hooks
 
 @pytest.fixture(autouse=True)
 def _restore_host_constants():
-    # The module derives _EXT and _CMD_PREFIX at import time, so a reload under
-    # a patched platform leaks into every later test in the session unless it is
-    # undone here.
     yield
     importlib.reload(_antigravity_hooks)
 
@@ -45,9 +42,6 @@ def test_hook_extension_and_launcher_follow_the_host(
 
 @pytest.mark.parametrize("system", ["Linux", "Darwin", "Windows"])
 def test_every_required_template_ships_for_the_platform(system: str) -> None:
-    # The installer refuses to run when any required template is absent from
-    # package data — this must hold for EVERY platform's script list, not
-    # just the host's. (The constants alone cannot see a missing file.)
     from importlib import resources as _res
 
     with mock.patch("platform.system", return_value=system):
@@ -63,18 +57,12 @@ def test_every_required_template_ships_for_the_platform(system: str) -> None:
 
 
 def test_windows_copy_set_includes_the_scanner() -> None:
-    # The schtasks block runs against hooks_dir/iai-mcp-auto-scan-antigravity.ps1;
-    # if the copy loop does not place it there, the installer reports a
-    # scheduled scanner that does not exist.
     with mock.patch("platform.system", return_value="Windows"):
         importlib.reload(_antigravity_hooks)
     assert "iai-mcp-auto-scan-antigravity" in _antigravity_hooks._HOOK_SCRIPTS
 
 
 def test_windows_install_end_to_end(tmp_path, monkeypatch) -> None:
-    # Full installer run under a mocked Windows host: every template copies,
-    # hooks.json wires both events, and the scanner reaches hooks_dir. The
-    # schtasks step is exercised up to the subprocess boundary.
     calls: list[list[str]] = []
 
     with mock.patch("platform.system", return_value="Windows"):
@@ -103,14 +91,6 @@ def test_windows_install_end_to_end(tmp_path, monkeypatch) -> None:
 
 
 class _NTNamespacedOS:
-    """Proxies the real os module but reports os.name == 'nt'.
-
-    A blanket monkeypatch of the real os module's .name attribute breaks
-    pathlib (WindowsPath cannot instantiate on a non-Windows interpreter);
-    this proxy is swapped in only as _daemon.py's own module-level `os`
-    binding, leaving pathlib's own os reference untouched.
-    """
-
     name = "nt"
 
     def __getattr__(self, item):
@@ -201,11 +181,6 @@ def test_windows_install_sid_resolution_failure_raises_and_leaves_prior_task(
 def test_target_all_isolates_antigravity_sid_failure_and_reports_aggregate_failure(
     tmp_path, monkeypatch, capsys,
 ) -> None:
-    """A Windows SID-resolution failure at the antigravity step of
-    `capture-hooks install --target all` must not abort the hosts that
-    run after it (hermes, openclaw, the core Claude-Code hook block) --
-    each host is isolated, and the overall rc reflects the failure
-    instead of an uncaught exception (WR-05)."""
     from iai_mcp.cli import _capture, _daemon, _openclaw_mcp
 
     home = tmp_path / "home"
@@ -244,8 +219,6 @@ def test_target_all_isolates_antigravity_sid_failure_and_reports_aggregate_failu
     out = capsys.readouterr().out
 
     assert rc != 0, "an antigravity SID-resolution failure must fail the overall install"
-    # A bare "antigravity" substring also matches install-progress lines
-    # printed before the failure; assert on the failure-specific report.
     assert any(
         line.startswith("antigravity: ") and "cannot resolve current user SID" in line
         for line in out.splitlines()
@@ -386,7 +359,7 @@ def test_heal_on_reinstall_rewrites_a_stale_command_in_place(tmp_path, monkeypat
 
         hooks_dir = config_dir / "iai-hooks"
         marker = "iai-mcp-antigravity-capture.sh"
-        stale_cmd = f"bash {hooks_dir / marker}"  # old, unquoted -- a space-bearing path split target
+        stale_cmd = f"bash {hooks_dir / marker}"
         hooks_json_path = config_dir / "hooks.json"
         hooks_json_path.write_text(
             json.dumps({
@@ -403,7 +376,7 @@ def test_heal_on_reinstall_rewrites_a_stale_command_in_place(tmp_path, monkeypat
     assert rc == 0
     data = json.loads(hooks_json_path.read_text(encoding="utf-8"))
     stop_entries = data["iai-pme"]["Stop"]
-    assert len(stop_entries) == 1, stop_entries  # healed in place, never duplicated
+    assert len(stop_entries) == 1, stop_entries
     healed_cmd = stop_entries[0]["hooks"][0]["command"]
     assert healed_cmd == f"bash '{hooks_dir / marker}'"
     assert healed_cmd != stale_cmd

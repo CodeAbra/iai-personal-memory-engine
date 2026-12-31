@@ -1,10 +1,3 @@
-"""Process-cached tuned retrieval weight, read from `_hippo_meta`.
-
-Cached as a per-store-instance attribute -- the tuned weight changes at most
-nightly, so per-store-generation lifetime is correct; the recall hot path
-never pays the AES decrypt. `invalidate(store)` forces a re-read after a
-persist (the differential gate's and nightly re-tune's arm-point).
-"""
 from __future__ import annotations
 
 from typing import Any
@@ -24,11 +17,10 @@ def load(store: Any) -> dict[str, float]:
     )
     try:
         weights = load_retrieval_weights_state(store)
-    except Exception:  # noqa: BLE001 -- the recall hot path must never raise on this read
+    except Exception:  # noqa: BLE001
         weights = {"W_COSINE": DEFAULT_W_COSINE}
-    # Clamp here, not upstream: load_retrieval_weights_state returns the raw
-    # blob unclamped by contract, so an out-of-range value must never reach
-    # the scorer unclamped.
+    # Clamp here, not upstream: load_retrieval_weights_state returns the raw blob unclamped
+    # by contract, so an out-of-range value must never reach the scorer unclamped.
     w = weights.get("W_COSINE", DEFAULT_W_COSINE)
     if not isinstance(w, (int, float)) or isinstance(w, bool):
         w = DEFAULT_W_COSINE

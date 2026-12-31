@@ -1,10 +1,3 @@
-"""AES-fence guard for the recall spread/final-hit path.
-
-Any candidate that enters the final hit set must be fully decoded
-(``literal_surface`` present) before it is returned. This guards the
-invariant that no undecrypted spread candidate can leak into a hit with
-empty content.
-"""
 from __future__ import annotations
 
 import sys
@@ -19,10 +12,6 @@ from test_store import _make
 
 from iai_mcp.types import EMBED_DIM
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 
 def _unit_vec(seed: int) -> list[float]:
     rng = np.random.default_rng(seed)
@@ -31,14 +20,12 @@ def _unit_vec(seed: int) -> list[float]:
 
 
 def _build_store_with_edges(tmp_path: Path):
-    """Build a minimal store with a 2-hop chain for spread-candidate testing."""
     from datetime import datetime, timezone
     from iai_mcp.store import MemoryStore
     from iai_mcp.types import MemoryRecord
 
     store = MemoryStore(path=tmp_path / "decode_store")
 
-    # Seed: high-cosine ANN candidate
     seed_uuid = UUID(int=0xBEEF_0001)
     seed_vec = _unit_vec(10)
     store.insert(MemoryRecord(
@@ -63,7 +50,6 @@ def _build_store_with_edges(tmp_path: Path):
         language="en",
     ))
 
-    # Spread candidate: reachable only via hop, not via ANN top-k
     spread_uuid = UUID(int=0xBEEF_0002)
     rng = np.random.default_rng(20260701)
     base = np.array(seed_vec, dtype=np.float32)
@@ -98,17 +84,7 @@ def _build_store_with_edges(tmp_path: Path):
     return store, seed_uuid, spread_uuid, seed_vec
 
 
-# ---------------------------------------------------------------------------
-# Test: final hits are always fully decoded (AES-fence)
-# ---------------------------------------------------------------------------
-
-
 def test_final_hit_receives_full_decode(tmp_path, monkeypatch):
-    """Any candidate that enters the final hit set is fully decoded (AES-fence).
-
-    A candidate that becomes a final hit must have a non-empty
-    literal_surface (the full _decrypt_for_record ran for it).
-    """
     fake_home = tmp_path / "home"
     fake_home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(fake_home))
@@ -144,7 +120,6 @@ def test_final_hit_receives_full_decode(tmp_path, monkeypatch):
     _pl._last_recall_latency_ms = 0.0
     store.close()
 
-    # Every final hit must have a non-empty, fully-decoded literal_surface
     assert len(resp.hits) > 0, "recall must return at least one hit"
     for hit in resp.hits:
         assert hit.literal_surface, (

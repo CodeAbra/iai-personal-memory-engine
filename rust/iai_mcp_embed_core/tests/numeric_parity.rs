@@ -1,16 +1,3 @@
-//! Embedder acceptance gate — per-text cosine ≥ 0.9999 between BertEmbedder
-//! output and the frozen PyTorch baseline at `bench/embedder_baseline/`.
-//!
-//! Run: `cd rust && cargo nextest run -p iai_mcp_embed_core --test numeric_parity`
-//!
-//! Covers the per-text cosine threshold and tokenizer determinism at the
-//! Rust forward-pass level.
-//!
-//! This file is the strongest correctness gate for the BertEmbedder forward
-//! pass: if any of the three known pitfalls (wrong pooling, wrong GELU,
-//! wrong LayerNorm eps) regresses, cosine drops below 0.9999 and this test
-//! reports the failing indices.
-
 mod baseline_loader;
 
 use baseline_loader::load_npy_f32;
@@ -18,7 +5,6 @@ use iai_mcp_embed_core::bert::BertEmbedder;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-/// `CARGO_MANIFEST_DIR` = `rust/iai_mcp_embed_core`; two `..` reach repo root.
 fn baseline_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/embedder_baseline")
 }
@@ -49,10 +35,6 @@ fn baseline_sha256_matches_locked_value() {
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let actual = format!("{:x}", hasher.finalize());
-    // SHA256 of the full on-disk vectors.npy file (magic + NPY header + raw bytes).
-    // Note: this differs from `hashlib.sha256(np_array.tobytes())` by ~80 bytes
-    // of NPY header — the capture script (bench/embedder_baseline.py) hashes
-    // the file after np.save, not vectors.tobytes() before.
     let expected = "31cc9bb0643835b872dbd21e0553b898e3de79cc28aebcf8c27814363ec5432b";
     assert_eq!(
         actual, expected,

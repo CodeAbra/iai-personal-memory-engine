@@ -185,8 +185,6 @@ def test_apply_yes_recovers_from_kill(isolated_daemon_paths):
         post_fails = [r.name for r in post_results if not r.passed]
         assert post_fails == [], f"post-recovery FAILs remain: {post_fails}"
 
-        # Stop the respawned daemon so we can open the store for event audit.
-        # Use the PID from the state file for a reliable kill.
         _respawned_pid = new_pid
         try:
             os.kill(_respawned_pid, signal.SIGKILL)
@@ -194,8 +192,6 @@ def test_apply_yes_recovers_from_kill(isolated_daemon_paths):
             pass
         _kill_test_daemons(sock_path)
 
-        # Poll until the hippo flock is released (kernel releases on
-        # process death, but reaping may take a moment).
         import errno as _errno
         from iai_mcp import _flock as _fcntl
         _hippo_lock = store_dir / "hippo" / ".lock"
@@ -224,10 +220,6 @@ def test_apply_yes_recovers_from_kill(isolated_daemon_paths):
             "doctor_action events not written to ledger after --apply"
         )
         action_labels = {e["data"].get("action") for e in recent}
-        # unlink_stale_socket is written before the daemon respawns (store
-        # still idle). daemon_respawned_by_doctor is written by the daemon
-        # itself on boot (via IAI_DAEMON_RESPAWN_BY env marker), so it
-        # does not contend with the doctor for the EXCLUSIVE flock.
         assert "unlink_stale_socket" in action_labels, (
             f"unlink_stale_socket event missing; saw actions: {action_labels}"
         )

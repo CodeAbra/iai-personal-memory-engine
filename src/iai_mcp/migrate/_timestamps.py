@@ -1,8 +1,3 @@
-"""Transcript timestamp re-derivation migration.
-
-Re-derives per-turn ``created_at`` values from on-disk session transcripts
-for records whose timestamps collapsed to a single shared value.
-"""
 from __future__ import annotations
 
 import json
@@ -26,15 +21,8 @@ def _find_transcript_ts(
     literal_surface: str,
     transcript_root: Path,
 ) -> "datetime | None":
-    """Return the parsed transcript timestamp for a record, or None if unresolvable.
-
-    Scans all JSONL files under transcript_root matching */<session_id>.jsonl.
-    Fast path: match by source_uuid. Fallback: match by content hash of literal_surface
-    against the transcript line text field.
-    """
     from iai_mcp.capture import MAX_CAPTURE_LEN, _resolve_ts
 
-    # Validate session_id to prevent path traversal.
     if not session_id or "/" in session_id or ".." in session_id:
         return None
 
@@ -61,18 +49,10 @@ def _find_transcript_ts(
                     ts_str = obj.get("timestamp")
                     if not ts_str:
                         continue
-                    # Fast path: uuid match.
                     if source_uuid and obj.get("uuid") == source_uuid:
                         return _resolve_ts(ts_str)
-                    # Content-hash fallback: real transcript lines nest the
-                    # text under message.content, not at the top level — mirror
-                    # the extraction capture_transcript_into_episodic() uses so
-                    # the hash matches what was actually stored as literal_surface.
                     msg = obj.get("message")
                     msg = msg if isinstance(msg, dict) else obj
-                    # Internal events (e.g. queue-operation) can carry the same
-                    # text as the real user/assistant turn but appear earlier in
-                    # the file; skip them so the real turn's timestamp wins.
                     role = obj.get("type") or msg.get("role", "")
                     if role not in {"user", "assistant"}:
                         continue
@@ -105,16 +85,6 @@ def migrate_rederive_collapsed_timestamps(
     dry_run: bool = False,
     transcript_root: "Path | None" = None,
 ) -> dict:
-    """Re-derive per-turn created_at from on-disk transcripts for records
-    whose timestamps collapsed to a single shared value.
-
-    Returns a dict with keys: records_updated, skipped_no_transcript,
-    skipped_no_match, dry_run.
-
-    Safe to call multiple times (idempotent). Records whose transcripts are
-    absent or unmatched are never modified.  Only created_at is updated —
-    literal_surface and provenance_json are never touched.
-    """
     from iai_mcp.hippo import HippoDB
 
     if transcript_root is None:
@@ -131,8 +101,6 @@ def migrate_rederive_collapsed_timestamps(
             "dry_run": dry_run,
         }
 
-    # Load collapsed-group candidates: episodic records sharing created_at
-    # with at least 2 other records (group size >= 3).
     with db._conn_lock:
         rows = db._conn.execute(
             "SELECT id, created_at FROM records"
@@ -150,7 +118,6 @@ def migrate_rederive_collapsed_timestamps(
             "dry_run": dry_run,
         }
 
-    # Collect all record IDs in collapsed groups.
     candidate_created_ats = {row[1] for row in rows}
     with db._conn_lock:
         all_candidates = db._conn.execute(
@@ -196,7 +163,6 @@ def migrate_rederive_collapsed_timestamps(
             done_ids.add(rec_id_str)
             continue
 
-        # Check whether any transcript file exists for this session.
         if not session_id or "/" in session_id or ".." in session_id:
             skipped_no_transcript += 1
             done_ids.add(rec_id_str)

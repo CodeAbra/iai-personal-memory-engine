@@ -1,13 +1,3 @@
-"""The boot-window embedder-build-degrade backstop must bound TOTAL recall
-latency, not just the embedder-acquire wait.
-
-The bounded-wait acquire (``try_embedder_for_store(..., build_timeout=...)``)
-already bounds how long a recall waits to SHARE an in-flight embedder build
-before it degrades. Once degraded, the fallback recall must return fast and
-never re-enter the same unbounded construction path the acquire just gave up
-on -- otherwise the "bounded" backstop's total latency is unbounded in
-practice, tracking whatever the concurrent construction happens to cost.
-"""
 from __future__ import annotations
 
 import threading
@@ -35,10 +25,6 @@ def _seed_one_record(store: MemoryStore) -> None:
 
 
 def _seed_records(store: MemoryStore, *, n: int) -> None:
-    # Seeded with n>1 for the degrade-path test: a zero-norm query vector
-    # (the degraded path's cue) must still surface real hits on a non-trivial
-    # corpus -- one record is not enough to distinguish "returns fast" from
-    # "returns fast and empty", which would violate Hippo always answers.
     now = datetime.now(timezone.utc)
     for i in range(n):
         store.insert(
@@ -69,25 +55,12 @@ def _seed_records(store: MemoryStore, *, n: int) -> None:
 def test_degraded_recall_returns_fast_despite_concurrent_slow_construction(
     tmp_path, monkeypatch,
 ):
-    """Attribution + regression: a slow embedder construction held on another
-    thread must not make the DEGRADED recall's total latency track the
-    construction's duration. Injects the construction slowness directly at
-    the embedder single-flight lock (embed.py::_embedder_lock) -- the same
-    lock a real cold model load holds for its full duration -- so this does
-    not depend on a real model or a real cold download.
-    """
     import iai_mcp.embed as _embed_mod
     from iai_mcp import core
 
     store = MemoryStore(path=tmp_path)
     _seed_records(store, n=20)
 
-    # Seeding itself warms the shared embedder singleton as a side effect
-    # (MemoryStore.insert -> working_tier.update_from_record ->
-    # _goal_embedding -> embedder_for_store, unbounded). Reset it here, after
-    # seeding but before the lock-holding thread starts, so the bounded
-    # acquire below genuinely contends for the lock instead of hitting the
-    # already-warm fast path and never touching it at all.
     _embed_mod._reset_embedder_singleton()
 
     hold_sec = 1.2
@@ -102,15 +75,8 @@ def test_degraded_recall_returns_fast_despite_concurrent_slow_construction(
     holder = threading.Thread(target=_hold_lock, daemon=True)
     holder.start()
     assert lock_held.wait(5), "helper thread never acquired the embedder lock"
-    # Released by its own timer, independent of when dispatch() returns --
-    # releasing only after dispatch() would deadlock if dispatch blocks on
-    # this same lock, which is exactly the mechanism under test.
     threading.Timer(hold_sec, may_release.set).start()
 
-    # Attribution probe (throwaway): time wall-clock actually spent inside
-    # the single-flight construction helper during this call, to attribute
-    # the degraded recall's cost to that specific function rather than to
-    # unspecified "scheduling contention".
     probe_ms: list[float] = []
     real_build_or_get = _embed_mod._build_or_get_shared_embedder
 
@@ -141,29 +107,17 @@ def test_degraded_recall_returns_fast_despite_concurrent_slow_construction(
     assert result.get("_source") == "embedder-build-degrade", (
         f"expected the degrade indicator to fire, got _source={result.get('_source')!r}"
     )
-    # A fast but EMPTY degrade answer is not "Hippo always answers" -- a
-    # zero-norm query vector must still surface real hits on a non-trivial
-    # corpus, not a degenerate empty result indistinguishable from a bug.
     assert result.get("hits"), (
         "degraded recall returned zero hits on a 20-record corpus -- a fast "
-        "but empty answer is not an honest degrade"
+        "but empty answer is not a valid degrade"
     )
 
-    # The degrade fallback must not re-enter the same unbounded single-flight
-    # lock the bounded acquire just gave up sharing: total latency must not
-    # track the concurrent construction's hold duration (~1.2s here).
     assert elapsed < 0.9, (
         f"degraded recall took {elapsed:.3f}s while a concurrent construction "
         f"held the embedder lock for {hold_sec}s -- the degrade backstop must "
         f"bound TOTAL latency, not track the concurrent construction's cost"
     )
 
-    # Attribution: the single-flight helper is entered exactly once (the
-    # bounded acquire itself, bounded near its own 0.44s budget) -- never a
-    # second, unbounded time for a re-embed attempt. A second entry, or one
-    # whose duration tracks hold_sec instead of the acquire's own bound,
-    # would mean the fallback re-entered the construction wait it already
-    # gave up sharing.
     assert len(probe_ms) == 1, (
         f"expected exactly one single-flight construction attempt (the "
         f"bounded acquire), got {len(probe_ms)}: {probe_ms}"
@@ -177,9 +131,6 @@ def test_degraded_recall_returns_fast_despite_concurrent_slow_construction(
 
 
 def test_recall_skips_reembed_when_allow_cue_reembed_is_false(tmp_path, monkeypatch):
-    """allow_cue_reembed=False must skip the re-embed fallback entirely for
-    an invalid (e.g. all-zero) cue vector -- the caller's vector is searched
-    as-is, never upgraded through embedder_for_store."""
     import iai_mcp.embed as _embed_mod
     from iai_mcp import retrieve
     from iai_mcp.types import EMBED_DIM
@@ -210,10 +161,6 @@ def test_recall_skips_reembed_when_allow_cue_reembed_is_false(tmp_path, monkeypa
 def test_sleep_cortex_fallback_bounds_embedder_acquire_under_concurrent_construction(
     tmp_path, monkeypatch,
 ):
-    """The SLEEP-state cortex-fallback recall site must bound its embedder
-    acquire exactly like the primary boot-window path: a recall through this
-    site cannot block on a concurrent single-flight construction beyond the
-    boot-window bound."""
     import iai_mcp.embed as _embed_mod
     from iai_mcp import core
 
@@ -270,9 +217,6 @@ def test_sleep_cortex_fallback_bounds_embedder_acquire_under_concurrent_construc
 def test_generic_fallback_bounds_embedder_acquire_under_concurrent_construction(
     tmp_path, monkeypatch,
 ):
-    """The generic exception-fallback recall site must bound its embedder
-    acquire exactly like the primary boot-window path, for a genuine
-    non-embedder pipeline exception."""
     import iai_mcp.embed as _embed_mod
     import iai_mcp.pipeline as _pipeline_mod
     from iai_mcp import core
@@ -280,12 +224,6 @@ def test_generic_fallback_bounds_embedder_acquire_under_concurrent_construction(
     store = MemoryStore(path=tmp_path)
     _seed_records(store, n=20)
 
-    # A genuine non-embedder pipeline failure -- routes this recall into the
-    # generic except handler (site 3) before the primary path's own embedder
-    # acquire ever runs, so this site's bounded acquire is the FIRST attempt.
-    # `iai_mcp.pipeline` is already imported by this point in dispatch() (the
-    # unrelated `recall_for_response` import runs first), so this only
-    # removes the one name the inner try block needs.
     monkeypatch.delattr(_pipeline_mod, "K_CANDIDATES", raising=True)
 
     hold_sec = 1.2
@@ -325,9 +263,6 @@ def test_generic_fallback_bounds_embedder_acquire_under_concurrent_construction(
 
 
 def test_sibling_fallback_reembeds_cue_when_embedder_ready(tmp_path, monkeypatch):
-    """With the embedder resident (no concurrent construction), the SLEEP
-    cortex-fallback site must still re-embed the cue -- non-boot recall
-    quality preserved, no blind allow_cue_reembed=False."""
     import iai_mcp.embed as _embed_mod
     from iai_mcp import core
 
@@ -371,9 +306,6 @@ def test_sibling_fallback_reembeds_cue_when_embedder_ready(tmp_path, monkeypatch
 def test_generic_fallback_propagates_identity_mismatch_instead_of_degrading(
     tmp_path, monkeypatch,
 ):
-    """A mismatched-identity store must raise through the generic-fallback
-    site rather than degrading silently -- consistent with core:997's
-    philosophy that a vector-space refusal must surface."""
     import iai_mcp.embed as _embed_mod
     import iai_mcp.pipeline as _pipeline_mod
     from iai_mcp import core
@@ -381,9 +313,6 @@ def test_generic_fallback_propagates_identity_mismatch_instead_of_degrading(
     store = MemoryStore(path=tmp_path)
     _seed_records(store, n=5)
 
-    # Routes this recall into the generic except handler (site 3) via a
-    # genuine non-embedder pipeline failure, same technique as the bounded-
-    # acquire sibling test above.
     monkeypatch.delattr(_pipeline_mod, "K_CANDIDATES", raising=True)
 
     def _refuse(_store, **_kwargs):
@@ -399,9 +328,6 @@ def test_generic_fallback_propagates_identity_mismatch_instead_of_degrading(
 
 
 def test_recall_reembeds_by_default_when_cue_vector_invalid(tmp_path, monkeypatch):
-    """The default (allow_cue_reembed=True, unchanged) still re-embeds an
-    invalid cue vector via the cue text -- byte-identical to pre-existing
-    callers that never pass the new keyword."""
     import iai_mcp.embed as _embed_mod
     from iai_mcp import retrieve
     from iai_mcp.types import EMBED_DIM

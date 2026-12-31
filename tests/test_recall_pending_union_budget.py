@@ -1,11 +1,3 @@
-"""Recency-union markers must stay within the instant-recall token budget.
-
-When regular hits already fill the budget and there are pending-recency
-markers to surface, the recall must not emit more than budget_tokens. The
-freshness markers must still be represented (they are the recency signal),
-even if a lower-priority regular hit has to be trimmed to make room.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -42,7 +34,6 @@ def _monkeypatch_env(monkeypatch, tmp_path: Path) -> None:
 
 
 def _token_cost(surface: str) -> int:
-    # Mirror the pipeline's per-hit token accounting exactly.
     return len(surface) // 4
 
 
@@ -53,9 +44,6 @@ def test_recency_union_stays_within_budget_and_marker_survives(tmp_path, monkeyp
     store_path.mkdir(parents=True, exist_ok=True)
     store = MemoryStore(str(store_path))
 
-    # Regular records with long surfaces so a handful already fill the budget.
-    # Each surface ~= 400 chars -> ~100 tokens; with budget_tokens=300 only a
-    # few regular hits fit, forcing the recency marker to contend for budget.
     long_body = "User long filler record content that is intentionally verbose " * 7
     for i in range(12):
         rec = _make(
@@ -64,8 +52,6 @@ def test_recency_union_stays_within_budget_and_marker_survives(tmp_path, monkeyp
         )
         store.insert(rec)
 
-    # A pending-recency marker (excluded from the ANN index, surfaced via the
-    # bounded recency union).
     pending_text = "User pending recency marker just written, must survive budget"
     pending_id = UUID(int=777_001)
     now = datetime.now(timezone.utc)
@@ -106,26 +92,21 @@ def test_recency_union_stays_within_budget_and_marker_survives(tmp_path, monkeyp
         mode="concept",
     )
 
-    # The recency marker must still be represented (freshness signal kept).
     hit_ids = {h.record_id for h in response.hits}
     assert UUID(int=777_001) in hit_ids, (
         f"recency marker dropped from budget-constrained recall; hit_ids={hit_ids}"
     )
 
-    # No overflow: the realized emitted token cost must not exceed the budget.
     realized_tokens = sum(_token_cost(h.literal_surface) for h in response.hits)
     assert realized_tokens <= budget_tokens, (
         f"recall emitted {realized_tokens} tokens > budget {budget_tokens}; "
         f"recency union overflowed the budget"
     )
 
-    # The reported budget_used must also honour the cap.
     assert response.budget_used <= budget_tokens, (
         f"reported budget_used={response.budget_used} exceeds budget {budget_tokens}"
     )
 
-    # The marker surface must be byte-exact verbatim (no paraphrase/trim of
-    # whatever IS emitted).
     marker_hit = next(h for h in response.hits if h.record_id == UUID(int=777_001))
     assert marker_hit.literal_surface == pending_text, (
         "recency marker surface was mutated — verbatim invariant violated"
@@ -133,8 +114,6 @@ def test_recency_union_stays_within_budget_and_marker_survives(tmp_path, monkeyp
 
 
 def test_many_markers_do_not_starve_ranked_hits(tmp_path, monkeypatch):
-    # Dozens of recency markers (an active day) must not evict every ranked
-    # hit: markers reclaim ranked budget only within their bounded share.
     _monkeypatch_env(monkeypatch, tmp_path)
 
     store_path = tmp_path / "marker-flood-store"
@@ -204,15 +183,12 @@ def test_many_markers_do_not_starve_ranked_hits(tmp_path, monkeypatch):
 
 
 def test_single_fat_marker_alone_within_budget(tmp_path, monkeypatch):
-    # When there are no regular hits to reclaim and a marker alone fits the
-    # budget, it is admitted; total stays within budget.
     _monkeypatch_env(monkeypatch, tmp_path)
 
     store_path = tmp_path / "fat-marker-store"
     store_path.mkdir(parents=True, exist_ok=True)
     store = MemoryStore(str(store_path))
 
-    # Only a couple of small regular records.
     for i in range(3):
         rec = _make(text=f"User small {i}", vec=_random_vec(6000 + i))
         store.insert(rec)

@@ -1,7 +1,3 @@
-"""Hot write paths shift the cached corpus counts by their exact delta instead
-of dropping them: an invalidation there forced the next reader into a full
-filtered COUNT — on the lilli engine a scan of every leaf page, re-paid on
-every ambient capture around the clock."""
 from __future__ import annotations
 
 import pytest
@@ -55,9 +51,6 @@ class TestAdjustUnit:
         assert cc.get("active") is None
 
     def test_adjust_refuses_an_in_flight_stale_recompute(self):
-        """A recompute that snapshotted its generation BEFORE the adjusted
-        write committed may have counted the pre-write state — put_if_gen must
-        refuse it exactly as it would after an invalidate."""
         from iai_mcp.store._corpus_count_cache import CorpusCountCache
 
         cc = CorpusCountCache()
@@ -93,8 +86,6 @@ class TestStoreEndToEnd:
                 store.insert(_make_rec(100 + i, store))
             flush_record_buffer(store)
 
-            # A PRESENT cached value is the proof: the flush shifted it in
-            # place instead of dropping it for a full filtered recount.
             assert store._corpus_count_cache.get("active") == primed + 3
             assert store.active_records_count() == primed + 3
         finally:
@@ -140,8 +131,6 @@ class TestStoreEndToEnd:
             assert store._corpus_count_cache.get("active") == active0 + 1
             assert store._corpus_count_cache.get("pending") == pending0
 
-            # Ground truth: force a recount and confirm the shifted values
-            # were exact, not merely self-consistent.
             store._corpus_count_cache.clear()
             assert store.active_records_count() == active0 + 1
             assert store.pending_records_count() == pending0
@@ -149,8 +138,6 @@ class TestStoreEndToEnd:
             store.close()
 
     def test_bare_hippodb_without_store_still_works(self, tmp_path):
-        """No MemoryStore means no adjust callback: the pending-insert fire
-        site must fall back cleanly (no crash, no callback)."""
         import json
         from datetime import datetime, timezone
         from uuid import uuid4

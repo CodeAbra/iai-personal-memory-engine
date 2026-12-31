@@ -227,10 +227,6 @@ def test_f_foraging_gated_during_sleep(daemon_store, monkeypatch, tmp_path):
 
     store, state_path, _ = daemon_store
 
-    # The daemon resolves the lifecycle-state file through lifecycle_state_path(),
-    # which honors IAI_MCP_STORE (set by the daemon_store fixture). Write the
-    # canonical state exactly where the daemon reads it so the test exercises the
-    # real production resolution, not a stale module-global override.
     canon_path = lifecycle_state_path()
     canon_path.parent.mkdir(parents=True, exist_ok=True)
 

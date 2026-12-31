@@ -21,12 +21,6 @@ def short_socket_paths(tmp_path, monkeypatch):
 
     monkeypatch.setenv("IAI_DAEMON_SOCKET_PATH", str(sock_path))
     monkeypatch.setenv("IAI_MCP_STORE", str(store_dir))
-    # The daemon state file is resolved under the active store root
-    # (IAI_MCP_STORE wins over the module-level STATE_PATH). Derive the
-    # fixture's state_path from the same resolver the doctor's checks use, so
-    # a corrupt fixture write lands exactly where load_state() reads it. Keep
-    # STATE_PATH monkeypatched to the same resolved path so it never diverges
-    # if IAI_MCP_STORE is unset by a caller.
     state_path = daemon_state.daemon_state_path()
     monkeypatch.setattr(daemon_state, "STATE_PATH", state_path)
     monkeypatch.setattr(cli, "LOCK_PATH", lock_path)

@@ -150,7 +150,7 @@ class AsyncWriteQueue:
         if self._on_flushed is not None and insert_records:
             try:
                 self._on_flushed(insert_records)
-            except Exception:  # noqa: BLE001 -- hook must never break write path
+            except Exception:  # noqa: BLE001
                 pass
         for p in insert_batch:
             if not p.future.done():

@@ -10,14 +10,6 @@ WAKE_SIGNAL_FILENAME: str = "wake.signal"
 
 
 def wake_signal_path(store_root: Path | str | None = None) -> Path:
-    """Resolve the wake-signal file path under the active store root.
-
-    Mirrors ``lifecycle_state_path``/``daemon_state_path``: an explicit
-    ``store_root`` wins; absent that, the ``IAI_MCP_STORE`` environment
-    variable is honored (read at call time); absent both, the home-rooted
-    default is returned, keeping default resolution byte-identical to the
-    pre-existing hard-coded path.
-    """
     if store_root is not None:
         return Path(store_root) / WAKE_SIGNAL_FILENAME
     env = os.environ.get("IAI_MCP_STORE")

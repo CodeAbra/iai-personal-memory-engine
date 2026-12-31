@@ -9,6 +9,8 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
+import { dropRelativePythonPath } from "./pythonPath.js";
+
 const CODE_SEARCH_TIMEOUT_MS = 15_000;
 const CODE_INDEX_TIMEOUT_MS = 30_000;
 const SESSION_SEARCH_TIMEOUT_MS = 15_000;
@@ -16,15 +18,8 @@ const STATS_TIMEOUT_MS = 15_000;
 const COMMAND_INSIGHT_TIMEOUT_MS = 15_000;
 const EXECUTE_TIMEOUT_MS = 60_000;
 const GIT_QUERY_TIMEOUT_MS = 15_000;
-// Node's setTimeout takes a 32-bit signed ms count; above this it wraps and
-// fires (almost) immediately instead of waiting the requested duration.
 const MAX_EXECUTE_TIMEOUT_SEC = 2_147_473;
-// The snippet byte budget bounds per-response CONTENT, not row count -- an
-// unclamped k still lets a caller ask for an arbitrarily large hit list
-// (one row of path/score/line-range per hit, no snippet, once the budget is
-// spent). Cap row count independently of that budget.
 const MAX_CODE_SEARCH_K = 200;
-// Mirrors MAX_BATCH_COMMANDS in src/iai_mcp/tools/exec_cli.py -- keep both in sync.
 const MAX_BATCH_COMMANDS = 64;
 
 type ToolCallResult = {
@@ -396,9 +391,6 @@ const executeSchema = {
       until: { type: "string", description: "log mode: upper date bound (git's --until syntax)." },
       author: { type: "string", description: "log mode: author filter (git's --author syntax)." },
       path: { type: "string", description: "log/diff modes: limit to this path." },
-      // repo is intentionally unrestricted (git -C <repo>, any path) -- this
-      // grants no more access than the pre-existing execute(command="git",
-      // args=["-C", ...]) path; it is a convenience parameter, not a sandbox.
       repo: {
         type: "string",
         description:
@@ -676,9 +668,6 @@ const batchExecuteSchema = {
   },
 };
 
-// At concurrency 1 the batch shares one timeout budget so the worst case is
-// timeout_ms; at 2-8 each command gets its own budget so the worst case
-// scales with the batch length divided across the parallel slots.
 function batchWorstCaseMs(count: number, concurrency: number, timeoutMs: number | undefined): number {
   if (timeoutMs === undefined) return EXECUTE_TIMEOUT_MS;
   return concurrency === 1 ? timeoutMs : Math.ceil(count / concurrency) * timeoutMs;
@@ -689,12 +678,6 @@ function parseIndexedCount(stdout: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
-// A gated dependency index that was skipped (freshness-gate reuse, or a
-// held concurrent lock) never prints "indexed N files under ..." -- its
-// success line instead carries this machine-greppable marker (see
-// dependency.py's describe_index_outcome). Checked before falling back to
-// the missing-count error path so a real reuse/skip is never mistaken for
-// an unparseable CLI failure.
 function parseDependencySkippedReason(stdout: string): string | null {
   const m = stdout.trim().match(/reused \(skipped_reason=(\w+)/);
   return m ? m[1] : null;
@@ -739,7 +722,7 @@ function runCli(
   return new Promise((resolve) => {
     let proc;
     try {
-      proc = spawnFn(interpreter, argv, opts);
+      proc = spawnFn(interpreter, ["-P", ...argv], opts);
     } catch (e) {
       resolve({
         ok: false,
@@ -989,9 +972,6 @@ interface GitQueryParams {
   until?: string;
   author?: string;
   path?: string;
-  // repo is forwarded to the CLI verbatim (git -C <repo>, any path) --
-  // this grants no more access than the pre-existing execute(command="git",
-  // args=["-C", ...]) path; it is a convenience parameter, not a sandbox.
   repo?: string;
   revRange?: string;
   revA?: string;
@@ -1316,6 +1296,7 @@ export function buildServer(spawnFn: typeof spawn = spawn): { server: Server } {
 }
 
 async function main(): Promise<void> {
+  dropRelativePythonPath(process.env);
   const { server } = buildServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);

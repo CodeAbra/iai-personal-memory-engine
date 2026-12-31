@@ -1,16 +1,3 @@
-"""Recalls in one session, driven through the real `core.dispatch` entry,
-must never trip the `GenerationRegression` -> `recall_pipeline_fallback`
-collision: the handle-owned generation reconciles to `max(local, engine)`
-on every `snapshot()`, so a wrong sequence would silently degrade every
-later recall to the Python fallback. The byte-parity harness bypasses this
-entry entirely (it calls `recall_for_response` directly), so this is the
-only coverage for that collision class.
-
-The fallback is silent by design (`core/__init__.py`'s
-`rank_index_snapshot_failed` debug log, never a raised exception or a
-response field) -- asserted here via `caplog` on the emitting logger, not
-by inferring it from hit counts alone.
-"""
 from __future__ import annotations
 
 import logging
@@ -25,7 +12,7 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim; avoids loading the Rust embedder
+_DIM = 16
 _FALLBACK_MARKER = "rank_index_snapshot_failed"
 
 
@@ -62,8 +49,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder -- a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -137,13 +122,6 @@ def _store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_second_recall_in_one_session_does_not_trip_generation_regression(
     driver, _store, monkeypatch, caplog,
 ):
-    """First recall builds the resident rank index via `_rank_handle`'s
-    `.snapshot()` call. Both this recall and a second one in the SAME
-    session, driven through `core.dispatch`, must return hits and leave no
-    `rank_index_snapshot_failed` trace -- the debug log `core/__init__.py`
-    emits when `_rank_handle.snapshot()` raises `GenerationRegression`.
-    This protects the persistent rank-index handle staying generation-safe
-    across repeated recalls."""
     store = _store(driver)
     cue_vec = _seeded_vec(2)
     _seed_corpus(store, cue_vec)
@@ -178,21 +156,6 @@ def test_second_recall_in_one_session_does_not_trip_generation_regression(
 def test_three_dispatches_with_interleaved_write_stay_generation_safe(
     driver, force_fold, _store, monkeypatch, caplog,
 ):
-    """Three `core.dispatch` recalls in one session, with a hook-fed write
-    (`store.insert`, the same path `_make_graph_sync_hook` feeds through)
-    interleaved between recall 1 and 2, must never trip the fallback and
-    must keep the Rust scorer engaged on every recall -- a wrong generation
-    sequence would silently route every later recall to the Python
-    fallback instead. `force_fold=True` additionally sets
-    `IAI_MCP_RANK_OVERLAY_FOLD_THRESHOLD=1` so the interleaved write's
-    `maybe_fold()` call runs a real fold before recall 2, proving fold
-    never trips the fallback either.
-
-    The handle's generation advances on every dispatch (every hydrated
-    candidate is re-fed each call, not only on an external write) -- the
-    assertion here is that it never regresses, not that it is flat between
-    writes.
-    """
     if force_fold:
         monkeypatch.setenv("IAI_MCP_RANK_OVERLAY_FOLD_THRESHOLD", "1")
     store = _store(driver)

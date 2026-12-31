@@ -88,7 +88,7 @@ def test_to_batches_no_corruption_under_concurrent_add(tmp_path):
                 idx += 1
                 inserted["n"] = idx - _N_SEED
                 time.sleep(0.001)
-        except BaseException as exc:  # noqa: BLE001 — surface to the assertion
+        except BaseException as exc:  # noqa: BLE001
             writer_errors.append(exc)
             stop.set()
 

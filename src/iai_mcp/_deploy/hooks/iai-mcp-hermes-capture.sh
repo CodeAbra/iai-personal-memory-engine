@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# Hermes on_session_end adapter. Hermes keeps no transcript file — the
-# conversation lives in ~/.hermes/state.db (sqlite, table `messages`). Read
-# it with the SYSTEM python's stdlib sqlite3 (the daemon never runs this
-# script, so the stdlib-sqlite quarantine is not breached) and append the
-# turns to the deferred spool in the exact record shape the core
-# turn-capture hook writes. A per-session watermark on the last message id
-# keeps re-runs from duplicating. Fail-safe: exit 0 on any error.
-# At-rest contract: stages PLAINTEXT at 0600; the daemon encrypts staged
-# lines on its next drain pass.
 set -u
 # Spool files must never be world-readable.
 umask 077
@@ -67,14 +58,10 @@ for row in rows:
         continue
     fresh.append(row)
 if not seen_last:
-    # Watermark id vanished (session pruned): take everything once.
     fresh = rows
 if not fresh:
     sys.exit(0)
 
-# The final .live-*.jsonl name is drain-claimable the instant it exists, so
-# the file must appear only complete: stream to a .jsonl.tmp sibling (which
-# the drain never claims), fsync, then atomic-rename.
 final_name = f"{session_id}.live-{int(time.time())}-{os.getpid()}.jsonl"
 tmp_path = deferred_dir / f"{final_name}.tmp"
 fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -117,5 +104,5 @@ try:
 except OSError:
     pass
 '
-printf '%s' "$input" | python3 -c "$PY_SCRIPT" 2>/dev/null || true
+printf '%s' "$input" | python3 -I -X utf8 -c "$PY_SCRIPT" 2>/dev/null || true
 exit 0

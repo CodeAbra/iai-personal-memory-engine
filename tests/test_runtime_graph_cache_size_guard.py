@@ -130,7 +130,7 @@ def test_estimator_overshoots_actual_dumps_size():
     estimate = rgc._estimate_serialised_bytes(data)
     assert estimate >= actual, f"estimator must overshoot: estimate={estimate} actual={actual}"
 
-def test_d11_stale_comment_fixed():
+def test_stale_comment_fixed():
     src = pathlib.Path("src/iai_mcp/runtime_graph_cache.py").read_text()
     assert "1024-dim" not in src, "stale 1024-dim comment must be removed"
     assert "384-dim" in src, "384-dim must replace stale 1024-dim comment"

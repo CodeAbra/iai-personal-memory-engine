@@ -21,7 +21,7 @@ if _ROOT_PATH not in sys.path:
 import argparse
 import json
 
-from bench.contradiction_longitudinal_claude import (
+from bench.contradiction_longitudinal import (
     SCALE_PRESETS,
     SYNTHETIC_FLIPS,
     generate_corpus,

@@ -1,21 +1,3 @@
-"""Per-write-path lifecycle contract for the exact-cosine authority index.
-
-Contract surfaces these tests target:
-- ``MemoryStore.exact_top_k(vec, k)`` — lazy-built resident exact-cosine
-  authority over the active corpus.
-- ``MemoryStore.invalidate_exact_index()`` — the no-raise bulk-invalidate seam
-  the sleep-pipeline optimize/erasure steps and the dedupe migrator use.
-- Every corpus-changing write path (sync buffered-insert flush, async flush,
-  delete, reembed flip, sleep-pipeline tombstones, dedupe tombstones) keeps
-  ``exact_top_k`` consistent with a brute-force reference scan of live SQL.
-
-Reference helper reads live SQL directly with the same active-corpus
-predicate the production build path uses:
-    SELECT id, embedding FROM records
-     WHERE tombstoned_at IS NULL AND COALESCE(embedding_pending, 0) = 0
-
-No production source files are modified by this file.
-"""
 from __future__ import annotations
 
 import gc
@@ -31,11 +13,6 @@ import pytest
 
 from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import EMBED_DIM, MemoryRecord
-
-
-# ---------------------------------------------------------------------------
-# Fixtures (mirrors tests/test_corpus_count_cache.py style)
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
@@ -61,10 +38,6 @@ def store(tmp_path: Path):
     try:
         yield s
     finally:
-        # Some tests enable the async write queue and never disable it; close()
-        # drains the queue, stops the background loop, and joins the daemon
-        # thread so no async-writes thread or pending coalesce task leaks past
-        # the test into the rest of the suite.
         s.close()
 
 
@@ -114,8 +87,6 @@ def _insert_pending(store: MemoryStore, surface: str = "pending text") -> str:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder for reembed_pending_rows."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -124,11 +95,6 @@ class _StubEmbedder:
 
 
 def _brute_force_reference(store: MemoryStore, cue: list[float], k: int) -> list[tuple[str, float]]:
-    """Scan live SQL with the active-corpus predicate; exact cosine top-k in numpy.
-
-    Mirrors the production build predicate exactly (plaintext id + embedding
-    columns only, no decrypt, no record materialization).
-    """
     with store.db._conn_lock:
         rows = store.db._conn.execute(
             "SELECT id, embedding FROM records"
@@ -168,11 +134,6 @@ def _assert_matches_reference(store: MemoryStore, cue: list[float], k: int = 10)
         assert actual_score == pytest.approx(ref_score, abs=1e-5)
 
 
-# ---------------------------------------------------------------------------
-# S1 — lazy build, boot-lazy proof
-# ---------------------------------------------------------------------------
-
-
 def test_s1_construction_alone_does_not_build(store: MemoryStore) -> None:
     assert store._exact_index.is_warm is False
 
@@ -188,18 +149,11 @@ def test_s1_first_exact_top_k_builds_and_matches_reference(store: MemoryStore) -
     assert store._exact_index.is_warm is True
 
 
-# ---------------------------------------------------------------------------
-# S2 — sync insert + buffer flush seam
-# ---------------------------------------------------------------------------
-
-
 def test_s2_sync_insert_and_flush_seam_matches_reference(store: MemoryStore, monkeypatch) -> None:
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     recs = [_make_rec(100 + i) for i in range(4)]
     for r in recs:
         store.insert(r)
-    # Index never AHEAD of SQL for ids it returns: warm-build before the flush
-    # must not surface unflushed rows.
     cue = recs[0].embedding
     pre_flush = store.exact_top_k(cue, k=10)
     pre_flush_ids = {str(uid) for uid, _s in pre_flush}
@@ -215,20 +169,14 @@ def test_s2_sync_insert_and_flush_seam_matches_reference(store: MemoryStore, mon
 def test_s2b_one_bad_item_in_flush_batch_does_not_drop_the_good_items(
     store: MemoryStore, monkeypatch
 ) -> None:
-    """The sync-flush feed loop must isolate each item: one item whose feed
-    call raises (a malformed key, a transient numpy failure) must skip only
-    that item, never abort the rest of the flushed batch — mirroring the
-    per-item discipline the reembed-flip feed already uses."""
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     recs = [_make_rec(150 + i) for i in range(4)]
     for r in recs:
         store.insert(r)
 
-    # Warm the matrix first (upsert is a no-op while cold) so the feed calls
-    # below are observable as real matrix mutations, not silent no-ops.
     flush_record_buffer(store)
     store.invalidate_exact_index()
-    store.exact_top_k(recs[0].embedding, k=10)  # lazy-build warms the matrix
+    store.exact_top_k(recs[0].embedding, k=10)
     assert store._exact_index.is_warm is True
 
     more_recs = [_make_rec(160 + i) for i in range(4)]
@@ -257,11 +205,6 @@ def test_s2b_one_bad_item_in_flush_batch_does_not_drop_the_good_items(
         )
 
 
-# ---------------------------------------------------------------------------
-# S3 — async flush seam
-# ---------------------------------------------------------------------------
-
-
 def test_s3_async_flush_seam_matches_reference(store: MemoryStore) -> None:
     rec = _make_rec(200)
 
@@ -276,11 +219,6 @@ def test_s3_async_flush_seam_matches_reference(store: MemoryStore) -> None:
     _assert_matches_reference(store, cue)
     post_ids = {str(uid) for uid, _s in store.exact_top_k(cue, k=10)}
     assert str(rec.id) in post_ids
-
-
-# ---------------------------------------------------------------------------
-# S4 — delete seam
-# ---------------------------------------------------------------------------
 
 
 def test_s4_delete_invalidates_and_rebuild_excludes_id(store: MemoryStore) -> None:
@@ -298,11 +236,6 @@ def test_s4_delete_invalidates_and_rebuild_excludes_id(store: MemoryStore) -> No
     _assert_matches_reference(store, cue)
     post_ids = {str(uid) for uid, _s in store.exact_top_k(cue, k=10)}
     assert str(recs[0].id) not in post_ids
-
-
-# ---------------------------------------------------------------------------
-# S5 — reembed flip seam
-# ---------------------------------------------------------------------------
 
 
 def test_s5_reembed_flip_appears_after_flip_not_before(store: MemoryStore) -> None:
@@ -323,11 +256,6 @@ def test_s5_reembed_flip_appears_after_flip_not_before(store: MemoryStore) -> No
     assert pid in post_ids
 
 
-# ---------------------------------------------------------------------------
-# S6 — bulk invalidate seam (the seam optimize/erasure/dedupe use)
-# ---------------------------------------------------------------------------
-
-
 def test_s6_invalidate_exact_index_forces_rebuild_and_matches(store: MemoryStore) -> None:
     recs = [_make_rec(500 + i) for i in range(5)]
     for r in recs:
@@ -344,12 +272,7 @@ def test_s6_invalidate_exact_index_forces_rebuild_and_matches(store: MemoryStore
     assert store._exact_index.is_warm is True
 
 
-# ---------------------------------------------------------------------------
-# S6b — tombstone -> no-leak, end-to-end (the privacy guard)
-# ---------------------------------------------------------------------------
-
-
-def test_s6b_tombstone_via_erasure_path_no_leak_end_to_end(store: MemoryStore) -> None:
+def test_s6b_tombstone_via_direct_update_no_leak_end_to_end(store: MemoryStore) -> None:
     recs = [_make_rec(600 + i) for i in range(5)]
     for r in recs:
         store.insert(r)
@@ -358,14 +281,10 @@ def test_s6b_tombstone_via_erasure_path_no_leak_end_to_end(store: MemoryStore) -
     target = recs[0]
     cue = target.embedding
 
-    # Warm-build the matrix with a query that RETURNS the soon-to-be-tombstoned id.
     warm_ids = {str(uid) for uid, _s in store.exact_top_k(cue, k=10)}
     assert str(target.id) in warm_ids
     assert store._exact_index.is_warm is True
 
-    # Soft-tombstone via the same code path the erasure agent uses (direct SQL
-    # UPDATE on tombstoned_at) WITH the invalidate hook fired, mirroring the
-    # production seam discipline exactly.
     now = datetime.now(timezone.utc)
     with store.db._conn_lock:
         store.db._conn.execute(
@@ -384,11 +303,6 @@ def test_s6b_tombstone_via_erasure_path_no_leak_end_to_end(store: MemoryStore) -
     _assert_matches_reference(store, cue)
 
 
-# ---------------------------------------------------------------------------
-# S7 — fail-safe: a broken index never raises to the caller
-# ---------------------------------------------------------------------------
-
-
 def test_s7_broken_index_returns_empty_list_never_raises(store: MemoryStore, monkeypatch) -> None:
     recs = [_make_rec(700 + i) for i in range(3)]
     for r in recs:
@@ -402,11 +316,6 @@ def test_s7_broken_index_returns_empty_list_never_raises(store: MemoryStore, mon
 
     result = store.exact_top_k(recs[0].embedding, k=10)
     assert result == []
-
-
-# ---------------------------------------------------------------------------
-# S8 — weakref: HippoDB never keeps MemoryStore alive
-# ---------------------------------------------------------------------------
 
 
 def test_s8_hippodb_feed_callback_does_not_keep_store_alive(tmp_path: Path) -> None:
@@ -426,33 +335,18 @@ def test_s8_hippodb_feed_callback_does_not_keep_store_alive(tmp_path: Path) -> N
     db.close()
 
 
-# ---------------------------------------------------------------------------
-# S9 — empty corpus
-# ---------------------------------------------------------------------------
-
-
 def test_s9_empty_corpus_returns_empty_list(store: MemoryStore) -> None:
     cue = _seeded_vec(999)
     result = store.exact_top_k(cue, k=10)
     assert result == []
 
 
-# ---------------------------------------------------------------------------
-# S10 — one malformed embedding row: skip-don't-die + no re-scan every recall
-# ---------------------------------------------------------------------------
-
-
 def test_s10_malformed_row_still_builds_warm_over_good_rows(store: MemoryStore) -> None:
-    """A single row whose embedding blob is a wrong byte length (real
-    precedent: the same guard exists in ``_decode_raw_row``) must not abort
-    the build — the matrix comes up warm over the remaining good rows."""
     recs = [_make_rec(800 + i) for i in range(5)]
     for r in recs:
         store.insert(r)
     flush_record_buffer(store)
 
-    # Corrupt one row's embedding blob directly via SQL: wrong byte length,
-    # simulating the real-world short/odd blob the review cites.
     victim = recs[0]
     with store.db._conn_lock:
         store.db._conn.execute(
@@ -482,10 +376,6 @@ def test_s10_malformed_row_still_builds_warm_over_good_rows(store: MemoryStore) 
 def test_s10_build_failure_backs_off_instead_of_rescanning_every_recall(
     store: MemoryStore, monkeypatch
 ) -> None:
-    """When ``build()`` itself raises (a genuinely unbuildable state), a
-    cooldown must prevent every subsequent ``exact_top_k`` call from
-    re-running the full-corpus SELECT + build retry — one scan, not one
-    scan per recall."""
     recs = [_make_rec(810 + i) for i in range(3)]
     for r in recs:
         store.insert(r)
@@ -511,10 +401,6 @@ def test_s10_build_failure_backs_off_instead_of_rescanning_every_recall(
 
     monkeypatch.setattr(store.db, "_conn", _CountingProxy(real_conn))
 
-    # The whole-corpus build fetch may run on a dedicated snapshot reader
-    # (see `_build_exact_index_sync`) instead of `store.db._conn` — wrap that
-    # seam too so the count observes the SELECT regardless of which
-    # connection actually serves it.
     import iai_mcp.hippo._raw_open as _raw_open_mod
 
     real_open_store_conn = _raw_open_mod.open_store_conn
@@ -537,7 +423,6 @@ def test_s10_build_failure_backs_off_instead_of_rescanning_every_recall(
     assert first == []
     assert select_calls["n"] == 1
 
-    # Repeated calls during the cooldown window must NOT re-run the SELECT.
     for _ in range(5):
         result = store.exact_top_k(cue, k=10)
         assert result == []
@@ -546,8 +431,6 @@ def test_s10_build_failure_backs_off_instead_of_rescanning_every_recall(
         f"per recall; observed {select_calls['n']} SELECT calls"
     )
 
-    # invalidate_exact_index() clears the cooldown for an immediate retry.
-    # Restore a working build so the retry can actually succeed this time.
     import iai_mcp.store._exact_index as _ei_mod
 
     monkeypatch.setattr(
@@ -563,18 +446,9 @@ def test_s10_build_failure_backs_off_instead_of_rescanning_every_recall(
     )
 
 
-# ---------------------------------------------------------------------------
-# S11 — build/invalidate TOCTOU: a race-losing build must not install stale
-# ---------------------------------------------------------------------------
-
-
 def test_s11_build_refuses_stale_install_when_invalidate_races_the_select(
     store: MemoryStore, monkeypatch
 ) -> None:
-    """Simulate the TOCTOU window: ``exact_top_k`` snapshots the generation,
-    runs its SELECT, and — before ``build()`` installs — a concurrent
-    destructive write calls ``invalidate_exact_index()``. The build must
-    refuse to commit the stale pre-invalidate snapshot as warm."""
     recs = [_make_rec(820 + i) for i in range(4)]
     for r in recs:
         store.insert(r)
@@ -587,11 +461,6 @@ def test_s11_build_refuses_stale_install_when_invalidate_races_the_select(
     fired = {"invalidate": False}
 
     def _race_on_select(sql: str) -> None:
-        # Simulate a concurrent delete/erasure landing between the SELECT and
-        # build(): tombstone the target directly, then fire the same
-        # invalidate seam the production write path fires. Always applied
-        # through the real writer connection, regardless of which connection
-        # served the triggering SELECT.
         if "SELECT id, embedding FROM records" in sql and not fired["invalidate"]:
             fired["invalidate"] = True
             with store.db._conn_lock:
@@ -619,10 +488,6 @@ def test_s11_build_refuses_stale_install_when_invalidate_races_the_select(
 
     monkeypatch.setattr(store.db, "_conn", _RacingProxy(real_conn))
 
-    # The whole-corpus build fetch may run on a dedicated snapshot reader
-    # (see `_build_exact_index_sync`) instead of `store.db._conn` — wrap that
-    # seam too so the race can land on the SELECT regardless of which
-    # connection actually serves it.
     import iai_mcp.hippo._raw_open as _raw_open_mod
 
     real_open_store_conn = _raw_open_mod.open_store_conn
@@ -637,47 +502,24 @@ def test_s11_build_refuses_stale_install_when_invalidate_races_the_select(
 
     result = store.exact_top_k(cue, k=10)
 
-    # The race-losing build refused to install (generation mismatch), so the
-    # index is either cold (falls through to [] this call) or was rebuilt
-    # fresh by a subsequent internal retry — either way the target id (now
-    # tombstoned) must never surface, and no exception propagates.
     result_ids = {str(uid) for uid, _s in result}
     assert str(target.id) not in result_ids
 
-    # A follow-up call rebuilds cleanly from the now-current (post-tombstone)
-    # state and matches the live-SQL reference exactly.
     _assert_matches_reference(store, cue)
     post_ids = {str(uid) for uid, _s in store.exact_top_k(cue, k=10)}
     assert str(target.id) not in post_ids
 
 
-# ---------------------------------------------------------------------------
-# S12 — query_similar over-fetch: tombstoned ANN neighbors must not underfill k
-# ---------------------------------------------------------------------------
-
-
 def test_s12_query_similar_still_returns_k_live_results_after_tombstoning(
     store: MemoryStore,
 ) -> None:
-    """Erasure/dedupe-style tombstoning is a plain SQL UPDATE with no
-    ``hnsw.mark_deleted`` call — the vectors stay in the ANN index until the
-    next sleep-cycle rebuild. ``query_similar(k)`` must still return k live
-    results by over-fetching past the tombstoned neighbors, not silently
-    underfill."""
     k = 5
-    # An identical embedding across all rows makes every row an equally close
-    # ANN neighbor of the cue, so knn_query(k) returning ANY k of them is
-    # representative of the near-neighbor-tombstoned scenario the finding
-    # describes.
     shared_vec = _seeded_vec(900)
     recs = [_make_rec(900 + i, embedding=shared_vec) for i in range(k + 3)]
     for r in recs:
         store.insert(r)
     flush_record_buffer(store)
 
-    # Tombstone via a plain SQL UPDATE — mirrors the erasure/dedupe write
-    # path exactly: NO hnsw.mark_deleted call, so the vectors remain live in
-    # the ANN index until the next rebuild.
     to_tombstone = recs[:3]
     now = datetime.now(timezone.utc)
     with store.db._conn_lock:
@@ -702,24 +544,14 @@ def test_s12_query_similar_still_returns_k_live_results_after_tombstoning(
     )
 
 
-# ---------------------------------------------------------------------------
-# S13 — non-finite coercion telemetry (store emit sites)
-# ---------------------------------------------------------------------------
-
-
 def test_s13_coerced_cue_emits_telemetry_and_recall_survives(
     store: MemoryStore, monkeypatch
 ) -> None:
-    """A NaN/inf cue at ``exact_top_k`` is coerced, the store emits exactly
-    one ``TELEMETRY_EMBED_NONFINITE`` (source=cue, action=coerced,
-    severity=warning), and recall still returns a list with no NaN scores."""
     recs = [_make_rec(1000 + i) for i in range(6)]
     for r in recs:
         store.insert(r)
     flush_record_buffer(store)
 
-    # Warm the index with a healthy cue first — a cold index would build
-    # inside this same call and could double-count the coercion.
     store.exact_top_k(recs[0].embedding, k=5)
     assert store._exact_index.is_warm is True
 
@@ -739,7 +571,7 @@ def test_s13_coerced_cue_emits_telemetry_and_recall_survives(
     result = store.exact_top_k(nan_cue, k=5)
     assert isinstance(result, list)
     for _uid, score in result:
-        assert score == score  # not NaN
+        assert score == score
 
     cue_events = [
         c for c in captured
@@ -753,11 +585,6 @@ def test_s13_coerced_cue_emits_telemetry_and_recall_survives(
 def test_s13_coerced_row_at_cold_build_emits_telemetry_and_isolates_scores(
     store: MemoryStore, monkeypatch
 ) -> None:
-    """A NaN row that reaches SQL WITHOUT the write-path guard (a stub
-    embedder over ``reembed_pending_rows``, mirroring a legacy pre-guard
-    row) is coerced at the first cold build; the store emits exactly one
-    event (source=row, context=build) and the coerced row does not corrupt
-    the other ids' scores."""
     recs = [_make_rec(1100 + i) for i in range(6)]
     for r in recs:
         store.insert(r)
@@ -768,8 +595,6 @@ def test_s13_coerced_row_at_cold_build_emits_telemetry_and_isolates_scores(
     embedder = _StubEmbedder([float("nan")] * EMBED_DIM)
     n = store.db.reembed_pending_rows(embedder)
     assert n == 1
-    # The feed callback fires on the still-cold index — upsert is a no-op
-    # while cold, so the bad row is picked up only by the first build below.
     assert store._exact_index.is_warm is False
 
     import iai_mcp.events as _events
@@ -811,16 +636,12 @@ def test_s13_coerced_row_at_cold_build_emits_telemetry_and_isolates_scores(
 def test_s13_coerced_row_via_feed_upsert_is_buffered_not_immediate(
     store: MemoryStore,
 ) -> None:
-    """The feed/upsert coercion emit is buffered, never immediate: NOT
-    queryable right after the feed call, queryable only after
-    ``flush_event_buffer``. This is the proof of the hard "never immediate
-    at the feed site" constraint."""
     recs = [_make_rec(1200 + i) for i in range(4)]
     for r in recs:
         store.insert(r)
     flush_record_buffer(store)
 
-    store.exact_top_k(recs[0].embedding, k=5)  # warm the index first
+    store.exact_top_k(recs[0].embedding, k=5)
     assert store._exact_index.is_warm is True
 
     from iai_mcp.events import (
@@ -858,9 +679,6 @@ def test_s13_coerced_row_via_feed_upsert_is_buffered_not_immediate(
 def test_s13_emit_failure_isolated_from_recall_build_and_feed(
     store: MemoryStore, monkeypatch
 ) -> None:
-    """A raising write_event/emit_best_effort at any of the three sites must
-    never break the caller: cue recall still returns a list, a build with a
-    coerced row still installs and warms, feed upsert still returns."""
     recs = [_make_rec(1300 + i) for i in range(6)]
     for r in recs:
         store.insert(r)
@@ -888,4 +706,4 @@ def test_s13_emit_failure_isolated_from_recall_build_and_feed(
     assert isinstance(got, list)
     assert store._exact_index.is_warm is True
 
-    store._feed_exact_index("feed-nan-outage", [float("nan")] * EMBED_DIM)  # must not raise
+    store._feed_exact_index("feed-nan-outage", [float("nan")] * EMBED_DIM)

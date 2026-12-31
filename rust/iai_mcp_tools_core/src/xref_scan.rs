@@ -1,17 +1,3 @@
-//! Hand-rolled single-line reference/call-site scan (no regex, no parser)
-//! across Python, Rust, and TypeScript/JS -- mirrors symbol_scan.rs's
-//! per-language dispatch, modifier-stripping, and never-panic posture.
-//! Recognized shapes: Python `from <module> import <name>` and plain
-//! `import <module>`; Rust `use <path>::<name>`; TS/JS
-//! `import { <name> } from '<module>'`; a bare `name(` call site in any
-//! of the three. A line missing every recognized shape yields no
-//! candidate. A recognized shape whose target cannot be pinned to a
-//! single name (a wildcard import, an empty braced import list) yields an
-//! `Unresolved` candidate carrying the raw text instead of being dropped
-//! -- resolution against other files happens one layer up, in
-//! xref_segment.rs; this scanner only decides whether IT could extract a
-//! clean name.
-
 use std::path::{Path, PathBuf};
 
 use crate::symbol_scan::Language;
@@ -27,12 +13,8 @@ pub struct XrefCandidate {
     pub module: Option<String>,
     pub name: String,
     pub kind: XrefKind,
-    /// True only for a Python plain `import <module>` -- the whole module
-    /// is the reference target, so resolution (one layer up) must not
-    /// require `name` to be independently confirmed as a definition
-    /// inside the target file.
     pub whole_module: bool,
-    #[allow(dead_code)] // round-tripped for future diagnostics; no current consumer reads it
+    #[allow(dead_code)]
     pub line: u32,
 }
 
@@ -54,15 +36,8 @@ fn candidate(
 
 const IMPORT_MARKER: &str = " import ";
 
-/// Control-flow keywords that precede `(` in ordinary source but are
-/// never a reference/call target -- shared across all three languages
-/// since none of them use these words as callable identifiers.
 const CALL_DENY: &[&str] = &["if", "while", "for", "return", "switch", "catch", "match", "elif"];
 
-/// Scans forward from the start of `s` for an `[A-Za-z_][A-Za-z0-9_]*`
-/// identifier, skipping leading whitespace. Self-contained -- mirrors
-/// symbol_scan.rs's own `next_identifier` by shape rather than reaching
-/// into it (that helper is private to its module).
 fn next_identifier(s: &str) -> Option<String> {
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len();
@@ -81,18 +56,9 @@ fn next_identifier(s: &str) -> Option<String> {
     Some(chars[start..i].iter().collect())
 }
 
-/// Rust visibility/async modifiers stripped before the `use`/def keyword
-/// check -- mirrors symbol_scan.rs's own `RUST_MODIFIERS` list (private
-/// there, copied here by shape).
 const RUST_MODIFIERS: &[&str] = &["pub(crate) ", "pub ", "async "];
-/// TS/JS export modifiers, longest-first so `export default ` is consumed
-/// whole -- mirrors symbol_scan.rs's own `TSJS_MODIFIERS`.
 const TSJS_MODIFIERS: &[&str] = &["export default ", "export "];
 
-/// Repeatedly strips any matching prefix from `modifiers` until none
-/// match. Bounded: each successful strip consumes at least one character,
-/// so the loop terminates within `line.len()` iterations -- no
-/// backtracking. Mirrors symbol_scan.rs's own `strip_modifiers`.
 fn strip_modifiers<'a>(mut s: &'a str, modifiers: &[&str]) -> &'a str {
     loop {
         let mut stripped_any = false;
@@ -119,19 +85,10 @@ fn is_rust_def_line(stripped: &str) -> bool {
         .any(|kw| stripped.starts_with(kw))
 }
 
-/// Only `class `/`function ` risk a false self-call (the def name sits
-/// immediately before `(`); a `const ` binding's own name is always
-/// followed by `=`, never `(`, so it needs no exclusion and its RHS call
-/// sites (`const x = helper();`) must stay scannable.
 fn is_tsjs_def_line(stripped: &str) -> bool {
     ["class ", "function "].iter().any(|kw| stripped.starts_with(kw))
 }
 
-/// Every bare `name(` call site on `line` (optional spaces between the
-/// identifier and the paren, a bounded scan, no backtracking): skips a
-/// deny-listed control-flow keyword and skips a name immediately preceded
-/// by `.` (a member call on some receiver -- resolution covers only plain
-/// top-level names, not member calls).
 fn scan_call_sites(line: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     let chars: Vec<char> = line.chars().collect();
     let n = chars.len();
@@ -161,13 +118,6 @@ fn scan_call_sites(line: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     }
 }
 
-/// Scans one line for `from <module> import <name>`: the module token is
-/// every byte between `from ` and ` import ` (dots kept verbatim, so a
-/// relative import's leading dots survive into `module`); the name is
-/// the first identifier after ` import ` (a multi-name or aliased import
-/// list yields only its first name -- an accepted narrowing). A wildcard
-/// (`from <module> import *`) yields an `Unresolved` candidate carrying
-/// the raw `*` rather than being dropped.
 fn scan_python_from_import(after_from: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     let Some(marker_at) = after_from.find(IMPORT_MARKER) else {
         return;
@@ -193,11 +143,6 @@ fn scan_python_from_import(after_from: &str, line_no: u32, out: &mut Vec<XrefCan
     }
 }
 
-/// Scans one line for a plain `import <module>` (no `from`): the whole
-/// module is the reference target (`whole_module = true`), so resolution
-/// only needs to find a matching file, never a specific name defined in
-/// it. Dotted module paths (`import a.b.c`) resolve on their first
-/// identifier segment -- an accepted narrowing.
 fn scan_python_plain_import(after_import: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     let Some(name) = next_identifier(after_import) else {
         return;
@@ -221,13 +166,6 @@ fn scan_python_line(line: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     scan_call_sites(line, line_no, out);
 }
 
-/// Scans one Rust `use <path>;` line (after visibility/async modifiers
-/// are stripped): the target name is the final `::`-separated path
-/// segment, `module` is everything before it. A glob (`use path::*;`) or
-/// an empty/malformed braced group (`use path::{};`) yields an
-/// `Unresolved` candidate carrying the raw tail; a braced group
-/// (`use path::{A, B};`) yields only its first name -- an accepted
-/// narrowing, mirroring the Python multi-name-import reading.
 fn scan_rust_use(rest: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     let rest = rest.trim_end();
     let rest = rest.strip_suffix(';').unwrap_or(rest).trim_end();
@@ -287,9 +225,6 @@ fn scan_rust_line(line: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     scan_call_sites(line, line_no, out);
 }
 
-/// Extracts a `'...'`- or `"..."`-quoted module path anchored at the
-/// start of `s`. Returns `None` (never panics) when `s` does not open on
-/// a quote or the quote is unterminated.
 fn extract_quoted_module(s: &str) -> Option<String> {
     let mut chars = s.chars();
     let quote = chars.next()?;
@@ -301,11 +236,6 @@ fn extract_quoted_module(s: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Scans one TS/JS `import { <name> } from '<module>';` line: only the
-/// named-import shape (braced) is recognized -- a default or namespace
-/// import (`import Foo from '...'`, `import * as ns from '...'`) yields
-/// no candidate, out of scope. An empty or malformed braced list yields
-/// an `Unresolved` candidate.
 fn scan_tsjs_named_import(rest: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     let rest = rest.trim_start();
     let Some(after_brace) = rest.strip_prefix('{') else {
@@ -347,10 +277,6 @@ fn scan_tsjs_line(line: &str, line_no: u32, out: &mut Vec<XrefCandidate>) {
     scan_call_sites(line, line_no, out);
 }
 
-/// Scans every line of `text` under the given language's matcher,
-/// returning every candidate found in file order. Bounded, linear single
-/// pass -- no unbounded buffering beyond the already-read file text; no
-/// input shape panics.
 pub fn scan_file_for_language(text: &str, lang: Language) -> Vec<XrefCandidate> {
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -364,11 +290,6 @@ pub fn scan_file_for_language(text: &str, lang: Language) -> Vec<XrefCandidate> 
     out
 }
 
-/// Extensions the resolver accepts as a candidate file for the given
-/// language -- mirrors `xref_segment.rs`'s own `language_for_path`
-/// mapping BY VALUE (that function is private to its module) so a
-/// resolved candidate is only matched against extensions this scanner
-/// would itself recognize as belonging to that language.
 pub fn candidate_extensions(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Python => &["py"],
@@ -377,39 +298,19 @@ pub fn candidate_extensions(lang: Language) -> &'static [&'static str] {
     }
 }
 
-/// Outcome of resolving a module path's DIRECTORY-RELATIVE shape (a
-/// Python relative-dot import, a Rust `self`/`super`/`crate` path, or a
-/// TS/JS `./`/`../` specifier) to a candidate file location, honoring the
-/// corpus-root containment guard.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RelativeResolution {
-    /// The module path carries no directory-relative marker this
-    /// resolver understands (an absolute dotted Python module, a bare
-    /// Rust path with no `self`/`super`/`crate` marker, or a bare TS/JS
-    /// package specifier) -- resolution falls back to a whole-batch stem
-    /// match.
     NotRelative,
-    /// The module path's relative markers would climb above
-    /// `corpus_root` -- kept unresolved, never dereferenced outside the
-    /// corpus. A crafted escaping import must always land here.
     Escaped,
-    /// The extension-less candidate file path this module path names,
-    /// relative to the importing file's own directory (or the corpus
-    /// root, for Rust's `crate::`).
     Resolved(PathBuf),
 }
 
 struct RelativeAnchor {
-    /// True only for Rust's `crate::` -- anchored at the corpus root
-    /// rather than the importing file's own directory.
     from_corpus_root: bool,
     climb: u32,
     segments: Vec<String>,
 }
 
-/// Python: leading dots each count as one climb level past the first
-/// (`.mod` = same package, `..mod` = parent package, ...); `dots == 0`
-/// is an absolute dotted module with no directory marker.
 fn python_relative_anchor(module: &str) -> Option<RelativeAnchor> {
     let dots = module.chars().take_while(|&c| c == '.').count();
     if dots == 0 {
@@ -422,7 +323,7 @@ fn python_relative_anchor(module: &str) -> Option<RelativeAnchor> {
         .map(str::to_string)
         .collect();
     if segments.is_empty() {
-        return None; // "from . import x" -- package-boundary import, not resolved
+        return None;
     }
     Some(RelativeAnchor {
         from_corpus_root: false,
@@ -431,10 +332,6 @@ fn python_relative_anchor(module: &str) -> Option<RelativeAnchor> {
     })
 }
 
-/// Rust: `crate::` anchors at the corpus root; each leading `super::`
-/// climbs one level; a leading `self::` is a same-directory no-op. A
-/// path with none of these markers (an external or sibling-module path)
-/// yields `None` -- resolved, if at all, by a whole-batch stem match.
 fn rust_relative_anchor(module: &str) -> Option<RelativeAnchor> {
     if module.is_empty() {
         return None;
@@ -461,7 +358,7 @@ fn rust_relative_anchor(module: &str) -> Option<RelativeAnchor> {
         i += 1;
     }
     if i == 0 {
-        return None; // no self/super/crate marker -- external/sibling path
+        return None;
     }
     let remaining: Vec<String> = segs[i..].iter().map(|s| s.to_string()).collect();
     if remaining.is_empty() {
@@ -474,9 +371,6 @@ fn rust_relative_anchor(module: &str) -> Option<RelativeAnchor> {
     })
 }
 
-/// TS/JS: a `./`/`../`-prefixed quoted specifier is a literal relative
-/// path -- each leading `..` segment climbs one level. A bare (non-
-/// relative) specifier is an npm package name, never a local file.
 fn tsjs_relative_anchor(module: &str) -> Option<RelativeAnchor> {
     if !(module.starts_with("./") || module.starts_with("../")) {
         return None;
@@ -488,9 +382,6 @@ fn tsjs_relative_anchor(module: &str) -> Option<RelativeAnchor> {
             "" | "." => {}
             ".." => {
                 if !segments.is_empty() {
-                    // ".." reappearing after a real segment -- an unusual
-                    // mid-path shape not interpreted here; bail rather
-                    // than guess.
                     return None;
                 }
                 climb += 1;
@@ -508,14 +399,6 @@ fn tsjs_relative_anchor(module: &str) -> Option<RelativeAnchor> {
     })
 }
 
-/// Resolves `module`'s directory-relative shape (per `lang`'s own
-/// convention) to a candidate extension-less file path, applying the
-/// corpus-root containment guard BEFORE ever returning a path: an import
-/// whose relative markers would climb above `corpus_root` comes back
-/// `Escaped`, never a path outside the corpus. `from_path` is the
-/// importing file itself -- its own directory is the resolution anchor
-/// for every shape except Rust's `crate::`, which anchors at
-/// `corpus_root` directly.
 pub fn resolve_relative_module(
     module: &str,
     lang: Language,
@@ -547,9 +430,9 @@ pub fn resolve_relative_module(
         dir = parent.to_path_buf();
     }
 
-    // Containment guard: the climbed anchor directory must stay at or
-    // below the corpus root -- a crafted import that climbs past it is
-    // rejected here, before ever building a candidate file path.
+    // Containment guard: the climbed anchor directory must stay at or below the corpus root
+    // -- a crafted import that climbs past it is rejected here, before ever building a
+    // candidate file path.
     if !dir.starts_with(corpus_root) {
         return RelativeResolution::Escaped;
     }
@@ -557,8 +440,6 @@ pub fn resolve_relative_module(
     let suffix: PathBuf = anchor.segments.iter().collect();
     let resolved = dir.join(&suffix);
 
-    // Belt-and-braces re-check on the full resolved path rather than
-    // trusting the anchor check alone.
     if !resolved.starts_with(corpus_root) {
         return RelativeResolution::Escaped;
     }
@@ -803,9 +684,6 @@ mod tests {
     fn resolve_relative_module_python_escaping_climb_is_rejected() {
         let corpus_root = Path::new("/corpus/pkg");
         let from_path = Path::new("/corpus/pkg/importer.py");
-        // Four leading dots climbs 3 levels above the importer's own
-        // directory, past corpus_root -- must come back Escaped, never a
-        // path outside it.
         let result = resolve_relative_module("....secret", Language::Python, from_path, corpus_root);
         assert_eq!(result, RelativeResolution::Escaped);
     }

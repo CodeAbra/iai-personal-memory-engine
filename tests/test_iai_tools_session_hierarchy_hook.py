@@ -1,4 +1,3 @@
-"""Behavior coverage for the iai-tools-session-hierarchy SessionStart hook."""
 from __future__ import annotations
 
 import json

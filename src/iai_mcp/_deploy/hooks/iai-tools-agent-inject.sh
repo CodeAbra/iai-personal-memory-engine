@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
-# PreToolUse hook -- injects the iai-tools tool-selection hierarchy into a
-# spawned Agent/Task subagent's prompt-shaped input field.
-#
-# Field detection scans an ORDERED candidate-key list -- prompt, request,
-# objective, question, query, task -- and appends to the FIRST key the
-# payload actually has. Never fabricates a key the payload lacks.
-#
-# Fail-open by design: no candidate key present, a non-string matched
-# value, an already-injected value, malformed stdin, or missing jq all
-# exit 0 with no output, leaving the spawn's tool_input untouched.
+# Never fabricates a key the payload lacks.
 
 input=$(cat 2>/dev/null || true)
 
@@ -27,8 +18,6 @@ for candidate in prompt request objective question query task; do
 done
 [ -n "$key" ] || exit 0
 
-# has() is presence, not truthiness -- a present-but-null or non-string
-# value must fail the guard explicitly rather than degrade on string concat.
 is_string=$(printf '%s' "$input" | jq -r --arg k "$key" \
   '(.tool_input[$k] | type) == "string"' 2>/dev/null)
 [ "$is_string" = "true" ] || exit 0

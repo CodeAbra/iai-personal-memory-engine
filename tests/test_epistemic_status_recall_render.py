@@ -1,12 +1,3 @@
-"""Read-path proof for epistemic_status through every memory_recall hit.
-
-Guards the 8 MemoryHit construction sites across pipeline.py, retrieve.py,
-and core/__init__.py: each must thread the source record's epistemic_status
-onto the returned hit, and the field must reach the JSON response via the
-single _hit_to_json chokepoint. Correctness is proven by value-equality
-against a fixture with explicitly distinct per-record statuses, not by a
-bare non-None check.
-"""
 from __future__ import annotations
 
 import ast
@@ -77,12 +68,6 @@ def _mk_rec(
 
 
 def test_retrieve_recall_hits_and_anti_hits_carry_epistemic_status(tmp_path):
-    """Site 5 (hits) + site 6 (anti_hits): full retrieve.recall() round trip.
-
-    Four fixture records with four DISTINCT epistemic_status values,
-    ranked deterministically by cosine to the cue so exactly two land as
-    hits and two land as anti_hits.
-    """
     store = MemoryStore(path=tmp_path / "recall-store")
 
     h1 = _mk_rec("alice's release shipped on schedule", _unit_vec(0), "fact")
@@ -132,7 +117,6 @@ def test_retrieve_recall_hits_and_anti_hits_carry_epistemic_status(tmp_path):
 
 
 def test_pipeline_find_anti_hits_carries_epistemic_status(tmp_path):
-    """Site 1: the contradicts-edge anti-hit loop in _find_anti_hits."""
     from iai_mcp.graph import MemoryGraph
     from iai_mcp.pipeline import _find_anti_hits
 
@@ -167,15 +151,6 @@ def test_pipeline_find_anti_hits_carries_epistemic_status(tmp_path):
 
 
 def test_pipeline_find_anti_hits_populated_cache_still_recovers_epistemic_status(tmp_path):
-    """Regression: a contradicts-edge neighbour resolved through a POPULATED
-    records_cache (SimpleRecordView -- no epistemic_status field) renders
-    None straight out of _find_anti_hits itself; the shared backfill helper
-    that recall_for_response/recall_for_benchmark run before returning must
-    recover the real stored value. The prior test at this file's
-    test_pipeline_find_anti_hits_carries_epistemic_status passes
-    records_cache=None, exercising only the store.get_batch branch, which
-    hides this drop entirely.
-    """
     from iai_mcp.graph import MemoryGraph
     from iai_mcp.pipeline import SimpleRecordView, _backfill_hit_metadata, _find_anti_hits
 
@@ -217,12 +192,6 @@ def test_pipeline_find_anti_hits_populated_cache_still_recovers_epistemic_status
     assert len(anti) == 1, f"expected 1 anti-hit, got {len(anti)}"
     assert anti[0].record_id == contradicting.id
 
-    # _find_anti_hits alone does not repair the field -- that happens one
-    # layer up, in the shared backfill helper called by the recall entry
-    # points. Apply it explicitly here to prove the repair mechanism itself
-    # works against a populated (graph-view) cache resolution, independent
-    # of whether _find_anti_hits's own output happens to be None or already
-    # correct (a future SimpleRecordView improvement should not break this).
     _backfill_hit_metadata([], anti, store)
     assert anti[0].epistemic_status == "hypothesis", (
         f"backfill must recover the real stored status for the anti-hit, "
@@ -231,29 +200,6 @@ def test_pipeline_find_anti_hits_populated_cache_still_recovers_epistemic_status
 
 
 def test_recall_for_response_anti_hit_from_graph_cache_carries_epistemic_status(tmp_path):
-    """End-to-end WR-01 regression through the real recall_for_response call
-    site, not a hand-rolled call to the backfill helper. Both the primary
-    hit and its contradicting neighbour are graph-view-sourced
-    (SimpleRecordView, no epistemic_status field) via a real
-    build_runtime_graph pass -- the anti-hit must still carry the true
-    stored status once recall_for_response returns. Deleting the
-    _backfill_hit_metadata call from recall_for_response regresses
-    this test; the hand-rolled helper test above does not catch that.
-
-    The contradicting record uses an ORTHOGONAL embedding (unit_vec(1) vs
-    the cue's unit_vec(0)) so it does not rank as a hit on cosine alone --
-    it must surface exclusively through the contradicts-edge anti-hit path,
-    the same shape as the review's failure scenario. Filler records are
-    paired off with their own (non-contradicts) edges so the graph's degree
-    normalization does not single the contradicting record out as the only
-    node with an edge and rank it into the hit set on structural centrality
-    alone -- without this, the contradicting record's sole degree bonus
-    outranks the filler noise floor and it lands in `hits` instead of
-    `anti_hits`, which would trivially pass without exercising the anti-hit
-    backfill path at all. A real build_runtime_graph pass (not a hand-built
-    MemoryGraph) puts both records in the graph-view records_cache as
-    SimpleRecordView.
-    """
     from iai_mcp.embed import Embedder
 
     store = MemoryStore(path=tmp_path / "e2e-anti-hit-store")
@@ -324,13 +270,6 @@ def test_recall_for_response_anti_hit_from_graph_cache_carries_epistemic_status(
 
 
 def test_recall_for_benchmark_graph_view_hit_carries_epistemic_status(tmp_path):
-    """recall_for_benchmark has no session_id-gated enrichment loop the way
-    recall_for_response does -- before the fix it returned
-    _apply_post_rank_pipeline's output verbatim, so a primary hit sourced
-    from the graph-view records_cache (SimpleRecordView, no
-    epistemic_status field) rendered None. Prove the shared backfill helper
-    call at the end of this path recovers the real stored value.
-    """
     from iai_mcp.embed import Embedder
 
     store = MemoryStore(path=tmp_path / "benchmark-store")
@@ -366,7 +305,6 @@ def test_recall_for_benchmark_graph_view_hit_carries_epistemic_status(tmp_path):
 
 
 def test_pipeline_scored_hits_carry_epistemic_status(tmp_path):
-    """Site 3: the main scored-hits loop inside recall_for_response."""
     from iai_mcp.embed import Embedder
 
     store = MemoryStore(path=tmp_path / "scored-hits-store")
@@ -400,13 +338,6 @@ def test_pipeline_scored_hits_carry_epistemic_status(tmp_path):
 
 
 def test_pipeline_pending_recency_marker_carries_epistemic_status(tmp_path):
-    """Site 4: the pending-recency marker union inside recall_for_response.
-
-    insert_pending_row does not accept an epistemic_status argument, so the
-    marker's genuine value is whatever recent_pending_markers() independently
-    returns (the MemoryRecord default) — read directly from the store rather
-    than assumed, so the check stays a real value-equality proof.
-    """
     from iai_mcp.embed import Embedder
 
     store = MemoryStore(path=tmp_path / "pending-marker-store")
@@ -454,12 +385,6 @@ def test_pipeline_pending_recency_marker_carries_epistemic_status(tmp_path):
 
 
 def test_memoryhit_construction_site_count_and_keyword_ast_guard():
-    """Source-wide guard: exactly 8 MemoryHit(...) call sites across
-    pipeline.py, retrieve.py, and core/__init__.py, and every one of them
-    carries both the epistemic_status and salience_level keywords. Catches
-    a future 9th site, or an edit that drops either keyword from an
-    existing one, independent of whether that site is otherwise reachable
-    end to end above."""
     targets = [
         _SRC_ROOT / "pipeline.py",
         _SRC_ROOT / "retrieve.py",
@@ -517,11 +442,6 @@ def _set_driver(monkeypatch: pytest.MonkeyPatch, driver: str) -> None:
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_backfill_recovers_unknown_created_at_from_db(tmp_path, monkeypatch, driver):
-    """A graph-node payload missing `created_at` must represent as
-    `SimpleRecordView.created_at is None` (not a fabricated `now()`), and
-    `_backfill_hit_metadata`'s `captured_at is None` guard must be the SOLE
-    trigger that re-fetches the DB-authoritative value.
-    """
     from iai_mcp.pipeline import SimpleRecordView, _backfill_hit_metadata, _payload_created_at
 
     _set_driver(monkeypatch, driver)
@@ -568,11 +488,6 @@ def test_backfill_recovers_unknown_created_at_from_db(tmp_path, monkeypatch, dri
 
 @pytest.mark.perf
 def test_epistemic_status_recall_latency_report(tmp_path):
-    """Opt-in latency evidence: epistemic_status is a dict-key/dataclass-field
-    passthrough, not new compute — no new store query, decrypt, or I/O was
-    added by this plan's diff (a getattr-on-an-already-materialized-record
-    read at each of the 8 sites, plus one dict-key write in _hit_to_json).
-    Reported for the record, not gated on a wall-clock ceiling."""
     import time as _time
 
     from iai_mcp.embed import Embedder
@@ -586,7 +501,6 @@ def test_epistemic_status_recall_latency_report(tmp_path):
     import iai_mcp.runtime_graph_cache as _rgc
     _rgc.save(store, a, rc)
 
-    # Warm call — model + graph caches.
     pipeline.recall_for_response(
         store=store, graph=g, assignment=a, rich_club=rc,
         embedder=embedder, cue="latency filler record 0", session_id="s1",

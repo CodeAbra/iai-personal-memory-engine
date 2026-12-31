@@ -330,7 +330,7 @@ def run_offline_pass(store: MemoryStore) -> dict:
     out: dict = {}
     try:
         out["sigma"] = sigma.compute_and_emit(store)
-    except Exception as exc:  # noqa: BLE001 -- diagnostic catch-all; must not crash pass
+    except Exception as exc:  # noqa: BLE001
         logger.warning("s4_offline_sigma_failed", extra={"err": str(exc)[:200]})
         try:
             write_event(
@@ -339,7 +339,7 @@ def run_offline_pass(store: MemoryStore) -> dict:
                 data={"step": "sigma", "error": repr(exc)},
                 severity="warning",
             )
-        except Exception:  # noqa: BLE001 -- event write failure is non-fatal
+        except Exception:  # noqa: BLE001
             pass
         out["sigma"] = {"error": repr(exc)}
     return out

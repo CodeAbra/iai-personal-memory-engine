@@ -1,7 +1,3 @@
-"""Before/after content differential proving boot warm-up resides the
-priming cache — never a vacuous hasattr check, since ``load()`` setattrs
-the memo unconditionally even on a miss.
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -26,7 +22,6 @@ def test_boot_warmup_loads_prime_cache(tmp_path: Path) -> None:
     }
     assert prime_cache.save(store, blob) is True
 
-    # Fresh store instance -- no inherited process memo.
     warm_store = MemoryStore(path=home / ".iai-mcp")
     assert getattr(warm_store, "_prime_cache", None) is None
 

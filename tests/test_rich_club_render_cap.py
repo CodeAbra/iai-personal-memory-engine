@@ -1,12 +1,3 @@
-"""cls_summary rich_club render cap: render-only strip-then-cap.
-
-Covers the trigger states for the RICH_CLUB_CLS_SUMMARY_CAP cap: a
-minted-format cls_summary line (matches the boilerplate prefix pattern)
-strips the prefix then truncates at the cap, a cls_summary line whose
-surface does NOT match the full prefix pattern falls back to the legacy
-60-char cap, and any non-cls_summary line is unaffected either way.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

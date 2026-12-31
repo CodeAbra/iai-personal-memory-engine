@@ -247,21 +247,21 @@ def test_module_exposes_correction_trigger_lists():
 def test_strip_correction_trigger_vspomni_pravilny():
     from iai_mcp.cue_router import strip_correction_trigger
 
-    stripped = strip_correction_trigger("вспомни правильный роутинг моделей по гсд")
-    assert stripped == "роутинг моделей по гсд", stripped
+    stripped = strip_correction_trigger("вспомни правильный рецепт закваски по шагам")
+    assert stripped == "рецепт закваски по шагам", stripped
 
 def test_strip_correction_trigger_napomni_kak_my():
     from iai_mcp.cue_router import strip_correction_trigger
 
-    stripped = strip_correction_trigger("напомни как мы пушим")
-    assert stripped in ("пушим", "как мы пушим"), stripped
+    stripped = strip_correction_trigger("напомни как мы сушим травы")
+    assert stripped in ("сушим травы", "как мы сушим травы"), stripped
 
 def test_classify_cue_correction_trigger_yields_intent_none():
     from iai_mcp.cue_router import _classify_cue
 
     for cue in (
-        "вспомни правильный роутинг моделей по гсд",
-        "напомни как мы пушим",
+        "вспомни правильный рецепт закваски по шагам",
+        "напомни как мы сушим травы",
     ):
         _mode, intent, _label = _classify_cue(cue)
         assert intent is None, f"{cue!r} should classify intent=None, got {intent!r}"
@@ -269,7 +269,7 @@ def test_classify_cue_correction_trigger_yields_intent_none():
 def test_classify_cue_correction_trigger_beats_historical_ranee():
     from iai_mcp.cue_router import _classify_cue
 
-    _mode, intent, _label = _classify_cue("вспомни как мы ранее пушили")
+    _mode, intent, _label = _classify_cue("вспомни как мы ранее сушили травы")
     assert intent is None, (
         f"correction-seeking trigger must win over the historical trigger 'ранее', got {intent!r}"
     )
@@ -296,16 +296,16 @@ def test_strip_correction_trigger_non_matching_cue_unchanged():
 def test_strip_correction_trigger_is_host_agnostic_pure_function():
     from iai_mcp.cue_router import _classify_cue, strip_correction_trigger
 
-    raw_cue = "вспомни правильный роутинг моделей по гсд"
+    raw_cue = "вспомни правильный рецепт закваски по шагам"
     caller_a = strip_correction_trigger(raw_cue)
     caller_b = strip_correction_trigger(raw_cue)
-    assert caller_a == caller_b == "роутинг моделей по гсд"
+    assert caller_a == caller_b == "рецепт закваски по шагам"
 
     _mode_a, intent_a, _label_a = _classify_cue(raw_cue)
     _mode_b, intent_b, _label_b = _classify_cue(raw_cue)
     assert intent_a == intent_b is None
 
-from datetime import datetime, timezone  # noqa: E402  -- co-located fixtures
+from datetime import datetime, timezone  # noqa: E402
 from uuid import uuid4  # noqa: E402
 
 

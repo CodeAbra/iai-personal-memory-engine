@@ -79,7 +79,7 @@ def seeded_store(tmp_path: Path, request):
         store.insert(_make_record(store.embed_dim, seed=i + 1))
     return store
 
-def test_R1_vectorized_rank_produces_sorted_descending(seeded_store):
+def test_vectorized_rank_produces_sorted_descending(seeded_store):
     emb = _FakeEmbedder(dim=seeded_store.embed_dim)
     graph, assignment, rich_club = retrieve.build_runtime_graph(seeded_store)
 
@@ -103,7 +103,7 @@ def test_R1_vectorized_rank_produces_sorted_descending(seeded_store):
         assert h.reason
         assert isinstance(h.score, float)
 
-def test_R2_no_per_record_cosine_in_rank_loop(seeded_store, monkeypatch):
+def test_no_per_record_cosine_in_rank_loop(seeded_store, monkeypatch):
     emb = _FakeEmbedder(dim=seeded_store.embed_dim)
     graph, assignment, rich_club = retrieve.build_runtime_graph(seeded_store)
 
@@ -131,7 +131,7 @@ def test_R2_no_per_record_cosine_in_rank_loop(seeded_store, monkeypatch):
     )
 
 @pytest.mark.parametrize("seeded_store", [300], indirect=True)
-def test_R3_rank_stage_latency_under_budget(seeded_store):
+def test_rank_stage_latency_under_budget(seeded_store):
     from _perf_helpers import best_of_n, skip_if_loaded
 
     skip_if_loaded()
@@ -165,7 +165,7 @@ def test_R3_rank_stage_latency_under_budget(seeded_store):
         "(provenance writes mocked)"
     )
 
-def test_R4_empty_reachable_returns_empty_hits(tmp_path: Path):
+def test_empty_reachable_returns_empty_hits(tmp_path: Path):
     store = MemoryStore(path=tmp_path / "lancedb")
     store.root = tmp_path
     emb = _FakeEmbedder(dim=store.embed_dim)
@@ -177,7 +177,7 @@ def test_R4_empty_reachable_returns_empty_hits(tmp_path: Path):
     )
     assert resp.hits == []
 
-def test_R5_tie_break_deterministic_by_uuid(tmp_path: Path, monkeypatch):
+def test_tie_break_deterministic_by_uuid(tmp_path: Path, monkeypatch):
     import iai_mcp.pipeline as _p
     monkeypatch.setattr(_p, "_age_penalty", lambda _ts: 0.0)
 
@@ -231,7 +231,7 @@ def test_R5_tie_break_deterministic_by_uuid(tmp_path: Path, monkeypatch):
     got2 = [h.record_id for h in resp2.hits]
     assert got1 == got2, "tie-break must be deterministic across calls"
 
-def test_R6_missing_centrality_falls_back_to_zero(seeded_store):
+def test_missing_centrality_falls_back_to_zero(seeded_store):
     emb = _FakeEmbedder(dim=seeded_store.embed_dim)
     graph, assignment, rich_club = retrieve.build_runtime_graph(seeded_store)
     for nid in list(graph.iter_nodes()):

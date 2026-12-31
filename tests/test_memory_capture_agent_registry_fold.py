@@ -1,14 +1,3 @@
-"""Coverage for folding agent spawn/completion into the memory_capture write path.
-
-memory_capture's dispatch handler gains optional agent_id / agent_role /
-agent_expected_artifact / agent_complete_id / agent_model params on the same
-seam next_action/focus already use -- a manual convention, not a new tool.
-register/complete run AFTER the ordinary capture_turn and, unlike
-next_action/focus, never reach working_tier._persist_entry's own continuity
-refresh -- so the dispatch calls session.write_continuity_cache(store)
-itself, right after each register/complete.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -33,9 +22,6 @@ def _select_driver(driver: str, monkeypatch) -> None:
 
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MemoryStore:
-    # daemon_state.json is store-independent (resolved off IAI_MCP_STORE, not
-    # store.root) -- pin it into the same tmp tree so the registry and the
-    # continuity cache both land under a hermetic path.
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     s = MemoryStore(path=tmp_path / "lancedb")
     yield s

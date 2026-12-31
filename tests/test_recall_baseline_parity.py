@@ -114,7 +114,7 @@ def _seed_mixed_tier_store_with_proc_chunk(tmp_path):
     store.insert(proc_rec)
     return store, episodic_records, schema_records, proc_rec
 
-def test_baseline_recall_default_mode_is_verbatim_per_d14():
+def test_baseline_recall_default_mode_is_verbatim():
     import inspect
     from iai_mcp.retrieve import recall
 
@@ -151,12 +151,6 @@ def test_baseline_recall_verbatim_filters_to_episodic_only(tmp_path):
         )
 
 def test_baseline_recall_verbatim_excludes_procedural_chunk(tmp_path):
-    """Pins retrieve.py's own tier=="episodic" filter applied to its raw
-    query_similar candidates under the default verbatim mode: a
-    tier="procedural" record is excluded even at cosine 1.0 to the cue.
-    The mutant that turns this RED: removing that tier filter from
-    retrieve.recall's verbatim branch.
-    """
     from iai_mcp.retrieve import recall
 
     store, episodic_records, schema_records, proc_rec = (
@@ -171,10 +165,6 @@ def test_baseline_recall_verbatim_excludes_procedural_chunk(tmp_path):
         f"candidates: {candidate_ids}"
     )
 
-    # k_hits set to exceed the full 6-record pool (3 episodic + 2 schema +
-    # 1 proc, all tied at cosine 1.0) so the filter's exclusion is the ONLY
-    # thing keeping proc_rec out of hits -- a k_hits truncation coincidence
-    # cannot mask a disabled tier filter here.
     resp = recall(
         store=store, cue_embedding=cue, cue_text="probe",
         session_id="r7_proc_exclude", k_hits=10, k_anti=2,

@@ -1,14 +1,3 @@
-"""The reembed staging table must keep the canonical records constraints.
-
-A staging table derived from the pyarrow schema loses
-``vec_label INTEGER PRIMARY KEY AUTOINCREMENT`` and ``id UNIQUE`` (arrow
-carries names and types, never SQL constraints). After the swap, inserts
-leave ``vec_label`` NULL — the rowid alias is gone — and the next label-map
-load crashes the daemon into a launchd restart loop. These tests pin the
-three defenses: canonical staging DDL, the boot-time NULL backfill, and the
-fail-loud label-map guard.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -44,13 +33,6 @@ def _make_record(store, text: str):
 
 
 def _forge_constraintless_records(store) -> None:
-    """Recreate `records` the way the buggy migration did: a constraintless
-    copy (no PRIMARY KEY alias), then NULL out vec_label like a post-swap
-    insert would have left it.
-
-    Row-by-row reinsert, not INSERT...SELECT: the lilli engine's INSERT
-    grammar requires an explicit VALUES list.
-    """
     with store.db._conn_lock:
         conn = store.db._conn
         cols = conn.execute("PRAGMA table_info(records)").fetchall()
@@ -119,9 +101,6 @@ def test_canonical_staging_covers_every_live_column(tmp_path):
 
 
 def test_boot_heal_backfills_null_vec_label(tmp_path):
-    """Simulate the damaged post-migration store: a records table without the
-    rowid alias gets rows with NULL vec_label; reopening the store must
-    backfill them from the rowid instead of crash-looping."""
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path / "store")
@@ -145,7 +124,6 @@ def test_boot_heal_backfills_null_vec_label(tmp_path):
                 "SELECT vec_label FROM records WHERE id = ?", (str(rec.id),)
             ).fetchone()
         assert row["vec_label"] is not None, "boot heal did not backfill"
-        # The label map must build cleanly on the healed store.
         label_map = reopened.db._load_label_map_from_sqlite()
         assert str(rec.id) in label_map
     finally:
@@ -164,8 +142,6 @@ def test_label_map_raises_loud_on_null_vec_label(tmp_path):
         with pytest.raises(HippoIntegrityError, match="NULL vec_label"):
             store.db._load_label_map_from_sqlite()
     finally:
-        # close() walks the same label-map path on the still-damaged table;
-        # its raise is the guard working, not a test failure.
         import contextlib
 
         with contextlib.suppress(Exception):
@@ -173,8 +149,6 @@ def test_label_map_raises_loud_on_null_vec_label(tmp_path):
 
 
 def test_doctor_accepts_transitioning_state(monkeypatch):
-    """The reconciler writes canonical DROWSY as legacy TRANSITIONING; a
-    healthy parked daemon must not FAIL the state-file check."""
     import iai_mcp.doctor._lifecycle_checks as lc
 
     monkeypatch.setattr(

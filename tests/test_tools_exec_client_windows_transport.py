@@ -1,9 +1,3 @@
-"""The `tools_exec_client` Windows-branch pieces: TCP-loopback connect gated
-behind a mandatory auth-token handshake, run over a real local stub TCP
-server. Forces the branch via a monkeypatched `IS_WINDOWS` rather than
-requiring `sys.platform` to actually be `win32`, matching the pattern
-already used by `tests/test_ipc_transport.py`."""
-
 from __future__ import annotations
 
 import socket
@@ -15,9 +9,6 @@ import pytest
 
 
 class _StubTcpServer:
-    """Accepts one connection at a time, records the exact bytes received
-    up to and including the first newline, and optionally replies."""
-
     def __init__(self, reply: bytes | None = None) -> None:
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._listener.bind(("127.0.0.1", 0))
@@ -41,7 +32,7 @@ class _StubTcpServer:
                 first_line = self._read_line(conn)
                 self.first_lines.append(first_line)
                 if self._reply is not None:
-                    self._read_line(conn)  # the JSON-RPC request line, discarded
+                    self._read_line(conn)
                     try:
                         conn.sendall(self._reply)
                     except OSError:
@@ -99,7 +90,7 @@ def test_windows_connect_sends_ondisk_token_as_mandatory_first_line(
 
         sock = tools_exec_client._connect(timeout=1.0)
         try:
-            time.sleep(0.1)  # let the stub server's accept thread record the line
+            time.sleep(0.1)
         finally:
             sock.close()
 
@@ -116,7 +107,6 @@ def test_windows_connect_refuses_without_token_zero_bytes_sent(
     sock_path = windows_env["sock_path"]
     server = _StubTcpServer()
     try:
-        # No token file written -- port file alone must not be enough.
         _write_port(sock_path, server.port)
 
         with pytest.raises(FileNotFoundError):
@@ -152,9 +142,6 @@ def test_windows_connect_round_trip_returns_result_on_correct_token(
 def test_windows_connect_sends_token_read_from_file_not_a_cached_value(
     windows_env: dict,
 ) -> None:
-    """The client must send whatever is currently on disk, never a value it
-    generated or cached itself -- proves it authenticates against whichever
-    daemon actually won the bind."""
     from iai_mcp import tools_exec_client
 
     sock_path = windows_env["sock_path"]
@@ -176,9 +163,6 @@ def test_windows_connect_sends_token_read_from_file_not_a_cached_value(
 
 
 def test_posix_path_unchanged_when_windows_branch_is_off(monkeypatch, tmp_path: Path) -> None:
-    """With IS_WINDOWS left at its real (non-Windows) value on this dev box,
-    _connect must still take the AF_UNIX branch -- proves the new Windows
-    branch is additive, not a replacement of the POSIX path."""
     from iai_mcp import tools_exec_client
 
     assert tools_exec_client.IS_WINDOWS is False
@@ -230,7 +214,7 @@ def test_windows_spawn_hands_fresh_token_via_env_and_clears_stale_files(
     assert not Path(f"{sock_path}.token").exists(), "stale token file must be cleared before spawn"
     token_env = captured["env"]["IAI_TOOLS_TOKEN"]
     assert len(token_env) == 64
-    int(token_env, 16)  # must be valid hex
+    int(token_env, 16)
     assert token_env != "stale-token-from-a-crashed-daemon"
 
 

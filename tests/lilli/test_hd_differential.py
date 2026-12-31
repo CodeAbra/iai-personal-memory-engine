@@ -1,15 +1,3 @@
-"""Python-vs-Rust byte-equality differential for the hypervector kernels.
-
-Each op is run under the pure-Python reference and under the native backend on
-the same inputs; the outputs must be byte-identical (similarity floats within a
-tiny tolerance, since they are used for ranking, not persisted). The sparse
-pad-path underflow case and the over-cap emit-then-raise contract are covered so
-the native delegation cannot silently drop either property.
-
-The whole module skips cleanly when the native ``hd`` module is not built, so a
-Python-only checkout never hard-fails here.
-"""
-
 from __future__ import annotations
 
 import json
@@ -20,7 +8,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-# Skip the entire module if the native hd sub-module is unavailable.
 hd = pytest.importorskip("iai_mcp_native.hd", reason="native hd module not built")
 
 from iai_mcp.lilli.crossmodal import embed_to_hv
@@ -49,9 +36,6 @@ def _sample_strings() -> list[str]:
     return json.loads((_FIXTURES / "sample_strings.json").read_text())
 
 
-# --- BSC -------------------------------------------------------------------
-
-
 def test_bsc_bind_byte_equal(monkeypatch) -> None:
     for s in _sample_strings()[:20]:
         a = bsc.filler_hv(s)
@@ -68,9 +52,6 @@ def test_bsc_bundle_byte_equal(monkeypatch) -> None:
 
 
 def test_bsc_bundle_d10000_tail_byte_equal(monkeypatch) -> None:
-    # 10000 bits = 1250 bytes = 156 u64 words + a 2-byte tail. Bundling at
-    # D=10000 drives the scalar tail-byte vote of the SWAR kernel that the
-    # word-aligned D=4096 default never reaches.
     pairs = [
         ("WHEN", bsc.filler_hv("x", D=10000)),
         ("WHERE", bsc.filler_hv("y", D=10000)),
@@ -91,13 +72,9 @@ def test_bsc_similarity_close(monkeypatch) -> None:
     a = bsc.filler_hv("alpha")
     b = bsc.filler_hv("beta")
     py, ru = _both(monkeypatch, bsc.similarity, a, b)
-    # BSC similarity is (D - 2*ham)/D, an integer-exact rational on both sides.
     assert py == ru
     py_same, ru_same = _both(monkeypatch, bsc.similarity, a, a)
     assert py_same == ru_same == 1.0
-
-
-# --- FHRR ------------------------------------------------------------------
 
 
 def test_fhrr_bind_unbind_byte_equal(monkeypatch) -> None:
@@ -129,9 +106,6 @@ def test_fhrr_similarity_close(monkeypatch) -> None:
     assert abs(py - ru) < 1e-9
 
 
-# --- sparse VSA ------------------------------------------------------------
-
-
 def test_sparse_bind_bundle_byte_equal(monkeypatch) -> None:
     a = sparse_vsa.role_hv("a")
     b = sparse_vsa.role_hv("b")
@@ -150,25 +124,17 @@ def test_sparse_permute_similarity_equal(monkeypatch) -> None:
 
 
 def test_sparse_pad_path_underflow_byte_equal(monkeypatch) -> None:
-    # Union of these two tiny lists has only 3 elements (< SPARSE_K=20), so the
-    # deterministic backfill (the pad path) must run and agree byte-for-byte.
     a, b = [1, 2], [2, 3]
     py_bind, ru_bind = _both(monkeypatch, sparse_vsa.bind, a, b)
     assert len(py_bind) == sparse_vsa.SPARSE_K
     assert py_bind == ru_bind, "sparse pad path diverges python vs rust"
 
-    # Unbind underflow: a single-element remainder also triggers the pad.
     py_unbind, ru_unbind = _both(monkeypatch, sparse_vsa.unbind, [5, 6, 7], [6, 7])
     assert len(py_unbind) == sparse_vsa.SPARSE_K
     assert py_unbind == ru_unbind, "sparse unbind pad path diverges python vs rust"
 
 
-# --- projection ------------------------------------------------------------
-
-
 def test_projection_production_path_backend_invariant(monkeypatch) -> None:
-    # Production projection always runs on numpy (the hybrid exception), so the
-    # output of from_embedding must be identical under both backend flags.
     raw = (_FIXTURES / "proj_100_in.bin").read_bytes()
     embs = np.frombuffer(raw, dtype="<f4").reshape(100, 384)
     for i in range(100):
@@ -179,10 +145,6 @@ def test_projection_production_path_backend_invariant(monkeypatch) -> None:
 
 
 def test_native_projection_kernel_byte_equal_numpy() -> None:
-    # The native projection kernel is parity-only (not on the production path),
-    # but it must still reproduce the numpy reference byte-for-byte across all
-    # 100 frozen embeddings — that byte-identity is what makes it a valid frozen
-    # reference even though production never routes through it.
     raw = (_FIXTURES / "proj_100_in.bin").read_bytes()
     embs = np.frombuffer(raw, dtype="<f4").reshape(100, 384)
     for i in range(100):
@@ -194,11 +156,6 @@ def test_native_projection_kernel_byte_equal_numpy() -> None:
 
 
 def test_projection_near_zero_sign_boundary_kernel_equals_numpy() -> None:
-    # Adversarially probe the sign boundary: random embeddings drive projection
-    # components arbitrarily close to zero, exactly where a divergent float
-    # reduction order between numpy's BLAS and the scalar kernel could flip the
-    # packed sign bit (the SHA lock covers the matrix bytes, not the matmul
-    # order). numpy and the kernel must still agree byte-for-byte on this machine.
     from iai_mcp.lilli.core.projection import P
 
     rng = np.random.default_rng(0xC0FFEE)
@@ -210,12 +167,7 @@ def test_projection_near_zero_sign_boundary_kernel_equals_numpy() -> None:
         reference = embed_to_hv.from_embedding(emb.tolist())
         native = bytes(hd.project(np.ascontiguousarray(emb, dtype=np.float32)))
         assert native == reference, "near-zero projection sign diverged numpy vs kernel"
-    # Confirm the probe actually reached the boundary (a component within a
-    # hair of zero), so the byte-equality above is a real test of sign stability.
     assert min_abs < 1e-2, f"probe never neared the sign boundary (min |comp|={min_abs})"
-
-
-# --- emit-then-raise under the rust backend --------------------------------
 
 
 def test_over_cap_emit_then_raise_under_rust(tmp_path, monkeypatch) -> None:
@@ -248,8 +200,6 @@ def test_over_cap_emit_then_raise_under_rust(tmp_path, monkeypatch) -> None:
 
 
 def test_pad_deterministic_across_pythonhashseed() -> None:
-    # The pad path must not depend on per-process hash randomisation: the same
-    # underflow bind must produce identical output across hash seeds.
     code = (
         "import sys; sys.path.insert(0, 'src'); "
         "from iai_mcp.lilli.tiers import sparse_vsa as s; "

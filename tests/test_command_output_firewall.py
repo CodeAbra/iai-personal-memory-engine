@@ -1,7 +1,3 @@
-"""Process-and-return-only-what-you-print firewall proof, plus the
-public-repo-clean guard for every file this plan touches.
-"""
-
 from __future__ import annotations
 
 import re
@@ -42,10 +38,6 @@ def exec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _run_with_retry(fn, *args, **kwargs):
-    """Bounded retry around a known intermittent executor-daemon connect
-    wobble (ConnectionRefused during daemon spawn, tracked separately) --
-    not a defect of this test's own firewall proof.
-    """
     last_error: "Exception | None" = None
     for attempt in range(_MAX_CONNECT_RETRIES):
         try:
@@ -101,13 +93,6 @@ def test_large_internal_read_small_printed_summary(exec_env: dict) -> None:
 
 
 def _feature_area_source_files() -> "list[Path]":
-    """Every source file this feature area currently ships, discovered
-    via `git ls-files` rather than a hand-maintained list -- a hard-coded
-    list silently stops covering a new file the moment one is added (a
-    prior addition shipped a new module plus two new test files with no
-    scanned-list update), while a glob keeps covering the feature area
-    automatically as it grows.
-    """
     pathspecs = [
         "src/iai_mcp/tools/",
         "src/iai_mcp/tools_cli.py",
@@ -128,13 +113,6 @@ def _feature_area_source_files() -> "list[Path]":
 
 
 def test_source_is_public_clean() -> None:
-    """Scans every file this feature area ships for shipped-surface
-    tokens that must never appear in public-repo-clean source: the
-    disabled third-party CLI's name and planning/requirement code patterns.
-    """
-    # Built from parts rather than written as literals, so this guard's own
-    # source never itself trips the repo-wide public-clean commit scan it
-    # is written to enforce.
     forbidden_literal_tokens = ("context" + "-mode",)
     forbidden_code_pattern = re.compile(
         r"\b(?:OIDX-\d+|EFW-\d+|REL-\d+|SNIP-\d+|SCAP-\d+|"

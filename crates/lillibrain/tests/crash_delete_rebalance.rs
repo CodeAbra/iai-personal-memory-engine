@@ -1,14 +1,3 @@
-//! Crash recovery through the byte-driven delete-rebalance paths.
-//!
-//! The transaction envelope's kill-point tests predate the byte-driven
-//! interior rebalance (borrow / merge / redistribute / write-or-split), whose
-//! delete cascades rewrite several interior pages in one transaction. These
-//! cases crash exactly around such transactions at DEFAULT thresholds and
-//! require reopen-time recovery to restore a consistent, fully usable tree.
-//!
-//! Own test binary: the cell-ceiling env var is process-wide and the
-//! dense-cap harness sets it.
-
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -40,8 +29,6 @@ fn value_for(k: i64) -> Vec<u8> {
     vec![(k % 251) as u8; 600]
 }
 
-/// Seed a committed, rebalance-prone tree: dense values at default thresholds
-/// give a multi-level shape whose deletes cascade through interior pages.
 fn seed(store: &Store, root: u32, oracle: &mut BTreeMap<i64, Vec<u8>>) {
     store.begin_write().unwrap();
     {
@@ -90,8 +77,6 @@ fn assert_consistent(store: &Store, root: u32, oracle: &BTreeMap<i64, Vec<u8>>) 
 }
 
 fn churn(store: &Store, root: u32, oracle: &mut BTreeMap<i64, Vec<u8>>) {
-    // Post-recovery usability: further deletes drive fresh rebalances over the
-    // recovered pages; any latent inconsistency surfaces here.
     let keys: Vec<i64> = oracle.keys().copied().take(120).collect();
     for chunk in keys.chunks(30) {
         store.begin_write().unwrap();
@@ -118,8 +103,6 @@ fn crash_before_commit_mid_rebalance_delete_rolls_back() {
         root = store.create_tree().unwrap();
         seed(&store, root, &mut oracle);
 
-        // A rebalance-heavy delete band inside an open transaction, then a
-        // simulated crash (store dropped, commit never reached).
         store.begin_write().unwrap();
         {
             let t = store.tree(root);
@@ -130,7 +113,6 @@ fn crash_before_commit_mid_rebalance_delete_rolls_back() {
         drop(store);
     }
 
-    // Reopen: the whole uncommitted cascade must be gone.
     let store = Store::open(&path).unwrap();
     assert_consistent(&store, root, &oracle);
     assert!(!journal_path_for(&path).exists());
@@ -148,8 +130,6 @@ fn crash_between_barriers_over_rebalanced_pages_restores_before_images() {
         root = store.create_tree().unwrap();
         seed(&store, root, &mut oracle);
 
-        // Commit a real rebalance so the tree pages on disk are the product of
-        // the byte-driven delete paths.
         store.begin_write().unwrap();
         {
             let t = store.tree(root);
@@ -162,9 +142,6 @@ fn crash_between_barriers_over_rebalanced_pages_restores_before_images() {
         store.commit().unwrap();
     }
 
-    // Hand-build the killed-mid-commit state: committed journal holding the
-    // before-images of several live tree pages, with those pages scribbled on
-    // disk (a crash after partial page writes, before the journal cleared).
     let victims: Vec<u32> = {
         let store = Store::open(&path).unwrap();
         let census = page_census(store.pager(), root).unwrap();

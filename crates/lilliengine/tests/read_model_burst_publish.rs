@@ -1,14 +1,3 @@
-//! Regression fence (own test binary, own process): a burst of
-//! single-row commits spaced under the publish-throttle interval must not
-//! force a refreshing reader to pay a full-corpus `IdIndex::ensure_built`
-//! rebuild when every demanded read-model component is already built and
-//! incrementally maintained on the writer. Kept in its own file so this
-//! test's `LILLI_INDEX_PUBLISH_MIN_INTERVAL_MS` override is never raced
-//! against `tests/conn.rs`'s own overrides of the same process-wide
-//! `OnceLock` — cargo compiles each integration test file into its own
-//! process, so a shared statically-cached env-derived value can only ever
-//! reflect whichever test in a given process reads it first.
-
 use lillibrain::Value;
 use lilliengine::conn::Connection;
 use tempfile::tempdir;
@@ -25,11 +14,6 @@ const ID_SQL: &str = "SELECT id FROM recs WHERE id IN (?, ?, ?)";
 
 #[test]
 fn id_index_survives_burst_of_sub_interval_spaced_single_row_commits() {
-    // A throttle interval far longer than any realistic test-loop spacing:
-    // a naive commit-density gate would suppress every publish in the burst
-    // below, so this proves the fix bypasses the gate once every demanded
-    // component is already built, rather than happening to sneak under a
-    // permissive interval.
     std::env::set_var("LILLI_INDEX_PUBLISH_MIN_INTERVAL_MS", "60000");
 
     let dir = tempdir().unwrap();
@@ -56,9 +40,6 @@ fn id_index_survives_burst_of_sub_interval_spaced_single_row_commits() {
     }
     writer.execute("COMMIT", vec![]).unwrap();
 
-    // Warm the writer's own id_caches entry before the burst -- the
-    // production shape (a long-lived writer connection that has already run
-    // an id lookup, e.g. the pending-embed reembed path's rowid probe).
     writer
         .execute(ID_SQL, vec![t("id-00000"), t("id-00001"), t("id-00002")])
         .unwrap();
@@ -67,10 +48,6 @@ fn id_index_survives_burst_of_sub_interval_spaced_single_row_commits() {
     ro.execute(ID_SQL, vec![t("id-00000"), t("id-00001"), t("id-00002")])
         .unwrap();
 
-    // Burst: single-row INSERT + COMMIT in a tight loop, mirroring
-    // drain_capture_backlog draining N queued captures in one wake-spool-sweep
-    // pass -- each capture_turn -> insert_pending_row is its own transaction,
-    // with no artificial delay between them.
     for i in 0..12 {
         writer.execute("BEGIN", vec![]).unwrap();
         writer

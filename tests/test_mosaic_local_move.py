@@ -98,7 +98,7 @@ def test_no_python_random_import() -> None:
         flags=re.MULTILINE,
     )
     assert not forbidden_imports, (
-        f"Python `random` is banned in mosaic.py (CONSTRAINT-5); "
+        f"Python `random` is banned in mosaic.py; "
         f"found: {forbidden_imports}"
     )
 
@@ -106,7 +106,7 @@ def test_no_python_random_import() -> None:
 def test_pcg64_used() -> None:
     src = _read_mosaic_source()
     assert "np.random.PCG64" in src or "PCG64" in src, (
-        "Expected np.random.PCG64 RNG source in mosaic.py per CONSTRAINT-5"
+        "Expected np.random.PCG64 RNG source in mosaic.py"
     )
 
 

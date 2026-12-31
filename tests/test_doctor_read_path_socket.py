@@ -6,10 +6,6 @@ from uuid import uuid4
 
 
 def _short_socket_path(tag: str):
-    """A unix socket path short enough for sun_path (108 bytes on macOS).
-
-    pytest's own tmp_path is nested too deep for AF_UNIX.
-    """
     import os as _os
     import uuid as _uuid
     from pathlib import Path as _Path
@@ -67,11 +63,6 @@ def _refuse_direct_store_open(*args, **kwargs):
 
 
 def _write_event_at(store, kind: str, data: dict, ts: datetime) -> None:
-    """Insert an events row at an explicit timestamp.
-
-    Mirrors ``iai_mcp.events.write_event`` byte-for-byte except for the
-    ``ts`` (that helper always stamps ``datetime.now()``).
-    """
     from iai_mcp.crypto import encrypt_field
     from iai_mcp.store import EVENTS_TABLE
 
@@ -92,8 +83,6 @@ def _write_event_at(store, kind: str, data: dict, ts: datetime) -> None:
 
 
 def test_check_t_daemon_up_reads_stale_event_through_socket(tmp_path, monkeypatch) -> None:
-    """A green WARN verdict here can only mean the socket served the read:
-    the direct store open is monkeypatched to raise."""
     from iai_mcp.doctor._storage_checks import check_t_hippo_compacted_freshness
     from iai_mcp.store import MemoryStore
 
@@ -166,8 +155,6 @@ def test_check_t_daemon_up_reads_fresh_event_through_socket(tmp_path, monkeypatc
 
 
 def test_check_t_malformed_socket_reply_degrades_to_warn_not_pass(monkeypatch) -> None:
-    """A wire-shape-malformed reply (result present, no 'events' key) must
-    never look like a legitimate answer."""
     from iai_mcp.doctor._storage_checks import check_t_hippo_compacted_freshness
 
     def _fake_send(method, params, *, connect_timeout=1.0, read_timeout=5.0):
@@ -292,9 +279,6 @@ def test_check_u_malformed_socket_reply_degrades_to_warn_not_pass(monkeypatch) -
 
 
 def test_check_f_daemon_up_proves_live_read_through_socket(tmp_path, monkeypatch) -> None:
-    """A green PASS here can only mean the socket served the proof read
-    (session_started via events_query): the direct store open is
-    monkeypatched to raise."""
     from iai_mcp.doctor import check_f_hippo_readable
     from iai_mcp.events import write_event
     from iai_mcp.store import MemoryStore
@@ -333,8 +317,6 @@ def test_check_f_daemon_up_proves_live_read_through_socket(tmp_path, monkeypatch
 def test_check_f_daemon_up_proves_live_read_with_no_prior_events(
     tmp_path, monkeypatch
 ) -> None:
-    """Even an EMPTY events reply proves the daemon executed a real store
-    read -- absence of session_started rows must still PASS, not WARN."""
     from iai_mcp.doctor import check_f_hippo_readable
     from iai_mcp.events import write_event
     from iai_mcp.store import MemoryStore
@@ -347,8 +329,6 @@ def test_check_f_daemon_up_proves_live_read_with_no_prior_events(
     srv = None
     thread = None
     try:
-        # Seed an unrelated event so the store is non-empty, but no
-        # session_started row exists.
         write_event(store, kind="hippo_compacted", data={"phase": "sleep_cycle"})
 
         srv, thread, ctx = _spawn_socket_server(store, sock_path)
@@ -390,11 +370,6 @@ def test_check_f_malformed_socket_reply_degrades_to_warn_not_pass(monkeypatch) -
 
 
 def test_check_dd_daemon_up_reads_clean_through_socket(tmp_path, monkeypatch) -> None:
-    """A green PASS here can only mean the socket served the read: the
-    direct store open is monkeypatched to raise. Reproduces the fixed
-    shape of the field bug -- pre-fix, this check had no socket path at
-    all and always hit the direct open (which collides with a live
-    daemon's cross-process store lock)."""
     from iai_mcp.doctor._storage_checks import check_dd_exact_index_coercions
     from iai_mcp.events import write_event
     from iai_mcp.store import MemoryStore
@@ -407,7 +382,6 @@ def test_check_dd_daemon_up_reads_clean_through_socket(tmp_path, monkeypatch) ->
     srv = None
     thread = None
     try:
-        # Unrelated event so the store is non-empty, but no coercion rows.
         write_event(store, kind="hippo_compacted", data={"phase": "sleep_cycle"})
 
         srv, thread, ctx = _spawn_socket_server(store, sock_path)
@@ -432,8 +406,6 @@ def test_check_dd_daemon_up_reads_clean_through_socket(tmp_path, monkeypatch) ->
 
 
 def test_check_dd_daemon_up_reads_coercions_through_socket(tmp_path, monkeypatch) -> None:
-    """A green WARN with real cue/row totals here can only mean the socket
-    served the read: the direct store open is monkeypatched to raise."""
     from iai_mcp.doctor._storage_checks import check_dd_exact_index_coercions
     from iai_mcp.events import TELEMETRY_EMBED_NONFINITE, write_event
     from iai_mcp.store import MemoryStore
@@ -483,8 +455,6 @@ def test_check_dd_daemon_up_reads_coercions_through_socket(tmp_path, monkeypatch
 
 
 def test_check_dd_malformed_socket_reply_degrades_to_warn_not_pass(monkeypatch) -> None:
-    """A wire-shape-malformed reply (result present, no 'events' key) must
-    never look like a legitimate answer."""
     from iai_mcp.doctor._storage_checks import check_dd_exact_index_coercions
 
     def _fake_send(method, params, *, connect_timeout=1.0, read_timeout=5.0):
@@ -503,10 +473,6 @@ def test_check_dd_malformed_socket_reply_degrades_to_warn_not_pass(monkeypatch) 
 
 
 def test_check_dd_no_daemon_falls_back_to_direct_open(tmp_path, monkeypatch) -> None:
-    """No daemon socket at all: the direct-open fallback (today's only
-    path, pre-fix) must still work post-fix -- this is the control that
-    proves the fallback branch wasn't broken by adding the socket-first
-    branch in front of it."""
     from iai_mcp.doctor._storage_checks import check_dd_exact_index_coercions
     from iai_mcp.store import MemoryStore
 

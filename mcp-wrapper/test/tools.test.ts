@@ -37,10 +37,6 @@ describe("epistemic_status tool schema", () => {
       idx, -1,
       "dist-bundle/index.js does not contain epistemic_status — rebuild with `npm run bundle`",
     );
-    // A stale bundle built before this enum landed would still match a bare
-    // substring check (e.g. from an unrelated occurrence). Requiring every
-    // enum member to appear within a short window of the key detects drift
-    // between the live schema and the checked-out bundle, not just presence.
     const window = bundle.slice(idx, idx + 200);
     for (const member of EXPECTED_ENUM) {
       assert.ok(
@@ -71,10 +67,6 @@ describe("salience_level tool schema", () => {
       idx, -1,
       "dist-bundle/index.js does not contain salience_level — rebuild with `npm run bundle`",
     );
-    // A stale bundle built before this enum landed would still match a bare
-    // substring check (e.g. from an unrelated occurrence). Requiring every
-    // enum member to appear within a short window of the key detects drift
-    // between the live schema and the checked-out bundle, not just presence.
     const window = bundle.slice(idx, idx + 200);
     for (const member of EXPECTED_SALIENCE_ENUM) {
       assert.ok(

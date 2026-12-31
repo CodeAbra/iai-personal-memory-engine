@@ -1,11 +1,3 @@
-"""Contracts for the durable running-agent registry in daemon_state.json.
-
-Registry writes must go through ``update_state`` — the same flock-protected
-load-mutate-save path every other daemon-state writer uses — never a
-whole-dict ``save_state`` on a long-held dict, which is the split-brain class
-this module was already hardened against.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

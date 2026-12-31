@@ -1,7 +1,3 @@
-"""Regression: `tier="procedural"` records must never leak into rendered
-recent-thread text -- neither the session-start payload's `recent_thread`
-segment nor the per-turn `render_session_delta`.
-"""
 from __future__ import annotations
 
 import json
@@ -179,9 +175,6 @@ def test_recent_thread_pending_turn_scored_without_salience_slot(tmp_path, monke
     )
     store.insert(control_rec)
 
-    # _PendingTurn (built internally from this event dict) has no
-    # salience_level slot -- the composite scorer must getattr-default it
-    # to "unflagged" rather than raise AttributeError.
     segment = _recent_thread_segment(
         store,
         max_records=5,

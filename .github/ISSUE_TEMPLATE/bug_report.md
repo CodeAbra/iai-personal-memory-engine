@@ -12,10 +12,10 @@ labels: bug
 ## Environment
 
 - iai-mcp version: `iai-mcp --version`
-- macOS version:
+- Operating system and version:
 - Python version: `python --version`
 - Node version: `node --version`
-- MCP host (Claude Code / Claude Desktop / other):
+- MCP host (Claude Code / Codex CLI / Cursor / other):
 
 ## Steps to reproduce
 
@@ -47,10 +47,10 @@ $ iai-mcp daemon status
 
 ## Relevant logs
 
-If applicable, paste the last 30-50 lines from:
+If applicable, paste the last 30-50 lines. Logs can hold parts of your conversations: read them before you paste.
 
 ```
-~/.iai-mcp/logs/daemon-YYYY-MM-DD.log
+$ iai-mcp daemon logs --tail 50
 ~/.iai-mcp/logs/capture-YYYY-MM-DD.log
 ```
 

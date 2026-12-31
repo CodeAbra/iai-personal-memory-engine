@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import asyncio
@@ -23,9 +22,6 @@ ERR_PARSE_ERROR = -32700
 
 IDLE_SECS_DEFAULT = 1800
 
-# A worker thread already running inside asyncio.to_thread cannot be
-# cancelled -- this bound is what keeps it from overlapping the daemon's
-# own shutdown-flush work in the common case, not a hard kill guarantee.
 _DRAIN_BUSY_TIMEOUT_SEC = 5.0
 
 
@@ -141,19 +137,10 @@ class SocketServer:
                         await writer.drain()
                     continue
 
-                # A genuine external MCP memory operation. Only these count as
-                # "the user is actively working" for the sleep pipeline's
-                # interrupt-check -- internal health/liveness probes and other
-                # control-plane messages (handled above) must NOT, or the
-                # daemon's own liveness watchdog would perpetually reset this
-                # timestamp and starve consolidation. Dashboard READ verbs are
-                # observation, not work — a watching brain view polling every
-                # few seconds must not defer consolidation forever either.
+                # Dashboard READ verbs are observation, not work — a watching
+                # brain view polling every few seconds must not defer
+                # consolidation forever either.
                 _p = req.get("params") if isinstance(req, dict) else None
-                # The observation set is imported from brainview as the single
-                # source of truth — a hand-copied tuple here would drift and let
-                # a dashboard polling a read verb reset the activity clock,
-                # starving consolidation.
                 from iai_mcp.brainview import BRAIN_VIEW_OBSERVATION_VERBS
                 _is_observation = (
                     isinstance(req, dict)
@@ -177,28 +164,20 @@ class SocketServer:
                     continue
                 method = req["method"]
                 params = req.get("params") or {}
-                # Busy window covers dispatch through the response write, so
-                # the drain waits for the client to actually receive the
-                # answer, not just for asyncio.to_thread() to be awaited.
                 if _task is not None:
                     self._busy_handlers.add(_task)
                 try:
                     from iai_mcp.core import dispatch
-                    # Foreground-priority marker: while a live recall is in
-                    # flight, polite background loops (deferred-capture drain
-                    # and friends) yield the shared connection and the GIL.
                     _fg = method in (
                         "memory_recall",
                         "memory_recall_structural",
-                        # A live search is foreground work too: a relayed
-                        # teach must yield to it, not just to recalls.
                         "memory_search",
                     )
                     if _fg:
                         try:
                             from iai_mcp.concurrency import foreground_begin
                             foreground_begin()
-                        except Exception:  # noqa: BLE001 -- beacon is advisory
+                        except Exception:  # noqa: BLE001
                             _fg = False
                     try:
                         result = await asyncio.to_thread(
@@ -209,7 +188,7 @@ class SocketServer:
                             try:
                                 from iai_mcp.concurrency import foreground_end
                                 foreground_end()
-                            except Exception:  # noqa: BLE001 -- beacon is advisory
+                            except Exception:  # noqa: BLE001
                                 pass
                     resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
                 except UnknownMethodError as e:
@@ -237,16 +216,12 @@ class SocketServer:
                         "error": {"code": ERR_INVALID_PARAMS, "message": str(e)},
                     }
                 except (EmbedderConfigError, EmbedIdentityMismatch) as e:
-                    # Typed wire code: clients must distinguish a refusal
-                    # (store misconfiguration the degraded rails cannot
-                    # answer either) from an internal fault, without
-                    # matching message prose.
                     resp = {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "error": {"code": ERR_EMBEDDER_REFUSAL, "message": str(e)},
                     }
-                except Exception as e:  # noqa: BLE001 -- socket must never crash daemon
+                except Exception as e:  # noqa: BLE001
                     resp = {
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -257,16 +232,8 @@ class SocketServer:
                 if _task is not None:
                     self._busy_handlers.discard(_task)
                 if self.shutdown_event.is_set():
-                    # _drain_handler_tasks() snapshots idle/busy once and only
-                    # re-checks busy tasks via a bounded wait -- without this
-                    # break, a busy handler that finishes mid-shutdown stays
-                    # parked at readline() until the full
-                    # _DRAIN_BUSY_TIMEOUT_SEC elapses instead of being reaped
-                    # promptly.
                     break
         except ValueError:
-            # readline() raises when a single line exceeds the 64MB limit;
-            # reply with a parse error instead of dropping the task uncaught.
             try:
                 writer.write((json.dumps({
                     "jsonrpc": "2.0", "id": None,
@@ -282,13 +249,11 @@ class SocketServer:
             self.active_connections -= 1
             if _task is not None:
                 self._handler_tasks.discard(_task)
-                # Backstop for exit paths that skip the inline discard
-                # above (e.g. a cancellation delivered mid-dispatch).
                 self._busy_handlers.discard(_task)
             try:
                 writer.close()
                 await writer.wait_closed()
-            except (OSError, ConnectionError):  # noqa: BLE001 -- cleanup is best-effort
+            except (OSError, ConnectionError):  # noqa: BLE001
                 pass
 
     async def _drain_handler_tasks(self) -> None:
@@ -312,11 +277,6 @@ class SocketServer:
         await server.wait_closed()
 
     async def _teardown_server(self, server: asyncio.Server) -> None:
-        # Must be a finally, not `async with`: cancellation skips the body
-        # and __aexit__ would wait_closed() with handlers still parked.
-        # The shield below only guards the awaits in THIS method against a
-        # second cancellation while they are running -- it does not touch
-        # how the caller's own cancellation reaches this finally block.
         server.close()
         task = asyncio.ensure_future(self._finish_teardown(server))
         while True:
@@ -332,8 +292,6 @@ class SocketServer:
             env_path = os.environ.get("IAI_DAEMON_SOCKET_PATH")
             socket_path = Path(env_path) if env_path else SOCKET_PATH
 
-        # One JSON-RPC request is one line; a relayed document upload
-        # (base64, ≤25 MB raw) must fit the StreamReader line buffer.
         _line_limit = 64 * 1024 * 1024
         from iai_mcp._ipc import IS_WINDOWS, start_ipc_server, shutdown_ipc
         if IS_WINDOWS:
@@ -349,8 +307,8 @@ class SocketServer:
                 shutdown_ipc()
             return
 
-        # POSIX-only: asyncio.start_unix_server does not exist on Windows,
-        # so this introspection must stay below the IS_WINDOWS return.
+        # POSIX-only: asyncio.start_unix_server does not exist on Windows, so this
+        # introspection must stay below the IS_WINDOWS return.
         sig = inspect.signature(asyncio.start_unix_server)
         supports_cleanup_socket = "cleanup_socket" in sig.parameters
         inherited = _inherit_activated_socket()

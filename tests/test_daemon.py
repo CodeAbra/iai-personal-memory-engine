@@ -217,9 +217,6 @@ def test_launchd_plist_valid_xml_with_required_keys():
     keepalive = data["KeepAlive"]
     assert isinstance(keepalive, dict)
     assert keepalive.get("Crashed") is True
-    # SuccessfulExit=false: launchd does not count SIGKILL (jetsam/OOM) as
-    # Crashed — without this key a killed daemon stays down until a manual
-    # start. Graceful exits (hibernation, stop) are 0 and stay down.
     assert keepalive.get("SuccessfulExit") is False
 
     assert data["ThrottleInterval"] == 5
@@ -256,7 +253,7 @@ def test_systemd_unit_required_keys():
     assert "WantedBy=default.target" in text
 
 
-def test_c3_no_anthropic_api_key_in_artifacts():
+def test_no_anthropic_api_key_in_artifacts():
     daemon_dir = PROJECT_ROOT / "src" / "iai_mcp" / "daemon"
     daemon_src = (
         (daemon_dir / "__init__.py").read_text()
@@ -268,7 +265,7 @@ def test_c3_no_anthropic_api_key_in_artifacts():
 
     for name, src in (("daemon", daemon_src), ("plist", plist_src), ("service", service_src)):
         assert "ANTHROPIC_API_KEY" not in src, (
-            f"C3 VIOLATION: ANTHROPIC_API_KEY found in {name}"
+            f"ANTHROPIC_API_KEY found in {name}"
         )
 
 
@@ -330,9 +327,6 @@ def _fresh_holder() -> dict:
 def test_daemon_install_populates_holder_before_swap(
     tmp_path, monkeypatch, _restore_embedder_funnel_after
 ):
-    """The caller's finally restores from the holder, never from the return
-    tuple: a cancelled await loses the tuple while the executor thread still
-    swaps the funnel."""
     import iai_mcp.embed as _embed_mod
     from iai_mcp import daemon as daemon_mod
 
@@ -385,15 +379,12 @@ def test_daemon_install_failure_leaves_holder_uninstalled(
 def test_daemon_abandoned_holder_forbids_the_swap(
     tmp_path, monkeypatch, _restore_embedder_funnel_after
 ):
-    """A build finishing after the caller's finally must never swap: the
-    finally marks the holder abandoned, the thread checks it under the lock."""
     import iai_mcp.embed as _embed_mod
     from iai_mcp import daemon as daemon_mod
 
     holder: dict = _fresh_holder()
 
     def _fake_funnel(store):
-        # The caller's finally runs while this build is still in flight.
         with holder["lock"]:
             holder["abandoned"] = True
         return _IdentityStub()
@@ -417,9 +408,6 @@ def test_daemon_abandoned_holder_forbids_the_swap(
 def test_daemon_abandon_races_a_real_install_thread(
     tmp_path, monkeypatch, _restore_embedder_funnel_after
 ):
-    """Cross-thread pin of the mutual exclusion: the caller abandons while
-    the build is genuinely in flight on another thread (Event-gated, no
-    sleeps), then the finished build must not swap."""
     import threading
 
     import iai_mcp.embed as _embed_mod
@@ -548,13 +536,6 @@ def test_daemon_boot_raise_after_install_restores_funnel(
 def test_boot_preload_does_not_call_runtime_graph_cache_save_with_empty_payload(
     monkeypatch
 ):
-    """boot_preload must not call runtime_graph_cache.save with an empty (None)
-    node payload after build_runtime_graph returns; build_runtime_graph is the
-    single save authority.  preload_ready must still be set regardless.
-
-    We drive a coroutine that mirrors the production _boot_preload body exactly
-    so we test the logic without spinning up the full daemon.
-    """
     import iai_mcp.retrieve as _retrieve_mod
     from iai_mcp import runtime_graph_cache as _rgc_mod
 
@@ -575,8 +556,6 @@ def test_boot_preload_does_not_call_runtime_graph_cache_save_with_empty_payload(
 
     _rgc_mod.preload_ready.clear()
 
-    # Mirror the production _boot_preload body (daemon/__init__.py) exactly
-    # so that refactors surface here without requiring a full daemon boot.
     store_stub = object()
 
     async def _boot_preload_mirror():
@@ -593,7 +572,6 @@ def test_boot_preload_does_not_call_runtime_graph_cache_save_with_empty_payload(
     asyncio.run(_boot_preload_mirror())
 
     assert build_calls, "build_runtime_graph must have been called during boot_preload"
-    # The clobber: save called with node_payload=None (args[3]).
     empty_payload_saves = [a for a in save_calls if len(a) >= 4 and a[3] is None]
     assert not empty_payload_saves, (
         "runtime_graph_cache.save must NOT be called with an empty (None) node "
@@ -602,15 +580,6 @@ def test_boot_preload_does_not_call_runtime_graph_cache_save_with_empty_payload(
     assert _rgc_mod.preload_ready.is_set(), "preload_ready must be set after boot_preload completes"
 
     _rgc_mod.preload_ready.clear()
-
-
-# ---------------------------------------------------------------------------
-# Total pre-bind deadline: embedder construction + embed_identity +
-# warm_dispatch_surface all run before the socket binds in the normal arm,
-# bounded by one deadline; overflow at any point serves anyway and the warm
-# work keeps running post-bind; a post-bind identity/config refusal still
-# refuses boot.
-# ---------------------------------------------------------------------------
 
 
 def _recording_serve(events: list, marker: str = "serve_called"):
@@ -641,10 +610,6 @@ def _recording_serve_capturing_state(events: list, captured: list, marker: str =
 def test_daemon_warms_structural_memo_before_serve_in_normal_arm(
     tmp_path, monkeypatch, _restore_embedder_funnel_after
 ):
-    """In the normal arm (embedder + warm work resolve within the total
-    pre-bind deadline), the structural memo decode completes BEFORE the
-    socket accepts connections -- the pre-bind warm ordering that produces
-    full-quality recall#1."""
     import iai_mcp.embed as _embed_mod
     import iai_mcp.runtime_graph_cache as _rgc_mod
     import iai_mcp.socket_server as ss_mod
@@ -711,10 +676,6 @@ def test_daemon_warms_structural_memo_before_serve_in_normal_arm(
 def test_daemon_slow_warm_dispatch_cannot_delay_bind(
     tmp_path, monkeypatch, _restore_embedder_funnel_after
 ):
-    """A slow warm_dispatch_surface -- even with the embedder construction
-    fast and in-budget -- must never delay the socket bind past the total
-    pre-bind deadline: once it overflows, the daemon serves anyway and
-    warm_dispatch keeps running post-bind."""
     import iai_mcp.daemon._boot_warmup as _bw_mod
     import iai_mcp.embed as _embed_mod
     import iai_mcp.socket_server as ss_mod
@@ -753,8 +714,6 @@ def test_daemon_slow_warm_dispatch_cannot_delay_bind(
         while not events and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         serve_elapsed = (events[0][1] - t0) if events else None
-        # Prove real ordering, not a latency coincidence: warm_dispatch must
-        # still be blocked (not finished) at the moment the bind was observed.
         dispatch_finished_before_bind = dispatch_finished.is_set()
         may_finish_dispatch.set()
         completed_post_bind = dispatch_finished.wait(5.0)
@@ -789,8 +748,6 @@ def test_daemon_slow_warm_dispatch_cannot_delay_bind(
 def test_daemon_serves_anyway_on_slow_embedder_construction(
     tmp_path, monkeypatch, _restore_embedder_funnel_after
 ):
-    """A construction that blocks past the pre-serve budget must not delay
-    the socket bind past that budget -- reachability never regresses."""
     import threading
 
     import iai_mcp.embed as _embed_mod
@@ -843,8 +800,6 @@ def test_daemon_serves_anyway_on_slow_embedder_construction(
 def test_daemon_serve_anyway_still_refuses_boot_on_post_bind_identity_mismatch(
     tmp_path, monkeypatch, _restore_embedder_funnel_after
 ):
-    """An EmbedIdentityMismatch surfacing AFTER the serve-anyway bind must
-    still force refuse-boot -- never keep serving cross-generation noise."""
     import threading
 
     import iai_mcp.embed as _embed_mod
@@ -891,10 +846,6 @@ def test_daemon_serve_anyway_still_refuses_boot_on_post_bind_identity_mismatch(
 def test_daemon_binds_and_finishes_warm_when_deadline_already_spent_at_entry(
     tmp_path, monkeypatch, _restore_embedder_funnel_after
 ):
-    """remaining <= 0 at entry (the deadline was already spent by the
-    pre-window preamble) must still bind AND complete embed_identity +
-    warm_dispatch_surface post-bind -- the deadline governs the WAIT, never
-    whether the warm work HAPPENS."""
     import iai_mcp.daemon._boot_warmup as _bw_mod
     import iai_mcp.embed as _embed_mod
     import iai_mcp.socket_server as ss_mod

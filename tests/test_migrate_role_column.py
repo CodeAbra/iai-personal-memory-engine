@@ -1,20 +1,3 @@
-"""Tests for the role-column backfill migrator.
-
-Verifies that the migrator that backfills the ``role`` column from existing
-``tags_json`` data is correct, idempotent, lossless, and supports dry-run.
-
-Key behaviors under test:
-
-- **Backfill correctness**: a row whose tags carry ``role:user`` / ``role:assistant``
-  / a non-standard role / no role gets its ``role`` column populated correctly
-  (or left NULL when no role tag exists).
-- **Idempotent**: re-running the migrator on an already-backfilled store
-  reports zero rows updated and leaves the data unchanged.
-- **Lossless**: ``literal_surface`` bytes are byte-for-byte identical before
-  and after the migration — the migrator never reads or writes encrypted columns.
-- **dry_run**: ``dry_run=True`` reports the would-update count without mutating
-  any row.
-"""
 from __future__ import annotations
 
 import json
@@ -25,14 +8,8 @@ import pytest
 
 
 def _migrator():
-    """Return the migrate_role_column callable."""
     from iai_mcp.migrate import migrate_role_column  # type: ignore[attr-defined]
     return migrate_role_column
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
@@ -79,12 +56,6 @@ def _make_record(
 
 
 def _seed_store_with_roles(tmp_path, monkeypatch):
-    """Open a fresh store and insert records covering every role tag case.
-
-    After insertion, the role column is reset to NULL for all rows so the
-    fixture represents a legacy store (written before the role write-path was
-    active). The migrator under test must derive and populate the role values.
-    """
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     from iai_mcp.store import MemoryStore
 
@@ -100,9 +71,6 @@ def _seed_store_with_roles(tmp_path, monkeypatch):
     store.insert(rec_tool)
     store.insert(rec_none)
 
-    # Simulate a pre-write-path store: reset the role column to NULL AND clear
-    # the one-time backfill stamp the boot migrator wrote on the (empty) open.
-    # The migrator must re-derive role from tags_json for all such rows.
     with store.db._conn_lock:
         store.db._conn.execute("UPDATE records SET role = NULL")
         store.db._conn.execute(
@@ -118,11 +86,6 @@ def _seed_store_with_roles(tmp_path, monkeypatch):
     }
 
 
-# ---------------------------------------------------------------------------
-# Helper: derive role value from tags (mirrors the production derive logic)
-# ---------------------------------------------------------------------------
-
-
 def _expected_role(tags: "list[str]") -> "str | None":
     for t in (tags or []):
         if t.startswith("role:"):
@@ -130,28 +93,14 @@ def _expected_role(tags: "list[str]") -> "str | None":
     return None
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
-
 def test_migrate_role_column_symbol_will_exist():
-    """The migrator symbol is importable from iai_mcp.migrate."""
     assert callable(_migrator())
 
 
 def test_backfill_sets_correct_role_for_each_tag_variant(tmp_path, monkeypatch):
-    """The migrator sets ``role`` to the suffix of the ``role:`` tag for every variant.
-
-    Rows with ``role:user`` / ``role:assistant`` / ``role:tool`` tags get the
-    correct string value; a row with no ``role:`` tag gets ``role=NULL``.
-    """
     migrate_role_column = _migrator()
     store, records = _seed_store_with_roles(tmp_path, monkeypatch)
 
-    # The migrator backfills role from tags for rows where role IS NULL.
-    # Three of the four seeded records carry a role: tag (user/assistant/tool).
-    # The fourth (no role tag) is left with role=NULL — not counted as updated.
     result = migrate_role_column(store)
     assert isinstance(result, dict)
     assert result.get("updated", 0) == 3, (
@@ -159,7 +108,6 @@ def test_backfill_sets_correct_role_for_each_tag_variant(tmp_path, monkeypatch):
         f"got {result.get('updated')!r}"
     )
 
-    # Verify each record's role column matches its tags.
     with store.db._conn_lock:
         rows = store.db._conn.execute(
             "SELECT id, tags_json, role FROM records ORDER BY id"
@@ -178,12 +126,6 @@ def test_backfill_sets_correct_role_for_each_tag_variant(tmp_path, monkeypatch):
 
 
 def test_migrator_is_idempotent(tmp_path, monkeypatch):
-    """Re-running the migrator on an already-backfilled store updates zero rows.
-
-    The first run backfills the 3 role-tagged rows and writes the persisted
-    completion stamp. The second run short-circuits on the stamp (a single keyed
-    meta lookup, no row scan) and reports zero work — the data is unchanged.
-    """
     migrate_role_column = _migrator()
     store, records = _seed_store_with_roles(tmp_path, monkeypatch)
 
@@ -197,15 +139,11 @@ def test_migrator_is_idempotent(tmp_path, monkeypatch):
         f"second migrator run must update 0 rows (already backfilled); "
         f"got updated={second.get('updated')!r}"
     )
-    # The second run takes the persisted-stamp fast path: no row scan, so it
-    # reports no work rather than re-counting the already-set rows.
     assert second.get("note") == "already migrated", (
         f"second run must short-circuit on the persisted stamp; "
         f"got note={second.get('note')!r}"
     )
 
-    # Data integrity unchanged: the 3 role-tagged rows still carry the correct
-    # derived role after the idempotent second run.
     with store.db._conn_lock:
         rows = store.db._conn.execute(
             "SELECT id, tags_json, role FROM records ORDER BY id"
@@ -219,20 +157,13 @@ def test_migrator_is_idempotent(tmp_path, monkeypatch):
 
 
 def test_migrator_preserves_literal_surface_bytes(tmp_path, monkeypatch):
-    """The migrator never reads or writes ``literal_surface`` — bytes are unchanged.
-
-    This is the lossless invariant: ``role`` is derived purely from ``tags_json``
-    (plaintext metadata). The encrypted verbatim content is untouched.
-    """
     migrate_role_column = _migrator()
     store, records = _seed_store_with_roles(tmp_path, monkeypatch)
 
-    # Snapshot the literal_surface for every record before migration.
     pre = {str(rec.id): rec.literal_surface for rec in records.values()}
 
     migrate_role_column(store)
 
-    # Verify byte-for-byte equality after migration.
     for rid, pre_text in pre.items():
         from uuid import UUID
         fetched = store.get(UUID(rid))
@@ -244,11 +175,6 @@ def test_migrator_preserves_literal_surface_bytes(tmp_path, monkeypatch):
 
 
 def test_migrator_dry_run_reports_count_without_mutating(tmp_path, monkeypatch):
-    """``dry_run=True`` reports the would-update count without mutating any row.
-
-    After a dry-run pass, all ``role`` columns must still be NULL (no update
-    was committed).
-    """
     migrate_role_column = _migrator()
     store, _ = _seed_store_with_roles(tmp_path, monkeypatch)
 
@@ -260,7 +186,6 @@ def test_migrator_dry_run_reports_count_without_mutating(tmp_path, monkeypatch):
         f"got {would_update!r}"
     )
 
-    # No row should have a non-NULL role after a dry run.
     with store.db._conn_lock:
         rows = store.db._conn.execute(
             "SELECT id, role FROM records"
@@ -271,17 +196,7 @@ def test_migrator_dry_run_reports_count_without_mutating(tmp_path, monkeypatch):
         )
 
 
-# ---------------------------------------------------------------------------
-# Boot-cost regression: an already-migrated store must NOT scan ``records``.
-# ---------------------------------------------------------------------------
-
-
 def _lilli_scan_count_conn(store):
-    """Return the engine connection if it exposes the scan-count probe, else None.
-
-    The probe lives only on the lilli engine connection. On the stdlib sqlite3
-    driver it is absent, so callers skip the scan-count assertion there.
-    """
     conn = store.db._conn
     if hasattr(conn, "full_scan_count") and hasattr(conn, "reset_full_scan_count"):
         return conn
@@ -289,14 +204,6 @@ def _lilli_scan_count_conn(store):
 
 
 def test_boot_migrator_no_full_scan_on_migrated_store(tmp_path, monkeypatch):
-    """An already-migrated store open pays ZERO full scans through the migrator.
-
-    The persisted ``_hippo_meta`` stamp gates the migrator: after the one-time
-    backfill, every subsequent invocation resolves on a single keyed meta lookup
-    (a point read, not a scan of ``records``). This is the boot-cost regression
-    the gate fixes — the prior implementation scanned ``records`` twice on every
-    open. Asserted on the lilli engine, which exposes the scan-count probe.
-    """
     migrate_role_column = _migrator()
     store, _ = _seed_store_with_roles(tmp_path, monkeypatch)
 
@@ -304,14 +211,11 @@ def test_boot_migrator_no_full_scan_on_migrated_store(tmp_path, monkeypatch):
     if conn is None:
         pytest.skip("scan-count probe is lilli-engine only (stdlib driver lacks it)")
 
-    # First run: backfills the legacy rows and writes the completion stamp.
     first = migrate_role_column(store)
     assert first.get("updated", 0) == 3, (
         f"first run must backfill the 3 role-tagged rows; got {first.get('updated')!r}"
     )
 
-    # A second invocation simulates a post-migration boot: the stamp is set, so
-    # the migrator must short-circuit WITHOUT touching ``records``.
     conn.reset_full_scan_count()
     second = migrate_role_column(store)
     assert second.get("updated", 0) == 0, (
@@ -324,25 +228,16 @@ def test_boot_migrator_no_full_scan_on_migrated_store(tmp_path, monkeypatch):
 
 
 def test_backfill_stamp_persists_across_reopen(tmp_path, monkeypatch):
-    """The completion stamp survives a close + re-open — no re-scan on reboot.
-
-    Re-opening the store (a fresh boot) reads the persisted stamp, so the boot
-    migration that ``MemoryStore.__init__`` runs takes the fast path and a
-    follow-up migrator call scans ``records`` zero times.
-    """
     migrate_role_column = _migrator()
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     from iai_mcp.store import MemoryStore
 
     store, _ = _seed_store_with_roles(tmp_path, monkeypatch)
-    migrate_role_column(store)  # backfill + stamp
+    migrate_role_column(store)
     store.close()
 
-    # Fresh boot on the already-migrated store: __init__ runs the boot migration,
-    # which must short-circuit on the persisted stamp.
     store2 = MemoryStore()
     try:
-        # The stamp is present after the re-open.
         with store2.db._conn_lock:
             stamp = store2.db._conn.execute(
                 "SELECT value FROM _hippo_meta WHERE key = 'role_backfill_done'"

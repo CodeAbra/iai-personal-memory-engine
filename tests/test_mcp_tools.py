@@ -222,9 +222,6 @@ def test_wrapper_memory_capture_recall_round_trip(built_wrapper: Path, daemon_so
         capture_payload = json.loads(resp["result"]["content"][0]["text"])
         assert capture_payload.get("status") in ("inserted", "reinforced"), capture_payload
 
-        # Bounded poll: capture may land as a pending row before its
-        # embedding fills in; recall must still surface it via the recency
-        # union. Not an unbounded wait -- hard cap ~10s.
         rpc_id = 3
         deadline = time.monotonic() + 10.0
         hit_found = False

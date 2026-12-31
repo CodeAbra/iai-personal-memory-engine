@@ -1,11 +1,3 @@
-"""Write-path proof for epistemic_status through capture_turn, contradict,
-and their RPC dispatch entry points.
-
-Guards default-safety (omission stays "unknown", byte-unchanged for existing
-callers), invalid-value coercion to "unknown", and first-set-wins across a
-near-dup fold.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -129,12 +121,6 @@ def test_contradict_threads_epistemic_status_direct_and_rpc(driver, tmp_path, mo
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_invalid_epistemic_status_coerced_to_unknown_direct_and_rpc(driver, tmp_path, monkeypatch):
-    """An out-of-enum caller value must never abort a capture -- a
-    non-enum-enforcing MCP host forwarding garbage can otherwise cost a
-    whole Stop-hook batch turn. capture_turn and contradict coerce to
-    'unknown' before MemoryRecord construction, symmetric with the
-    read-path coercion in _from_row; the dataclass __post_init__ raise
-    stays as a last-resort internal invariant, never reached from here."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
 
@@ -199,10 +185,6 @@ def test_invalid_epistemic_status_coerced_to_unknown_direct_and_rpc(driver, tmp_
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_memoryrecord_post_init_rejects_invalid_epistemic_status(driver, tmp_path, monkeypatch):
-    """The dataclass __post_init__ raise stays reachable for a direct
-    MemoryRecord construction, even though capture_turn/contradict now
-    coerce before it. This is the sole remaining coverage for that
-    last-resort internal invariant."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
 
@@ -234,8 +216,6 @@ def test_near_dup_fold_never_overwrites_survivor_epistemic_status(driver, tmp_pa
 
     count_after_a = sum(1 for _ in store.iter_records())
 
-    # Deterministic neighbour score at/above DEDUP_COS_THRESHOLD, independent
-    # of the real embedder's actual cosine output on the B paraphrase.
     def _fake_query_similar(embedding, k=3, tier=None):
         return [(record_a, DEDUP_COS_THRESHOLD + 0.01)]
 
@@ -246,8 +226,6 @@ def test_near_dup_fold_never_overwrites_survivor_epistemic_status(driver, tmp_pa
         epistemic_status="hypothesis", near_dup_gate=True, session_id="s1", role="user",
     )
 
-    # Hard precondition: the fold must be PROVEN to have materialized before
-    # the status-preservation assertion means anything.
     assert result_b["status"] == "reinforced", result_b
     assert result_b["record_id"] == id_a, result_b
     assert result_b["reason"].startswith("cos="), result_b
@@ -262,9 +240,6 @@ def test_near_dup_fold_never_overwrites_survivor_epistemic_status(driver, tmp_pa
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_ambient_capture_tagged_by_lexical_epistemic_classifier(driver, tmp_path, monkeypatch):
-    """An ambient (omitted-status) episodic user/assistant capture is
-    auto-tagged by the lexical classifier; an explicit caller value is
-    still never second-guessed."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
 

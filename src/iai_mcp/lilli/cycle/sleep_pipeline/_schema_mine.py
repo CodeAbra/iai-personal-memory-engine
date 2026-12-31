@@ -31,7 +31,7 @@ def step_schema_mine(
         _persist_candidates, persisted = _persist_tier1_schemas(
             self._store, _budget, _rate, llm_enabled=False,
         )
-    except Exception as exc:  # noqa: BLE001 -- persistence failure is non-fatal for this step
+    except Exception as exc:  # noqa: BLE001
         logger.debug("non-critical schema persist in step failed: %s", exc)
 
     return True, {"schemas_induced": count, "schemas_persisted": persisted}

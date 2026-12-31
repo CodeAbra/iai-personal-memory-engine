@@ -1,12 +1,3 @@
-"""Exact-key duplicate hygiene.
-
-Two live records sharing one idem tag are the same captured event stored
-twice — historical check-then-insert races plus tag-index holes let them
-accumulate. Guards here pin the two halves of the fix: the buffer-aware tag
-lookup (no new dups minted between an insert and its flush) and the
-idem-dedup sweep (existing extras collapse to the earliest copy).
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -46,8 +37,6 @@ def _rec(text: str, i: int, tags: list[str]) -> MemoryRecord:
 
 
 def test_find_record_by_tag_sees_buffered_rows(tmp_path):
-    """The exact-key check must see a record still sitting in the insert
-    buffer — the same-batch blind spot minted duplicates."""
     store = MemoryStore(path=tmp_path)
     idem = "idem:" + "c" * 64
     rec = _rec("buffered row", 1, ["capture", idem])
@@ -106,9 +95,6 @@ def _count_tombstoned_but_live(store) -> int:
 
 
 def test_tombstoned_extra_copy_still_served_on_direct_recency_rail(tmp_path):
-    """A write that removes a record must not leave it reachable on the
-    direct-recency read rail: every write that sets ``tombstoned_at`` must
-    derive ``live`` from the same value in the same write."""
     from iai_mcp.hippo import direct_recency_rows_from_store
     from iai_mcp.migrate import cleanup_idem_duplicates
     from iai_mcp.store._buffers import flush_record_buffer
@@ -150,10 +136,6 @@ def test_tombstoned_extra_copy_still_served_on_direct_recency_rail(tmp_path):
 
 
 def test_tombstoned_extra_copy_still_served_from_warm_caches(tmp_path):
-    """A record a maintenance verb removes must be evicted from the resident
-    in-process caches, not just the SQLite row: a stale recency-buffer entry
-    or a stale exact-cosine matrix row keeps serving a removed record until
-    the process restarts."""
     from iai_mcp.migrate import cleanup_idem_duplicates
     from iai_mcp.store._buffers import flush_record_buffer
 
@@ -190,9 +172,6 @@ def test_tombstoned_extra_copy_still_served_from_warm_caches(tmp_path):
         failures.append("removed extra copy is still resident in the recency buffer")
     if str(second.id) in matrix_after:
         failures.append("removed extra copy is still served by the exact-cosine matrix")
-    # The kept earliest copy must still come back from both structures —
-    # proves the empty/absent case above is a genuine eviction, not an empty
-    # result from an unrelated buffer/matrix-rebuild failure.
     if str(first.id) not in buffered_after:
         failures.append(
             "the surviving keeper dropped out of the recency buffer too "
@@ -207,8 +186,6 @@ def test_tombstoned_extra_copy_still_served_from_warm_caches(tmp_path):
 
 
 def test_tombstoned_extra_copy_absent_from_recall_hits_and_anti_hits(tmp_path, monkeypatch):
-    """A record removed by the sweep must not surface through the full
-    recall pipeline, as either a hit or an anti-hit."""
     from iai_mcp.migrate import cleanup_idem_duplicates
     from iai_mcp.store._buffers import flush_record_buffer
 

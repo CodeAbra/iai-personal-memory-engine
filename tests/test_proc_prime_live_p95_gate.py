@@ -1,17 +1,3 @@
-"""Live-daemon proof that the awake priming seam widens the served candidate
-set and surfaces a genuinely non-overlapping target, plus a first warm-only
-ON-vs-OFF recall p95 pair over the real Unix socket.
-
-Two isolated daemon subprocesses are spawned per test, one per priming arm,
-each against its own copy of a planted store -- the priming flag is a
-per-call environment read inside a fixed process environment, so it cannot be
-flipped mid-run on a single daemon; a real A/B requires two processes.
-
-Every teeth-check here is RED-first: the shared assertion helper each GREEN
-test depends on is proven, in its own dedicated test against an unplanted
-copy of the same corpus, to actually go negative -- a check that can never
-fail is not evidence of anything.
-"""
 from __future__ import annotations
 
 import contextlib
@@ -25,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests._proc_prime_live_fixture import CUE, build_fixture
-from tests._warm_recall_repro_support import (
+from tests._isolated_daemon import (
     _real_home,
     await_socket,
     raw_recall,
@@ -86,7 +72,7 @@ def _assert_prod_daemon_alive_if_present(pid: "int | None") -> None:
             f"test ran an isolated daemon -- possible cross-contamination"
         )
     except PermissionError:
-        pass  # alive, just not signalable by this uid -- fine
+        pass
     except OSError:
         pass
 
@@ -169,16 +155,6 @@ def _await_warm(
     handle, cue: str = CUE, *,
     min_calls: int = _N_WARMUP, timeout: float = 60.0, label: "str | None" = None,
 ) -> None:
-    """Discard throwaway recalls, at least ``min_calls`` of them, until the
-    daemon's lazy structural/graph caches settle into a full-quality answer
-    (bounded by ``timeout``). The first calls after boot can legitimately
-    answer from a fast degraded path, or from the last-known-good structural
-    branch while a background refresh completes, while those caches are
-    still loading -- neither is evidence the seam itself is unsound, and
-    letting either leak into a measured/asserted call would be. A per-cue
-    call must settle its own per-cue lazy state (embed cache, warm BM25,
-    community gate) independently of any other cue already warmed on the
-    same daemon."""
     deadline = time.monotonic() + timeout
     calls = 0
     last_result: "dict | None" = None
@@ -197,11 +173,6 @@ def _await_warm(
         f"the daemon never settled into a full-quality structural read within "
         f"{timeout}s ({calls} calls, label={label!r}); last result: {last_result!r}"
     )
-
-
-# ---------------------------------------------------------------------------
-# Anchor (A): the widening the latency gate charges -- band-independent.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.perf
@@ -272,15 +243,10 @@ def test_on_arm_scores_wider_candidate_set(tmp_path: Path) -> None:
         _assert_prod_daemon_alive_if_present(prod_pid)
 
 
-# ---------------------------------------------------------------------------
-# Anchor (B): band-verified set-exclusivity, attributed to the nudge.
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.perf
 @pytest.mark.live
 @pytest.mark.timeout(900)
-def test_teeth_check_goes_red_without_plant(tmp_path: Path) -> None:
+def test_gate_fails_without_plant(tmp_path: Path) -> None:
     _assert_frozen_cue_set()
     prod_pid = _prod_daemon_pid()
 
@@ -303,8 +269,6 @@ def test_teeth_check_goes_red_without_plant(tmp_path: Path) -> None:
         off_hits = _served_id_set(resp_off)
         on_hits = _served_id_set(resp_on)
 
-        # A deterministic RED, not merely single-arm jitter: unplanted, both
-        # arms are byte-identical code paths and must serve the same set.
         assert on_hits == off_hits, (
             f"expected an unplanted copy to serve identical sets on both arms "
             f"(on={on_hits!r}, off={off_hits!r})"
@@ -356,11 +320,6 @@ def test_planted_chunk_fires_on_live_daemon(tmp_path: Path) -> None:
         _assert_prod_daemon_alive_if_present(prod_pid)
 
 
-# ---------------------------------------------------------------------------
-# Warm-only two-arm p95 measurement with the absolute awake-latency fence.
-# ---------------------------------------------------------------------------
-
-
 def _p95(samples: "list[float]") -> float:
     s = sorted(samples)
     return s[min(int(0.95 * len(s)), len(s) - 1)]
@@ -370,12 +329,6 @@ _MAX_DEGRADE_RETRIES_PER_SAMPLE = 40
 
 
 def _collect_warm_samples(handle, cue: str = CUE, *, n: int) -> "tuple[list[float], int]":
-    """Collect n timed samples, each a genuinely full-quality answer.
-
-    A degraded response is never laundered into the p95: it is excluded and
-    the slot is retried (bounded), so an occasional transient fast-degrade
-    cannot masquerade as a fast warm answer. Returns the samples plus a count
-    of how many degraded responses were discarded along the way."""
     samples: "list[float]" = []
     discarded = 0
     for _ in range(n):
@@ -452,11 +405,6 @@ def test_live_p95_absolute_fence(tmp_path: Path) -> None:
         _assert_prod_daemon_alive_if_present(prod_pid)
 
 
-# ---------------------------------------------------------------------------
-# Three-concurrent-daemon gate: the A/A floor and the A/B delta share ONE
-# interleaved measurement window, over a mixed verbatim+paraphrase cue set.
-# ---------------------------------------------------------------------------
-
 _GATE_CUES_4 = (
     CUE,
     "what happens to old idle sessions during archive maintenance",
@@ -469,9 +417,6 @@ _AA_FLOOR_CAP_SEC = 0.10
 _REGRESSION_MARGIN_SEC = 0.10
 _TRIO_ARM_NAMES = ("off_a", "off_b", "on")
 
-# When set by the caller, a machine-readable verdict artifact is written
-# here -- never a hardcoded phase-specific path in this module, the executor
-# decides where the durable record lands.
 _VERDICT_JSON_ENV = "IAI_MCP_GATE_VERDICT_JSON_PATH"
 
 
@@ -565,12 +510,6 @@ def _fire_one_sample(handle, cue: str, label: str) -> "tuple[float, dict, int]":
 def _collect_trio_interleaved(
     handle_off_a, handle_off_b, handle_on, cues: "tuple[str, ...]", *, n: int,
 ):
-    """One interleaved round-by-round pass: for each round, for each cue, fire
-    OFF-a, OFF-b, ON in that exact order, so all three arms see identical
-    machine-load conditions within the same round -- the design that ties the
-    A/A floor to the same window the A/B delta is drawn from. A degraded
-    sample retries its own slot only (bounded); it never blocks or reorders
-    the other arms' rounds."""
     handles = {"off_a": handle_off_a, "off_b": handle_off_b, "on": handle_on}
     dt_samples = {cue: {name: [] for name in _TRIO_ARM_NAMES} for cue in cues}
     resp_samples = {cue: {name: [] for name in _TRIO_ARM_NAMES} for cue in cues}
@@ -624,10 +563,6 @@ def test_live_p95_aa_floor_gate(tmp_path: Path) -> None:
         _warm_all_cues(handle_off_b, "off_b", _GATE_CUES_4)
         _warm_all_cues(handle_on, "on", _GATE_CUES_4)
 
-        # Non-vacuity exclusivity precondition, verbatim cue only (the
-        # band-verified target was selected against this cue at fixture-build
-        # time): a two-OFF stability control -- the target must be exclusive
-        # to ON against BOTH independently-booted OFF arms, not just one.
         resp_off_a_cue0 = _recall_checked(handle_off_a, CUE, "off_a")
         resp_off_b_cue0 = _recall_checked(handle_off_b, CUE, "off_b")
         resp_on_cue0 = _recall_checked(handle_on, CUE, "on")
@@ -711,21 +646,13 @@ def test_live_p95_aa_floor_gate(tmp_path: Path) -> None:
 
         assert authorize, (
             f"run-level gate did not hold for every cue in the frozen set -- "
-            f"KEEP OFF is the honest recorded finding here, not a threshold to "
-            f"soften. per_cue={per_cue!r}"
+            f"priming stays off. per_cue={per_cue!r}"
         )
     finally:
         handle_off_a.terminate()
         handle_off_b.terminate()
         handle_on.terminate()
         _assert_prod_daemon_alive_if_present(prod_pid)
-
-
-# ---------------------------------------------------------------------------
-# Per-stage attribution pass (STAGE_PROFILE=1): decomposes the ON-vs-OFF-a
-# delta across spread / rank / hit_assembly instead of leaving it attributed
-# to "the primed hit" alone.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.perf
@@ -753,10 +680,6 @@ def test_live_stage_attribution(tmp_path: Path) -> None:
             handle_off_a, handle_off_b, handle_on, _GATE_CUES_4, n=_N_SAMPLES,
         )
 
-        # NOTE: pipeline.py writes spread/rank/hit_assembly in MILLISECONDS
-        # (`(time.perf_counter() - t0) * 1000.0`) -- converted to seconds here
-        # so stage deltas are directly comparable to the ceiling pass's
-        # wall-clock p95 deltas (also seconds).
         stages = ("spread", "rank", "hit_assembly")
         per_cue: dict = {}
         for cue in _GATE_CUES_4:
@@ -784,11 +707,6 @@ def test_live_stage_attribution(tmp_path: Path) -> None:
                 "scored_count_on_min": scored_on_min,
                 "scored_count_off_a_max": scored_off_a_max,
                 "widening_holds": scored_on_min > scored_off_a_max,
-                # Recorded, NOT gated on >=500: this synthetic fixture writes
-                # no `edges` rows, so the live daemon's graph-reachable pool
-                # structurally plateaus well below the >=500 figure borrowed
-                # from a real corpus WITH organic edges (see the pool-scale
-                # deviation note this test's caller records).
                 "reachable_count_on": reachable_on_stats,
                 "stage_p95_on_sec": stage_p95_on, "stage_p95_off_a_sec": stage_p95_off_a,
                 "stage_delta_sec": stage_delta, "total_stage_delta_sec": total_delta,
@@ -802,20 +720,6 @@ def test_live_stage_attribution(tmp_path: Path) -> None:
                 f"stage_delta_sec={stage_delta!r} total_stage_delta_sec={total_delta:.6f}s"
             )
 
-        # Robust, band-independent non-vacuity backbone -- checked on the
-        # verbatim cue, the one cue the fixture's seed record's literal
-        # surface guarantees fires as a recall seed. The pool-scale teeth
-        # against a tiny fixture (a corpus of tens of records never
-        # approaches the unprimed ~82-candidate cut) are re-expressed against
-        # the ON arm's own scored_count, reduced across the full sampled
-        # window (min over the ON arm's draws, max over OFF-a's) rather than
-        # a single sample -- 200 is a floor well below the observed live
-        # value (~236-240) but far above what a small fixture could ever
-        # reach. A live-daemon reachable-pool floor is not used here: this
-        # synthetic fixture writes no graph edges, so the live daemon's
-        # graph-reachable pool structurally plateaus well below any figure
-        # derived from a real corpus that does carry organic edges,
-        # independent of how large this fixture's flat candidate pool is.
         cue0_stats = per_cue[CUE]
         assert cue0_stats["widening_holds"], (
             f"expected min(scored_count(ON)) > max(scored_count(OFF-a)) across "
@@ -861,14 +765,6 @@ def test_live_stage_attribution(tmp_path: Path) -> None:
         handle_off_b.terminate()
         handle_on.terminate()
         _assert_prod_daemon_alive_if_present(prod_pid)
-
-
-# ---------------------------------------------------------------------------
-# Both-driver fixture + prime_cache round-trip parity (no daemon spawn --
-# the store-involving surface only; the authoritative p95 gate stays lilli-
-# only, since the p95 leg is client-side arithmetic with no driver-specific
-# content).
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.perf

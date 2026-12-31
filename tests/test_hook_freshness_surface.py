@@ -30,8 +30,6 @@ def _skip_guards():
 
 
 def _seed_db_and_watermark(home: Path, sid: str, past_ts: str, old_watermark_ts: str) -> None:
-    # The gate reads the writer-stamped store-advance sidecar, never the store
-    # file itself — the sidecar is engine-format-agnostic by design.
     hippo_dir = home / ".iai-mcp" / "hippo"
     hippo_dir.mkdir(parents=True, exist_ok=True)
     (hippo_dir / ".max-created-at").write_text(past_ts)
@@ -80,7 +78,7 @@ def test_folded_gate_emits_full_oversized_brief():
 
     home = Path(tempfile.mkdtemp(dir="/tmp"))
     try:
-        sid = "gate5a-" + uuid.uuid4().hex[:8]
+        sid = "fresh-a-" + uuid.uuid4().hex[:8]
         past_ts = "2026-01-01T00:00:00+00:00"
         old_wm = "2025-12-31T23:59:59+00:00"
 
@@ -166,7 +164,7 @@ def test_folded_gate_custom_store_does_not_touch_default_socket():
 
     home = Path(tempfile.mkdtemp(dir="/tmp"))
     try:
-        sid = "gate5b-" + uuid.uuid4().hex[:8]
+        sid = "fresh-b-" + uuid.uuid4().hex[:8]
         past_ts = "2026-01-01T00:00:00+00:00"
         old_wm = "2025-12-31T23:59:59+00:00"
 
@@ -246,7 +244,7 @@ def test_folded_gate_failure_does_not_abort_capture():
 
     home = Path(tempfile.mkdtemp(dir="/tmp"))
     try:
-        sid = "gate5c-" + uuid.uuid4().hex[:8]
+        sid = "fresh-c-" + uuid.uuid4().hex[:8]
         past_ts = "2026-01-01T00:00:00+00:00"
         old_wm = "2025-12-31T23:59:59+00:00"
 
@@ -368,7 +366,6 @@ def test_folded_gate_sidecars_advance_only_on_explicit_caught_up_reply():
             "caught-up empty reply must advance the watermark"
         )
 
-        # Not caught up (debounced / partial drain): sidecars stay.
         os.unlink(sock_path)
         _seed_db_and_watermark(home, sid, "2026-07-01T00:00:00+00:00", old_wm)
         done = _serve_one_reply(
@@ -383,7 +380,6 @@ def test_folded_gate_sidecars_advance_only_on_explicit_caught_up_reply():
             "not-caught-up reply still owes the delta — watermark must stay"
         )
 
-        # Older daemon build with no flag at all: fail closed, even on a render.
         os.unlink(sock_path)
         done = _serve_one_reply(
             sock_path,

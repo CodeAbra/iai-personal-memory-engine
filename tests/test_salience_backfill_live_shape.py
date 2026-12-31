@@ -1,9 +1,3 @@
-"""End-to-end value-lever proof: the shipped salience backfill raises
-salience_level on a hermetic corpus, selectively (never touching plain
-prose), and the served ranking path reads that mark via the additive
-semantic-tier lift -- all through already-shipped machinery, zero new
-production code.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -23,9 +17,6 @@ def _unit(i: int) -> list[float]:
 
 
 class _MappedEmbedder:
-    """Deterministic embedder: exact vectors for registered surfaces, a far
-    orthogonal vector for anything else."""
-
     def __init__(self, mapping: dict[str, list[float]]) -> None:
         self._mapping = dict(mapping)
 
@@ -92,13 +83,6 @@ def _dispatch(store: MemoryStore, cue: str, cue_vec: list[float]) -> dict:
 def test_backfill_raises_salience_selectively_and_served_score_reflects_it(
     tmp_path, monkeypatch, capsys,
 ):
-    """Backfill moves salience_level off "unflagged" only for records the
-    classifier promotes (a directive capture, an existing knowledge summary
-    via the cluster-size rule), leaves plain-prose controls untouched, never
-    rewrites literal_surface -- and a promoted semantic-tier record's served
-    score, read through the real recall dispatch, strictly exceeds an
-    otherwise-identical unflagged control at equal cosine, proving the
-    additive semantic-tier lift is live on the recall path."""
     directive_text = "deploy the release before the end of the day"
     chatter_text_a = "just checking in, nothing urgent here"
     chatter_text_b = "grabbing coffee, back in ten minutes"

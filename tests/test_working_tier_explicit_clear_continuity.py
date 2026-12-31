@@ -1,11 +1,3 @@
-"""write_continuity_cache's downgrade-guard must distinguish an EXPLICIT
-caller-initiated focus=""/next_action="" clear on a still-open task from an
-INCIDENTAL task-switch thin-park. isinstance("", str) is True, so an empty
-string reaches update_task as a real value either way -- only the
-explicit_clear signal (threaded update_task -> _persist_entry ->
-write_continuity_cache(allow_downgrade=...)) tells the two apart.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -45,10 +37,6 @@ def _reset_working_tier_singleton():
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_explicit_clear_removes_retracted_focus_from_eager_file(driver, store, monkeypatch):
-    """Drives the real memory_capture RPC dispatch, not a hand-flagged
-    direct call -- this is the ONLY caller of update_task's explicit_clear
-    kwarg, and its derivation (a literal empty focus/next_action, not the
-    is-None unset gate) is what must be under test."""
     _select_driver(driver, monkeypatch)
 
     wt.open_task("investigate the recall regression", session_id="sess-x")

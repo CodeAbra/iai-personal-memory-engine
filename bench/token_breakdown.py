@@ -1,18 +1,3 @@
-"""Per-component token breakdown of the session-start payload.
-
-Two modes:
-- Mode A (cheap, zero store access): parses the already-rendered
-  ``.session-start-payload.cached.md`` cache file the SessionStart hook
-  serves on cache-hit.
-- Mode B (controllable recompose): opens a read-only COPY of the operator's
-  real store (never the original) and recomposes the payload through the
-  exact production assembly path (``build_runtime_graph`` ->
-  ``_compose_session_start_payload`` -> ``format_payload_as_markdown``),
-  matching the daemon precache's hardcoded ``wake_depth="standard"``.
-
-Every report carries sizes/token-counts/percentages only -- never stored
-memory text.
-"""
 from __future__ import annotations
 
 import functools
@@ -37,9 +22,6 @@ from iai_mcp.session import (  # noqa: E402
     format_payload_as_markdown,
 )
 
-# Mirrors daemon._write_session_start_cache's SESSION_START_CACHE_PATH,
-# reconstructed here to avoid pulling the full daemon module into a bench
-# script.
 _CACHE_PATH = Path.home() / ".iai-mcp" / ".session-start-payload.cached.md"
 
 _HEADER_RICH_CLUB = "Key memories"
@@ -98,9 +80,6 @@ def _component_set(rendered: str) -> set:
 
 
 def _split_index_content(rich_club_text: str, encoder) -> dict:
-    """Split each rich_club line on its first ": " -- the fixed
-    ``f"{aaak}{age_part}: {cleaned[:60]}"`` structure -- into the derived
-    index+age side vs the stored-content side."""
     lines = [ln for ln in rich_club_text.split("\n") if ln]
     index_parts = []
     content_parts = []
@@ -119,10 +98,6 @@ def _split_index_content(rich_club_text: str, encoder) -> dict:
 
 
 def _rich_club_saturation(rich_club_text: str) -> dict:
-    """Re-derive the composition loop's running chars/4 total from the
-    rendered lines -- the same cost accounting the loop itself used
-    (session.py's budget loop, mirrored here from its own output, not
-    re-fetched from the store)."""
     lines = [ln for ln in rich_club_text.split("\n") if ln]
     running = sum(_approx_tokens(line) + 1 for line in lines)
     return {
@@ -186,10 +161,6 @@ def mode_a_report(cache_path: Path = _CACHE_PATH) -> dict:
 
 
 def compose_and_measure(store, assignment, rich_club, *, session_id: str = "bench") -> dict:
-    """Recompose the session-start payload against the given store/assignment/
-    rich_club through the exact production assembly path and measure every
-    component. ``store`` may be a real-store read-only copy or a synthetic
-    test store -- this function never opens a store itself."""
     payload = _compose_session_start_payload(
         store,
         assignment,
@@ -288,7 +259,7 @@ def main(argv: "list[str] | None" = None) -> int:
         "--baseline",
         type=Path,
         default=None,
-        help="write the combined baseline report JSON (incl. fixture-coverage verdict) to this path",
+        help="also write the report JSON to this path",
     )
     args = parser.parse_args(argv)
 
@@ -303,15 +274,8 @@ def main(argv: "list[str] | None" = None) -> int:
         result["mode_agreement"] = mode_agreement(mode_a, mode_b)
 
     if args.baseline is not None:
-        combined = dict(result)
-        try:
-            from bench.token_recall_guard import fixture_coverage_verdict
-
-            combined["fixture_coverage"] = fixture_coverage_verdict(driver=args.driver)
-        except Exception as exc:  # noqa: BLE001 -- an optional cross-check must not block the baseline write
-            combined["fixture_coverage"] = {"skipped": True, "reason": f"error: {exc}"}
         args.baseline.parent.mkdir(parents=True, exist_ok=True)
-        args.baseline.write_text(json.dumps(combined, indent=2, default=str), encoding="utf-8")
+        args.baseline.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
 
     print(json.dumps(result, indent=2, default=str))
     return 0

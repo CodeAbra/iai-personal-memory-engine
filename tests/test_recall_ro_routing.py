@@ -1,20 +1,3 @@
-"""Routing tests for the five recall read sites moved onto db.ro_conn().
-
-Covers: non-starvation under a held writer lock (the exact boot-storm
-starvation shape), parity between the RO-served and forced-writer-path
-results, the read-your-writes spy proving find_record_by_tag/reinforce_record
-never borrow from the RO pool, the tombstone fence, the recency-window
-crossing freshness proof (an aged-out record committed only via the buffered
-flush must still be found through the RO-routed path with no manual
-generation bump), and non-interaction with the hnsw double-buffered swap.
-
-Every test runs under both storage drivers from this one file: lilli-only
-cases are skipped-not-failed under stdlib, mirroring
-tests/test_recall_ro_pool.py's per-function decorator pattern.
-
-Every store here lives under ``tmp_path`` — never a real or prod store.
-"""
-
 from __future__ import annotations
 
 import os
@@ -41,11 +24,6 @@ _lilli_only = pytest.mark.skipif(
     reason="non-starvation/interaction proofs are lilli-only (RO pool does not "
     "exist on stdlib); parity/spy/fence cases run unconditionally instead",
 )
-
-
-# ---------------------------------------------------------------------------
-# Fixtures / helpers
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +83,6 @@ def _make_store(tmp_path: Path) -> MemoryStore:
 
 
 def _insert_record_direct(store: MemoryStore, seed: int, surface: str = "") -> str:
-    """Insert one record directly via SQL under the writer conn; return its id."""
     db = store.db
     rid = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -137,18 +114,12 @@ def _seed_records_and_edges(store: MemoryStore, n: int) -> list[UUID]:
         store.insert(_make_rec(rid, seed=i, surface=f"seed record {i}"))
         ids.append(rid)
     flush_record_buffer(store)
-    # a small edge fan-out so incident_edges has real rows to fetch
     for i in range(min(n - 1, 20)):
         try:
             store.boost_edges([(ids[i], ids[i + 1])], delta=0.2)
-        except Exception:  # noqa: BLE001 -- best-effort edge seeding
+        except Exception:  # noqa: BLE001
             pass
     return ids
-
-
-# ---------------------------------------------------------------------------
-# 1. NON-STARVATION (lilli-only) — the phase's core assertion.
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -190,12 +161,6 @@ def test_recall_reads_never_block_on_held_writer_lock(tmp_path: Path) -> None:
         assert pairs, "exact_top_k (cold build) must return results under a held writer lock"
         assert elapsed_exact < 2.0, f"exact_top_k took {elapsed_exact:.2f}s under a held writer lock"
 
-        # query_similar's ANN candidate fetch (_ann_knn_fetch_core's routed
-        # vec_label IN fetch) must not block on the writer lock. query_similar
-        # itself first calls tbl.count_rows() (a separate, NOT-routed call
-        # site, outside the routed five-site scope) which still legitimately takes
-        # _conn_lock -- so this test exercises _ann_knn_fetch_core directly
-        # to isolate the routed site's behavior from that unrelated gate.
         tbl = store.db.open_table("records")
         q = tbl.search(list(_norm_vec(0))).distance_type("cosine").limit(5)
         t0 = time.monotonic()
@@ -210,8 +175,6 @@ def test_recall_reads_never_block_on_held_writer_lock(tmp_path: Path) -> None:
 
 
 def test_stdlib_reads_still_complete_after_lock_release(tmp_path: Path, monkeypatch) -> None:
-    """On stdlib, ro_conn() is the writer path — document the no-op semantics
-    (the read still completes correctly once the lock releases), not speed."""
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
     store = _make_store(tmp_path)
     assert store.db._storage_driver == "stdlib"
@@ -234,11 +197,6 @@ def test_stdlib_reads_still_complete_after_lock_release(tmp_path: Path, monkeypa
     got_batch = store.get_batch(ids[:2])
     assert got_batch
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# 2. PARITY DIFFERENTIAL — RO-served vs forced-writer-path, identical rows.
-# ---------------------------------------------------------------------------
 
 
 def test_parity_get_batch_ro_vs_writer_path(tmp_path: Path, monkeypatch) -> None:
@@ -279,8 +237,6 @@ def test_parity_exact_top_k_ro_vs_writer_path(tmp_path: Path, monkeypatch) -> No
 
     ro_served = store.exact_top_k(cue, k=10)
 
-    # Force a fresh cold build under the writer path by invalidating the
-    # resident matrix, then flip the kill-switch before the rebuild scan.
     store.invalidate_exact_index()
     monkeypatch.setenv("IAI_MCP_RO_POOL_OFF", "1")
     writer_served = store.exact_top_k(cue, k=10)
@@ -343,12 +299,6 @@ def test_parity_liveness_recall_dispatch_ro_vs_writer_path(tmp_path: Path, monke
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# 3. READ-YOUR-WRITES SPY — find_record_by_tag / reinforce_record never
-#    borrow from the RO pool.
-# ---------------------------------------------------------------------------
-
-
 def test_find_record_by_tag_and_reinforce_never_borrow_ro_pool(tmp_path: Path, monkeypatch) -> None:
     store = _make_store(tmp_path)
     rid = uuid4()
@@ -388,12 +338,6 @@ def test_find_record_by_tag_and_reinforce_never_borrow_ro_pool(tmp_path: Path, m
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# 4. TOMBSTONE FENCE — a tombstoned record's write bumps the pool generation;
-#    a liveness-shaped recall must not resurrect it via the RO path.
-# ---------------------------------------------------------------------------
-
-
 def test_tombstone_fence_ro_served_liveness_excludes_tombstoned(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     victim_id = uuid4()
@@ -427,39 +371,17 @@ def test_tombstone_fence_ro_served_liveness_excludes_tombstoned(tmp_path: Path) 
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# 5. RECENCY WINDOW CROSSING — the false-negative freshness invariant.
-# ---------------------------------------------------------------------------
-
-
 def test_recency_window_crossing_no_false_negative(tmp_path: Path, monkeypatch) -> None:
-    """A record aged out of the recency buffer, committed only via the
-    buffered flush (which never reaches the store's invalidation funnel),
-    must still be found through the RO-routed path with no manual
-    generation bump.
-
-    Two independent mechanisms mark the RO pool stale on this commit: the
-    CorpusCountCache.on_invalidate union hook, and the connection-level
-    mutation-signalling proxy that bumps every mutating statement — either
-    alone is sufficient, so this proves the outcome, not one specific wire.
-    """
     monkeypatch.setenv("IAI_MCP_RECENCY_BUFFER_MAXLEN", "10")
-    # The test's own explicit flush_record_buffer() call (step c) is what this
-    # test is proving the freshness contract for -- the suite-wide autoflush
-    # fixture would otherwise flush after every single insert(), defeating the
-    # whole point of accumulating an un-flushed buffer to age past maxlen.
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     store = _make_store(tmp_path)
 
     maxlen = store._recency_buffer._maxlen
     assert maxlen == 10, "recency buffer maxlen must reflect the env override"
 
-    # a. Prime the RO pool with a read that predates everything captured next.
     with store.db.ro_conn() as conn:
         conn.execute("SELECT COUNT(*) FROM records").fetchone()
 
-    # b. Capture maxlen + 10 records through the normal capture path so the
-    #    earliest capture ages out of the recency buffer.
     total = maxlen + 10
     ids: list[UUID] = []
     for i in range(total):
@@ -478,7 +400,6 @@ def test_recency_window_crossing_no_false_negative(tmp_path: Path, monkeypatch) 
 
     monkeypatch.setattr(store, "_invalidate_corpus_count", _spy_funnel)
 
-    # c. Force flush via the buffered path directly (bypasses the funnel).
     from iai_mcp.store import _buffers
     flushed = _buffers.flush_record_buffer(store)
     assert flushed == total
@@ -488,15 +409,12 @@ def test_recency_window_crossing_no_false_negative(tmp_path: Path, monkeypatch) 
         "if this fires, the test is no longer proving the buffered-flush seam"
     )
 
-    # earliest record must be evicted from the recency buffer (aged out).
     buffer_ids = {m.id for m in store._recency_buffer}
     assert str(earliest_id) not in buffer_ids, (
         "test setup: the earliest capture must have aged out of the recency "
-        "buffer for this to be a genuine window-crossing test"
+        "buffer for this to be a real window-crossing test"
     )
 
-    # d. With NO manual mark_stale()/mark_ro_pool_stale()/funnel call, recall
-    #    the aged-out (committed + live) record through the RO-routed path.
     got = store.get_batch([earliest_id])
     assert got, (
         "get_batch must find the aged-out committed+live record via the RO "
@@ -513,8 +431,6 @@ def test_recency_window_crossing_no_false_negative(tmp_path: Path, monkeypatch) 
         "a liveness-shaped RO-served SELECT must find the aged-out record too"
     )
 
-    # e. Companion assertion: a just-flushed record (still fresh, front of
-    #    the recency buffer) is also served correctly.
     newest_id = ids[-1]
     newest_buffer_ids = {m.id for m in store._recency_buffer}
     assert str(newest_id) in newest_buffer_ids, (
@@ -528,14 +444,6 @@ def test_recency_window_crossing_no_false_negative(tmp_path: Path, monkeypatch) 
 
 @_lilli_only
 def test_recency_window_crossing_fires_on_invalidate_hook(tmp_path: Path, monkeypatch) -> None:
-    """The CorpusCountCache.on_invalidate union hook actually fires on the
-    buffered flush that ages a record out of the recency buffer — proving
-    this specific wire is live, as one of the (redundant) mechanisms behind
-    the freshness outcome the sibling test asserts end-to-end. A disabled-hook
-    negative is no longer a valid seam here: the connection-level
-    mutation-signalling proxy also marks the RO pool stale on every mutating
-    statement, so disabling only this hook no longer reproduces a failure.
-    """
     monkeypatch.setenv("IAI_MCP_RECENCY_BUFFER_MAXLEN", "10")
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     store = _make_store(tmp_path)
@@ -579,12 +487,6 @@ def test_recency_window_crossing_fires_on_invalidate_hook(tmp_path: Path, monkey
         "the aged-out record must still be found through the RO-routed path"
     )
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# 6. HNSW SWAP INTERPLAY — the double-buffered rebuild shares no lock with
-#    the RO pool.
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only

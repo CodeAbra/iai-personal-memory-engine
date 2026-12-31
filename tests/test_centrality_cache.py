@@ -70,7 +70,7 @@ def seeded_store(tmp_path: Path) -> MemoryStore:
     return store
 
 
-def test_C1_every_node_has_centrality_attr(seeded_store):
+def test_every_node_has_centrality_attr(seeded_store):
     graph, _a, _rc = retrieve.build_runtime_graph(seeded_store)
     listed = list(graph.iter_nodes())
     assert len(listed) > 0
@@ -83,7 +83,7 @@ def test_C1_every_node_has_centrality_attr(seeded_store):
         )
 
 
-def test_C2_cache_round_trips_centrality(seeded_store):
+def test_cache_round_trips_centrality(seeded_store):
     graph, assignment, rich_club = retrieve.build_runtime_graph(seeded_store)
 
     live_cent = {
@@ -108,7 +108,7 @@ def test_C2_cache_round_trips_centrality(seeded_store):
         )
 
 
-def test_C3_missing_centrality_fallback_inline(seeded_store):
+def test_missing_centrality_fallback_inline(seeded_store):
     from iai_mcp import pipeline
 
     class _E:
@@ -141,11 +141,11 @@ def test_C3_missing_centrality_fallback_inline(seeded_store):
     assert isinstance(resp.hits, list)
 
 
-def test_C4_cache_version_bumped_to_05_13_v1():
+def test_cache_version_is_pinned():
     assert runtime_graph_cache.CACHE_VERSION == "62-02-v8"
 
 
-def test_C4_legacy_cache_invalidated(seeded_store, tmp_path: Path):
+def test_legacy_cache_invalidated(seeded_store, tmp_path: Path):
     from iai_mcp.crypto import decrypt_field, encrypt_field
 
     graph, assignment, rich_club = retrieve.build_runtime_graph(seeded_store)

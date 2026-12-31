@@ -1,11 +1,3 @@
-"""Data-integrity error handlers must be observable, never silent swallows.
-
-Each test forces a failure that the production code previously discarded with a
-bare ``except ...: pass``/``continue`` and asserts the anomaly now reaches a log
-record (bound to logger name, level, and the distinguishing id/name token) or an
-observable connection-state flag, while the availability-preserving skip/return
-that keeps the awake recall path answering is deliberately retained.
-"""
 from __future__ import annotations
 
 import json
@@ -75,30 +67,19 @@ def store(tmp_path, monkeypatch):
             pass
 
 
-# ---------------------------------------------------------------------------
-# Read-only label-map repopulation failure — observable degraded open
-# ---------------------------------------------------------------------------
-
-
 def test_ro_label_map_repopulation_failure_is_observable(tmp_path, caplog, monkeypatch):
-    """A read-only open whose label-map repopulation raises still succeeds, but
-    logs a warning naming the store and marks the connection degraded — never a
-    silent empty vector recall."""
     from iai_mcp.hippo import HippoDB, AccessMode
 
-    # Create and close a real store so a read-only open has a valid file.
     db = HippoDB(tmp_path)
     db_path = db._db_path
     db.close()
 
-    # Control: a healthy read-only open is NOT degraded.
     ro_ok = HippoDB(tmp_path, access_mode=AccessMode.SHARED, read_only=True)
     try:
         assert ro_ok._label_map_degraded is False
     finally:
         ro_ok.close()
 
-    # Force the read-only repopulation to raise on the next open.
     def _boom(self):
         raise RuntimeError("forced label-map repopulation failure")
 
@@ -122,16 +103,7 @@ def test_ro_label_map_repopulation_failure_is_observable(tmp_path, caplog, monke
     assert hits, "expected a degraded read-only open warning naming the store"
 
 
-# ---------------------------------------------------------------------------
-# _from_row corrupt-row drops become logged (get_batch + recent-pending)
-# ---------------------------------------------------------------------------
-
-
 def test_from_row_skip_in_get_batch_is_logged(store, caplog):
-    """get_batch skips a row whose _from_row raises but returns the good rows
-    and emits ONE aggregated warning per call — never a silent absence and
-    never a per-row flood on the awake recall path. The skipped id stays
-    observable at DEBUG."""
     good = _make_record(text="good turn", seed=1)
     bad = _make_record(text="bad turn", seed=2)
     store.insert(good)
@@ -173,17 +145,11 @@ def test_from_row_skip_in_get_batch_is_logged(store, caplog):
 
 
 def test_from_row_skip_in_recent_pending_markers_is_logged(store, caplog):
-    """Both legs of the recent-pending SQL fallback keep a row whose _from_row
-    raises observable at DEBUG (naming its id), then the call emits ONE
-    aggregated warning — never a silent drop and never a per-row flood."""
-    # Leg B: an episodic role='user' row (over-fetch leg). The role column is
-    # derived from the role: tag, so it must be present for the leg to match.
     user_rec = _make_record(
         text="user leg turn", tier="episodic", seed=3, tags=["role:user"]
     )
     store.insert(user_rec)
 
-    # Leg A: a pending row (embedding_pending=1 union leg).
     pending_id = str(uuid4())
     now = datetime.now(timezone.utc).isoformat()
     store.db.insert_pending_row(
@@ -238,15 +204,7 @@ def test_from_row_skip_in_recent_pending_markers_is_logged(store, caplog):
     )
 
 
-# ---------------------------------------------------------------------------
-# Resident exact-cosine index feed becomes observable at all three sites
-# ---------------------------------------------------------------------------
-
-
 def test_exact_feed_debug_inner_upsert_failure(store, caplog, monkeypatch):
-    """The inner _feed_exact_index guard logs a debug record when the resident
-    matrix upsert itself raises."""
-
     class _RaisingIndex:
         def upsert(self, record_id, vec):
             raise RuntimeError("upsert boom")
@@ -267,8 +225,6 @@ def test_exact_feed_debug_inner_upsert_failure(store, caplog, monkeypatch):
 
 
 def test_exact_feed_debug_in_buffer_flush(store, caplog, monkeypatch):
-    """The buffer-flush guard also wraps argument evaluation: a row dict missing
-    its embedding key raises inside the guard and must be logged."""
     from iai_mcp.store import _buffers
 
     class _NoopTable:
@@ -297,21 +253,17 @@ def test_exact_feed_debug_in_buffer_flush(store, caplog, monkeypatch):
 
 
 def test_exact_feed_debug_on_async_flush(store, caplog, monkeypatch):
-    """The async on-flush guard logs a debug record when the exact-index feed
-    raises for a flushed record."""
     import asyncio
 
     def _raiser(*args, **kwargs):
         raise RuntimeError("async feed boom")
 
-    # Patch before enable so the on_flushed closure captures the raising feed.
     monkeypatch.setattr(store, "_feed_exact_index", _raiser)
     asyncio.run(store.enable_async_writes(coalesce_ms=1, max_batch=1))
 
     rec = _make_record(text="async flush turn", seed=9)
     caplog.set_level(logging.DEBUG, logger="iai_mcp.store._store")
     store.insert(rec)
-    # Draining on close flushes the queue synchronously, firing on_flushed.
     store.close()
 
     hits = [
@@ -325,14 +277,7 @@ def test_exact_feed_debug_on_async_flush(store, caplog, monkeypatch):
     assert hits, "async on-flush exact-index feed failure must log a debug record"
 
 
-# ---------------------------------------------------------------------------
-# Close-commit failure and abandoned lock-demote become observable
-# ---------------------------------------------------------------------------
-
-
 def test_close_commit_failure_is_logged(tmp_path, caplog, monkeypatch):
-    """close() still completes when the connection commit raises, but the
-    would-be silent data-loss-at-close is now logged."""
     from iai_mcp.hippo import HippoDB
 
     db = HippoDB(tmp_path)
@@ -350,7 +295,7 @@ def test_close_commit_failure_is_logged(tmp_path, caplog, monkeypatch):
 
     monkeypatch.setattr(db, "_conn", _CommitRaises(db._conn))
     caplog.set_level(logging.WARNING, logger="iai_mcp.hippo._db")
-    db.close()  # must not raise
+    db.close()
 
     hits = [
         r
@@ -364,8 +309,6 @@ def test_close_commit_failure_is_logged(tmp_path, caplog, monkeypatch):
 
 
 def test_lock_demote_failure_is_logged(tmp_path, caplog, monkeypatch):
-    """When the non-blocking shared-lock demote fails the process stays
-    exclusive, the intent file is left in place, and a warning is logged."""
     import errno as _errno
 
     from iai_mcp import _flock as _flock_mod
@@ -404,25 +347,15 @@ def test_lock_demote_failure_is_logged(tmp_path, caplog, monkeypatch):
         db.close()
 
 
-# ---------------------------------------------------------------------------
-# Corrupt-header spool file is counted + logged, not a silent skip
-# ---------------------------------------------------------------------------
-
-
 def test_corrupt_header_spool_file_counted_and_logged(store, caplog):
-    """A live spool file with a genuinely malformed header is counted and
-    logged and left on disk, while well-formed files in the same directory
-    still drain in the same pass."""
     from iai_mcp.capture import deferred_captures_dir, drain_active_live_captures
 
     deferred_dir = deferred_captures_dir()
     deferred_dir.mkdir(parents=True, exist_ok=True)
 
-    # A corrupt, plaintext (non-encrypted, non-JSON) header line.
     corrupt = deferred_dir / "11111111-1111-4111-8111-111111111111.live.jsonl"
     corrupt.write_text("CORRUPT-HEADER-NOT-JSON !!!\n")
 
-    # A well-formed live file with a valid header and one user event.
     good_session = "22222222-2222-4222-8222-222222222222"
     good = deferred_dir / f"{good_session}.live.jsonl"
     header = {

@@ -1,12 +1,3 @@
-"""Quarantine machine-notification blobs captured before the noise filter.
-
-Harness notifications (task notifications, system notices, command
-envelopes) are machine traffic, not memories: they carry no recall value
-and drown real records on any cue sharing their vocabulary. The capture
-noise filter drops them going forward; this sweep tombstones the legacy
-ones already stored. Tombstoning is reversible and the whole hippo tree
-is snapshotted first, mirroring the idem-dedup sweep.
-"""
 from __future__ import annotations
 
 import json
@@ -20,11 +11,6 @@ from iai_mcp.capture import _NOISE_PATTERNS
 
 log = logging.getLogger(__name__)
 
-# Tombstone criteria for this (destructive, --apply mutates the store) sweep.
-# Deliberately narrower than the full noise filter and NOT auto-widened: a
-# false positive here silently destroys a record, so growing this set is a
-# deliberate, reviewed decision, never an automatic side effect of widening
-# the noise filter elsewhere.
 _BLOB_PREFIXES: tuple[str, ...] = (
     "<task-notification>",
     "[SYSTEM NOTIFICATION",
@@ -35,13 +21,6 @@ _BLOB_PREFIXES: tuple[str, ...] = (
     "<system-reminder>",
 )
 
-# Guard-only superset: the directive-marker blob guard in capture.py must
-# never fire on any signature the noise filter (iai_mcp.capture._NOISE_PATTERNS)
-# recognizes -- refusing to mint a directive is safe/non-destructive, so this
-# set is deliberately widened to union in every noise-filter prefix (startswith
-# AND the one equals-type signature, folded in as a prefix -- startswith is a
-# strict superset of an equals check for a single literal here), sourced from
-# _NOISE_PATTERNS so it can never drift narrower than the filter it backstops.
 # NEVER use this tuple for the destructive tombstone sweep above.
 _MARKER_GUARD_PREFIXES: tuple[str, ...] = tuple(dict.fromkeys(
     _BLOB_PREFIXES
@@ -81,10 +60,8 @@ def quarantine_notification_blobs(
             if rec.never_merge or rec.never_decay:
                 continue
             if _is_notification_blob(rec.literal_surface):
-                # 400 chars in the journal: an audit must be able to see
-                # whether user text follows the machine envelope.
                 to_tombstone.append((rid_s, rec.literal_surface[:400]))
-        except Exception as exc:  # noqa: BLE001 -- one bad record must not abort the sweep
+        except Exception as exc:  # noqa: BLE001
             errors.append(f"{rid_s}: scan: {type(exc).__name__}: {exc}")
 
     snapshot_dir: str | None = None
@@ -94,8 +71,6 @@ def quarantine_notification_blobs(
         iai_root = Path(store_path) if store_path is not None else Path(store.root)
         src_hippo = iai_root / "hippo"
         if not src_hippo.exists():
-            # Falling back to the store root would copytree the root into
-            # a directory inside itself.
             raise FileNotFoundError(
                 f"refusing to apply without a hippo dir to snapshot: {src_hippo}"
             )
@@ -127,23 +102,23 @@ def quarantine_notification_blobs(
                         "head": head,
                     }, ensure_ascii=False) + "\n")
                     jf.flush()
-                except Exception as exc:  # noqa: BLE001 -- one bad record must not abort the sweep
+                except Exception as exc:  # noqa: BLE001
                     errors.append(
                         f"{rid_s}: apply: {type(exc).__name__}: {exc}"
                     )
         try:
             store._invalidate_corpus_count("active")
-        except Exception:  # noqa: BLE001 -- count cache refresh is best-effort
+        except Exception:  # noqa: BLE001
             pass
         _inv_x = getattr(store, "invalidate_exact_index", None)
         if callable(_inv_x):
-            _inv_x()  # no-raise contract; see MemoryStore.invalidate_exact_index
+            _inv_x()
         buf = getattr(store, "_recency_buffer", None)
         if buf is not None:
             for rid_s in tombstoned_ids:
                 try:
                     buf.evict(str(rid_s))
-                except Exception as exc:  # noqa: BLE001 -- eviction is best-effort
+                except Exception as exc:  # noqa: BLE001
                     log.debug("recency buffer evict failed for %s: %s", rid_s, exc)
 
     return {

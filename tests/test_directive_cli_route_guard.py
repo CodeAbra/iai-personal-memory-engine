@@ -1,9 +1,3 @@
-"""`iai capture --directive` requires an anchored 'standing directive:'
-marker even when the flag is passed -- the flag alone must never be
-sufficient to mint a directive from arbitrary text. The isatty() refusal
-stays the first guard; the marker requirement is the second.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -97,8 +91,6 @@ def test_directive_flag_with_anchored_marker_still_mints(driver, tmp_path, monke
 
 
 def test_isatty_guard_still_precedes_the_marker_guard(monkeypatch, capsys):
-    """A non-tty stdin must still refuse at the isatty stage -- with its own
-    message -- even when the text carries the anchored marker."""
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
 
     rc = iai_cli.cmd_capture(_args("standing directive: reply in English"))

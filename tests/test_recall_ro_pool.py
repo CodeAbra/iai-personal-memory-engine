@@ -1,19 +1,3 @@
-"""Unit tests for the pooled read-only reader substrate (RoConnPool).
-
-Covers: lazy pool construction, pooled (not open-per-call) borrow/release,
-the CorpusCountCache.on_invalidate staleness bump (including the buffered-
-flush path, which never reaches the store's invalidation funnel), the
-kill-switch + fallback-on-failure paths, write-through-RO rejection, and the
-nightly RECALL_INDEX_REBUILD recycle wiring.
-
-Every test runs under both storage drivers from this one file: lilli-only
-cases are skipped-not-failed under stdlib (mirroring
-tests/test_col_index_persistence.py's per-function decorator pattern); the
-stdlib-parity cases run unconditionally.
-
-Every store here lives under ``tmp_path`` — never a real or prod store.
-"""
-
 from __future__ import annotations
 
 import os
@@ -58,7 +42,6 @@ def _make_store(tmp_path: Path) -> MemoryStore:
 
 
 def _insert_record_direct(store: MemoryStore, seed: int) -> str:
-    """Insert one record directly via SQL under the writer conn; return its id."""
     db = store.db
     rid = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -89,12 +72,6 @@ def _count_records_ro(store: MemoryStore) -> int:
     return int(row[0])
 
 
-# ---------------------------------------------------------------------------
-# Group 1 + 8: pool construction is lazy; stdlib never constructs a pool and
-# ro_conn() is byte-equivalent to today's shared-conn-under-lock pattern.
-# ---------------------------------------------------------------------------
-
-
 @_lilli_only
 def test_pool_construction_is_lazy_no_engine_open_at_init(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
@@ -118,17 +95,11 @@ def test_stdlib_driver_ro_conn_is_shared_conn_under_lock(tmp_path: Path, monkeyp
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Group 2: borrow/release round-trip; pooling proven via an open-call spy —
-# M >> N borrows open at most N slots.
-# ---------------------------------------------------------------------------
-
-
 @_lilli_only
 def test_pool_borrows_reuse_slots_not_open_per_call(tmp_path: Path, monkeypatch) -> None:
     store = _make_store(tmp_path)
     pool = store.db._ro_pool
-    pool._size = 4  # shrink for a fast, deterministic test
+    pool._size = 4
 
     open_calls = {"n": 0}
     real_open_slot = pool._open_slot
@@ -153,7 +124,6 @@ def test_pool_borrows_reuse_slots_not_open_per_call(tmp_path: Path, monkeypatch)
 
 @_lilli_only
 def test_concurrent_borrows_across_threads_stay_bounded(tmp_path: Path, monkeypatch) -> None:
-    """M=50 borrows across 4 threads open at most N slots."""
     store = _make_store(tmp_path)
     pool = store.db._ro_pool
     pool._size = 4
@@ -176,7 +146,7 @@ def test_concurrent_borrows_across_threads_stay_bounded(tmp_path: Path, monkeypa
             for _ in range(12):
                 with store.db.ro_conn() as conn:
                     conn.execute("SELECT COUNT(*) FROM records").fetchone()
-        except Exception as exc:  # noqa: BLE001 -- captured for assertion
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     threads = [threading.Thread(target=_worker) for _ in range(4)]
@@ -191,12 +161,6 @@ def test_concurrent_borrows_across_threads_stay_bounded(tmp_path: Path, monkeypa
         f"got {open_calls['n']}"
     )
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# Group 3: N threads borrow + run recall-shaped SELECTs while a writer thread
-# inserts under _conn_lock — zero errors, readers never block on the writer.
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -248,12 +212,6 @@ def test_readers_never_block_on_concurrent_writer(tmp_path: Path) -> None:
     assert not write_errors, f"writer errors: {write_errors}"
     assert reads_completed["n"] == 4 * 30
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# Group 4 + 5: staleness bump proof — via the funnel-reached seams AND via
-# the buffered flush (the seam the funnel never sees).
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -314,13 +272,6 @@ def test_staleness_via_insert_pending_row_db_fired(tmp_path: Path) -> None:
 def test_buffered_flush_bumps_generation_with_zero_funnel_calls(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """The no-false-negative freshness contract.
-
-    flush_record_buffer invalidates the corpus-count cache DIRECTLY
-    (_buffers.py:59-61) — it never calls store._invalidate_corpus_count (the
-    funnel). This test proves the RO pool generation still bumps via the
-    cache's on_invalidate hook, with the funnel spy asserting ZERO calls.
-    """
     from iai_mcp.store import _buffers
 
     store = _make_store(tmp_path)
@@ -405,11 +356,6 @@ def test_buffered_edge_flush_bumps_generation_with_zero_funnel_calls(
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Group 6: write-through-RO raises at the engine layer (defense in depth).
-# ---------------------------------------------------------------------------
-
-
 @_lilli_only
 def test_write_through_ro_conn_raises(tmp_path: Path) -> None:
     from iai_mcp import errors
@@ -422,11 +368,6 @@ def test_write_through_ro_conn_raises(tmp_path: Path) -> None:
                 (str(uuid.uuid4()), "episodic"),
             )
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# Group 7: kill-switch — both drivers served via the writer path, no raise.
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -465,8 +406,6 @@ def test_injected_borrow_failure_falls_back_to_writer_path(tmp_path: Path, monke
 
 
 def test_no_ro_pool_attribute_falls_back_gracefully(tmp_path: Path, monkeypatch) -> None:
-    """A db with no _ro_pool attribute at all (e.g. an older/mocked db) must
-    still serve ro_conn() via the writer path without raising."""
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
     store = _make_store(tmp_path)
     delattr(store.db, "_ro_pool") if hasattr(store.db, "_ro_pool") else None
@@ -476,18 +415,12 @@ def test_no_ro_pool_attribute_falls_back_gracefully(tmp_path: Path, monkeypatch)
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Group 9: recycle() reopens all idle slots, never raises on injected failure.
-# ---------------------------------------------------------------------------
-
-
 @_lilli_only
 def test_recycle_reopens_idle_slots(tmp_path: Path, monkeypatch) -> None:
     store = _make_store(tmp_path)
     pool = store.db._ro_pool
     pool._size = 3
 
-    # Warm the pool to full via sequential borrows (returns each slot to idle).
     for _ in range(pool._size):
         with pool.borrow():
             pass
@@ -525,15 +458,8 @@ def test_recycle_never_raises_on_injected_open_failure(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(pool, "_open_slot", _boom)
 
-    # Must not raise.
     pool.recycle()
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# Group 10: sleep-step wiring — RECALL_INDEX_REBUILD calls recycle(); an
-# injected recycle failure leaves the step result intact.
-# ---------------------------------------------------------------------------
 
 
 def _seed_records(store: MemoryStore, n: int) -> None:

@@ -1,9 +1,3 @@
-"""The bundled MCP wrapper hardcodes its version in the TypeScript source,
-separate from the Python distribution metadata. A release that bumps
-``mcp-wrapper/package.json`` but not the source strings ships a wrapper that
-announces the wrong version over the protocol (the 3.0.3 release did exactly
-that). These guards fail the build the moment the two drift.
-"""
 from __future__ import annotations
 
 import json
@@ -16,8 +10,6 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _WRAPPER_SRC = _REPO_ROOT / "mcp-wrapper" / "src"
 _PACKAGE_JSON = _REPO_ROOT / "mcp-wrapper" / "package.json"
 
-# The wrapper source is not shipped inside the installed wheel; only guard when
-# running from a checkout that carries it.
 pytestmark = pytest.mark.skipif(
     not _WRAPPER_SRC.is_dir(), reason="mcp-wrapper source not present (wheel context)"
 )

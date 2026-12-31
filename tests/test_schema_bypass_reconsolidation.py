@@ -91,7 +91,7 @@ def _stub_centroids(
         "iai_mcp.runtime_graph_cache.try_load", _fake_try_load,
     )
 
-def test_R1_schema_bypass_column_exists_and_default_false(
+def test_schema_bypass_column_exists_and_default_false(
     tmp_path: Path,
 ) -> None:
     store = _make_store(tmp_path)
@@ -109,7 +109,7 @@ def test_R1_schema_bypass_column_exists_and_default_false(
     row = df[df["id"] == str(rec.id)].iloc[0]
     assert bool(row["schema_bypass"]) is False
 
-def test_R1_schema_bypass_true_when_cosine_meets_threshold(
+def test_schema_bypass_true_when_cosine_meets_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_RECONSOLIDATION_DRY_RUN", "false")
@@ -148,7 +148,7 @@ def test_R1_schema_bypass_true_when_cosine_meets_threshold(
         "orthogonal insert must leave schema_bypass=False"
     )
 
-def test_R2_labile_until_set_by_reinforce_record_is_retrieval_true(
+def test_labile_until_set_by_reinforce_record_is_retrieval_true(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_RECONSOLIDATION_DRY_RUN", "false")
@@ -194,7 +194,7 @@ def test_R2_labile_until_set_by_reinforce_record_is_retrieval_true(
         f"labile_until={stamped} not in [{expected_low}, {expected_high}]"
     )
 
-def test_R3_reconsolidation_step_in_enum_and_order() -> None:
+def test_reconsolidation_step_in_enum_and_order() -> None:
     assert SleepStep.RECONSOLIDATION.value == 9
     assert STEP_PHASE[SleepStep.RECONSOLIDATION] == SleepPhase.REM
     order = SleepPipeline._STEP_ORDER
@@ -210,7 +210,7 @@ def test_R3_reconsolidation_step_in_enum_and_order() -> None:
         f"got idx_recon={idx_recon}, idx_crisis={idx_crisis}"
     )
 
-def test_R3_step_body_emits_reconsolidation_pass_event_with_correct_payload(
+def test_step_body_emits_reconsolidation_pass_event_with_correct_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_RECONSOLIDATION_DRY_RUN", "false")
@@ -267,7 +267,7 @@ def test_R3_step_body_emits_reconsolidation_pass_event_with_correct_payload(
     assert body["critic_calls"] >= 1
     assert body["dry_run_mode"] is False
 
-def test_R3_tier1_false_skips_critic_calls(
+def test_tier1_false_skips_critic_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_RECONSOLIDATION_DRY_RUN", "false")
@@ -307,7 +307,7 @@ def test_R3_tier1_false_skips_critic_calls(
     assert body["records_reconsolidated"] == 0
     assert body["records_scanned"] >= 1
 
-def test_R4_schema_bypass_tagging_does_not_run_on_pattern_separation_skip(
+def test_schema_bypass_tagging_does_not_run_on_pattern_separation_skip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_PATSEP_DRY_RUN", "false")
@@ -358,14 +358,14 @@ def test_R4_schema_bypass_tagging_does_not_run_on_pattern_separation_skip(
         ("IAI_MCP_RECONSOLIDATION_DRY_RUN", "banana"),
     ],
 )
-def test_R5_invalid_env_var_raises_ValueError_naming_the_var(
+def test_invalid_env_var_raises_ValueError_naming_the_var(
     monkeypatch: pytest.MonkeyPatch, env_var: str, bad_value: str,
 ) -> None:
     monkeypatch.setenv(env_var, bad_value)
     with pytest.raises(ValueError, match=env_var):
         _load_reconsolidation_config()
 
-def test_R6_dry_run_skips_all_writes(
+def test_dry_run_skips_all_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_RECONSOLIDATION_DRY_RUN", "true")
@@ -417,7 +417,7 @@ def test_R6_dry_run_skips_all_writes(
             f"dry-run must NOT write provenance, got entry={entry!r}"
         )
 
-def test_R6_dry_run_skips_schema_bypass_write(
+def test_dry_run_skips_schema_bypass_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_RECONSOLIDATION_DRY_RUN", "true")
@@ -474,5 +474,5 @@ def test_call_critic_tier0_fallback_returns_0_when_gate_denies(
     )
     assert err == 0.0
 
-if __name__ == "__main__":  # pragma: no cover -- direct-run convenience
+if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))

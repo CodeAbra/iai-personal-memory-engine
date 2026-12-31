@@ -1,14 +1,3 @@
-//! Generation-tagged double-buffer over the active segment set --
-//! re-derives `iai_mcp_rank_core::DoubleBuffer`'s lock order by copy,
-//! never by import: a `rebuild` mutex guards the whole clone -> mutate ->
-//! commit body; a snapshot is a pure Arc clone taken under `active`'s
-//! lock only, so readers never take `rebuild`.
-//!
-//! `segments` holds lightweight handles (id + on-disk file name), never
-//! the loaded postings -- an append or a compaction swap only ever needs
-//! to add/remove handles and fold/carry the resident term-stats, never to
-//! open a prior segment's file to do so.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -17,31 +6,18 @@ use parking_lot::Mutex;
 use crate::postings::PostingsCsr;
 use crate::termstats::TermStats;
 
-/// One tombstoned (segment_id, file_id) pair. The writes that populate
-/// this set arrive in a later plan; the field and its atomic pairing with
-/// `term_stats` are defined now so the no-torn-pair guarantee is provable
-/// today.
 pub type Tombstone = (u32, u32);
 
-/// A lightweight reference to an on-disk segment -- an id (unique among
-/// currently active segments) and its file name under the store root.
-/// Never carries the loaded `PostingsCsr`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentHandle {
     pub id: u32,
     pub file_name: String,
 }
 
-/// A published, immutable view. `segments`, `tombstones`, and
-/// `term_stats` swap together as ONE tuple -- a reader never observes a
-/// torn pairing across the three, at any point in the snapshot's
-/// lifetime.
 pub struct SegmentSet {
     pub segments: Vec<SegmentHandle>,
     pub tombstones: Arc<HashSet<Tombstone>>,
     pub term_stats: Arc<TermStats>,
-    /// path -> (segment_id, file_id, content_hash), resident so an append
-    /// can look up a path's prior content-hash without opening a segment.
     pub file_index: Arc<HashMap<String, (u32, u32, u64)>>,
     pub generation: u64,
 }
@@ -58,13 +34,8 @@ impl SegmentSet {
     }
 }
 
-/// Active/publish double-buffer over `SegmentSet`.
 pub struct SegmentSetBuffer {
     active: Mutex<Arc<SegmentSet>>,
-    // Serializes the whole clone -> mutate -> commit body of `publish`
-    // and `compact`. Readers (`snapshot`) never take this lock -- they
-    // only clone the `Arc` under `active`'s lock, held solely for that
-    // O(1) pointer read.
     rebuild: Mutex<()>,
 }
 
@@ -76,8 +47,6 @@ impl SegmentSetBuffer {
         }
     }
 
-    /// Seeds the buffer with an already-known `SegmentSet` (e.g. loaded
-    /// from the on-disk manifest) rather than starting empty.
     pub fn from_set(set: SegmentSet) -> Self {
         SegmentSetBuffer {
             active: Mutex::new(Arc::new(set)),
@@ -85,23 +54,10 @@ impl SegmentSetBuffer {
         }
     }
 
-    /// A pure read: the published `Arc` is cloned (O(1)) under `active`'s
-    /// lock only. A concurrent `publish` either has not yet swapped
-    /// `active` (this call observes the prior tuple, fully consistent) or
-    /// already has (this call observes the new tuple, also fully
-    /// consistent) -- there is no window in which `segments`,
-    /// `tombstones`, and `term_stats` are drawn from different
-    /// generations.
     pub fn snapshot(&self) -> Arc<SegmentSet> {
         self.active.lock().clone()
     }
 
-    /// Appends one new segment: clones the current set, folds the new
-    /// segment's df into a cloned term-stat table, bumps `generation`,
-    /// and commits with a single Arc pointer-swap under `active`'s lock.
-    /// Guarded by `rebuild` so two concurrent publishes never race the
-    /// clone body against each other. `postings` is only borrowed to
-    /// fold term-stats -- the handle, not the CSR, is what gets stored.
     pub fn publish(&self, handle: SegmentHandle, postings: &PostingsCsr) {
         let _rebuild_guard = self.rebuild.lock();
         let current = self.active.lock().clone();
@@ -123,10 +79,6 @@ impl SegmentSetBuffer {
         *self.active.lock() = next;
     }
 
-    /// Appends one new segment carrying its own path->(segment_id,file_id,
-    /// content_hash) entries plus tombstones for the paths it replaces --
-    /// segments+tombstones+term_stats+file_index swap as ONE atomic tuple,
-    /// mirroring `publish`'s no-torn-pair guarantee.
     pub fn publish_incremental(
         &self,
         handle: SegmentHandle,
@@ -164,12 +116,6 @@ impl SegmentSetBuffer {
         *self.active.lock() = next;
     }
 
-    /// Compaction swap: publishes `merged` while retiring every handle
-    /// whose id is in `source_ids`, in ONE swap (merged-in, sources-out
-    /// together -- never two separate steps, or a reader in between
-    /// double-counts or loses files). `term_stats` is carried forward
-    /// UNCHANGED -- a merge re-packages already-counted content, it must
-    /// never be treated as a new-content publish.
     pub fn compact(&self, source_ids: &HashSet<u32>, merged: SegmentHandle) {
         let _rebuild_guard = self.rebuild.lock();
         let current = self.active.lock().clone();
@@ -193,13 +139,6 @@ impl SegmentSetBuffer {
         *self.active.lock() = next;
     }
 
-    /// Compaction swap with reconciliation: retires every handle in
-    /// `source_ids`, installs `merged`, and REPLACES (not folds) term_stats
-    /// and file_index wholesale with the caller's reconciled values -- a
-    /// merge that also dedupes/tombstone-drops must not carry forward stale
-    /// per-file bookkeeping. A tombstone whose segment_id is being retired
-    /// is cleared; any tombstone against a segment outside this batch
-    /// survives.
     pub fn compact_reconciled(
         &self,
         source_ids: &HashSet<u32>,
@@ -294,8 +233,6 @@ mod tests {
 
         buf.publish(handle(2), &csr_from_docs(&["gamma delta"]));
 
-        // The held snapshot is an Arc clone taken before the second
-        // publish -- its own segment count and generation must be frozen.
         assert_eq!(snap.segments.len(), 1);
         assert_eq!(snap.generation, 1);
 
@@ -312,9 +249,6 @@ mod tests {
         buf.publish(handle(1), &seg);
 
         let snap = buf.snapshot();
-        // No torn pair: term_stats.n_docs must equal the one published
-        // segment's own n_docs, since exactly one segment has ever
-        // existed.
         assert_eq!(snap.term_stats.n_docs(), seg_n_docs);
         assert_eq!(snap.term_stats.df(feature_id("zebra")), 2);
         assert!(snap.tombstones.is_empty());
@@ -332,8 +266,6 @@ mod tests {
         let reader = thread::spawn(move || {
             let snap = reader_buf.snapshot();
             reader_start.wait();
-            // Give the publisher a real window to swap `active` while
-            // this thread still holds its own snapshot.
             thread::sleep(Duration::from_millis(30));
             assert_eq!(snap.segments.len(), 1);
             assert_eq!(snap.generation, 1);
@@ -368,10 +300,6 @@ mod tests {
         source_ids.insert(2u32);
         buf.compact(&source_ids, handle(3));
 
-        // A snapshot taken BEFORE the compaction swap must be UNCHANGED:
-        // still 2 pre-merge segments, generation 2, untouched term_stats
-        // -- no torn pair, no double-count, nothing missing for this
-        // reader's whole lifetime.
         assert_eq!(snap.segments.len(), 2);
         assert_eq!(snap.generation, 2);
         assert_eq!(snap.term_stats.n_docs(), n_docs_before);
@@ -380,8 +308,6 @@ mod tests {
         assert_eq!(fresh.segments.len(), 1);
         assert_eq!(fresh.segments[0].id, 3);
         assert_eq!(fresh.generation, 3);
-        // term_stats carried forward UNCHANGED across a merge -- re-
-        // packaging already-counted content must never double-count.
         assert_eq!(fresh.term_stats.n_docs(), n_docs_before);
         assert_eq!(fresh.term_stats.df(feature_id("alpha")), alpha_df_before);
     }

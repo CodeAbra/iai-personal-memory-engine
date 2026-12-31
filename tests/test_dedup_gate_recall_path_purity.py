@@ -1,19 +1,3 @@
-"""RED/structural test proving the dedup gate never sits on the awake recall
-critical path.
-
-Two guards:
-  1. Behavioural: monkeypatching the write-hot-path exact-authority helper
-     (``MemoryStore._exact_near_dup_target``) to raise must leave
-     ``memory_recall`` dispatch unaffected. The public confirm helper
-     (``MemoryStore._exact_confirm_near_dup``) is also monkeypatched to
-     raise as a coexisting assertion so a future refactor that re-routes
-     recall through either symbol trips the guard.
-  2. Structural: pipeline.py and core/__init__.py's recall dispatch carry
-     ZERO references to the write-hot-path symbols, the write-time gate, or
-     the capture-time threshold constant. Standing regression guard that
-     the write-side authority never leaks onto the read path.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -26,11 +10,6 @@ from iai_mcp import core
 from iai_mcp.store import MemoryStore
 from iai_mcp.types import EMBED_DIM, MemoryRecord
 
-# The load-bearing write-hot-path symbol after the redundant-rescan removal:
-# _exact_near_dup_target is the sole path from the gate to the exact
-# authority. _exact_confirm_near_dup is a public helper kept as a coexisting
-# armed sentinel — a future refactor that re-routes recall through either
-# must trip this guard.
 _EXACT_NEAR_DUP_TARGET_SYMBOL = "_exact_near_dup_target"
 _EXACT_CONFIRM_SYMBOL = "_exact_confirm_near_dup"
 _EXACT_SCAN_SYMBOL = "_exact_scan_full_corpus"
@@ -81,21 +60,8 @@ def _seed_one_record(store: MemoryStore, text: str = "reference content for prob
     store.insert(rec)
 
 
-# ---------------------------------------------------------------------------
-# Behavioural guard: monkeypatch-to-raise leaves recall unaffected
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_recall_path_unaffected_by_exact_authority_raising(driver, tmp_path, monkeypatch):
-    """memory_recall dispatch never touches the write-hot-path exact-authority
-    helper, on either driver.
-
-    Load-bearing target: ``_exact_near_dup_target`` — the sole write-hot-path
-    call into the exact authority after the redundant-rescan removal.
-    Coexisting armed sentinel: ``_exact_confirm_near_dup`` — a public helper
-    kept armed so a future refactor that re-routes recall through either
-    symbol trips this guard.
-    """
     _select_driver(driver, monkeypatch)
     _monkeypatch_env(monkeypatch, tmp_path)
 
@@ -131,19 +97,7 @@ def test_recall_path_unaffected_by_exact_authority_raising(driver, tmp_path, mon
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Structural guard: zero write-hot-path / write-time-gate references on the
-# recall dispatch path. GREEN today; standing regression guard.
-# ---------------------------------------------------------------------------
-
 def test_recall_dispatch_files_carry_zero_dedup_gate_references():
-    """pipeline.py and core/__init__.py's recall dispatch contain ZERO
-    references to the write-hot-path exact-authority helpers, the
-    write-time gate, or the capture-time threshold constant.
-
-    GREEN today; this is the standing structural guard that the dedup gate —
-    present or future — never leaks onto the awake recall critical path.
-    """
     import iai_mcp.pipeline as pipeline_mod
     import iai_mcp.core as core_mod
 

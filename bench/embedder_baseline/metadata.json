@@ -45,7 +45,7 @@
     "transformers_version": "5.9.0",
     "numpy_version": "2.2.6"
   },
-  "acceptance_gate_for_rust_replacement": {
+  "acceptance_gate": {
     "per_text_metric": "cosine similarity",
     "per_text_threshold": 0.9999,
     "aggregate_recall_at_10_tolerance": "+/- 0.005 vs PyTorch baseline on LongMemEval-S"

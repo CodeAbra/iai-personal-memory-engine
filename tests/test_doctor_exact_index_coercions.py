@@ -1,7 +1,3 @@
-"""Doctor check for non-finite (NaN/inf) coercions at the exact-cosine
-authority index. Mirrors tests/test_doctor_centrality_row.py's store-setup
-and events-spy patterns.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -59,14 +55,7 @@ def _seeded_vec(seed: int) -> list[float]:
     return (v / np.linalg.norm(v)).tolist()
 
 
-# ---------------------------------------------------------------------------
-# Monkeypatched query_events cases
-# ---------------------------------------------------------------------------
-
-
 def test_dd_warn_when_coerced_events_present(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an absent
-    # one short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -113,7 +102,6 @@ def test_dd_pass_when_no_coerced_events(monkeypatch, tmp_path) -> None:
     from iai_mcp import doctor as _doctor
     import iai_mcp.events as _events
 
-    # Only the write-path (severity=error) rejection event — no action=coerced.
     synthetic = [{"data": {"record_id": "x", "nan_count": 1}}]
     monkeypatch.setattr(_events, "query_events", lambda *a, **kw: synthetic)
     import iai_mcp.store as _store_mod
@@ -165,16 +153,7 @@ def test_dd_no_store_skips(monkeypatch, tmp_path) -> None:
     assert "no store yet" in result.detail.lower()
 
 
-# ---------------------------------------------------------------------------
-# Real-signature case — no monkeypatch of query_events
-# ---------------------------------------------------------------------------
-
-
 def test_dd_real_signature_shared_store_warns(monkeypatch, tmp_path) -> None:
-    """The ONLY case exercising the real query_events signature: emits one
-    coerced event through the real feed path, flushes it, then runs the
-    check against the SAME store root and key — no query_events monkeypatch.
-    """
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     monkeypatch.setenv("IAI_DAEMON_SOCKET_PATH", str(tmp_path / "no.sock"))
     from iai_mcp import doctor as _doctor
@@ -185,7 +164,7 @@ def test_dd_real_signature_shared_store_warns(monkeypatch, tmp_path) -> None:
     rec = _make_record(_seeded_vec(1), "warm-record")
     store.insert(rec)
     flush_record_buffer(store)
-    store.exact_top_k(rec.embedding, k=5)  # warms the resident matrix
+    store.exact_top_k(rec.embedding, k=5)
     assert store._exact_index.is_warm is True
 
     nan_vec = [float("nan")] * EMBED_DIM

@@ -93,16 +93,12 @@ def test_concurrent_rebuilds_serialize_and_converge(iai_home_rebuild):
 
     labels = _live_labels(db)
     assert len(db._label_map) == len(labels)
-    # get_items raises for any label missing from the active buffer.
     db._hnsw.get_items(labels)
     assert db._ann_journal is None
     store.close()
 
 
 def test_big_k_query_restores_shared_ef(iai_home_rebuild):
-    """ef is a property of the SHARED index: a big-k caller (a large teach
-    weave, an exact-escalation probe) must not leave every later awake
-    recall running at its inflated ef until the next rebuild."""
     store, _tbl, _records = _store_with_records(iai_home_rebuild, 30)
     db = store.db
 
@@ -121,10 +117,6 @@ def test_big_k_query_restores_shared_ef(iai_home_rebuild):
 
 
 def test_reuse_path_never_falls_back_under_churn(iai_home_rebuild):
-    """The zero-per-cycle-allocation invariant, measured: repeated rebuilds
-    over a churning corpus must never trip the fresh-allocation fallback.
-    The counter observes the replace_deleted label-drop (hnswlib re-homing
-    erases live lookup entries) that the in-place refill eliminates."""
     store, tbl, records = _store_with_records(iai_home_rebuild, 60)
     db = store.db
     db._rebuild_index_from_sqlite()
@@ -151,8 +143,6 @@ def test_reuse_path_never_falls_back_under_churn(iai_home_rebuild):
 
 
 def _pause_rebuild_before_swap(monkeypatch):
-    """Patch the post-build verification hook to pause the rebuilder between
-    standby build and swap — the exact window a concurrent write can vanish in."""
     from iai_mcp.hippo import HippoDB
 
     build_done = threading.Event()
@@ -195,8 +185,6 @@ def test_add_during_rebuild_survives_swap(iai_home_rebuild, monkeypatch):
     t.join(timeout=30)
     assert not rebuild_err, rebuild_err
 
-    # The record committed mid-rebuild must be resolvable in the ACTIVE buffer
-    # after the swap — a miss here is the silent recall record-loss.
     db._hnsw.get_items([new_label])
     assert str(new_rec.id) in db._label_map
     assert db._ann_journal is None
@@ -223,8 +211,6 @@ def test_delete_during_rebuild_not_resurrected(iai_home_rebuild, monkeypatch):
     resume.set()
     t.join(timeout=30)
 
-    # The delete committed mid-rebuild must hold after the swap: the label is
-    # gone from the map and the ANN search never returns it.
     assert str(victim.id) not in db._label_map
     k = min(10, db._hnsw.get_current_count())
     got_labels, _dists = db._hnsw.knn_query(victim_vec, k=k)

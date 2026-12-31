@@ -1,16 +1,3 @@
-"""Store-identity-keyed adapter over the Rust rank-feature index.
-
-Builds `iai_mcp_native.rank.RankIndex` lazily from the store's own corpus on
-first use. The handle is stored as an attribute of the `MemoryStore`
-instance itself, never a module-level cache, so two stores in one process
-never share state. Generation is owned by this handle (`self._generation`,
-reconciled to `max(local, engine)` on every `snapshot()`) -- there is no
-graph-identity lineage token; `feed()` marks the handle dirty and the next
-`snapshot()` requests one generation past whatever was last published.
-
-Bulk read accessors only: no per-candidate method exists on this surface.
-"""
-
 from __future__ import annotations
 
 import os
@@ -28,11 +15,6 @@ _RESIDENT_CAP_DEFAULT = 4096
 
 
 class _ResidentFields:
-    """Non-vector fields of one hydrated candidate, cached for the
-    decrypt-skip residency path. No `embedding` (sourced fresh from
-    `published_view()` per hit) and no `structure_hv` (~10 KB HDC payload,
-    `directive`, or `provenance` -- none has a read site on this path)."""
-
     __slots__ = (
         "literal_surface", "aaak_index", "created_at", "stability", "tier",
         "tags", "language", "community_id", "centrality", "valence",
@@ -54,12 +36,6 @@ class _ResidentFields:
 
 
 class _ResidentCandidates:
-    """Bounded id-keyed LRU of `_ResidentFields` -- the decrypt-skip
-    residency cache replacing the unbounded per-store builder graph.
-    Capacity from `IAI_MCP_RESIDENT_CANDIDATE_CAP` (default 4096; 0
-    disables the cache). Thread-safe for the daemon's `asyncio.to_thread`
-    fan-out."""
-
     def __init__(self, capacity: "int | None" = None) -> None:
         if capacity is None:
             try:
@@ -99,11 +75,6 @@ class _ResidentCandidates:
 
 
 def _bulk_pending_records(store) -> list:
-    """`MemoryRecord`s for every non-tombstoned `embedding_pending=1` row --
-    the same corpus slice today's `LexicalIndex` build includes but
-    `retrieve.build_runtime_graph`'s active-only scan excludes at the SQL
-    level. Fetched via the same `get_batch`-decrypt path `LexicalIndex`
-    uses, so surfaces are never empty for a genuinely-captured pending row."""
     from uuid import UUID as _UUID
 
     ids: list = []
@@ -117,7 +88,7 @@ def _bulk_pending_records(store) -> list:
                 ids.append(_UUID(str(row["id"])))
             except (TypeError, ValueError):
                 continue
-    except Exception:  # noqa: BLE001 -- a failed scan degrades to no pending rows fed, never breaks the build
+    except Exception:  # noqa: BLE001
         return []
     if not ids:
         return []
@@ -125,23 +96,20 @@ def _bulk_pending_records(store) -> list:
     for i in range(0, len(ids), 400):
         try:
             batch = store.get_batch(ids[i : i + 400])
-        except Exception:  # noqa: BLE001 -- one bad chunk must not drop the rest
+        except Exception:  # noqa: BLE001
             continue
         records.extend(batch.values())
     return records
 
 
 def _bulk_salience_ranks(store) -> dict[str, int]:
-    """id-string -> SALIENCE_LEVEL_RANK read directly off the plaintext
-    column -- the only correct source for the pre-existing corpus, written
-    before the write-time hook payload carried this field at all."""
     ranks: dict[str, int] = {}
     try:
         with store.db.ro_conn() as conn:
             rows = conn.execute(
                 "SELECT id, salience_level FROM records"
             ).fetchall()
-    except Exception:  # noqa: BLE001 -- a failed backfill degrades every id to rank 0, never breaks the build
+    except Exception:  # noqa: BLE001
         return ranks
     for row in rows:
         rid, level = row[0], row[1]
@@ -150,74 +118,27 @@ def _bulk_salience_ranks(store) -> dict[str, int]:
 
 
 class _RankIndexHandle:
-    """One handle per store, lazily built on first `snapshot()`/`feed()`."""
-
     def __init__(self, store) -> None:
         self._store = store
         self._index = None
-        # Last-published generation and dirty flag -- the sole lineage
-        # state for this handle. `feed()` sets dirty; `snapshot()`
-        # reconciles to `max(self._generation, engine.generation())` and
-        # requests one past that when dirty, then clears it.
         self._generation = 0
         self._dirty = False
-        # Guards the build-once sequence in snapshot()/score()/
-        # published_view() -- without it, two threads racing a first build
-        # both build and the loser's build (plus any feed() ops landed on
-        # it) is silently discarded.
         self._lock = threading.RLock()
-        # Transitional per-generation export memo: caches the last bulk
-        # (matrix/degree/postings) export keyed by (generation, tokens), so
-        # a repeated ask at an unchanged generation+token-set returns the
-        # cached artifacts instead of re-running the export. Reset on
-        # every rebuild -- a fresh `_index` invalidates any prior export.
         self._export_memo: "tuple[tuple[int, tuple[str, ...]], tuple] | None" = None
-        # Memo for published_view(), keyed on the Rust engine's own
-        # generation() -- NOT on any per-call graph's _pool_content_version,
-        # which resets per ephemeral MemoryGraph instance and would give
-        # zero cross-call reuse. Reset on every rebuild alongside
-        # _export_memo.
         self._pool_view_memo: "tuple[int, tuple[np.ndarray, dict[int, int]]] | None" = None
-        # Memo for hit_view_source(), same generation-keyed scheme as
-        # _pool_view_memo. Reset on every rebuild alongside it.
         self._hit_view_memo: "tuple[int, tuple[np.ndarray, dict[int, int], dict]] | None" = None
         self._resident = _ResidentCandidates()
 
     @property
     def resident(self) -> _ResidentCandidates:
-        """The bounded decrypt-skip residency cache for this store."""
         return self._resident
 
     def _needs_build(self) -> bool:
-        """A full Python-side rebuild is required only the first time this
-        handle is used. Content growth thereafter is NEVER treated as
-        staleness here -- it is drained through the Rust engine's own
-        generation-tagged double-buffer inside snapshot(), never by
-        re-running this rebuild."""
         return self._index is None
 
     def feed(
         self, op: str, record, edges: "list[tuple[int, float, str]] | None" = None,
     ) -> None:
-        """Forward one incremental write. A no-op before the first build --
-        the eventual first `snapshot()` reads current state fresh, so a
-        pre-build write is never lost, only deferred. `edges` is the
-        record's OWN adjacency (id, weight, edge_type) when the caller
-        already has it at hand (e.g. a write-time hook that just wrote the
-        edge) -- never fetched here, so a caller with no edge data on hand
-        (the common hydrate-time upsert) simply omits it rather than paying
-        a per-candidate incident-edges lookup on the recall path.
-
-        The `_dirty` set and the underlying engine `feed()`/`delete()` call
-        run under `self._lock`, the SAME lock `snapshot()` holds for its
-        entire dirty-read/generation-request/dirty-clear sequence -- a
-        `feed()` call therefore either completes in full before a
-        concurrent `snapshot()` starts (so its write is queued before that
-        snapshot's drain) or starts only after that snapshot has fully
-        published, never interleaved. Without this, `self._dirty = True`
-        landing between a `snapshot()`'s Rust `snapshot()` call and its own
-        `self._dirty = False` would clear the dirty SIGNAL without that
-        write ever having been the one the in-flight snapshot drained."""
         with self._lock:
             if self._index is None:
                 return
@@ -250,28 +171,17 @@ class _RankIndexHandle:
             )
 
     def overlay_len(self) -> int:
-        """Count of ids the bounded delta overlay currently carries a
-        verdict for. `0` before the first build -- nothing to fold."""
         if self._index is None:
             return 0
         return int(self._index.overlay_len())
 
     def fold(self) -> None:
-        """The ~174ms wholesale CSR rebuild. Callers MUST keep this off the
-        recall read path -- see `maybe_fold()`, the only wiring this
-        adapter exposes to a real caller."""
+        """Callers MUST keep this off the recall read path -- see `maybe_fold()`, the only wiring this adapter exposes to a real caller."""
         if self._index is None:
             return
         self._index.fold()
 
     def maybe_fold(self, threshold: "int | None" = None) -> bool:
-        """Fold the overlay back into the committed CSR when it exceeds
-        `threshold` (env-overridable via `IAI_MCP_RANK_OVERLAY_FOLD_THRESHOLD`,
-        default 500). ONLY call this from a write-time site (the store's
-        graph_sync_hook) or a maintenance/idle tick -- NEVER from the recall
-        read path (`snapshot()`/`score()`), which would reintroduce the
-        wholesale-rebuild cost the bounded delta overlay design moved off it.
-        Returns whether a fold actually ran."""
         if self._index is None:
             return False
         if threshold is None:
@@ -287,22 +197,6 @@ class _RankIndexHandle:
         return True
 
     def snapshot(self, tokens: "list[str] | None" = None):
-        """Bulk zero-copy views at this handle's own generation. Builds on
-        first use; otherwise reconciles `self._generation` to
-        `max(self._generation, engine.generation())` first (a durable guard
-        against any path that advances the engine generation outside this
-        method -- `fold()` is proven not to, but the reconcile costs one int
-        compare), then requests one generation past that when dirty, else a
-        pure read at the reconciled generation. Defers to the Rust struct's
-        own generation-tagged double-buffer to drain any queued `feed()` ops.
-
-        The returned export tuple is memoized at this adapter layer, keyed
-        by (generation, tokens): a repeated ask at an unchanged generation
-        and token set returns the cached artifacts instead of re-running
-        the matrix/degree/postings export. The Rust engine's own
-        matching-generation pure-read `Arc` fast path is untouched either
-        way -- this memo only decides whether that call happens at all.
-        """
         with self._lock:
             if self._needs_build():
                 self._build()
@@ -313,19 +207,12 @@ class _RankIndexHandle:
             if memo is not None and memo[0] == (requested, token_key):
                 return memo[1]
             exported = self._index.snapshot(requested, list(token_key))
-            # Key off the Rust engine's actually-published generation
-            # (exported[0]), not the requested one -- a racing caller can
-            # win a later generation than it asked for (see
-            # DoubleBuffer::snapshot).
             self._generation = exported[0]
             self._dirty = False
             self._export_memo = ((exported[0], token_key), exported)
             return exported
 
     def published_view(self) -> "tuple[np.ndarray, dict[int, int]]":
-        """Memoized on the engine's own `generation()` -- one memoized bulk
-        export per engine generation, reused across every caller in that
-        window."""
         if self._index is None:
             with self._lock:
                 if self._index is None:
@@ -342,31 +229,16 @@ class _RankIndexHandle:
         return view
 
     def salience_levels(self) -> dict:
-        """Bulk id(int)->rank map off the currently active buffer. Call
-        after `snapshot()` to read what that snapshot published."""
         if self._index is None:
             return {}
         return self._index.salience_levels()
 
     def pending_flags(self) -> dict:
-        """Bulk id(int)->pending-flag map off the currently active buffer,
-        the same `buf.current()` `vectors()`/`published_view()` reads --
-        a caller resolving a resident-cache hit against `published_view()`'s
-        matrix must route an id whose flag is `True` to a miss rather than
-        trust its slot: that row is `_build()`'s fabricated
-        `np.zeros(dim)` fill for a genuinely `embedding_pending` record,
-        never a real embedding."""
         if self._index is None:
             return {}
         return self._index.pending()
 
     def hit_view_source(self) -> "tuple[np.ndarray, dict[int, int], dict]":
-        """Bulk (matrix, slot_map, pending) triple from a single
-        `self._lock` acquisition covering both `vectors()` and `pending()`
-        -- the same lock `snapshot()` holds for its buffer swap, so the
-        pair is always read from one committed buffer, unlike calling
-        `published_view()` and `pending_flags()` separately. Memoized on
-        the engine's own `generation()`."""
         if self._index is None:
             with self._lock:
                 if self._index is None:
@@ -385,14 +257,11 @@ class _RankIndexHandle:
             return triple
 
     def adjacency_by_type(self) -> dict:
-        """Bulk id(int) -> {edge_type: count} map off the currently active
-        buffer. The ranking-degree edge-type exclusion is applied by the
-        caller over this one bulk result -- never a second per-node call."""
         if self._index is None:
             return {}
         return self._index.adjacency_by_type()
 
-    def score(  # noqa: PLR0913 -- mirrors the FFI params contract 1:1, no grouping shortens the boundary
+    def score(  # noqa: PLR0913
         self,
         pool_ids: "list[UUID]",
         cosine: np.ndarray,
@@ -424,18 +293,6 @@ class _RankIndexHandle:
         k: int,
         k_margin: int,
     ):
-        """One hybrid fused-score call. Builds only when never built
-        (`self._index is None`); the handle-owned generation removes the
-        graph-identity generation-regression hazard entirely -- there is no
-        second lineage counter to desync against. `_build()` reads the
-        corpus from the store, not from any graph payload.
-        Draining a WARM index for a post-write delta stays the caller's
-        responsibility: call `snapshot()` before `score()` this same recall.
-        `pool_ids` and the four index arrays plus the two T11/T12 flag
-        arrays cross exactly as the caller already built them (zero-copy
-        numpy for the array params); only the bounded per-call
-        dicts (spread provenance / community membership / community scores)
-        are re-keyed to plain ints here, never a per-candidate structure."""
         if self._index is None:
             with self._lock:
                 if self._index is None:
@@ -476,41 +333,17 @@ class _RankIndexHandle:
         )
 
     def _build(self) -> None:
-        """Sources the WHOLE corpus (records + edges + surface text) directly
-        from the store, mirroring `retrieve.build_runtime_graph`'s own
-        whole-corpus scan. `literal_surface` plaintext is reused BY
-        REFERENCE from a resident, freshness-checked full-corpus graph when
-        one is available (no second decrypt); only a bundle-absent row pays
-        its own `_decrypt_for_record` call. `LexicalIndex` tokenizes and
-        discards the raw string, keeping only token postings, so this index
-        still needs the plaintext at build time for the per-slot AAAK/
-        lex-rank text lookups the Rust scorer performs."""
         dim = int(getattr(self._store, "embed_dim", 384))
-        # Stamp from this handle's own last-published generation (0 on a
-        # fresh handle), read BEFORE the bulk data scan: if a concurrent
-        # write lands in between, the data can be fresher than the stamped
-        # generation -- a later stale snapshot then simply replays an
-        # already-applied upsert (upsert_record is insert-or-replace, so
-        # idempotent). Stamping ahead of the data instead would let a
-        # future matching-generation snapshot take the pure-read branch and
-        # never drain a write that never actually made it into this build.
         generation = self._generation
         salience_ranks = _bulk_salience_ranks(self._store)
 
-        # A resident, freshness-checked full-corpus graph already holds a
-        # boot-decrypted `surface` per node (kept live by the write-time
-        # graph_sync_hook) -- reusing that reference instead of decrypting
-        # again is what removes this build's second whole-corpus decrypt
-        # pass. Node-presence in this map already implies a successful
-        # decrypt (a boot-time decrypt failure excludes the node entirely),
-        # so no independent re-verification is needed for a resident id.
         _warm_node_payload: "dict[str, dict] | None" = None
         try:
             from iai_mcp import retrieve as _retrieve
             _warm_bundle = _retrieve._warm_graph_bundle_if_valid(self._store)
             if _warm_bundle is not None:
                 _warm_node_payload = getattr(_warm_bundle[0], "_node_payload", None)
-        except Exception:  # noqa: BLE001 -- a failed warm-bundle probe must fall back to per-row decrypt, never block the build
+        except Exception:  # noqa: BLE001
             _warm_node_payload = None
 
         ids: list[int] = []
@@ -547,9 +380,8 @@ class _RankIndexHandle:
                 if emb_raw is not None else np.zeros(dim, dtype=np.float32)
             )
             if emb.shape[0] != dim:
-                # A dimension-mismatched resident row must never kill the
-                # whole build -- skip it, keep the rest of the corpus
-                # index-findable.
+                # A dimension-mismatched resident row must never kill the whole
+                # build -- skip it, keep the rest of the corpus index-findable.
                 continue
             warm_payload = (
                 _warm_node_payload.get(str(node_id))
@@ -563,7 +395,7 @@ class _RankIndexHandle:
                     from iai_mcp.crypto import is_encrypted
                     if is_encrypted(literal_raw):
                         literal_raw = self._store._decrypt_for_record(node_id, literal_raw)
-                except Exception:  # noqa: BLE001 -- InvalidTag/OSError/ValueError/RuntimeError; one bad row must not kill the build
+                except Exception:  # noqa: BLE001
                     continue
             tags_raw = row.get("tags_json") or "[]"
             try:
@@ -589,12 +421,6 @@ class _RankIndexHandle:
             valence.append(float(row.get("valence") or 0.0))
             language.append(str(row.get("language") or "en"))
 
-        # Pending rows never reach the active-records scan above (excluded
-        # by the same WHERE `build_runtime_graph` uses). Fed here as a
-        # second source so the resident index's lexical membership matches
-        # `LexicalIndex`'s (which includes them) while the `pending` flag
-        # lets a cosine consumer exclude them exactly as the graph already
-        # does.
         resident_ids = set(ids)
         for record in _bulk_pending_records(self._store):
             if record.id.int in resident_ids:
@@ -624,13 +450,6 @@ class _RankIndexHandle:
             valence.append(float(getattr(record, "valence", 0.0) or 0.0))
             language.append(str(getattr(record, "language", "en") or "en"))
 
-        # Whole-corpus edges, streamed the same way `build_runtime_graph`
-        # streams them (batched row dicts over a read-only snapshot, never
-        # one full-table materialization). Both endpoints must be active
-        # residents (mirrors `_replay_runtime_edge`); each row is expanded
-        # into BOTH directions (mirrors `MemoryGraph.add_edge`, which is
-        # what every other adjacency consumer -- degree, BFS -- assumes),
-        # since the edges table stores one canonicalized direction per pair.
         edge_acc: dict[int, list[tuple[int, float, str]]] = {}
         edges_query = (
             self._store.db.open_table("edges")
@@ -671,14 +490,10 @@ class _RankIndexHandle:
 
     @property
     def generation(self) -> int:
-        """Last-published generation. Read-only -- advances only through
-        `snapshot()`."""
         return self._generation
 
 
 def rank_index_for(store) -> _RankIndexHandle:
-    """Store-identity-keyed handle: an attribute of `store` itself, never a
-    module-level cache -- two stores in one process never share a handle."""
     handle = getattr(store, _HANDLE_ATTR, None)
     if handle is None:
         handle = _RankIndexHandle(store)

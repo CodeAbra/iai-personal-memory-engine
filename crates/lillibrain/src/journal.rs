@@ -1,20 +1,3 @@
-//! Rollback journal: before-images of every page a transaction dirties, plus the
-//! three-fsync commit barrier.
-//!
-//! A `.journal` sidecar holds the magic, a page count (zero until a transaction
-//! commits), and the before-image of each dirtied page. The header page count is
-//! written zero by [`Journal::create`] so a crash before the commit barrier
-//! leaves an uncommitted journal that open-time recovery discards. The real
-//! count is stamped only after the before-images are durable, which is what arms
-//! recovery to replay.
-//!
-//! Journal layout:
-//! ```text
-//!   [0:12]   magic
-//!   [12:16]  page_count (big-endian u32; 0 = uncommitted sentinel)
-//!   [16:]    page_count records of: u32 page_no + PAGE_SIZE page bytes
-//! ```
-
 use crate::pos_io::PosIo;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -23,20 +6,11 @@ use crate::consts::PAGE_SIZE;
 use crate::error::{Result, StoreError};
 use crate::wal::wal_checksum;
 
-/// Legacy journal magic (no integrity trailer): exactly 12 bytes.
 pub const JOURNAL_MAGIC: [u8; 12] = *b"LILLI-JRNL\x00\x00";
-/// Journal magic for the checksummed format: exactly 12 bytes.
 pub const JOURNAL_MAGIC_V2: [u8; 12] = *b"LILLI-JRN2\x00\x00";
-/// Journal header size: magic (12) + page_count (4).
 pub const JOURNAL_HEADER_SIZE: usize = 16;
-/// Size of the two-sum integrity trailer appended after the records region.
 const JOURNAL_TRAILER_SIZE: usize = 8;
 
-/// Two-sum integrity checksum over a journal's records region.
-///
-/// Folds the page count, then for each record its page number and page bytes,
-/// through the shared WAL two-sum primitive on 8-byte-aligned inputs so every
-/// meaningful byte is covered. A single flipped bit anywhere breaks the pair.
 fn journal_checksum<'a>(
     page_count: u32,
     records: impl IntoIterator<Item = (u32, &'a [u8])>,
@@ -58,25 +32,20 @@ fn journal_checksum<'a>(
     trailer
 }
 
-/// The `.journal` sidecar path for a database file.
 pub fn journal_path_for(db_path: &Path) -> PathBuf {
     let mut name = db_path.file_name().unwrap_or_default().to_os_string();
     name.push(".journal");
     db_path.with_file_name(name)
 }
 
-/// A rollback journal sidecar for one in-progress write transaction.
 pub struct Journal {
     path: PathBuf,
     file: File,
-    /// Page numbers whose before-image is already captured (first snapshot only).
     journaled: std::collections::HashSet<u32>,
-    /// Buffered before-images in capture order, flushed to disk at commit.
     pending: Vec<(u32, Vec<u8>)>,
 }
 
 impl Journal {
-    /// Create (truncating) the journal sidecar with the uncommitted sentinel header.
     pub fn create(db_path: &Path) -> Result<Journal> {
         let path = journal_path_for(db_path);
         let file = OpenOptions::new()
@@ -97,8 +66,6 @@ impl Journal {
         header.extend_from_slice(&JOURNAL_MAGIC_V2);
         header.extend_from_slice(&0u32.to_be_bytes());
         file.write_all_at(&header, 0)?;
-        // The sidecar's directory entry must be durable before any commit
-        // barrier relies on the journal being findable after power loss.
         crate::io::fsync_parent_directory(&path)?;
 
         Ok(Journal {
@@ -109,14 +76,10 @@ impl Journal {
         })
     }
 
-    /// The journal sidecar path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Buffer the before-image of `page_no`. Only the first snapshot per
-    /// transaction is kept — a later snapshot would record an already-mutated
-    /// page and recover to the wrong intermediate state.
     pub fn record_before_image(&mut self, page_no: u32, data: &[u8]) {
         if self.journaled.contains(&page_no) {
             return;
@@ -125,18 +88,14 @@ impl Journal {
         self.pending.push((page_no, data.to_vec()));
     }
 
-    /// Number of before-images captured so far.
     pub fn page_count(&self) -> u32 {
         self.pending.len() as u32
     }
 
-    /// The before-images captured, in capture order.
     pub fn before_images(&self) -> &[(u32, Vec<u8>)] {
         &self.pending
     }
 
-    /// Write all buffered before-images contiguously after the header, followed
-    /// by the two-sum integrity trailer, in one pass.
     pub fn flush_pending(&mut self) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
@@ -161,12 +120,10 @@ impl Journal {
         Ok(())
     }
 
-    /// Durably sync the journal file.
     pub fn sync(&self) -> Result<()> {
         crate::io::durable_fsync(&self.file)
     }
 
-    /// Stamp the real page count into the header (arming recovery).
     pub fn write_page_count(&self) -> Result<()> {
         let count = self.page_count();
         self.file
@@ -175,11 +132,6 @@ impl Journal {
     }
 }
 
-/// Replay a committed `.journal` into the main file, or discard an uncommitted
-/// one. Routes on the header magic and page count: a count of zero (or a missing
-/// magic) means the transaction never reached its barrier, so the journal is
-/// discarded; a non-zero count replays each before-image into the main file,
-/// then removes the journal — the commit point of recovery.
 pub fn recover_journal_on_open(db_path: &Path, journal_path: &Path) -> Result<()> {
     if !journal_path.exists() {
         return Ok(());
@@ -200,16 +152,12 @@ pub fn recover_journal_on_open(db_path: &Path, journal_path: &Path) -> Result<()
     }
     let page_count = u32::from_be_bytes(data[12..16].try_into().unwrap());
     if page_count == 0 {
-        // Uncommitted transaction — discard.
         let _ = std::fs::remove_file(journal_path);
         return Ok(());
     }
 
-    // Validate the ENTIRE journal before touching the main file: an armed but
-    // corrupt journal must never partially apply a before-image to a wrong
-    // offset. Bounds-check every page number against the main file's extent,
-    // and (for the checksummed format) verify the two-sum trailer. Any failure
-    // is unrecoverable corruption — fail loud rather than mis-replay.
+    // Validate the ENTIRE journal before touching the main file: an armed but corrupt
+    // journal must never partially apply a before-image to a wrong offset.
     let db_file = OpenOptions::new().read(true).write(true).open(db_path)?;
     let db_pages = (db_file.metadata()?.len() / PAGE_SIZE as u64) as u32;
     let record_size = 4 + PAGE_SIZE;
@@ -249,15 +197,12 @@ pub fn recover_journal_on_open(db_path: &Path, journal_path: &Path) -> Result<()
         }
     }
 
-    // Fully validated — apply every before-image, then fsync.
     for (page_no, page_data) in &records {
         let offset = (*page_no as u64 - 1) * PAGE_SIZE as u64;
         db_file.write_all_at(page_data, offset)?;
     }
     crate::io::durable_fsync(&db_file)?;
 
-    // Removing the journal is the commit point of recovery: a surviving armed
-    // journal would replay again, so the unlink must succeed and be durable.
     match std::fs::remove_file(journal_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -284,7 +229,6 @@ mod tests {
         let mut j = Journal::create(&db).unwrap();
         j.record_before_image(2, &vec![0u8; PAGE_SIZE]);
         j.flush_pending().unwrap();
-        // page_count header still zero — recovery must discard.
         let jp = j.path().to_path_buf();
         drop(j);
         recover_journal_on_open(&db, &jp).unwrap();
@@ -296,7 +240,6 @@ mod tests {
         let (_d, db) = temp_db();
         let dbf = OpenOptions::new().read(true).write(true).open(&db).unwrap();
         dbf.set_len((3 * PAGE_SIZE) as u64).unwrap();
-        // Put a known "after" image on disk that recovery must overwrite.
         dbf.write_all_at(&vec![0xFF; PAGE_SIZE], PAGE_SIZE as u64)
             .unwrap();
         drop(dbf);
@@ -319,8 +262,6 @@ mod tests {
         assert!(!jp.exists());
     }
 
-    /// Build an armed, checksummed journal for `db` capturing `(page_no, byte)`
-    /// before-images, returning its path.
     fn armed_journal(db: &Path, images: &[(u32, u8)]) -> PathBuf {
         let mut j = Journal::create(db).unwrap();
         for &(pno, byte) in images {
@@ -345,11 +286,9 @@ mod tests {
     #[test]
     fn journal_out_of_bounds_page_is_rejected_without_touching_main_file() {
         let (_d, db) = sized_db(3);
-        // page_no far beyond the 3-page file: recovery must refuse to write.
         let jp = armed_journal(&db, &[(999, 0x42)]);
         let err = recover_journal_on_open(&db, &jp).unwrap_err();
         assert!(matches!(err, crate::error::StoreError::Integrity { .. }));
-        // Main file page 1 untouched (the corrupt journal never applied).
         let f = File::open(&db).unwrap();
         let mut p1 = vec![0u8; PAGE_SIZE];
         f.read_exact_at(&mut p1, PAGE_SIZE as u64).unwrap();
@@ -368,10 +307,8 @@ mod tests {
     fn journal_checksum_mismatch_is_rejected_without_applying() {
         let (_d, db) = sized_db(3);
         let jp = armed_journal(&db, &[(2, 0x42)]);
-        // Flip a byte in the first before-image's page data, leaving the header
-        // and page_no intact: the trailer checksum must catch it.
         let mut bytes = std::fs::read(&jp).unwrap();
-        let data_off = JOURNAL_HEADER_SIZE + 4; // past header + page_no
+        let data_off = JOURNAL_HEADER_SIZE + 4;
         bytes[data_off] ^= 0xFF;
         std::fs::write(&jp, &bytes).unwrap();
 

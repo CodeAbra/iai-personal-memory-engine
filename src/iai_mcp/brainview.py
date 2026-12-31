@@ -1,10 +1,3 @@
-"""Local loopback-only (127.0.0.1) brain-view server: watch the memory graph,
-add a memory, or hint one into the forgetting queue.
-
-Reads go to the awake MemoryStore, writes through the capture spine. No delete:
-a forget hint sets centrality -> 0 and never_decay -> off, leaving the record
-for the sleep pipeline's eligibility gate. Pinned records refuse the hint.
-"""
 from __future__ import annotations
 
 import json
@@ -22,13 +15,9 @@ logger = logging.getLogger(__name__)
 
 BRAINVIEW_DEFAULT_PORT: int = 4477
 
-#: Per-call token overhead for one avoided memory search (request framing +
-#: tool schema + answer scaffolding), used as the savings floor.
 SEARCH_CALL_OVERHEAD_TOK: int = 220
 GRAPH_NODE_LIMIT: int = 400
 GRAPH_EDGE_LIMIT: int = 3000
-#: 1-hop closure headroom: strongest edge-partners of the sampled nodes are
-#: added so the picture shows connections, not isolated dots.
 _GRAPH_PARTNER_CAP: int = 300
 SURFACE_TRUNC: int = 280
 _MAX_POST_BYTES: int = 40_000_000
@@ -42,22 +31,14 @@ def _safe_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         return default
 
-#: Verbs served off the lock-free RO snapshot when the writable store is
-#: unavailable (relay busy + write-open fenced). Read-only by construction.
 BRAIN_VIEW_RO_VERBS = frozenset({"overview", "graph", "economy", "events", "browse"})
 
-#: OBSERVATION, not user work: these must NEVER reset the daemon's activity
-#: clock, or a dashboard polling them keeps the sleep pipeline from ever
-#: seeing an idle window (browsing one's own memory is watching, not working).
 BRAIN_VIEW_OBSERVATION_VERBS = BRAIN_VIEW_RO_VERBS | {"search", "surface"}
 
 
 def _graph_node_selectors(
     central_share: int, recent_share: int
 ) -> list[tuple[str, tuple]]:
-    """Node selection with per-tier representation floors so a dominant tier
-    cannot evict the smaller tiers. Unused floor capacity is reclaimed by the
-    global centrality pass."""
     base = (
         "SELECT id FROM records WHERE tombstoned_at IS NULL"
         " AND COALESCE(embedding_pending, 0) = 0"
@@ -83,8 +64,6 @@ def _graph_node_selectors(
 def _savings_lower_est(
     served: int, served_bytes: int, avg_search_tokens: int
 ) -> int:
-    """Lower-bound token savings: per-call overhead per served pack, plus the
-    observed premium when real search responses run larger than the packs."""
     if served <= 0:
         return 0
     savings = served * SEARCH_CALL_OVERHEAD_TOK
@@ -103,8 +82,6 @@ _COVERAGE_TTL_SEC = 60.0
 
 
 def _knowledge_coverage(conn) -> "float | None":
-    """Share of live episodic records consolidated into a live semantic
-    summary (consolidated_from edges). None = not computable (no episodic)."""
     sem = {r[0] for r in conn.execute(
         "SELECT id FROM records WHERE tier = 'semantic' AND tombstoned_at IS NULL"
     ).fetchall()}
@@ -116,8 +93,6 @@ def _knowledge_coverage(conn) -> "float | None":
     if not sem:
         return 0.0
     covered = set()
-    # boost_edges canonicalizes pairs by sorting, so a consolidated_from row
-    # carries no direction — match the semantic end on either column.
     for src, dst in conn.execute(
         "SELECT src, dst FROM edges WHERE edge_type = 'consolidated_from'"
     ).fetchall():
@@ -129,18 +104,36 @@ def _knowledge_coverage(conn) -> "float | None":
 
 
 def _coverage_cached(holder, conn) -> "float | None":
-    # The id sweep is too heavy for the few-second overview poll — TTL-cache
-    # per server instance; coverage only moves during sleep cycles anyway.
     cached = getattr(holder, "_coverage_cache", None)
     now = time.monotonic()
     if cached is not None and (now - cached[0]) < _COVERAGE_TTL_SEC:
         return cached[1]
     try:
         value = _knowledge_coverage(conn)
-    except Exception:  # noqa: BLE001 -- a coverage hiccup must not blank the overview
+    except Exception:  # noqa: BLE001
         value = None
     holder._coverage_cache = (now, value)
     return value
+
+
+def _relink_in_warm_graph(store: Any, rid: UUID) -> None:
+    memo = getattr(store, "_warm_graph_bundle", None)
+    if memo is None:
+        return
+    graph = memo[0][0]
+    for nbr, edge_type, weight in store.incident_edges([rid], top_k=None).get(rid, []):
+        if graph.has_node(rid) and graph.has_node(nbr):
+            graph.add_edge(rid, nbr, weight=weight, edge_type=edge_type)
+
+
+def _drop_prepared_prompts(store: Any) -> None:
+    paths = [Path.home() / ".iai-mcp" / ".session-start-payload.cached.md"]
+    paths += Path(store.root).glob(".next-turn-pack*.cached.md")
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("prepared prompt %s not removed: %s", path, exc)
 
 
 def _iso(v: Any) -> str | None:
@@ -152,19 +145,8 @@ def _iso(v: Any) -> str | None:
 
 
 class BrainView:
-    """Data layer for the HTTP handlers, with an adaptive backend.
-
-    While the daemon's socket answers, every data verb relays to the daemon —
-    the single writer owns the store, the view is a thin client. When the
-    daemon is away, the view opens the store directly (SHARED, non-persisting)
-    and serves from the awake hippocampus itself. A view constructed WITH a
-    store is pinned direct (tests, and the daemon's own server-side view).
-    """
-
     _RELAY_TIMEOUT_S = 90.0
     _RELAY_MAX_RESP = 64 * 1024 * 1024
-    # Long enough that a UI polling every few seconds pays the slow-relay
-    # probe once per window, not on every tick.
     _RELAY_RETRY_COOLDOWN_S = 30.0
 
     def __init__(
@@ -189,15 +171,15 @@ class BrainView:
         self._read_cache: dict = {}
         self._read_inflight: set = set()
         self._last_request_ts = time.monotonic()
-        self._direct_active = 0  # in-flight direct store ops, guarded by _backend_lock
+        self._direct_active = 0
         if not self._pinned_direct:
             threading.Thread(
                 target=self._idle_janitor, daemon=True,
             ).start()
 
-    #: An idle direct-mode view must not keep holding the store: the engine
-    #: admits ONE writer per file, and a daemon (re)booting overnight would
-    #: crash against a viewer nobody is looking at. Reads reopen lazily.
+    # An idle direct-mode view must not keep holding the store: the engine admits ONE writer
+    # per file, and a daemon (re)booting overnight would crash against a viewer nobody is
+    # looking at.
     _IDLE_RELEASE_S = 30.0
 
     def _idle_janitor(self) -> None:
@@ -217,18 +199,13 @@ class BrainView:
                 if store is not None:
                     store.close()
                     logger.debug("idle janitor released the direct store")
-            except Exception:  # noqa: BLE001 -- the janitor must outlive any hiccup
+            except Exception:  # noqa: BLE001
                 logger.debug("idle janitor pass failed", exc_info=True)
-
-    # -- backend ----------------------------------------------------------
 
     def _socket_path(self) -> Path:
         return self.root / ".daemon.sock"
 
     def _relay_alive(self, ignore_cooldown: bool = False) -> bool:
-        # The retry cooldown exists for READS, which have an instant RO
-        # fallback. Writes and search have none — for them a live socket is
-        # always worth the wait, so they check only that it exists.
         if self._pinned_direct:
             return False
         if not ignore_cooldown and time.monotonic() < self._relay_down_until:
@@ -242,8 +219,6 @@ class BrainView:
         from iai_mcp.hippo import AccessMode
         from iai_mcp.store import MemoryStore
 
-        # SHARED coexists with a booting/adjacent holder; a non-owning view
-        # never persists the hnsw index (disk hnsw belongs to the daemon).
         return MemoryStore(
             self.root, access_mode=AccessMode.SHARED, persist_index=False,
         )
@@ -252,11 +227,9 @@ class BrainView:
         if self._relay_alive():
             with self._backend_lock:
                 if self.store is not None and not self._pinned_direct:
-                    # Yield the writer back to the daemon: the engine admits
-                    # a single writer per store file.
                     try:
                         self.store.close()
-                    except Exception:  # noqa: BLE001 -- yield must not fail the request
+                    except Exception:  # noqa: BLE001
                         pass
                     self.store = None
             return "relay"
@@ -269,8 +242,6 @@ class BrainView:
                 try:
                     self.store = self._open_direct()
                 except Exception as exc:
-                    # Same economics as the relay cooldown: pay the fenced
-                    # writable probe once per window, not on every poll.
                     self._direct_down_until = (
                         time.monotonic() + self._RELAY_RETRY_COOLDOWN_S
                     )
@@ -278,12 +249,7 @@ class BrainView:
                     raise
         return "direct"
 
-    #: Verbs served straight off a lock-free read-only snapshot whenever the
-    #: daemon is too busy to answer and the writable open is fenced — the
-    #: brain stays visible through its own consolidation.
     _RO_VERBS = BRAIN_VIEW_RO_VERBS
-    # A grinding daemon loses the read after 3s; the RO snapshot answers in
-    # milliseconds and the cooldown keeps the whole window on the snapshot.
     _RELAY_READ_TIMEOUT_S = 3.0
 
     def _call(self, verb: str, kwargs: dict) -> Any:
@@ -295,7 +261,7 @@ class BrainView:
             return self._relay(verb, kwargs)
         try:
             backend = self._backend()
-        except Exception as exc:  # noqa: BLE001 -- writable open fenced/locked
+        except Exception as exc:  # noqa: BLE001
             return {"status": "memory_busy", "reason": str(exc)[:200]}
         if backend == "relay":
             return self._relay(verb, kwargs)
@@ -314,14 +280,7 @@ class BrainView:
         )
 
     def _read_stale_while_revalidate(self, verb: str, kwargs: dict) -> Any:
-        """Reads never hang the UI: one request per verb refreshes at a time;
-        everyone else (and any refresh that fails against a busy brain) gets
-        the last good payload marked stale. Consolidation becomes something
-        you can WATCH instead of something that blanks the screen."""
         key = f"{verb}:{sorted(kwargs.items())!r}"
-        # Every _read_cache access is under _backend_lock: ThreadingHTTPServer
-        # runs one thread per request on this shared view, and an unguarded
-        # eviction loop racing an insert raises "dictionary changed size".
         with self._backend_lock:
             cached = self._read_cache.get(key)
             leader = key not in self._read_inflight
@@ -330,10 +289,6 @@ class BrainView:
         if not leader:
             if cached is not None:
                 return self._mark_stale(cached[1])
-            # Cold-cache herd: several pollers land before the first result
-            # exists. Followers wait briefly for the leader instead of each
-            # paying its own read; if the leader vanishes without caching
-            # (busy backend), fall through and read once ourselves.
             for _ in range(10):
                 time.sleep(0.15)
                 with self._backend_lock:
@@ -367,11 +322,9 @@ class BrainView:
         return payload
 
     def _read_once(self, verb: str, kwargs: dict) -> Any:
-        # Reads NEVER open the writable store: while a daemon is down, a
-        # watched dashboard polling every few seconds must not hold the
-        # single-writer engine — or the daemon could never boot back. The
-        # RO snapshot serves reads; the writable store is touched only if
-        # a recent write already holds it (fresh and free).
+        # Reads NEVER open the writable store: while a daemon is down, a watched
+        # dashboard polling every few seconds must not hold the single-writer engine —
+        # or the daemon could never boot back.
         if self._relay_alive():
             res = self._relay(verb, kwargs, timeout=self._RELAY_READ_TIMEOUT_S)
             if self._is_busy_result(res):
@@ -380,7 +333,7 @@ class BrainView:
         if self.store is not None:
             try:
                 return getattr(self, f"{verb}_direct")(**kwargs)
-            except Exception:  # noqa: BLE001 -- racing the janitor's close
+            except Exception:  # noqa: BLE001
                 return self._ro_read(verb, kwargs)
         return self._ro_read(verb, kwargs)
 
@@ -402,8 +355,8 @@ class BrainView:
             s.sendall((json.dumps(req) + "\n").encode("utf-8"))
             buf = b""
             while not buf.endswith(b"\n") and len(buf) < self._RELAY_MAX_RESP:
-                # A slowly-streaming daemon must not evade the budget one
-                # chunk at a time: the deadline is TOTAL, not per-recv.
+                # A slowly-streaming daemon must not evade the budget one chunk
+                # at a time: the deadline is TOTAL, not per-recv.
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise _socket.timeout("relay budget exhausted")
@@ -421,12 +374,7 @@ class BrainView:
             return {"status": "error", "reason": str(resp["error"])[:200]}
         return resp.get("result")
 
-    # -- lock-free read-only snapshot fallback ------------------------------
-
     def _ro_conn(self):
-        """Short-lived lock-free RO snapshot on the store file. Never touches
-        the writer lock; a concurrent checkpoint invalidates it (the caller
-        retries once on the fence error)."""
         from iai_mcp import _sqlite_stdlib
         from iai_mcp.hippo._raw_open import open_store_conn
 
@@ -457,17 +405,11 @@ class BrainView:
     }
 
     def _ro_read(self, verb: str, kwargs: dict) -> Any:
-        # A brand-new install has no store file yet: show an empty brain, not
-        # a scary 'memory_busy'.
         db_path = self.root / "hippo" / "brain.sqlite3"
         if not db_path.is_file():
             shell = self._EMPTY_SHELLS.get(verb)
             if shell is not None:
                 return shell()
-        # The snapshot conn is CACHED: the engine pays catalog/column-index
-        # decode on open, far too heavy per poll. A checkpoint fences the
-        # cached snapshot -> drop + reopen once (which also refreshes the
-        # data the snapshot sees).
         with self._ro_lock:
             for attempt in (1, 2):
                 try:
@@ -476,7 +418,7 @@ class BrainView:
                     return getattr(self, f"_ro_{verb}")(
                         self._ro_cached, **kwargs
                     )
-                except Exception as exc:  # noqa: BLE001 -- fence or busy: reopen once, then honest
+                except Exception as exc:  # noqa: BLE001
                     try:
                         if self._ro_cached is not None:
                             self._ro_cached.close()
@@ -498,7 +440,7 @@ class BrainView:
         key = self._ro_key_cached()
         try:
             return decrypt_field(value, key, associated_data=rid.lower().encode("ascii"))
-        except Exception:  # noqa: BLE001 -- a torn row must not blank the view
+        except Exception:  # noqa: BLE001
             return ""
 
     def _ro_key_cached(self) -> bytes:
@@ -545,7 +487,7 @@ class BrainView:
                     json.loads(lc_path.read_text(encoding="utf-8")).get("state")
                     or "awake"
                 )
-        except Exception:  # noqa: BLE001 -- display is cosmetic
+        except Exception:  # noqa: BLE001
             pass
         return "awake"
 
@@ -558,17 +500,6 @@ class BrainView:
     def _ro_node_dict(self, row) -> dict:
         rid = str(row["id"])
         surface = self._decrypt_record_col(rid, row["literal_surface"]) or ""
-        prov_raw = self._decrypt_record_col(rid, row["provenance_json"])
-        hinted = False
-        try:
-            for p in json.loads(prov_raw or "[]"):
-                cue = str(p.get("cue") or "")
-                if cue == "user-forget-hint":
-                    hinted = True
-                elif cue == "user-rescue":
-                    hinted = False
-        except (ValueError, TypeError, AttributeError):
-            pass
         try:
             tags = [
                 t for t in json.loads(row["tags_json"] or "[]")
@@ -584,7 +515,6 @@ class BrainView:
             "community": str(row["community_id"] or ""),
             "pinned": bool(row["pinned"]),
             "never_decay": bool(row["never_decay"]),
-            "hinted": hinted,
             "created_at": _iso(row["created_at"]),
             "last_reviewed": _iso(row["last_reviewed"]),
             "tags": tags,
@@ -609,7 +539,7 @@ class BrainView:
         for sql, args in selectors:
             try:
                 rows = conn.execute(sql, args).fetchall()
-            except Exception as exc:  # noqa: BLE001 -- one selector must not blank the view
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("ro graph select failed: %s", exc)
                 rows = []
             for row in rows:
@@ -624,9 +554,6 @@ class BrainView:
         node_ids = {n["id"] for n in nodes}
         try:
             rows = conn.execute(
-                # Self-loops are canonical in the edges table (the graph
-                # algorithms want them) but unrenderable; excluded in SQL so
-                # the scan holds only drawable edges at any loop share.
                 "SELECT src, dst, edge_type, weight FROM edges"
                 " WHERE src != dst LIMIT ?",
                 (GRAPH_EDGE_LIMIT * 100,),
@@ -634,9 +561,6 @@ class BrainView:
         except Exception as exc:  # noqa: BLE001
             logger.debug("ro edge select failed: %s", exc)
             rows = []
-        # 1-hop closure: a seed's strongest partners join the picture, else a
-        # top-central sample renders as dots — its neighbors are usually
-        # mid-tier records the seed selectors never pick.
         partner_w: dict[str, float] = {}
         for row in rows:
             src, dst = str(row["src"]), str(row["dst"])
@@ -753,8 +677,6 @@ class BrainView:
             "tokens_saved_lower_est": savings_lower,
         }
 
-    # -- public verbs (backend-adaptive) ------------------------------------
-
     def overview(self) -> dict:
         return self._call("overview", {})
 
@@ -807,8 +729,6 @@ class BrainView:
     def forget_hint(self, record_id: str) -> dict:
         return self._call("forget_hint", {"record_id": record_id})
 
-    # -- reads ------------------------------------------------------------
-
     def overview_direct(self) -> dict:
         db = self.store.db
         counts: dict[str, int] = {}
@@ -840,13 +760,13 @@ class BrainView:
                     json.loads(lc_path.read_text(encoding="utf-8")).get("state")
                     or "awake"
                 )
-        except Exception:  # noqa: BLE001 -- lifecycle display is cosmetic
+        except Exception:  # noqa: BLE001
             lifecycle = "awake"
 
         daemon_up = False
         try:
             daemon_up = (Path(self.store.root) / ".daemon.sock").is_socket()
-        except Exception:  # noqa: BLE001 -- presence probe is cosmetic
+        except Exception:  # noqa: BLE001
             daemon_up = False
         return {
             "counts": counts,
@@ -856,8 +776,6 @@ class BrainView:
         }
 
     def economy_direct(self) -> dict:
-        """Economy counters: packs built, packs served, injected token
-        estimate, agent searches, and a lower-bound token-savings estimate."""
         packs_built = 0
         searches = 0
         search_chars = 0
@@ -869,7 +787,7 @@ class BrainView:
             for ev in query_events(self.store, kind="recall_dispatched", limit=500):
                 searches += 1
                 search_chars += int((ev.get("data") or {}).get("resp_chars") or 0)
-        except Exception as exc:  # noqa: BLE001 -- economy is observability, degrade to zeros
+        except Exception as exc:  # noqa: BLE001
             logger.debug("economy events read failed: %s", exc)
 
         served = 0
@@ -907,8 +825,6 @@ class BrainView:
     def _ro_browse(self, conn, folder: "dict | None" = None, limit: int = 60) -> dict:
         return self._browse_impl(conn, folder, limit)
 
-    #: Folders map to existing groupings: time (created_at), topics (Leiden
-    #: communities), teachings (studied documents), sessions, and curation state.
     def _browse_impl(self, conn, folder: "dict | None", limit: int) -> dict:
         if folder is not None and not isinstance(folder, dict):
             return {"status": "error", "reason": "folder must be an object"}
@@ -942,7 +858,7 @@ class BrainView:
             return {"items": self._browse_session(conn, key, limit)}
         elif kind == "special" and key == "pinned":
             where, args = "tombstoned_at IS NULL AND pinned = 1", ()
-        elif kind == "special" and key == "fading":
+        elif kind == "special" and key == "hidden":
             where, args = "tombstoned_at IS NOT NULL", ()
             order = "tombstoned_at DESC"
         elif kind == "special" and key == "contradicted":
@@ -973,8 +889,6 @@ class BrainView:
         return ""
 
     def _browse_session(self, conn, key: str, limit: int) -> list[dict]:
-        # session lives inside encrypted provenance, not in a column: scan
-        # newest-first, decrypt, match — bounded so one click stays cheap.
         rows = conn.execute(
             f"SELECT {self._RO_NODE_COLS} FROM records"
             " WHERE tombstoned_at IS NULL"
@@ -1035,9 +949,6 @@ class BrainView:
     def _browse_folders_impl(self, conn) -> dict:
         from collections import Counter
 
-        # Bounded like _browse_session: the newest slice is what the folder
-        # counts summarize; an unbounded scan + per-row AES-decrypt would
-        # block a handler thread proportional to total corpus size.
         rows = conn.execute(
             "SELECT id, community_id, provenance_json, created_at, pinned,"
             " tombstoned_at, tags_json FROM records"
@@ -1052,10 +963,10 @@ class BrainView:
         session_repr: dict = {}
         teachings: Counter = Counter()
         pinned = 0
-        fading = 0
+        hidden = 0
         for row in rows:
             if row["tombstoned_at"] is not None:
-                fading += 1
+                hidden += 1
                 continue
             created = str(row["created_at"] or "")
             for k, (lo, hi) in bounds.items():
@@ -1085,7 +996,7 @@ class BrainView:
             contradicted = int(conn.execute(
                 "SELECT COUNT(*) FROM edges WHERE edge_type = 'contradicts'",
             ).fetchone()[0])
-        except Exception:  # noqa: BLE001 -- optional count
+        except Exception:  # noqa: BLE001
             contradicted = 0
 
         def _repr_snippet(where: str, arg: str) -> str:
@@ -1136,7 +1047,7 @@ class BrainView:
             "sessions": session_folders,
             "special": [
                 {"key": "pinned", "label": "pinned", "n": pinned},
-                {"key": "fading", "label": "fading", "n": fading},
+                {"key": "hidden", "label": "hidden", "n": hidden},
                 {"key": "contradicted", "label": "contradicted",
                  "n": contradicted},
             ],
@@ -1147,7 +1058,7 @@ class BrainView:
             from iai_mcp.events import query_events
 
             rows = query_events(self.store, limit=limit)
-        except Exception as exc:  # noqa: BLE001 -- feed is cosmetic
+        except Exception as exc:  # noqa: BLE001
             logger.debug("brainview events read failed: %s", exc)
             return []
         feed = []
@@ -1173,7 +1084,7 @@ class BrainView:
             for sql, args in _graph_node_selectors(central_share, recent_share):
                 try:
                     rows = conn.execute(sql, args).fetchall()
-                except Exception as exc:  # noqa: BLE001 -- one selector failing must not blank the view
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("brainview node select failed: %s", exc)
                     rows = []
                 for row in rows:
@@ -1194,8 +1105,6 @@ class BrainView:
             self._node_dict(records[rid]) for rid in uuids if records.get(rid)
         ]
 
-        # Tombstoned-but-not-yet-erased records stay visible as ghosts so the
-        # user can watch (and cancel) forgetting before erasure.
         ghost_ids: list[UUID] = []
         with db.ro_conn() as conn:
             try:
@@ -1224,9 +1133,6 @@ class BrainView:
         with db.ro_conn() as conn:
             try:
                 rows = conn.execute(
-                    # Self-loops are canonical in the edges table (the graph
-                    # algorithms want them) but unrenderable; excluded in SQL
-                    # so the scan holds only drawable edges at any loop share.
                     "SELECT src, dst, edge_type, weight FROM edges"
                     " WHERE src != dst LIMIT ?",
                     (GRAPH_EDGE_LIMIT * 100,),
@@ -1234,9 +1140,6 @@ class BrainView:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("brainview edge select failed: %s", exc)
                 rows = []
-        # 1-hop closure: a seed's strongest partners join the picture, else a
-        # top-central sample renders as dots — its neighbors are usually
-        # mid-tier records the seed selectors never pick.
         partner_w: dict[str, float] = {}
         for row in rows:
             src, dst = str(row[0]), str(row[1])
@@ -1253,10 +1156,10 @@ class BrainView:
                 partner_uuids.append(UUID(pid))
             except ValueError:
                 continue
-        partner_recs = self.store.get_batch(partner_uuids)
+        partner_recs = self.store.get_batch(partner_uuids, live_only=True)
         for pid in partner_uuids:
             rec = partner_recs.get(pid)
-            if rec is None or getattr(rec, "tombstoned_at", None) is not None:
+            if rec is None:
                 continue
             if str(pid) in node_ids:
                 continue
@@ -1279,13 +1182,6 @@ class BrainView:
         return {"nodes": nodes, "edges": edges}
 
     def _node_dict(self, rec: Any) -> dict:
-        hinted = False
-        for p in rec.provenance or []:
-            cue = str(p.get("cue") or "")
-            if cue == "user-forget-hint":
-                hinted = True
-            elif cue == "user-rescue":
-                hinted = False
         return {
             "id": str(rec.id),
             "surface": (rec.literal_surface or "")[:SURFACE_TRUNC],
@@ -1294,15 +1190,12 @@ class BrainView:
             "community": str(rec.community_id or ""),
             "pinned": bool(rec.pinned),
             "never_decay": bool(rec.never_decay),
-            "hinted": hinted,
             "created_at": _iso(rec.created_at),
             "last_reviewed": _iso(rec.last_reviewed),
             "tags": [t for t in (rec.tags or []) if not t.startswith("idem:")][:6],
         }
 
     def search_direct(self, query: str, k: int = 12) -> dict:
-        """Semantic find-a-memory: embed the cue, return the nearest records
-        in the same node shape the graph uses (awake path, daemon-free)."""
         query = (query or "").strip()
         if not query:
             return {"hits": []}
@@ -1311,7 +1204,7 @@ class BrainView:
 
             emb = embed_query(embedder_for_store(self.store), query[:512])
             raw = self.store.query_similar(list(emb), k=max(1, min(int(k), 24)))
-        except Exception as exc:  # noqa: BLE001 -- search is navigation, degrade to empty
+        except Exception as exc:  # noqa: BLE001
             logger.warning("brainview search failed: %s", exc)
             return {"hits": []}
         hits = []
@@ -1322,13 +1215,8 @@ class BrainView:
         return {"hits": hits}
 
     def daemon_action(self, action: str) -> dict:
-        """Best-effort operator verbs over the daemon socket; an absent socket
-        is a normal answer, not a failure."""
         if action in ("start", "stop", "restart"):
             return self._daemon_lifecycle(action)
-        # These are CONTROL messages (the `type` protocol), not JSON-RPC
-        # methods — the daemon's control plane reads `type`, and a `method`
-        # envelope would fall through to core.dispatch and error out.
         ctype = {
             "sleep": "user_initiated_sleep",
             "wake": "force_wake",
@@ -1345,8 +1233,6 @@ class BrainView:
             return {"status": "daemon_down", "reason": "daemon socket not present"}
         try:
             s, _addr = make_sync_ipc_socket(addr=str(sock_path))
-            # All three are fire-and-forget control messages that reply
-            # immediately (the pipeline runs later); a short timeout suffices.
             s.settimeout(5.0)
             s.connect(_addr)
             send_sync_auth_token(s)
@@ -1371,8 +1257,6 @@ class BrainView:
             return {"status": "daemon_down", "reason": str(exc)[:200]}
 
     def _daemon_lifecycle(self, action: str) -> dict:
-        """Start/stop/restart the daemon through the platform service manager
-        (launchd on macOS, systemd user unit on Linux)."""
         import os
         import platform
         import subprocess
@@ -1384,7 +1268,7 @@ class BrainView:
                 cmd = ["launchctl", "kill", "TERM", target]
             elif action == "restart":
                 cmd = ["launchctl", "kickstart", "-k", target]
-            else:  # start: never force-kill a running/mid-boot daemon
+            else:
                 cmd = ["launchctl", "kickstart", target]
         elif sysname == "Linux":
             cmd = ["systemctl", "--user", action, "iai-mcp-daemon.service"]
@@ -1406,19 +1290,17 @@ class BrainView:
             }
         return {"status": "ok", "action": action}
 
-    # -- writes -----------------------------------------------------------
-
     def rescue_direct(self, record_id: str) -> dict:
-        """Mirror of forget_hint: un-tombstone a not-yet-erased ghost, stamp a
-        fresh review, restore centrality above the gate threshold, and record
-        provenance."""
+        from iai_mcp import working_tier
+        from iai_mcp.directive_cache import write_directives_cache
+
         try:
             rid = UUID(record_id)
         except (TypeError, ValueError):
             return {"status": "error", "reason": "invalid id"}
         rec = self.store.get(rid)
         if rec is None:
-            return {"status": "error", "reason": "unknown record (already erased?)"}
+            return {"status": "error", "reason": "unknown record"}
         with self._lock:
             from iai_mcp.store import RECORDS_TABLE
 
@@ -1440,8 +1322,12 @@ class BrainView:
                         "session_id": "brainview",
                     },
                 )
-            except Exception as exc:  # noqa: BLE001 -- provenance is traceability
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("rescue provenance append failed: %s", exc)
+        self._sync_recall(rid, hidden=False)
+        if rec.directive:
+            write_directives_cache(self.store)
+        working_tier.unhide_text(rec.literal_surface)
         try:
             from iai_mcp.events import write_event
 
@@ -1468,8 +1354,6 @@ class BrainView:
         return {"id": str(row["id"]), "surface": str(text or "")}
 
     def pin_direct(self, record_id: str, on: bool = True) -> dict:
-        """Pin/unpin a record. The erasure gate and lossy merges must refuse a
-        pinned record."""
         try:
             rid = UUID(str(record_id))
         except (TypeError, ValueError):
@@ -1493,13 +1377,11 @@ class BrainView:
                         "session_id": "brainview",
                     },
                 )
-            except Exception as exc:  # noqa: BLE001 -- provenance is traceability
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("pin provenance append failed: %s", exc)
         return {"status": "pinned" if on else "unpinned", "record_id": str(rid)}
 
     def salience_direct(self, record_id: str, level: str = "unflagged") -> dict:
-        """Set or clear a record's salience_level. Writes exactly one column
-        -- never pinned or never_merge -- and is fully reversible per-call."""
         from iai_mcp.store import flush_record_buffer
         from iai_mcp.types import SALIENCE_LEVEL_ENUM
 
@@ -1529,7 +1411,7 @@ class BrainView:
                         "session_id": "brainview",
                     },
                 )
-            except Exception as exc:  # noqa: BLE001 -- provenance is traceability
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("salience provenance append failed: %s", exc)
         return {"status": "salience_set", "level": level, "record_id": str(rid)}
 
@@ -1539,15 +1421,9 @@ class BrainView:
         from iai_mcp.capture import capture_turn
 
         text = (text or "").strip()
-        # Same content ceiling as teach's decoded-blob cap: one dashboard
-        # capture must not write a ~40MB record just because the transport
-        # body cap is looser.
         if len(text.encode("utf-8", errors="ignore")) > 25 * 1024 * 1024:
             return {"status": "error", "reason": "capture too large (max 25 MB)"}
         with self._lock:
-            # Content-bound identity (like a file upload, unlike a spoken
-            # turn): re-capturing the same note reinforces instead of storing
-            # a second copy.
             result = capture_turn(
                 self.store,
                 cue="",
@@ -1571,20 +1447,12 @@ class BrainView:
         reconcile: bool = False,
         fade: bool = False,
     ) -> dict:
-        """Study an uploaded file via study_document. Binary formats (.pdf)
-        round-trip through a temp file, text formats decode directly.
-        fade=True studies an empty document under the same source name to
-        supersede a deleted file (used by `iai watch`)."""
         import base64
         import tempfile
 
         from iai_mcp.study import study_document
 
         session_id = str(session_id or "study")[:64]
-        # The temp file on disk uses the basename (no traversal), but the
-        # source label keeps the caller's relative name — doc_tag identity
-        # must match what a direct `iai teach`/`iai watch` of the same file
-        # produces, or supersede-on-restudy misses across backends.
         label = str(filename or "upload.txt")[:200]
         name = Path(label).name
 
@@ -1607,7 +1475,7 @@ class BrainView:
                     evaluate_batch_reconsolidation,
                 )
                 critic = evaluate_batch_reconsolidation
-            except Exception:  # noqa: BLE001 -- critic optional, degrade to no resolution
+            except Exception:  # noqa: BLE001
                 critic = None
 
         suffix = Path(name).suffix.lower() or ".txt"
@@ -1615,7 +1483,7 @@ class BrainView:
             from iai_mcp.ingest._parsers import SUPPORTED_SUFFIXES
 
             allowed = set(SUPPORTED_SUFFIXES)
-        except Exception:  # noqa: BLE001 -- fall back to the core text formats
+        except Exception:  # noqa: BLE001
             allowed = {".txt", ".md", ".csv", ".pdf"}
         if suffix not in allowed:
             return {"status": "error", "reason": f"unsupported file type {suffix}"}
@@ -1646,30 +1514,34 @@ class BrainView:
         return report
 
     def forget_hint_direct(self, record_id: str) -> dict:
-        """Nudge a record into the existing decay/erasure funnel — no delete.
+        from iai_mcp import working_tier
+        from iai_mcp.directive_cache import write_directives_cache
+        from iai_mcp.store import flush_record_buffer
 
-        The sleep pipeline's erasure gate selects on centrality, never_decay,
-        pinned and age; the hint zeroes the first two levers and records who
-        asked. A pinned record refuses the hint (unpin is a deliberate,
-        separate act)."""
         try:
             rid = UUID(record_id)
         except (TypeError, ValueError):
             return {"status": "error", "reason": "invalid id"}
+        flush_record_buffer(self.store)
         rec = self.store.get(rid)
         if rec is None:
             return {"status": "error", "reason": "unknown record"}
         if rec.pinned:
             return {
                 "status": "refused",
-                "reason": "record is pinned; unpin explicitly before hinting",
+                "reason": "record is pinned; unpin it first",
             }
         with self._lock:
             from iai_mcp.store import RECORDS_TABLE
 
             self.store.db.open_table(RECORDS_TABLE).update(
                 where=f"id = '{rid}'",
-                values={"centrality": 0.0, "never_decay": False},
+                values={
+                    "tombstoned_at": datetime.now(timezone.utc).isoformat(),
+                    "live": 0,
+                    "centrality": 0.0,
+                    "never_decay": False,
+                },
             )
             try:
                 self.store.append_provenance(
@@ -1680,8 +1552,13 @@ class BrainView:
                         "session_id": "brainview",
                     },
                 )
-            except Exception as exc:  # noqa: BLE001 -- provenance is traceability, not the lever
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("forget-hint provenance append failed: %s", exc)
+        self._sync_recall(rid, hidden=True)
+        if rec.directive:
+            write_directives_cache(self.store)
+        working_tier.hide_text(self.store, rec.literal_surface)
+        _drop_prepared_prompts(self.store)
         try:
             from iai_mcp.events import write_event
 
@@ -1692,9 +1569,33 @@ class BrainView:
                 severity="info",
                 buffered=False,
             )
-        except Exception:  # noqa: BLE001 -- telemetry must not fail the hint
+        except Exception:  # noqa: BLE001
             pass
-        return {"status": "queued_for_forgetting", "record_id": str(rid)}
+        return {"status": "hidden", "record_id": str(rid)}
+
+    def _sync_recall(self, rid: UUID, *, hidden: bool) -> None:
+        from iai_mcp.store._rank_index import rank_index_for
+
+        store = self.store
+        try:
+            store._invalidate_corpus_count("active")
+            store.invalidate_exact_index()
+            rec = store.get(rid)
+            if hidden:
+                store._fire_graph_sync_hook("delete", rec)
+                store._recency_buffer.evict(str(rid))
+                rank_index_for(store).resident.evict(rid)
+                return
+            store._feed_recency(rec)
+            store._feed_lexical(rec)
+            store.db._rebuild_index_from_sqlite()
+            if not rec.embedding_pending:
+                store._fire_graph_sync_hook("insert", rec)
+                _relink_in_warm_graph(store, rid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "recall index sync failed for %s: %s", rid, exc, exc_info=True,
+            )
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -1704,19 +1605,11 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
         logger.debug("brainview http: " + fmt, *args)
 
-    #: Loopback-only is not browser-only: any web page the user visits can
-    #: fire cross-origin requests at 127.0.0.1 (CSRF) and DNS-rebinding can
-    #: point a hostile hostname here. A local viewer must therefore verify
-    #: BOTH the Host it was addressed by and, for state-changing requests,
-    #: that no foreign web Origin sent them.
     _ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 
     def _request_allowed(self, mutating: bool) -> bool:
         raw_host = (self.headers.get("Host") or "").strip().lower()
         if raw_host.startswith("["):
-            # Bracketed IPv6 (e.g. "[::1]:4477"): the port follows the
-            # bracket — a bare split(":") truncates the host to "[" and the
-            # v6-loopback allow-list entry never matches.
             host = raw_host[: raw_host.index("]") + 1] if "]" in raw_host else raw_host
         else:
             host = raw_host.split(":", 1)[0]
@@ -1733,10 +1626,6 @@ class _Handler(BaseHTTPRequestHandler):
             if ohost not in self._ALLOWED_HOSTS:
                 return False
         elif mutating:
-            # Non-browser local clients (curl, the app shell) send no Origin;
-            # browsers always do on cross-origin POSTs. Belt-and-braces for
-            # the "always" assumption: a request that self-identifies its
-            # fetch site as foreign is rejected even without an Origin.
             sec_site = (self.headers.get("Sec-Fetch-Site") or "").lower()
             if sec_site == "cross-site":
                 return False
@@ -1754,10 +1643,6 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if ctype.startswith("text/html"):
-            # The page renders decrypted memory + ingested documents; the page
-            # is fully self-contained (inline script/style, no external
-            # loads), so everything beyond same-origin + inline is denied —
-            # an escaped-sink slip cannot exfiltrate or load foreign code.
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self' 'unsafe-inline'; "
@@ -1795,7 +1680,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self.view.browse())
             else:
                 self._json({"status": "error", "reason": "not found"}, 404)
-        except Exception as exc:  # noqa: BLE001 -- a handler fault must not kill the server
+        except Exception as exc:  # noqa: BLE001
             logger.warning("brainview GET failed: %s", exc)
             self._json({"status": "error", "reason": str(exc)[:200]}, 500)
 
@@ -1845,7 +1730,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self.view.daemon_action(str(payload.get("action") or "")))
             else:
                 self._json({"status": "error", "reason": "not found"}, 404)
-        except Exception as exc:  # noqa: BLE001 -- a handler fault must not kill the server
+        except Exception as exc:  # noqa: BLE001
             logger.warning("brainview POST failed: %s", exc)
             self._json({"status": "error", "reason": str(exc)[:200]}, 500)
 
@@ -1864,7 +1749,6 @@ class _Handler(BaseHTTPRequestHandler):
 def make_server(
     store: Any = None, port: int = 0, *, view: "BrainView | None" = None
 ) -> ThreadingHTTPServer:
-    """Bind the loopback server; port=0 picks an ephemeral port."""
     if view is None:
         view = BrainView(store)
     page = _load_page()
@@ -1872,7 +1756,6 @@ def make_server(
     return ThreadingHTTPServer(("127.0.0.1", port), handler)
 
 
-#: Server-side views for the daemon's relay verb — one per live store.
 import weakref as _weakref
 
 _VIEWS: "_weakref.WeakKeyDictionary" = _weakref.WeakKeyDictionary()
@@ -1893,8 +1776,6 @@ def view_for_store(store: Any) -> BrainView:
 
 
 def open_app_window(url: str) -> None:
-    """Open the page as a chromeless desktop window (Chrome app mode when
-    available, default browser otherwise)."""
     import subprocess
 
     chrome = Path("/Applications/Google Chrome.app")
@@ -1918,8 +1799,6 @@ def serve(
     open_browser: bool = False,
     app_window: bool = False,
 ) -> None:
-    # No store is opened up front: the backend is decided per request, so the
-    # port binds instantly even mid-consolidation.
     view = BrainView(store_root=store_root)
     server = make_server(port=port, view=view)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
@@ -1939,11 +1818,11 @@ def serve(
         try:
             if view.store is not None:
                 view.store.close()
-        except Exception:  # noqa: BLE001 -- shutdown must not fail the user
+        except Exception:  # noqa: BLE001
             pass
         try:
             ro = getattr(view, "_ro_cached", None)
             if ro is not None:
                 ro.close()
-        except Exception:  # noqa: BLE001 -- shutdown must not fail the user
+        except Exception:  # noqa: BLE001
             pass

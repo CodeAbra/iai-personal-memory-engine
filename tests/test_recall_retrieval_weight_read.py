@@ -1,7 +1,3 @@
-"""Recall-read wiring: the tuned W_COSINE is read into an explicit
-effective_w_cosine local, cached per store instance, externally
-invalidatable, and applied in the non-Rust scoring branch.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -44,11 +40,6 @@ def _unit(i: int) -> list[float]:
 
 
 class _MappedEmbedder:
-    """Deterministic embedder: exact vector for the registered surface, an
-    orthogonal fallback for anything else -- the store re-embeds on insert,
-    so a crafted cosine must come through the embedder, not the record
-    field (test_recall_rank_fusion.py precedent)."""
-
     def __init__(self, mapping: dict[str, list[float]]) -> None:
         self._mapping = dict(mapping)
 
@@ -83,15 +74,6 @@ def _setup_store(tmp_path, monkeypatch: pytest.MonkeyPatch, driver: str) -> Memo
 
 
 def _dispatch_non_rust(monkeypatch: pytest.MonkeyPatch, store: MemoryStore) -> dict:
-    # Forces the reference scoring path even through the forced-Rust
-    # production dispatch (core/__init__.py:1244, use_rust_scorer=True) --
-    # this exercises the ACTUAL retrieval_weight_cache.load() call site,
-    # not a bypass around it. The exact-cosine authority merge is a
-    # separate, unconditional-once-warm mechanism that can override a
-    # served score independent of which scorer branch ran (it runs AFTER
-    # the pipeline returns) -- disabled here so a second dispatch against
-    # the same store cannot silently replace the reason string this test
-    # asserts on.
     monkeypatch.setenv("IAI_MCP_RECALL_RUST_SCORER_OFF", "1")
     monkeypatch.setenv("IAI_MCP_EXACT_AUTHORITY_OFF", "1")
     resp = core.dispatch(store, "memory_recall", {
@@ -104,8 +86,6 @@ def _dispatch_non_rust(monkeypatch: pytest.MonkeyPatch, store: MemoryStore) -> d
 
 
 def _cos_term(weight: float) -> str:
-    # The non-Rust reason string is "cos {cos:.3f}*{effective_w_cosine:g} ...";
-    # the probe record's cosine to its own cue vector is exactly 1.0.
     return f"cos 1.000*{weight:g}"
 
 
@@ -172,7 +152,6 @@ def test_invalidate_forces_reread_after_persist(tmp_path, monkeypatch, driver) -
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_absent_weight_defaults_without_raise(tmp_path, monkeypatch, driver) -> None:
     store = _setup_store(tmp_path, monkeypatch, driver)
-    # No save_retrieval_weights_state call: the store carries no weight blob.
     resp = _dispatch_non_rust(monkeypatch, store)
     assert _cos_term(DEFAULT_W_COSINE) in resp["hits"][0]["reason"]
 

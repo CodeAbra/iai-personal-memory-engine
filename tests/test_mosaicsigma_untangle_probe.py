@@ -21,7 +21,6 @@ def _make_payload(seed: float) -> dict:
 
 
 def _payload_embedding(payload: dict) -> list:
-    # Mirrors retrieve.py: a graph-owned vector is a buffer with no truth value.
     emb = payload.get("embedding")
     return [] if emb is None else list(emb)
 
@@ -144,10 +143,8 @@ def test_downstream_hardest_test_files_present() -> None:
     native_recall_path = pathlib.Path("tests/test_graph_native_recall.py")
 
     assert sync_path.exists(), (
-        f"expected hardest downstream test file present: {sync_path} "
-        "(refactored by the upcoming atomic untangle wave)"
+        f"expected hardest downstream test file present: {sync_path}"
     )
     assert native_recall_path.exists(), (
-        f"expected hardest downstream test file present: {native_recall_path} "
-        "(refactored by the upcoming atomic untangle wave)"
+        f"expected hardest downstream test file present: {native_recall_path}"
     )

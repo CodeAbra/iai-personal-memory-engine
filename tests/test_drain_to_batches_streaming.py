@@ -1,22 +1,3 @@
-"""Streaming (lazy) guarantees for the record-batch drain path.
-
-The drain path that backs ``iter_record_columns`` / ``to_batches`` must yield
-each batch as it is fetched from the SQLite cursor, holding at most one batch in
-memory at a time. A materializing variant (accumulate-all-then-return) would pull
-the entire corpus into resident memory before the first batch is observable.
-
-These tests pin two properties:
-
-* correctness — the full row set comes out, in cursor order, with embeddings
-  decoded exactly as before;
-* laziness — consuming only the first batch does NOT drain the cursor (the
-  underlying ``fetchmany`` is invoked once, not ``ceil(N / batch_size)`` times).
-
-The laziness assertion is revert-proof: an accumulating drain fetches every row
-before yielding anything, so ``fetchmany`` would already have been called for the
-whole corpus by the time the first batch is pulled.
-"""
-
 from __future__ import annotations
 
 import uuid
@@ -55,8 +36,6 @@ def _make_record(seed: int) -> MemoryRecord:
 
 
 class _CountingCursor:
-    """Wraps a real sqlite cursor and tallies fetchmany invocations."""
-
     def __init__(self, inner) -> None:
         self._inner = inner
         self.fetchmany_calls = 0
@@ -83,14 +62,6 @@ class _CountingCursor:
 
 
 class _SpyConnection:
-    """Proxies a real sqlite connection, wrapping execute()'s cursor.
-
-    ``sqlite3.Connection.execute`` is a read-only C attribute, so it cannot be
-    monkeypatched in place. The drain path resolves the cursor through
-    ``self._conn.execute(sql)`` where ``_conn`` is a plain Python attribute on
-    the query object, so substituting this proxy lets us observe fetchmany.
-    """
-
     def __init__(self, inner) -> None:
         self._inner = inner
         self.cursors: list[_CountingCursor] = []
@@ -123,14 +94,11 @@ def test_drain_full_set_correct_and_ordered(tmp_path: Path) -> None:
             store.iter_record_columns(["id", "embedding"], batch_size=64)
         )
 
-        # (a) full set, no loss, no duplication.
         assert len(out_rows) == n
         out_ids = [r["id"] for r in out_rows]
         assert set(out_ids) == ids_inserted
         assert len(set(out_ids)) == n
 
-        # decode semantics preserved: each embedding is a plain float list of
-        # EMBED_DIM, not raw bytes.
         for row in out_rows:
             emb = row["embedding"]
             assert isinstance(emb, list)
@@ -146,20 +114,17 @@ def test_drain_order_matches_cursor_order(tmp_path: Path) -> None:
     try:
         tbl = store.db.open_table(RECORDS_TABLE)
 
-        # Reference order: a single SELECT over the same table.
         ref_ids = [
             r["id"]
             for r in store.iter_record_columns(["id"], batch_size=1024)
         ]
 
-        # Batched order must match the unbatched-equivalent order exactly.
         batched_ids = [
             r["id"]
             for r in store.iter_record_columns(["id"], batch_size=37)
         ]
         assert batched_ids == ref_ids
 
-        # Batch boundaries respect batch_size (last batch may be short).
         batch_sizes = [
             batch.num_rows
             for batch in tbl.search().select(["id"]).to_batches(batch_size=37)
@@ -179,9 +144,6 @@ def test_drain_is_lazy_first_batch_does_not_drain_cursor(tmp_path: Path) -> None
         tbl = store.db.open_table(RECORDS_TABLE)
         query = tbl.search().select(["id", "embedding"])
 
-        # to_batches drains from a dedicated read-only snapshot connection (so a
-        # full scan never holds the shared _conn_lock across the consumer). Wrap
-        # that snapshot connection in the fetch-counting spy to observe laziness.
         spy_holder: list[_SpyConnection] = []
         _orig_open_snapshot = query._open_snapshot_conn
 
@@ -197,29 +159,21 @@ def test_drain_is_lazy_first_batch_does_not_drain_cursor(tmp_path: Path) -> None
         first = next(gen)
         assert first.num_rows == batch_size
 
-        # The snapshot connection is opened lazily, on the first pull.
         assert len(spy_holder) == 1
         spy = spy_holder[0]
 
-        # A true generator has fetched exactly ONE chunk so far. A
-        # materializing drain would have fetched the whole corpus
-        # (ceil(500 / 50) + 1 == 11 calls) before yielding anything.
         assert len(spy.cursors) == 1
         assert spy.cursors[0].fetchmany_calls == 1, (
             "first batch must not drain the cursor; got "
             f"{spy.cursors[0].fetchmany_calls} fetchmany calls"
         )
 
-        # Pulling a second batch advances the cursor by exactly one more
-        # fetch — proving incremental, not pre-materialized, production.
         second = next(gen)
         assert second.num_rows == batch_size
         assert spy.cursors[0].fetchmany_calls == 2
 
-        # Drain the rest and confirm the total still matches the corpus.
         remaining = sum(b.num_rows for b in gen)
         assert remaining == n - 2 * batch_size
-        # Final empty fetchmany returns [] and stops the loop.
         assert spy.cursors[0].fetchmany_calls == (n // batch_size) + 1
     finally:
         store.close()

@@ -1,16 +1,3 @@
-"""Contracts for the daemon boot warm-up: write-free, index-warming, fail-safe.
-
-The boot warm-up fires the real first-recall query shapes (ANN candidate
-fetch, the exact-cosine authority build, the curiosity/events query, the
-three corpus COUNTs, the incident-edges paired fetch) once, in the
-background, right after the socket comes up — so a cold storage engine's
-per-process indexes are built before the user's first recall pays for it.
-
-It must never write anything to the memory store: no new rows, no new
-events, no reinforcement enqueue. Its only artifact is a small diagnostics
-sidecar file (timings only) written at the store root.
-"""
-
 from __future__ import annotations
 
 import json
@@ -29,7 +16,6 @@ _EMBED_DIM = 32
 
 @pytest.fixture(autouse=True)
 def _small_embed_dim(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Small embedding dimension so no real embedder ever loads."""
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(_EMBED_DIM))
 
 
@@ -45,7 +31,6 @@ def _embedding_list(seed: int) -> list[float]:
 
 
 def _seed_store(store, *, n_records: int = 60, n_edges: int = 80, n_questions: int = 3) -> None:
-    """Seed a small corpus directly via SQL so no embedder / no dispatch fires."""
     from iai_mcp.hippo import _txn
 
     db = store.db
@@ -59,8 +44,8 @@ def _seed_store(store, *, n_records: int = 60, n_edges: int = 80, n_questions: i
             "episodic",
             None,
             _embedding_blob(i),
-            None,  # tombstoned_at
-            0,     # embedding_pending
+            None,
+            0,
             now_iso,
             now_iso,
         ))
@@ -106,13 +91,11 @@ def _seed_store(store, *, n_records: int = 60, n_edges: int = 80, n_questions: i
 
 
 def _db_file_stat(store) -> tuple[int, int] | None:
-    """(mtime_ns, size) of the underlying store db file, or None if unresolvable."""
     for candidate_attr in ("db_path", "_db_path", "path"):
         candidate = getattr(store.db, candidate_attr, None)
         if isinstance(candidate, (str, Path)) and Path(candidate).is_file():
             st = Path(candidate).stat()
             return st.st_mtime_ns, st.st_size
-    # Fall back: scan the store root for a plausible single db file.
     for pattern in ("*.sqlite3", "*.db", "*.lilli"):
         hits = list((store.root / "hippo").glob(pattern)) if (store.root / "hippo").is_dir() else []
         if hits:

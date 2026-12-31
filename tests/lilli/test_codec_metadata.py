@@ -112,8 +112,6 @@ def test_schema_version_v5_in_accepted() -> None:
 
     assert SCHEMA_VERSION_V5 == 5
     assert SCHEMA_VERSION_V6 == 6
-    # V5 remains an accepted on-disk version (backward compat) even though the
-    # current write version has advanced to V6.
     assert SCHEMA_VERSION_V5 in SCHEMA_VERSION_ACCEPTED
     assert SCHEMA_VERSION_V6 in SCHEMA_VERSION_ACCEPTED
     assert SCHEMA_VERSION_CURRENT == SCHEMA_VERSION_V6

@@ -1,10 +1,7 @@
-//! Smoke tests for the golden loader against the committed fixtures.
-
 use std::path::PathBuf;
 
 use lilli_parity::load_golden;
 
-/// Fixtures live at the repo root, two levels up from this crate.
 fn fixtures_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/golden")
 }

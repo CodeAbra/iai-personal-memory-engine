@@ -50,10 +50,10 @@ class LongMemEvalAdapter:
 
         try:
             from huggingface_hub import hf_hub_download
-        except ImportError as exc:  # pragma: no cover — dev extra
+        except ImportError as exc:  # pragma: no cover
             raise RuntimeError(
-                "huggingface_hub not installed; run "
-                "`pip install 'datasets>=2.18' huggingface_hub`"
+                "huggingface_hub is not installed; run "
+                "`pip install huggingface_hub`"
             ) from exc
 
         print(

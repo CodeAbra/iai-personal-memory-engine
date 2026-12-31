@@ -1,14 +1,3 @@
-"""A genuinely fresh process creates a native-engine store by default.
-
-Every guard here spawns a real subprocess with a scrubbed, explicit
-environment -- an in-process monkeypatch cannot prove what a fresh process
-resolves to, because this suite's own autouse fixture snapshots and restores
-``LILLI_STORAGE_DRIVER`` around every test, and a process launched inside
-pytest still carries pytest's own ambient environment. The two guards below
-are kept as separate test functions so neither the native default nor the
-legacy override can silently stop being exercised while the other keeps
-passing.
-"""
 from __future__ import annotations
 
 import os
@@ -53,8 +42,6 @@ def _run_scrubbed(code: str, *, home: Path, store_root: Path, driver: str | None
 
 
 def test_scrubbed_subprocess_resolves_unset_env_to_native_default(tmp_path: Path) -> None:
-    """A subprocess with the driver variable absent resolves a not-yet-existing
-    backing path to the native engine (ENGINE-01)."""
     store_root = tmp_path / "store"
     db_path = store_root / "hippo" / "brain.sqlite3"
     code = (
@@ -67,9 +54,6 @@ def test_scrubbed_subprocess_resolves_unset_env_to_native_default(tmp_path: Path
 
 
 def test_scrubbed_subprocess_unset_env_creates_native_store(tmp_path: Path) -> None:
-    """A subprocess with the driver variable absent, told to create a store,
-    leaves a backing file whose header is the native engine magic (ENGINE-01).
-    """
     store_root = tmp_path / "store"
     code = "from iai_mcp.store import MemoryStore\ns = MemoryStore()\ns.close()\n"
     result = _run_scrubbed(code, home=tmp_path / "home", store_root=store_root, driver=None)
@@ -81,9 +65,6 @@ def test_scrubbed_subprocess_unset_env_creates_native_store(tmp_path: Path) -> N
 
 
 def test_scrubbed_subprocess_legacy_override_creates_stdlib_store(tmp_path: Path) -> None:
-    """The same subprocess, with the driver variable set to the legacy name,
-    still leaves a backing file whose header is the SQLite magic -- the
-    override survives the flip (ENGINE-02)."""
     store_root = tmp_path / "store"
     code = "from iai_mcp.store import MemoryStore\ns = MemoryStore()\ns.close()\n"
     result = _run_scrubbed(
@@ -99,10 +80,7 @@ def test_scrubbed_subprocess_legacy_override_creates_stdlib_store(tmp_path: Path
 def test_default_constant_resolves_for_fresh_path_when_env_deleted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """In-process: with the variable deleted, resolution for a not-yet-existing
-    path returns the exported constant, and the constant names the native
-    engine."""
     monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
-    db_path = tmp_path / "hippo" / "brain.sqlite3"  # not created
+    db_path = tmp_path / "hippo" / "brain.sqlite3"
     assert DEFAULT_STORAGE_DRIVER == "lilli"
     assert _resolve_effective_driver(str(db_path)) == DEFAULT_STORAGE_DRIVER

@@ -1,4 +1,3 @@
-
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
@@ -402,8 +401,6 @@ describe("WrapperLifecycle death evidence", () => {
         wakeSignalPath: join(tmp, "wake.signal"),
         heartbeatPath: join(tmp, "wrappers", "heartbeat-1-x.json"),
         platform: "darwin",
-        // A daemon grinding a consolidation step at full CPU misses the
-        // first accept and answers the next one; one miss is not death.
         socketReachable: async () => {
           probes += 1;
           return probes > 1;

@@ -43,15 +43,10 @@ def test_english_phrase_matches_even_rhetorical() -> None:
 
 def test_russian_positive() -> None:
     for cue in [
-        # non-English fixture data: multilingual behavior under test — keep
         "пойду спать",
-        # non-English fixture data: multilingual behavior under test — keep
         "спокойной ночи",
-        # non-English fixture data: multilingual behavior under test — keep
         "устал, иду в постель",
-        # non-English fixture data: multilingual behavior under test — keep
         "до завтра",
-        # non-English fixture data: multilingual behavior under test — keep
         "пора ложиться",
     ]:
         matched, _ = detect_wind_down_phrase(cue, "ru")
@@ -97,7 +92,6 @@ def test_cross_lingual_en_is_fallback_but_ru_is_not() -> None:
     matched_en_under_ru, _ = detect_wind_down_phrase("good night", "ru")
     assert matched_en_under_ru, "EN fallback must trigger regardless of language"
 
-    # non-English fixture data: multilingual behavior under test — keep
     matched_ru_under_en, _ = detect_wind_down_phrase("я пойду спать", "en")
     assert not matched_ru_under_en, (
         "RU phrases must not fall back under language=en"
@@ -281,12 +275,12 @@ def test_redos_protection_bounded_quantifiers_under_100ms() -> None:
     )
 
 
-def test_language_coverage_is_exactly_eight_d11() -> None:
+def test_language_coverage_is_exactly_eight() -> None:
     assert WIND_DOWN_LANGUAGES_SUPPORTED == frozenset(
         {"en", "ru", "ja", "ar", "de", "fr", "es", "zh"},
     )
     assert len(WIND_DOWN_BY_LANG) == 8
 
 
-def test_gate_minutes_before_is_thirty_d09() -> None:
+def test_gate_minutes_before_is_thirty() -> None:
     assert WIND_DOWN_GATE_MINUTES_BEFORE == 30

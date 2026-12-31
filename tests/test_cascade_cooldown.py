@@ -18,9 +18,6 @@ async def _at_most_six_cascades_body(monkeypatch, tmp_path):
     cascade_invocations: list[float] = []
     sentinel_assignment = type("Asgmt", (), {"top_communities": [], "mid_regions": {}})()
 
-    # The loop dereferences store.root for the consolidation-intent lock
-    # check before it ever cascades — a bare None store kills every
-    # iteration inside the loop's catch-all and counts nothing.
     store_stub = type("StoreStub", (), {"root": tmp_path})()
 
     clock = [1000.0]
@@ -88,11 +85,11 @@ async def _at_most_six_cascades_body(monkeypatch, tmp_path):
 
         n = len(cascade_invocations)
         assert n <= 6, (
-            f"R2 FAIL: {n} cascade invocations in 5-min window with "
+            f"{n} cascade invocations in 5-min window with "
             f"continuous pending=true. Expected ≤ 6 with 60s cooldown."
         )
         assert n >= 2, (
-            f"R2 FAIL: only {n} cascade invocations across simulated "
+            f"only {n} cascade invocations across simulated "
             f"5-min window. Expected ≥ 2 (cooldown should release after "
             f"60 simulated seconds). Test fixture / mocks broken."
         )

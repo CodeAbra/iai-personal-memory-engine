@@ -107,7 +107,7 @@ def test_recall_for_response_p95_under_threshold(tmp_path):
     latencies.sort()
     p95 = latencies[int(len(latencies) * 0.95)] if len(latencies) > 1 else latencies[-1]
     assert p95 < 150.0, (
-        f"D-SPEED regression: p95={p95:.2f}ms > 150ms at N=100 "
+        f"latency budget regression: p95={p95:.2f}ms > 150ms at N=100 "
         f"(target <100ms strict, 150ms CI-generous). "
         f"All latencies: {[f'{x:.1f}' for x in latencies]}"
     )
@@ -175,7 +175,7 @@ def test_recall_for_response_single_provenance_batch_call(tmp_path, monkeypatch)
         f"got {len(batch_calls)} calls"
     )
 
-def test_recall_for_response_mem05_provenance_preserved(tmp_path):
+def test_recall_for_response_provenance_preserved(tmp_path):
     from iai_mcp.pipeline import recall_for_response
     from iai_mcp.provenance_buffer import flush_deferred_provenance
 

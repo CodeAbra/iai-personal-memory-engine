@@ -72,21 +72,11 @@ def _seed_jazz_community(store, *, stored_cid: UUID) -> "list[UUID]":
     return [r.id for r in recs]
 
 
-# ---------------------------------------------------------------------------
-# Wiring
-# ---------------------------------------------------------------------------
-
-
 def test_sleep_step_registered_at_tail() -> None:
     assert SleepStep.COMMUNITY_NAMING.value == 17
     assert SleepPipeline._STEP_ORDER.index(SleepStep.COMMUNITY_NAMING) == 16
     assert SleepPipeline._STEP_ORDER.index(SleepStep.EMBEDDING_INTEGRITY) == 15
     assert callable(SleepPipeline._step_community_naming)
-
-
-# ---------------------------------------------------------------------------
-# Namespace bridge: same members, two id spaces, one name
-# ---------------------------------------------------------------------------
 
 
 def test_names_both_groupings_with_matching_string(
@@ -114,10 +104,6 @@ def test_names_both_groupings_with_matching_string(
 
     loaded = load_community_names(store)
     reverse_index = loaded["reverse_index"]
-    # Both cids wrap the identical member set -- the union-find cluster
-    # bridge recognizes them as ONE topic (not a same-word collision
-    # between two different topics), so no second term is appended and
-    # both namespaces land on the bare top token.
     assert reverse_index[str(stored_cid)] == "jazz"
     assert reverse_index[str(gate_cid)] == "jazz"
 
@@ -125,9 +111,6 @@ def test_names_both_groupings_with_matching_string(
 def test_overlapping_but_not_identical_members_share_one_name(
     pipeline: SleepPipeline, store, monkeypatch,
 ) -> None:
-    # stored = {r0,r1,r2,r3}; gate = {r0,r1,r2,r4} -- overlapping but NOT
-    # identical membership, the realistic shape of two independent
-    # clustering runs over the same underlying topic.
     stored_cid = uuid4()
     gate_cid = uuid4()
     member_ids = _seed_jazz_community(store, stored_cid=stored_cid)
@@ -154,9 +137,6 @@ def test_overlapping_but_not_identical_members_share_one_name(
     run1_gate = reverse_index[str(gate_cid)]
     assert run1_stored == run1_gate == "jazz"
 
-    # A second, independent night must reproduce the identical name in both
-    # namespaces via hysteresis, not just by accident of re-deriving the
-    # same top token.
     done2, _ = pipeline._step_community_naming(interrupt_check=None)
     assert done2 is True
     reverse_index2 = load_community_names(store)["reverse_index"]
@@ -167,12 +147,6 @@ def test_overlapping_but_not_identical_members_share_one_name(
 def test_hysteresis_protects_disambiguated_names_across_reruns(
     pipeline: SleepPipeline, store, monkeypatch,
 ) -> None:
-    # Two genuinely DISJOINT clusters (zero shared members) that both derive
-    # "jazz" as their top token, with DIFFERENT second terms -- the exact
-    # shape the reverse_index-as-prior bug broke: run 1's compound names
-    # ("jazz-trio", "jazz-vinyl") must reproduce identically on run 2, which
-    # is only possible when hysteresis reads the bare-token base_index, not
-    # the compound reverse_index.
     cid_a = uuid4()
     cid_b = uuid4()
     a_texts = [
@@ -202,12 +176,6 @@ def test_hysteresis_protects_disambiguated_names_across_reruns(
     )
 
     def _inflate_n_docs() -> None:
-        # Simulate a large surrounding corpus without inserting hundreds of
-        # filler records: idf grows with n_docs for every token, and at a
-        # large n_docs the shared token's ("jazz", tf=4/cluster) tf
-        # advantage outweighs the rarer per-cluster word's ("trio"/"vinyl",
-        # tf=2/cluster) idf edge -- the realistic regime where a broadly
-        # shared topic word beats an incidental rarer one.
         store.lexical_search("warm", k=1)
         store._lexical_idx._n_docs = 500
 
@@ -223,11 +191,6 @@ def test_hysteresis_protects_disambiguated_names_across_reruns(
     assert name_a_1 == "jazz-trio"
     assert name_b_1 == "jazz-vinyl"
 
-    # Shift cluster A's own ranking: two more trio-heavy members push
-    # "trio" strictly ahead of "jazz" on a FRESH (no-prior) computation --
-    # without hysteresis reading the bare-token base_index, run 2 would
-    # flip cluster A's base to "trio" (and, losing its collision with
-    # cluster B, drop the compound suffix on both sides entirely).
     store.insert(_rec(
         "the jazz trio added a second trio set this month", 310,
         community_id=cid_a,
@@ -252,13 +215,6 @@ def test_hysteresis_protects_disambiguated_names_across_reruns(
 def test_hysteresis_protects_disambiguation_term_across_reruns(
     pipeline: SleepPipeline, store, monkeypatch,
 ) -> None:
-    # Two disjoint clusters collide on the base token "jazz" both nights, so
-    # each carries a compound display name. Cluster A's OWN second-ranked
-    # (non-base) candidate rotates from "trio" to "combo" between nights on
-    # a fresh, no-hysteresis computation -- the base token never moves, only
-    # the disambiguation term. Without sticky hysteresis on the second term,
-    # the compound name (and the monotropism_depth key it backs) churns even
-    # though cluster A names the same underlying topic both nights.
     cid_a = uuid4()
     cid_b = uuid4()
     a_texts_1 = [
@@ -300,9 +256,6 @@ def test_hysteresis_protects_disambiguation_term_across_reruns(
     assert name_a_1 == "jazz-trio"
     assert name_b_1 == "jazz-trumpet"
 
-    # Push "combo" ahead of "trio" for a FRESH (no-prior) computation on
-    # cluster A only -- cluster B is untouched, so its own term must not
-    # move either.
     store.insert(_rec(
         "jazz jazz jazz combo combo combo returns strong", 310,
         community_id=cid_a,
@@ -347,11 +300,6 @@ def test_no_store_never_raises(tmp_path: Path) -> None:
     assert payload == {"communities_seen": 0, "names_persisted": 0}
 
 
-# ---------------------------------------------------------------------------
-# Hysteresis across a re-run with drifted corpus
-# ---------------------------------------------------------------------------
-
-
 def test_hysteresis_across_reruns_with_drift(
     pipeline: SleepPipeline, store, monkeypatch,
 ) -> None:
@@ -371,8 +319,6 @@ def test_hysteresis_across_reruns_with_drift(
     first_name = load_community_names(store)["reverse_index"][str(stored_cid)]
     assert first_name == "jazz"
 
-    # Drift the corpus: many new unrelated records dilute the lexical index
-    # without touching the jazz community's own members.
     for i in range(6):
         store.insert(_rec(f"unrelated filler entry number {i} zz", 200 + i))
     store._flush()
@@ -381,11 +327,6 @@ def test_hysteresis_across_reruns_with_drift(
     assert done2 is True
     second_name = load_community_names(store)["reverse_index"][str(stored_cid)]
     assert second_name == first_name, "a still-qualifying name must survive drift"
-
-
-# ---------------------------------------------------------------------------
-# double_empathy: the naming step writes no memory record, no plaintext name
-# ---------------------------------------------------------------------------
 
 
 def test_step_writes_no_memory_records(
@@ -445,13 +386,6 @@ def test_no_name_string_in_any_event(
     for events in (pipeline._event_log.read_all(),):
         for row in events:
             assert name not in repr(row), "topic name leaked into a lifecycle event"
-
-
-# ---------------------------------------------------------------------------
-# WAL recovery: an old cycle persisted at an index <= 15 (EMBEDDING_INTEGRITY)
-# resumes and runs COMMUNITY_NAMING exactly once, without disturbing the
-# fixed position of every earlier step.
-# ---------------------------------------------------------------------------
 
 
 def _noop_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -527,11 +461,6 @@ def test_wal_recovery_from_embedding_integrity_runs_tail_two(
     ]
     after = load_state(state_path)
     assert after["sleep_cycle_progress"] is None
-
-
-# ---------------------------------------------------------------------------
-# Interrupt-awareness: an interrupt mid-cycle writes nothing.
-# ---------------------------------------------------------------------------
 
 
 def test_interrupt_writes_nothing(

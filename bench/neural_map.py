@@ -1,11 +1,12 @@
+"""Recall latency: p95 of a full recall on synthetic stores of N records."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import platform
 import random
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +19,10 @@ if _SRC_PATH not in sys.path:
 if _ROOT_PATH not in sys.path:
     sys.path.insert(0, _ROOT_PATH)
 
+from bench.adapters.throwaway_store import throwaway_store
+
 import iai_mcp.pipeline as _pipeline_mod
+from iai_mcp import __version__
 from iai_mcp.pipeline import recall_for_response
 from iai_mcp.retrieve import build_runtime_graph
 from iai_mcp.store import MemoryStore, flush_edge_buffer, flush_record_buffer
@@ -87,131 +91,121 @@ def run_neural_map_bench(
     seed: int = 0,
     warm_cascade: bool = False,
 ) -> dict:
-    rng = random.Random(seed)
-    cleanup: tempfile.TemporaryDirectory | None = None
-    if store_path is None:
-        cleanup = tempfile.TemporaryDirectory(prefix="iai-bench-nm-")
-        path = Path(cleanup.name)
-    else:
-        path = Path(store_path)
-
-    # Callers import this in-process; the profiling switch must not outlive
-    # the call or every later recall in that process carries wall-clock
-    # stage_timings.
     prev_stage_profile = os.environ.get("IAI_MCP_STAGE_PROFILE")
     try:
-        store = MemoryStore(path=path)
-        embedder = _BenchEmbedder(base_seed=seed, dim=store.embed_dim)
-
-        # A store already holding >= n live records was built by a prior run
-        # at this --store-path (same seed): reuse it instead of re-paying the
-        # per-record insert cost, so N=50k/100k stores build once and every
-        # later bench run against the same path measures recall only.
-        if store.active_records_count() < n:
-            tag_pool = [
-                ["topic:auth"], ["topic:db"], ["topic:web"],
-                ["topic:net"], ["topic:cli"],
-            ]
-            for i in range(n):
-                vec = embedder.embed(f"seed-{i}")
-                tags = list(tag_pool[i % len(tag_pool)])
-                rec = _make_record(vec, text=f"synthetic fact {i}", tags=tags)
-                store.insert(rec)
-
-            try:
-                flush_record_buffer(store)
-                flush_edge_buffer(store)
-            except Exception:
-                pass
-
-        t_build = time.perf_counter()
-        graph, assignment, rich_club = build_runtime_graph(store)
-        build_ms = (time.perf_counter() - t_build) * 1000.0
-
-        cascade_warmed = 0
-        if warm_cascade:
-            try:
-                from iai_mcp import hippea_cascade
-
-                warm_ids = hippea_cascade.compute_core_side_warm_snapshot(
-                    store, assignment, top_k=3, max_records=50,
-                )
-                for rid in warm_ids:
-                    try:
-                        rec = store.get(rid)
-                        if rec is not None:
-                            hippea_cascade._warm_lru[rid] = rec
-                            cascade_warmed += 1
-                    except Exception:
-                        continue
-            except Exception:
-                cascade_warmed = 0
-
-        cues = [
-            "what did we cover about auth yesterday?",
-            "explain the db migration plan",
-            "how does the web cache invalidation work",
-            "summary of the cli subcommand changes",
-            "recent network stack bug report",
-        ]
-
-        latencies: list[float] = []
-        stage_totals: dict[str, list[float]] = {
-            "embed": [], "pool": [], "pool_collection": [], "degree": [], "gate": [],
-            "seeds": [], "spread": [], "rank": [],
-        }
-        os.environ["IAI_MCP_STAGE_PROFILE"] = "1"
-        for i in range(iterations):
-            cue = cues[rng.randrange(len(cues))]
-
-            t0 = time.perf_counter()
-            recall_for_response(
-                store=store,
-                graph=graph,
-                assignment=assignment,
-                rich_club=rich_club,
-                embedder=embedder,
-                cue=cue,
-                session_id="bench",
-                budget_tokens=1500,
-            )
-            call_ms = (time.perf_counter() - t0) * 1000.0
-            latencies.append(call_ms)
-
-            for stage_name in stage_totals:
-                stage_totals[stage_name].append(
-                    _pipeline_mod._last_stage_timings_ms.get(stage_name, 0.0)
-                )
-
-        p50 = _percentile(latencies, 0.50)
-        p95 = _percentile(latencies, 0.95)
-
-        def _mean(xs: list[float]) -> float:
-            return float(sum(xs) / len(xs)) if xs else 0.0
-
-        stage_timings_ms = {k: _mean(v) for k, v in stage_totals.items()}
-        passed = bool(p95 < D_SPEED_P95_MS)
-
-        result = {
-            "n": n,
-            "iterations": iterations,
-            "latency_ms_p50": float(p50),
-            "latency_ms_p95": float(p95),
-            "build_ms": float(build_ms),
-            "stage_timings_ms": stage_timings_ms,
-            "passed": passed,
-            "threshold_ms": D_SPEED_P95_MS,
-        }
-        if warm_cascade:
-            result["cascade_warmed"] = cascade_warmed
-        return result
+        with throwaway_store(store_path) as store:
+            return _measure_recall(store, n, iterations, seed, warm_cascade)
     finally:
         if prev_stage_profile is None:
             os.environ.pop("IAI_MCP_STAGE_PROFILE", None)
         else:
             os.environ["IAI_MCP_STAGE_PROFILE"] = prev_stage_profile
-        if cleanup is not None:
-            cleanup.cleanup()
+
+
+def _measure_recall(
+    store: MemoryStore, n: int, iterations: int, seed: int, warm_cascade: bool,
+) -> dict:
+    rng = random.Random(seed)
+    embedder = _BenchEmbedder(base_seed=seed, dim=store.embed_dim)
+
+    if store.active_records_count() < n:
+        tag_pool = [
+            ["topic:auth"], ["topic:db"], ["topic:web"],
+            ["topic:net"], ["topic:cli"],
+        ]
+        for i in range(n):
+            vec = embedder.embed(f"seed-{i}")
+            tags = list(tag_pool[i % len(tag_pool)])
+            rec = _make_record(vec, text=f"synthetic fact {i}", tags=tags)
+            store.insert(rec)
+
+        try:
+            flush_record_buffer(store)
+            flush_edge_buffer(store)
+        except Exception:
+            pass
+
+    t_build = time.perf_counter()
+    graph, assignment, rich_club = build_runtime_graph(store)
+    build_ms = (time.perf_counter() - t_build) * 1000.0
+
+    cascade_warmed = 0
+    if warm_cascade:
+        try:
+            from iai_mcp import hippea_cascade
+
+            warm_ids = hippea_cascade.compute_core_side_warm_snapshot(
+                store, assignment, top_k=3, max_records=50,
+            )
+            for rid in warm_ids:
+                try:
+                    rec = store.get(rid)
+                    if rec is not None:
+                        hippea_cascade._warm_lru[rid] = rec
+                        cascade_warmed += 1
+                except Exception:
+                    continue
+        except Exception:
+            cascade_warmed = 0
+
+    cues = [
+        "what did we cover about auth yesterday?",
+        "explain the db migration plan",
+        "how does the web cache invalidation work",
+        "summary of the cli subcommand changes",
+        "recent network stack bug report",
+    ]
+
+    latencies: list[float] = []
+    stage_totals: dict[str, list[float]] = {
+        "embed": [], "pool": [], "pool_collection": [], "degree": [], "gate": [],
+        "seeds": [], "spread": [], "rank": [],
+    }
+    os.environ["IAI_MCP_STAGE_PROFILE"] = "1"
+    for i in range(iterations):
+        cue = cues[rng.randrange(len(cues))]
+
+        t0 = time.perf_counter()
+        recall_for_response(
+            store=store,
+            graph=graph,
+            assignment=assignment,
+            rich_club=rich_club,
+            embedder=embedder,
+            cue=cue,
+            session_id="bench",
+            budget_tokens=1500,
+        )
+        call_ms = (time.perf_counter() - t0) * 1000.0
+        latencies.append(call_ms)
+
+        for stage_name in stage_totals:
+            stage_totals[stage_name].append(
+                _pipeline_mod._last_stage_timings_ms.get(stage_name, 0.0)
+            )
+
+    p50 = _percentile(latencies, 0.50)
+    p95 = _percentile(latencies, 0.95)
+
+    def _mean(xs: list[float]) -> float:
+        return float(sum(xs) / len(xs)) if xs else 0.0
+
+    stage_timings_ms = {k: _mean(v) for k, v in stage_totals.items()}
+    passed = bool(p95 < D_SPEED_P95_MS)
+
+    result = {
+        "n": n,
+        "iterations": iterations,
+        "latency_ms_p50": float(p50),
+        "latency_ms_p95": float(p95),
+        "build_ms": float(build_ms),
+        "stage_timings_ms": stage_timings_ms,
+        "passed": passed,
+        "threshold_ms": D_SPEED_P95_MS,
+    }
+    if warm_cascade:
+        result["cascade_warmed"] = cascade_warmed
+    return result
 
 
 def main(
@@ -222,6 +216,7 @@ def main(
     *,
     refs_p95_ms: "dict[str, float] | None" = None,
     with_cascade: bool = False,
+    out_path: Path | None = None,
 ) -> int:
     ns = ns or [100, 1_000, 5_000, 10_000]
     results: list[dict] = []
@@ -254,42 +249,28 @@ def main(
         if not out["passed"]:
             any_failed = True
         print(json.dumps(out))
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps({
+            "benchmark": "recall_latency",
+            "iai_mcp_version": __version__,
+            "platform": platform.platform(),
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "results": results,
+        }, indent=2) + "\n")
     return 1 if any_failed else 0
 
 
-def _warm_cascade_for_bench(
-    n: int, store_path: Path | str | None = None,
-) -> int:
-    try:
-        from iai_mcp import hippea_cascade, retrieve
-        from iai_mcp.store import MemoryStore
-
-        store = MemoryStore(path=store_path) if store_path else MemoryStore()
-        _graph, assignment, _rc = retrieve.build_runtime_graph(store)
-        warm_ids = hippea_cascade.compute_core_side_warm_snapshot(
-            store, assignment, top_k=3, max_records=50,
-        )
-        warmed = 0
-        for rid in warm_ids:
-            try:
-                rec = store.get(rid)
-                if rec is not None:
-                    hippea_cascade._warm_lru[rid] = rec
-                    warmed += 1
-            except Exception:
-                continue
-        return warmed
-    except Exception:
-        return 0
-
-
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="bench.neural_map")
+    parser = argparse.ArgumentParser(prog="bench.neural_map", description=__doc__)
     parser.add_argument(
         "--n", action="append", type=int, default=None,
         help="store sizes to bench; repeat for multiple N",
     )
-    parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument(
+        "--iterations", type=int, default=10,
+        help="recalls timed per store size (default 10)",
+    )
     parser.add_argument(
         "--store-path",
         dest="store_path",
@@ -314,9 +295,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         metavar="NAME=MS",
         help=(
-            "comparative reference p95 in ms; repeatable "
-            "(e.g. --ref-p95-ms external=120). IAI must be <= every "
-            "reference to pass the gate."
+            "p95 of another system in ms, to compare against; repeatable "
+            "(e.g. --ref-p95-ms external=120). The run fails if recall is "
+            "slower than any of them."
         ),
     )
     parser.add_argument(
@@ -324,9 +305,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="with_cascade",
         action="store_true",
         help=(
-            "Warm the HIPPEA LRU before each per-N run; graceful no-op if "
-            "cascade module unavailable."
+            "warm the predictive cache before each store size"
         ),
+    )
+    parser.add_argument(
+        "--out", type=Path, default=None, help="also write a JSON report here",
     )
     return parser.parse_args(argv)
 
@@ -377,4 +360,5 @@ if __name__ == "__main__":
         seed=args.seed,
         refs_p95_ms=_parsed_refs,
         with_cascade=args.with_cascade,
+        out_path=args.out,
     ))

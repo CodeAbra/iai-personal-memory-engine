@@ -1,13 +1,3 @@
-"""Command-run insight aggregate: actionable, measurement-scoped, never hollow.
-
-Hermetic isolation, binding for every test here: IAI_TOOLS_ROOT points at a
-tmp dir (monkeypatch, read at call time); the executor daemon and socket
-never touch the user's real ~/.iai-tools store. Corpus runs go through the
-real exec_cli.run_and_render path -- never a hand-authored meta.json dict,
-which can silently diverge from the daemon's own serialization (field
-names, started_at units).
-"""
-
 from __future__ import annotations
 
 import shutil
@@ -33,9 +23,6 @@ def _execd_bin() -> str:
 @pytest.fixture
 def exec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "iai-tools-root"
-    # AF_UNIX's sun_path is capped at ~104 bytes on macOS -- pytest's own
-    # tmp_path nests several directories deep and overflows that, so the
-    # socket lives in its own short-path directory directly under /tmp.
     sock_dir = Path(tempfile.mkdtemp(prefix="iai-tools-", dir="/tmp"))
     sock_path = sock_dir / ".execd.sock"
     monkeypatch.setenv("IAI_TOOLS_ROOT", str(root))
@@ -49,10 +36,6 @@ def exec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _run_with_retry(run_and_render, *args, **kwargs):
-    """Bounded retry around a known intermittent executor-daemon connect
-    wobble (tracked separately) -- not a defect of this test's own
-    aggregate wiring.
-    """
     last_error: "Exception | None" = None
     for attempt in range(_MAX_CONNECT_RETRIES):
         try:
@@ -64,10 +47,6 @@ def _run_with_retry(run_and_render, *args, **kwargs):
 
 
 def _seed_mixed_corpus(exec_env: dict) -> dict:
-    """Runs a small, mixed-exit-code corpus through the real executor path
-    and returns the results keyed by a short label, for tests to pick out
-    the distinctive failing run by its own returned run_id.
-    """
     import sys
 
     from iai_mcp.tools.exec_cli import run_and_render
@@ -111,8 +90,6 @@ def test_insight_actionable_fields(exec_env: dict) -> None:
 
     report = gather_command_insight(artifacts_root=artifacts_root)
 
-    # Exactly the measured-actionable subset ships -- no bare count/frequency
-    # field (measured and dropped; see the evidence file).
     assert set(report.keys()) == {"failing_runs", "most_recent_failure"}
 
     for entry in report["failing_runs"]:

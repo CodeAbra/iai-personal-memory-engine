@@ -1,20 +1,3 @@
-//! B-tree split: copy-up leaf split and push-up interior split.
-//!
-//! Two separate functions enforce distinct separator semantics:
-//!
-//!   Leaf split (copy-up): the separator is the first key of the right group and
-//!   stays there; a copy of it is promoted to the parent.
-//!
-//!   Interior split (push-up): the boundary key is extracted and sent to the
-//!   parent, absent from both resulting children; key count is conserved.
-//!
-//! Keeping them as two functions is deliberate — a single function with a node
-//! kind flag makes the copy-up/push-up distinction easy to misconfigure.
-//!
-//! Root discipline: the root page number is fixed for the life of the tree. When
-//! the root overflows, its content moves to a freshly allocated child page and
-//! the fixed root page is rewritten as an interior node over the new children.
-
 use crate::btree::cursor::{
     build_cell_for, leaf_max_cells, read_full_cell, read_sibling, write_sibling, Cell,
 };
@@ -27,7 +10,6 @@ use crate::error::{Result, StoreError};
 use crate::freelist::alloc_page;
 use crate::pager::Pager;
 
-/// On-page footprint of a leaf laid out from `(key, full_payload_len)` cells.
 fn leaf_footprint(cells: &[(i64, usize)]) -> usize {
     let ptr_area = LEAF_PTR_ARRAY_START + cells.len() * 2;
     let cell_bytes: usize = cells
@@ -37,7 +19,6 @@ fn leaf_footprint(cells: &[(i64, usize)]) -> usize {
     ptr_area + cell_bytes
 }
 
-/// Greedily pack sorted cells into N>=1 key-ordered groups each fitting a page.
 fn balanced_nway_leaf_split(cells: &[Cell]) -> Result<Vec<Vec<Cell>>> {
     for (k, v) in cells {
         if leaf_footprint(&[(*k, v.len())]) > USABLE_END {
@@ -64,8 +45,6 @@ fn balanced_nway_leaf_split(cells: &[Cell]) -> Result<Vec<Vec<Cell>>> {
     Ok(groups)
 }
 
-/// Write a group of `(key, value)` cells to a leaf page, spilling oversize
-/// payloads to fresh overflow chains, preserving `sibling`.
 fn write_leaf_group(pager: &Pager, page_no: u32, group: &[Cell], sibling: u32) -> Result<()> {
     let mut raw_cells: Vec<Vec<u8>> = Vec::with_capacity(group.len());
     for (k, v) in group {
@@ -75,7 +54,6 @@ fn write_leaf_group(pager: &Pager, page_no: u32, group: &[Cell], sibling: u32) -
     pager.write_page(page_no, &page)
 }
 
-/// Split a full leaf and insert `(new_key, new_value)`, copy-up style.
 pub fn leaf_split_and_insert(
     pager: &Pager,
     mut path_stack: Vec<(u32, usize)>,
@@ -86,15 +64,12 @@ pub fn leaf_split_and_insert(
     let page = pager.read_page(leaf_page_no)?;
     let hdr = read_leaf_header(&page);
 
-    // Reassemble all existing cells (full payloads) and free their old chains so
-    // re-spilling does not orphan pages.
     let mut old_cells: Vec<Cell> = Vec::with_capacity(hdr.num_cells);
     for i in 0..hdr.num_cells {
         old_cells.push(read_full_cell(pager, &page, i)?);
     }
     free_spilled_chains(pager, &page, hdr.num_cells)?;
 
-    // Merge the new cell into sorted position.
     let keys: Vec<i64> = old_cells.iter().map(|(k, _)| *k).collect();
     let idx = crate::btree::cursor::bisect_left(&keys, new_key);
     let mut all_cells = old_cells;
@@ -103,13 +78,11 @@ pub fn leaf_split_and_insert(
     let groups = balanced_nway_leaf_split(&all_cells)?;
     let old_right_sibling = read_sibling(pager, leaf_page_no)?;
 
-    // A one-group partition fits every cell on one page: rewrite in place.
     if groups.len() == 1 {
         write_leaf_group(pager, leaf_page_no, &groups[0], old_right_sibling)?;
         return Ok(());
     }
 
-    // Group 0 stays on the original page; allocate one new page per right group.
     let mut group_page_nos = vec![leaf_page_no];
     for _ in &groups[1..] {
         group_page_nos.push(alloc_page(pager)?);
@@ -118,7 +91,6 @@ pub fn leaf_split_and_insert(
     for (page_no, group) in group_page_nos.iter().zip(&groups) {
         write_leaf_group(pager, *page_no, group, 0)?;
     }
-    // Rethread the sibling chain: group0 -> new1 -> ... -> old_right_sibling.
     for i in 0..group_page_nos.len() {
         let next = if i + 1 < group_page_nos.len() {
             group_page_nos[i + 1]
@@ -128,7 +100,6 @@ pub fn leaf_split_and_insert(
         write_sibling(pager, group_page_nos[i], next)?;
     }
 
-    // Copy-up separators: first key of each right group.
     let separators: Vec<i64> = (1..groups.len()).map(|i| groups[i][0].0).collect();
 
     if path_stack.is_empty() {
@@ -146,7 +117,6 @@ pub fn leaf_split_and_insert(
     }
 }
 
-/// Free the overflow chains of every spilled cell on a leaf page.
 fn free_spilled_chains(pager: &Pager, page: &[u8], num_cells: usize) -> Result<()> {
     use crate::btree::overflow::free_overflow_chain;
     use crate::btree::page::{read_leaf_cell_raw, read_spilled_pointer};
@@ -160,8 +130,6 @@ fn free_spilled_chains(pager: &Pager, page: &[u8], num_cells: usize) -> Result<(
     Ok(())
 }
 
-/// Splice a run of `(separator, new_child)` pairs into an interior node, after
-/// the old child pointer, splitting push-up style when it overflows.
 fn insert_run_into_interior(
     pager: &Pager,
     path_stack: Vec<(u32, usize)>,
@@ -198,8 +166,6 @@ fn insert_run_into_interior(
     }
 }
 
-/// Partition an over-capacity interior node into N>=1 page-fitting nodes,
-/// extracting N-1 boundary keys for the parent (push-up).
 #[allow(clippy::type_complexity)]
 fn balanced_nway_interior_split(
     all_keys: &[i64],
@@ -215,9 +181,6 @@ fn balanced_nway_interior_split(
         let next_child = all_children[i + 1];
         let mut probe = cur_keys.clone();
         probe.push(*key);
-        // Break a group when the next key would overflow the page (bytes) or
-        // reach the count ceiling — the ceiling is honored symmetrically with
-        // the leaf packer, so an injected small ceiling bounds interior nodes too.
         if !cur_keys.is_empty() && (!interior_fits(&probe) || cur_keys.len() >= leaf_max_cells()) {
             nodes.push((
                 std::mem::take(&mut cur_keys),
@@ -234,7 +197,6 @@ fn balanced_nway_interior_split(
     (nodes, push_up_keys)
 }
 
-/// N-way split a full interior node, pushing N-1 boundary keys to the parent.
 pub fn interior_split_and_insert(
     pager: &Pager,
     mut path_stack: Vec<(u32, usize)>,
@@ -274,11 +236,6 @@ pub fn interior_split_and_insert(
     }
 }
 
-/// Reinitialize the fixed root page as an interior node over N children.
-///
-/// Node 0's current content (still on the root page) is copied to a freshly
-/// allocated child page so the root page can be overwritten; the rest are the
-/// new right children written by the caller. The root page number never changes.
 fn root_from_children(pager: &Pager, node_page_nos: &[u32], separators: &[i64]) -> Result<()> {
     let root_page_no = node_page_nos[0];
     let new_node0 = alloc_page(pager)?;

@@ -81,8 +81,6 @@ def test_mining_is_idempotent(store) -> None:
 
 
 def test_df_band_and_grade_filters(store) -> None:
-    # "cat" is below the length floor; a df=1 token has nobody to link;
-    # a token above max_df is ambient vocabulary, not an entity.
     records = [_rec(f"ubiquitous flanged widget number {i} cat", i) for i in range(6)]
     solo = _rec("the xylocopter appears exactly once", 99)
     for r in records + [solo]:
@@ -92,7 +90,6 @@ def test_df_band_and_grade_filters(store) -> None:
     result = mine_entity_edges(store, max_df=4)
     pairs = _edges_of_type(store, ENTITY_EDGE_TYPE)
     assert not any(str(solo.id) in p for p in pairs), "df=1 token linked"
-    # "ubiquitous"/"flanged"/"widget"/"number" all have df=6 > max_df=4.
     assert result["edges_minted"] == 0
 
 

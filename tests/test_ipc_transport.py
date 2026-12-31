@@ -1,7 +1,3 @@
-"""The IPC seam's Windows-transport pieces that are testable on any platform:
-the token handshake wrapper runs over plain TCP loopback, and the token/port
-file helpers are pure path logic. POSIX behavior of the seam (unix sockets)
-is exercised by every existing daemon/relay suite."""
 from __future__ import annotations
 
 import asyncio
@@ -34,9 +30,6 @@ def test_generated_token_round_trips_and_is_256_bit(monkeypatch, tmp_path):
 
 
 def test_auth_handler_gates_the_connection(monkeypatch, tmp_path):
-    """The authenticated wrapper must (a) pass a correct first-line token
-    through to the real handler, (b) close a wrong-token connection without
-    ever invoking it. Runs over TCP loopback — platform-neutral."""
     from iai_mcp import _ipc
 
     async def scenario() -> tuple[str, bytes]:
@@ -54,7 +47,6 @@ def test_auth_handler_gates_the_connection(monkeypatch, tmp_path):
         server = await asyncio.start_server(wrapped, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
 
-        # Correct token: the request reaches the handler and gets a reply.
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write((token + "\n").encode())
         writer.write(b"hello\n")
@@ -62,8 +54,6 @@ def test_auth_handler_gates_the_connection(monkeypatch, tmp_path):
         reply = await asyncio.wait_for(reader.readline(), timeout=5)
         writer.close()
 
-        # Wrong token: the connection dies without a byte of response and
-        # the handler never runs.
         reader2, writer2 = await asyncio.open_connection("127.0.0.1", port)
         writer2.write(b"wrong-token\n")
         writer2.write(b"stealth\n")

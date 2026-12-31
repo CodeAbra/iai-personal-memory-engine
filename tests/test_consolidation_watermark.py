@@ -1,8 +1,3 @@
-"""A completed sleep cycle records a 'consolidated up to episodic record X'
-watermark that survives _clear_progress() -- it is a top-level sibling key
-on LifecycleStateRecord, not nested inside sleep_cycle_progress (which
-_clear_progress() nulls on every clean finish).
-"""
 from __future__ import annotations
 
 import json
@@ -19,15 +14,10 @@ from iai_mcp.lilli.cycle.sleep_pipeline import (
     SleepStep,
 )
 
-from test_sleep_pipeline import _patch_steps_to_noop  # noqa: E402 -- reuse the noop-step harness
+from test_sleep_pipeline import _patch_steps_to_noop  # noqa: E402
 
 
 class _StubStore:
-    """Exposes only what _read_pre_cycle_watermark's idiom needs -- .db is
-    None so getattr(store.db, "_hippo_dir", store.root / "hippo") falls
-    through to the .root-derived path, matching production's fallback arm.
-    """
-
     def __init__(self, root: Path) -> None:
         self.root = root
         self.db = None
@@ -73,9 +63,6 @@ def test_clean_cycle_sets_consolidated_watermark_surviving_clear_progress(
         f"consolidated_watermark must equal the pre-cycle store watermark, "
         f"got {record.get('consolidated_watermark')!r}"
     )
-    # The property under test: sleep_cycle_progress IS nulled by the same
-    # clean finish, yet consolidated_watermark survives it -- proven in one
-    # assertion pair against the same loaded record.
     assert record.get("sleep_cycle_progress") is None, (
         "sleep_cycle_progress must still be nulled on a clean finish"
     )
@@ -84,11 +71,6 @@ def test_clean_cycle_sets_consolidated_watermark_surviving_clear_progress(
 def test_watermark_not_advanced_by_writes_during_the_cycle(
     state_path, event_log, stub_store, monkeypatch,
 ):
-    """The persisted value is the PRE-cycle watermark (input to the
-    completed cycle), not whatever the sidecar reads as of cycle end --
-    a later sidecar advance (e.g. from this cycle's own writes) must not
-    retroactively change what was already captured at t0.
-    """
     pre_cycle_ts = "2026-09-06T10:00:00+00:00"
     store_watermark.emit(stub_store.root / "hippo", pre_cycle_ts)
 
@@ -100,9 +82,6 @@ def test_watermark_not_advanced_by_writes_during_the_cycle(
     )
     _patch_steps_to_noop(pipeline, monkeypatch)
 
-    # Simulate a same-cycle write advancing the sidecar mid-run: patch the
-    # noop schema_mine step to bump the sidecar, mimicking a step's own
-    # write landing before the cycle finishes.
     original = pipeline._step_schema_mine
 
     def _advancing_step(interrupt_check):
@@ -123,14 +102,6 @@ def test_watermark_not_advanced_by_writes_during_the_cycle(
 def test_watermark_pinned_across_interrupted_then_resumed_cycle(
     state_path, event_log, stub_store, monkeypatch,
 ):
-    """A step fails once (attempt-tracked, quarantine trips only at 3
-    strikes) and the cycle returns without calling _clear_progress(). The
-    NEXT run() call -- possibly hours later, after ordinary capture
-    activity has advanced the sidecar -- resumes and SKIPS the
-    already-completed step. consolidated_watermark on the eventual clean
-    finish must equal the FIRST call's t0, not the resume-time sidecar
-    value: the skipped step never saw anything past the original t0.
-    """
     t0 = "2026-09-06T10:00:00+00:00"
     t1 = "2026-09-07T10:00:00+00:00"
     store_watermark.emit(stub_store.root / "hippo", t0)
@@ -180,14 +151,6 @@ def test_watermark_pinned_across_interrupted_then_resumed_cycle(
 def test_wrap_to_fresh_does_not_inherit_stale_pinned_watermark(
     state_path, event_log, stub_store, monkeypatch,
 ):
-    """A prior cycle completed every step (last_completed_index at the
-    tail) but crashed before _clear_progress -- e.g. between the final
-    _save_progress and the cls-emit block -- leaving sleep_cycle_progress
-    non-null with a PINNED t0. The next run() call wraps to fresh
-    (resume_step_index == 0, nothing skipped, every step re-runs against
-    today's data) and must re-read the sidecar for THIS run's t0, not
-    inherit the stale pinned one from the crashed prior cycle.
-    """
     old_t0 = "2026-09-01T00:00:00+00:00"
     record = default_state()
     record["sleep_cycle_progress"] = {
@@ -225,9 +188,6 @@ def test_wrap_to_fresh_does_not_inherit_stale_pinned_watermark(
 
 
 def test_old_record_without_the_key_loads_cleanly(state_path):
-    """A lifecycle_state.json predating this key must load via the .get
-    idiom without a KeyError -- the NotRequired/additive contract.
-    """
     state_path.write_text(json.dumps({
         "current_state": "WAKE",
         "since_ts": "2026-09-06T00:00:00+00:00",

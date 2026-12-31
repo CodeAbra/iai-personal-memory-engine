@@ -1,18 +1,3 @@
-"""Recall-parity guard for the double-buffered ANN index.
-
-The recall ANN index is rebuilt by reusing a standby buffer across cycles
-(mark_deleted-all + add_items(replace_deleted=True)) and committing via an
-atomic tuple-swap under the recall lock, instead of allocating a fresh C++
-index every cycle. These tests pin the two properties that make that reuse
-safe:
-
-  1. No fresh ``hnswlib.Index`` object is created on the steady-state reuse
-     path (object-identity check on the two boot-allocated buffers).
-  2. Recall quality is preserved across 1 / 10 / 100 reuse cycles
-     (recall@10 >= 0.99 versus exact cosine ground truth, and within 0.01 of a
-     fresh-allocation reference over the same vectors).
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -32,8 +17,6 @@ _RECALL_FLOOR = 0.99
 
 @pytest.fixture(autouse=True)
 def _small_embed_dim(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use a small embedding dimension so the suite stays fast and never loads
-    the real embedder (raw float32 vectors are written directly)."""
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(_DIM))
 
 
@@ -76,10 +59,6 @@ def _seed_store(tmp_path, n: int, seed: int = 7) -> tuple[MemoryStore, np.random
 
 
 def _label_vectors(store: MemoryStore) -> tuple[np.ndarray, np.ndarray]:
-    """Read (vec_label, embedding) for the active corpus directly from sqlite.
-
-    Returns parallel arrays: labels (int64) and normalized float32 vectors.
-    """
     db = store.db
     with db._conn_lock:
         rows = db._conn.execute(
@@ -166,7 +145,6 @@ def test_rebuild_recall_parity_one_cycle(tmp_path):
         labels, vecs = _label_vectors(store)
         queries = [_unit_vec(rng) for _ in range(_N_QUERIES)]
 
-        # Fresh-allocation reference over the SAME vectors.
         from iai_mcp.hippo import (
             HNSW_EF,
             HNSW_EF_CONSTRUCTION,
@@ -217,7 +195,7 @@ def test_rebuild_recall_parity_many_cycles(tmp_path):
             db._rebuild_index_from_sqlite()
         assert _mean_recall(store, queries, labels, vecs) >= _RECALL_FLOOR
 
-        for _ in range(90):  # 10 + 90 = 100 total reuse cycles
+        for _ in range(90):
             db._rebuild_index_from_sqlite()
         assert _mean_recall(store, queries, labels, vecs) >= _RECALL_FLOOR
     finally:
@@ -228,7 +206,6 @@ def test_rebuild_empty_corpus_does_not_crash(tmp_path):
     store = MemoryStore(path=tmp_path)
     try:
         db = store.db
-        # No records inserted; standby exists, the reuse path must no-op cleanly.
         result = db._rebuild_index_from_sqlite()
         assert result["action"] == "rebuild"
         assert result["rebuilt_count"] == 0
@@ -241,7 +218,6 @@ def test_boot_rebuild_before_standby_falls_back(tmp_path):
     store, rng = _seed_store(tmp_path, 60)
     try:
         db = store.db
-        # Simulate the boot path: the standby is not yet allocated.
         db._hnsw_standby = None
         result = db._rebuild_index_from_sqlite()
         assert result["action"] == "rebuild"

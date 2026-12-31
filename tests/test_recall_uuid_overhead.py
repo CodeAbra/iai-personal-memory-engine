@@ -1,12 +1,3 @@
-"""Verify the per-recall UUID-construction overhead is reduced on the spread fan-out.
-
-Contract:
-  - The count of uuid.UUID.__init__ calls attributable to the spread fan-out
-    (incident_edges neighbors) drops materially when the string-neighbor path
-    is used versus a baseline that constructs a UUID for every neighbor.
-  - The final hit id set and order produced by a recall over the same fixture
-    store are byte-identical between the reduced-UUID path and the prior path.
-"""
 from __future__ import annotations
 
 import sys
@@ -22,10 +13,6 @@ from test_store import _make
 
 from iai_mcp.types import EMBED_DIM
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 
 def _unit_vec(seed: int) -> list[float]:
     rng = np.random.default_rng(seed)
@@ -34,7 +21,6 @@ def _unit_vec(seed: int) -> list[float]:
 
 
 def _build_connected_store(tmp_path: Path, n_records: int = 40):
-    """Build a store with edges so incident_edges actually returns neighbours."""
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path / "uuid_store")
@@ -44,19 +30,16 @@ def _build_connected_store(tmp_path: Path, n_records: int = 40):
         store.insert(r)
         recs.append(r)
 
-    # Wire a chain of hebbian edges so the spread fan-out has real neighbours
     pairs = [(recs[i].id, recs[i + 1].id) for i in range(min(n_records - 1, 30))]
     try:
         store.boost_edges(pairs, delta=0.5, edge_type="hebbian")
-    except Exception:  # noqa: BLE001 — edge add optional
+    except Exception:  # noqa: BLE001
         pass
 
     return store, recs
 
 
 def _count_uuid_inits(store, recs) -> int:
-    """Count UUID.__init__ calls for one batch of incident_edges calls
-    on the full record set (simulates the spread fan-out cost)."""
     all_ids = [r.id for r in recs]
     counter = [0]
     real_init = UUID.__init__
@@ -74,19 +57,7 @@ def _count_uuid_inits(store, recs) -> int:
     return counter[0]
 
 
-# ---------------------------------------------------------------------------
-# Test 1: neighbour_keys_as_str=True avoids UUID construction for neighbors
-# ---------------------------------------------------------------------------
-
-
 def test_incident_edges_str_mode_reduces_uuid_constructions(tmp_path):
-    """incident_edges(neighbor_keys_as_str=True) must construct fewer UUIDs
-    than the standard UUID-neighbour path for the same query.
-
-    The reduction is material — zero UUID objects for the neighbour slots
-    (only the output dict keys, which reuse the UUID objects from the input
-    list, are kept; no new UUID is constructed from a raw string).
-    """
     store, recs = _build_connected_store(tmp_path, n_records=40)
     all_ids = [r.id for r in recs]
 
@@ -94,7 +65,6 @@ def test_incident_edges_str_mode_reduces_uuid_constructions(tmp_path):
     counter_str = [0]
     real_init = UUID.__init__
 
-    # Count UUID constructions for the STANDARD path
     def _spy_std(self, *args, **kwargs):
         counter_std[0] += 1
         return real_init(self, *args, **kwargs)
@@ -105,7 +75,6 @@ def test_incident_edges_str_mode_reduces_uuid_constructions(tmp_path):
     finally:
         UUID.__init__ = real_init  # type: ignore[method-assign]
 
-    # Count UUID constructions for the STRING-NEIGHBOUR path
     def _spy_str(self, *args, **kwargs):
         counter_str[0] += 1
         return real_init(self, *args, **kwargs)
@@ -116,16 +85,12 @@ def test_incident_edges_str_mode_reduces_uuid_constructions(tmp_path):
     finally:
         UUID.__init__ = real_init  # type: ignore[method-assign]
 
-    # Must have edges for the test to be meaningful
     total_std_neighbours = sum(len(v) for v in edges_std.values())
     assert total_std_neighbours > 0, (
         "fixture has no edges — the UUID reduction has nothing to measure; "
         "ensure boost_edge wired edges between records"
     )
 
-    # Material reduction: the string-mode path constructs far fewer UUIDs
-    # (ideally zero for the neighbour slots; at most a handful for other
-    # internal bookkeeping, well below the neighbour count).
     assert counter_str[0] < counter_std[0], (
         f"neighbor_keys_as_str=True did not reduce UUID constructions: "
         f"standard={counter_std[0]}, str-mode={counter_str[0]}; "
@@ -135,35 +100,24 @@ def test_incident_edges_str_mode_reduces_uuid_constructions(tmp_path):
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 2: degree-map helper constructs no NEW UUIDs for neighbours
-# ---------------------------------------------------------------------------
-
-
 def test_incident_edges_degree_build_str_mode(tmp_path):
-    """_global_degree built from incident_edges(neighbor_keys_as_str=True)
-    has str keys for every candidate and correct degrees."""
     store, recs = _build_connected_store(tmp_path, n_records=20)
     all_ids = [r.id for r in recs]
 
     edges_str = store.incident_edges(all_ids, top_k=10, neighbor_keys_as_str=True)
 
-    # Keys must be the original UUID objects (unchanged)
     assert all(isinstance(k, UUID) for k in edges_str), (
         "outer dict keys must still be UUID objects (caller uses them as UUID)"
     )
 
-    # Neighbour ids must be strings
     for uid, nbr_list in edges_str.items():
         for nbr, et, wt in nbr_list:
             assert isinstance(nbr, str), (
                 f"neighbor_keys_as_str=True must produce str neighbours; "
                 f"got {type(nbr).__name__} for node {uid}"
             )
-            # Verify the string is a valid UUID string
-            UUID(nbr)  # raises if malformed
+            UUID(nbr)
 
-    # Degree map can be built with str keys directly (no additional str() call)
     degree_map = {str(cid): len(nbrs) for cid, nbrs in edges_str.items()}
     assert all(isinstance(k, str) for k in degree_map), (
         "degree map keys must be strings"
@@ -172,18 +126,7 @@ def test_incident_edges_degree_build_str_mode(tmp_path):
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 3: final hit ids are identical between the two paths
-# ---------------------------------------------------------------------------
-
-
 def test_final_hits_identical_between_str_and_uuid_paths(tmp_path, monkeypatch):
-    """A full recall over the fixture store produces byte-identical hit ids
-    regardless of which incident_edges path the spread fan-out uses.
-
-    This verifies that routing the degree-map build through the str-neighbour
-    path does not change candidate identity or ranking.
-    """
     from iai_mcp.store import MemoryStore
     from iai_mcp.graph import MemoryGraph
     from iai_mcp.community import CommunityAssignment
@@ -199,7 +142,6 @@ def test_final_hits_identical_between_str_and_uuid_paths(tmp_path, monkeypatch):
 
     store, recs = _build_connected_store(tmp_path, n_records=40)
 
-    # Minimal graph / assignment for pipeline invocation
     graph = MemoryGraph()
     for r in recs:
         graph.add_node(r.id, community_id=None, embedding=r.embedding or [])
@@ -209,7 +151,6 @@ def test_final_hits_identical_between_str_and_uuid_paths(tmp_path, monkeypatch):
         embedder = Embedder()
         import iai_mcp.pipeline as _pl
 
-        # Reset latency global — ensure no wall-clock gate fires
         _pl._last_recall_latency_ms = 0.0
 
         resp1 = _pl.recall_for_response(

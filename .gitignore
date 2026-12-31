@@ -11,9 +11,9 @@ mcp-wrapper/dist-bundle/
 # The plugin's MCP declaration is part of the shipped plugin — a global
 # ignore of .mcp.json must not silently drop it from the repository.
 !plugin/.mcp.json
-# Rust extension compiled in-tree by maturin develop or pip wheel
+# Rust extension compiled in-tree
 src/iai_mcp_native*.so
-# stub_gen generator output staging dir — flattened by hand into tracked .pyi copies
+# stub_gen output, copied by hand into the tracked .pyi files
 rust/iai_mcp_native/stubs/
 build/
 dist/
@@ -74,8 +74,11 @@ runtime_*.json
 # Rust build output
 target/
 
-# Internal planning artifacts — never ship
+# Local planning notes
 .planning/
 
-# personal-data deny-list (local only, never committed)
+# Local-only files
 **/personal*
+!bench/personal_fact_drift.py
+!bench/results/personal_fact_drift_*.json
+!tests/test_personal_fact_drift_harness.py

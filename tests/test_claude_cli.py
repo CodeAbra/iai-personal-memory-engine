@@ -10,16 +10,6 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _stub_keychain_credentials(monkeypatch):
-    """Stop verify_credentials_subscription from reading the developer's real
-    macOS login Keychain when a test monkeypatches CREDENTIALS_PATH to a tmp
-    path that does not exist. Otherwise the Keychain fallback returns valid
-    OAuth credentials and tests that expect ``credentials_file_missing`` see
-    ``ok=True`` instead.
-
-    Also drop any ambient ``IAI_MCP_CLAUDE_BARE`` from the shell environment
-    so the bare-flag default behaviour is exercised hermetically regardless
-    of how the developer's shell is configured.
-    """
     from iai_mcp import claude_cli
     monkeypatch.setattr(claude_cli, "_read_keychain_credentials", lambda: None)
     monkeypatch.delenv("IAI_MCP_CLAUDE_BARE", raising=False)
@@ -135,7 +125,7 @@ def test_env_scrubbed(monkeypatch, fake_creds, isolated_state):
     env = cap["env"]
     assert env is not None
     for key in ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "CLAUDE_CODE_API_KEY"):
-        assert key not in env, f"C3 violation: {key} leaked to subprocess env"
+        assert key not in env, f"{key} leaked to subprocess env"
     assert env.get("KEEP_ME") == "benign"
 
 
@@ -162,7 +152,7 @@ def test_happy_path_parses_tokens_and_cost(monkeypatch, fake_creds, isolated_sta
     assert result["data"]["result"] == "unifying insight text"
 
 
-def test_c3_auto_disable(monkeypatch, fake_creds, isolated_state):
+def test_auto_disable(monkeypatch, fake_creds, isolated_state):
     from iai_mcp.claude_cli import BudgetTracker, invoke_claude_once
     from iai_mcp.daemon_state import load_state
 
@@ -495,9 +485,6 @@ def test_force_wake_does_not_crash_daemon(monkeypatch, fake_creds, isolated_stat
 
 
 def test_claude_binary_resolves_without_user_path(monkeypatch, tmp_path):
-    """Service managers start the daemon with a minimal PATH; the claude
-    binary must still resolve (explicit env first, then PATH, then the
-    standard install locations) instead of raising FileNotFoundError."""
     from iai_mcp.claude_cli import _build_cmd, _resolve_claude_bin
 
     fake = tmp_path / "claude"
@@ -516,9 +503,6 @@ def test_claude_binary_resolves_without_user_path(monkeypatch, tmp_path):
 def test_bare_login_failure_retries_without_bare(
     monkeypatch, fake_creds, isolated_state,
 ):
-    """A --bare attempt that reports "Not logged in" (Keychain-credential
-    setups) retries once without the flag; hooks stay disabled via
-    --settings on the retry."""
     from iai_mcp.claude_cli import invoke_claude_once
 
     login_error = json.dumps({
@@ -631,8 +615,6 @@ def test_sync_bare_login_failure_retries_without_bare(
 
 
 def test_scrubbed_env_fills_user_identity(monkeypatch, fake_creds, isolated_state):
-    """A launchd child without USER/LOGNAME cannot refresh the Keychain
-    OAuth session; the scrubbed env fills both from the process owner."""
     import pwd
 
     from iai_mcp.claude_cli import _scrubbed_env
@@ -662,9 +644,6 @@ def test_scrubbed_env_keeps_existing_identity(monkeypatch, fake_creds, isolated_
 def test_login_marker_beyond_stdout_truncation_still_retries(
     monkeypatch, fake_creds, isolated_state,
 ):
-    """The real CLI front-loads a large usage block, pushing the result
-    text past any fixed stdout prefix — detection must ride the parsed
-    result field, not the truncation."""
     from iai_mcp.claude_cli import invoke_claude_once
 
     padding = {"usage": {("k%d" % i): 0 for i in range(80)}}

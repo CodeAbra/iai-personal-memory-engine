@@ -17,35 +17,17 @@ logger = logging.getLogger(__name__)
 STOP_TERM_TIMEOUT_S: float = 3.0
 STOP_POLL_INTERVAL_S: float = 0.1
 
-#: Emergency disable for the orphan sweep. The test suite sets it in
-#: conftest so no unit test of the stop verb can ever signal a real
-#: daemon on the development host.
 ORPHAN_SWEEP_DISABLE_ENV = "IAI_MCP_DISABLE_ORPHAN_SWEEP"
 
 
 def _matches_daemon_title(cmdline: list[str], target_title: str) -> bool:
-    # The title must BE argv[0] — never an argument and never a substring:
-    # an any-field or containment match fells innocent carriers of the
-    # title (pgrep -f, pkill -f, grep -r) or a sibling store whose path
-    # extends this one. setproctitle rewrites argv into one padded string,
-    # so argv[0] equals the full title on macOS and Linux; without
-    # setproctitle the daemon carries no title and the sweep is inert.
     if not cmdline:
         return False
     return (cmdline[0] or "").strip() == target_title
 
 
 def _pid_serves_this_store(pid: int) -> bool:
-    """Whether `pid` is a daemon process of THIS invocation's store.
-
-    Identity, not context: the lifecycle-lock pid is only evidence of what
-    the file says, and a stale record can name a recycled pid belonging to
-    an unrelated process — or to another store's daemon. Signalling on that
-    evidence alone is how a stop aimed at one store fells another. The
-    sweep already matches by process-title equality; the primary stop path
-    must hold to the same standard. Unknown identity is NOT a match: a
-    daemon we cannot identify is one we must not signal.
-    """
+    """Unknown identity is NOT a match: a daemon we cannot identify is one we must not signal."""
     try:
         import psutil
     except ImportError:
@@ -64,7 +46,6 @@ def _pid_serves_this_store(pid: int) -> bool:
 
 
 def _live_daemon_pid_for_this_store() -> "int | None":
-    """The lifecycle-lock pid when it is alive AND serves this store."""
     from iai_mcp.lifecycle_lock import LifecycleLock, _is_pid_alive
 
     try:
@@ -88,14 +69,6 @@ def _sweep_orphan_daemon_processes(
     proc_iter=None,
     term_timeout: float | None = None,
 ) -> list[int]:
-    """Fell every daemon process of THIS store that the primary stop missed.
-
-    The platform stop targets only the lifecycle-lock pid; a daemon that
-    lost (or never held) the lock survives every restart, keeps retrying
-    the hippo lock, and floods stderr. Matching is scoped by the
-    store-path-bearing process title, so stopping one store's daemon can
-    never fell another store's.
-    """
     _disable_raw = os.environ.get(ORPHAN_SWEEP_DISABLE_ENV, "").strip().lower()
     if _disable_raw in ("1", "true", "yes", "on"):
         return []
@@ -162,7 +135,7 @@ def _sweep_orphan_daemon_processes(
 def _safe_is_running(p) -> bool:
     try:
         return bool(p.is_running())
-    except Exception:  # noqa: BLE001 -- process may vanish mid-check
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -215,15 +188,7 @@ _SID_RE = re.compile(r"^S-1-\d+(-\d+)+$")
 
 
 def _current_windows_user_sid() -> str:
-    """Resolves the installing user's SID for <LogonTrigger>/<UserId> scoping.
-
-    Off Windows this returns "" (caller omits <UserId> entirely). On
-    Windows a resolution failure raises -- an unscoped or mis-scoped
-    logon trigger is worse than a failed install. The resolved value's
-    shape is checked (not just non-emptiness): a malformed whoami output
-    (locale mismatch, banner line, truncated read) must not be accepted
-    as a SID.
-    """
+    """The resolved value's shape is checked (not just non-emptiness): a malformed whoami output (locale mismatch, banner line, truncated read) must not be accepted as a SID."""
     if os.name != "nt":
         return ""
     from iai_mcp import cli as _cli
@@ -245,8 +210,6 @@ def _current_windows_user_sid() -> str:
 
 
 def _scope_logon_trigger_to_user(text: str) -> str:
-    """Fills the {USER_SID} placeholder, or drops the whole element when
-    no SID is available (non-Windows) -- never an empty <UserId>."""
     sid = _current_windows_user_sid()
     if sid:
         return text.replace("{USER_SID}", sid)
@@ -263,10 +226,6 @@ def _render_windows_task_xml() -> str:
 
 
 def _render_windows_start_cmd() -> str:
-    """Start wrapper the scheduled task runs: the Task Scheduler XML cannot
-    set environment variables or redirect streams, so this .cmd is the
-    Windows counterpart of the plist's EnvironmentVariables +
-    StandardErrorPath blocks."""
     from iai_mcp import cli as _cli
     home = Path.home()
     log_dir = home / ".iai-mcp" / "logs"
@@ -363,7 +322,6 @@ def cmd_daemon_install(args: argparse.Namespace) -> int:
 
     _cli._ensure_crypto_key_present()
 
-    # os.getuid() is POSIX-only; resolve it inside the branch that uses it.
     if _cli._is_macos():
         uid = os.getuid()
         _cli.subprocess.run(
@@ -419,8 +377,6 @@ def cmd_daemon_install(args: argparse.Namespace) -> int:
 
 
 def _install_windows_task(*, dry_run: bool) -> int:
-    """Register the daemon as a per-user Task Scheduler task (logon trigger,
-    restart-on-failure) — the Windows counterpart of launchd/systemd install."""
     from iai_mcp import cli as _cli
 
     cmd_content = _render_windows_start_cmd()
@@ -435,7 +391,6 @@ def _install_windows_task(*, dry_run: bool) -> int:
 
     _cli.WINDOWS_START_CMD.parent.mkdir(parents=True, exist_ok=True)
     _cli.WINDOWS_START_CMD.write_text(cmd_content, encoding="utf-8")
-    # Task Scheduler expects its XML in UTF-16, matching its own export format.
     _cli.WINDOWS_TASK_XML.write_text(xml_content, encoding="utf-16")
 
     _cli._ensure_crypto_key_present()
@@ -498,7 +453,6 @@ def cmd_daemon_uninstall(args: argparse.Namespace) -> int:
         print("Daemon uninstalled. State files removed.")
         return 0
 
-    # os.getuid() is POSIX-only; resolve it inside the branch that uses it.
     if _cli._is_macos():
         uid = os.getuid()
         if _cli.LAUNCHD_TARGET.exists():
@@ -555,17 +509,9 @@ def cmd_daemon_start(args: argparse.Namespace) -> int:
             return 1
         print("Daemon start requested via Task Scheduler.")
         return 0
-    # os.getuid() is POSIX-only; resolve it inside the branch that uses it.
     if _cli._is_macos():
         uid = os.getuid()
         target = _cli.LAUNCHD_TARGET
-        # bootout is the ONLY step here that SIGTERMs a live instance, and
-        # callers that reach start as a heal (the unattended doctor reflex,
-        # a wrapper wake) would kill a daemon that is merely busy — losing
-        # the consolidation step it was running. Skip just that step;
-        # bootstrap must still run, or a daemon alive while the job is
-        # unloaded (stop's own bootout→SIGTERM window, a hand-run daemon)
-        # would leave the job permanently uninstalled.
         if _live_daemon_pid_for_this_store() is None:
             _cli.subprocess.run(
                 ["launchctl", "bootout", f"gui/{uid}", str(target)],
@@ -581,7 +527,6 @@ def cmd_daemon_start(args: argparse.Namespace) -> int:
         )
         rc = getattr(kick, "returncode", 0)
         if rc:
-            # A silent success here is how an uninstalled job hides.
             print(
                 f"launchctl kickstart returned {rc} for {_cli.DAEMON_LABEL}",
                 file=sys.stderr,
@@ -613,7 +558,6 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
         from iai_mcp.lifecycle_lock import _is_pid_alive
 
         uid = os.getuid()
-        # Signal only a pid whose process identifies as THIS store's daemon.
         pid = _live_daemon_pid_for_this_store()
 
         _cli.subprocess.run(
@@ -621,8 +565,6 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
             check=False, capture_output=True,
         )
 
-        # Liveness and identity were both established above; re-checking
-        # here would only widen the window between decision and signal.
         if pid is not None:
             try:
                 os.kill(pid, _signal.SIGTERM)
@@ -643,8 +585,6 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
                         logger.debug(
                             "SIGKILL to daemon pid=%d failed: %s", pid, exc
                         )
-        # No exclusions beyond self: if the primary somehow survived both
-        # signals, the sweep is the mechanism that catches it.
         _sweep_orphan_daemon_processes(set())
         return 0
     elif _cli._is_linux():
@@ -654,9 +594,6 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
         )
         _sweep_orphan_daemon_processes(set())
     elif os.name == "nt":
-        # Windows: signals cannot stop the tree — a plain terminate orphans
-        # the child that still holds the hippo lock. taskkill /T fells the
-        # whole process tree; /F because there is no SIGTERM grace concept.
         pid = _live_daemon_pid_for_this_store()
         if pid is not None:
             _cli.subprocess.run(
@@ -664,9 +601,6 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
                 check=False, capture_output=True,
             )
         else:
-            # The pid IS the whole stop mechanism here (no service manager
-            # to fall back on), so a stop that identified nothing must say
-            # so rather than report success over a daemon still running.
             logger.warning(
                 "daemon stop: no live daemon of this store identified; "
                 "nothing was signalled",
@@ -679,10 +613,6 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
 
 
 def cmd_daemon_restart(args: argparse.Namespace) -> int:
-    # stop waits through the SIGTERM window; the SIGKILL escalation returns
-    # without re-confirming death, so a start racing the dying process is
-    # possible — the O_CREAT|O_EXCL lifecycle lock degrades that to a failed
-    # start, never a double writer.
     rc = cmd_daemon_stop(args)
     if rc != 0:
         return rc
@@ -698,9 +628,6 @@ _SELF_UPDATE_SOCKET_WAIT_SEC = 30.0
 
 
 def cmd_self_update(args: argparse.Namespace) -> int:
-    """Upgrade the wheel AND restart the daemon — the two halves that
-    `pip install -U` alone silently leaves apart: the wheel changes on
-    disk while the old engine keeps serving recall."""
     import subprocess
     import time as _time
 
@@ -753,9 +680,6 @@ def cmd_self_update(args: argparse.Namespace) -> int:
             print("aborted — nothing changed.")
             return 1
 
-    # Everything needed AFTER pip must be imported BEFORE pip: the upgrade
-    # rewrites this package on disk under the running interpreter, and a
-    # post-upgrade import could load new-layout modules into old code.
     import asyncio as _asyncio
 
     from iai_mcp import daemon_state as _preload_ds  # noqa: F401
@@ -763,7 +687,7 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     from iai_mcp.doctor import _resolve_socket_path, _socket_status_probe
 
     pip_cmd = [
-        sys.executable, "-m", "pip", "install", "--upgrade",
+        sys.executable, "-P", "-m", "pip", "install", "--upgrade",
         f"{PACKAGE_NAME}=={latest}",
     ]
     try:
@@ -795,16 +719,13 @@ def cmd_self_update(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # "Is live" must be proven by a status round-trip reporting the NEW
-    # version — a SIGKILLed daemon leaves its socket file on disk, so a
-    # bare stat() would call a corpse alive.
     socket_path = _resolve_socket_path()
     served: str | None = None
     deadline = _time.monotonic() + _SELF_UPDATE_SOCKET_WAIT_SEC
     while _time.monotonic() < deadline:
         try:
             resp = _asyncio.run(_socket_status_probe(socket_path, timeout=2.0))
-        except Exception:  # noqa: BLE001 — probe failure = not up yet
+        except Exception:  # noqa: BLE001
             resp = None
         if isinstance(resp, dict) and resp.get("version"):
             served = str(resp["version"])
@@ -884,7 +805,6 @@ def cmd_daemon_stats(args: argparse.Namespace) -> int:
 
 
 def _read_recent_step_deltas(store_root: Path, max_rows: int = 65) -> list[dict]:
-    """Read recent completed-step rows carrying an rss_delta_kib from the event log."""
     log_dir = store_root / "logs"
     if not log_dir.exists():
         return []
@@ -917,8 +837,6 @@ def _render_step_delta_table(rows: list[dict]) -> None:
     if not rows:
         print("(no per-step resident-set deltas found yet)")
         return
-    # Group by an hour-grain bucket of the row timestamp; print the most recent
-    # few buckets with each step's gross (pre-relief) delta.
     buckets: dict[str, list[dict]] = {}
     for row in rows:
         bucket = str(row.get("ts"))[:13]
@@ -982,7 +900,7 @@ def cmd_daemon_status(args: argparse.Namespace) -> int:
     except asyncio.TimeoutError:
         print("daemon not responding", file=sys.stderr)
         return 1
-    except Exception as exc:  # noqa: BLE001 -- surface socket errors cleanly
+    except Exception as exc:  # noqa: BLE001
         logger.error("daemon status failed: %s", exc)
         print(f"error: {exc}", file=sys.stderr)
         return 1

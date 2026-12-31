@@ -14,8 +14,6 @@ def _iter_py_files(root: Path):
 
 
 def _containing_package(path: Path, root: Path) -> str:
-    # __package__ is the dotted parent directory for every module, including
-    # __init__.py (whose own dotted name equals its parent directory's).
     parts = list(path.relative_to(root).parts)[:-1]
     return ".".join(parts)
 
@@ -23,8 +21,6 @@ def _containing_package(path: Path, root: Path) -> str:
 def _resolve_import_from(node: ast.ImportFrom, containing_package: str) -> str | None:
     if node.level == 0:
         return node.module
-    # importlib._bootstrap._resolve_name semantics: a relative import resolves
-    # against the importing file's own package, not the file's module name.
     bits = containing_package.rsplit(".", node.level - 1)
     if len(bits) < node.level or not bits[0]:
         return None

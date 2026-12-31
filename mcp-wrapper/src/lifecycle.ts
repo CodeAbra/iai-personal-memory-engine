@@ -1,4 +1,3 @@
-
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
@@ -13,11 +12,6 @@ export const HEARTBEAT_REFRESH_INTERVAL_MS = 30_000;
 
 export const DOCTOR_AUTO_GRACE_MS = 10_000;
 
-// A single short connect probe is NOT evidence of death: a daemon grinding a
-// sleep-pipeline step at full CPU can miss a 1 s accept without being down,
-// and the old single-probe → kickstart -k path SIGTERMed a healthy busy
-// daemon. Death requires every probe in the series to fail AND the recorded
-// daemon pid to be gone.
 export const SOCKET_PROBE_TIMEOUT_MS = 3_000;
 
 export const SOCKET_PROBE_ATTEMPTS = 3;
@@ -26,7 +20,7 @@ export const SOCKET_PROBE_DELAY_MS = 2_000;
 
 export const HEARTBEAT_SCHEMA_VERSION = 1;
 
-export const WRAPPER_VERSION = "3.3.0";
+export const WRAPPER_VERSION = "3.3.1";
 
 const LAUNCHCTL_BIN = "/bin/launchctl";
 
@@ -121,9 +115,6 @@ export class WrapperLifecycle {
   }
 
   scheduleAutoHeal(): void {
-    // Reflex arc: if the daemon is still unreachable after the wake
-    // attempt has had its grace window, hand off to `doctor --auto` —
-    // the safe unattended heal subset, damped on the doctor side.
     if (this.healTimer !== null) {
       clearTimeout(this.healTimer);
     }
@@ -146,18 +137,10 @@ export class WrapperLifecycle {
     if (await this.probeAliveWithRetries()) {
       return;
     }
-    // Signal first, then kickstart: the wake signal is what lets the FSM
-    // leave persisted HIBERNATION, and a daemon kickstarted before the file
-    // lands would boot, find nothing, and exit after one tick. Kickstart
-    // alone never wakes the FSM.
     try {
       await this.writeWakeSignal();
     } catch {
     }
-    // A recorded pid that is still alive means the daemon exists and is
-    // busy or booting, never dead: kickstarting it would tear down a live
-    // process (launchd's kickstart terminates the running instance first).
-    // The wake signal above is the whole intervention in that case.
     let pidAlive = false;
     try {
       pidAlive = await this.daemonPidAlive();
@@ -289,9 +272,6 @@ function defaultSocketReachable(socketPath: string): () => Promise<boolean> {
 }
 
 function defaultDaemonPidAlive(socketPath: string): () => Promise<boolean> {
-  // Identity-verified liveness: the recorded pid must still name a daemon
-  // process of THIS store. A bare kill(pid, 0) would accept a recycled pid
-  // and suppress the wake forever; matching the process title cannot.
   return async () => {
     const { readFile, realpath } = await import("node:fs/promises");
     const storeDir = dirname(socketPath);
@@ -311,8 +291,6 @@ function defaultDaemonPidAlive(socketPath: string): () => Promise<boolean> {
       const { stdout } = await execFileAsync(PS_BIN, ["-o", "command=", "-p", String(pid)], {
         timeout: PS_TIMEOUT_MS,
       });
-      // The daemon embeds its store RESOLVED, so compare resolved paths —
-      // otherwise a symlinked HOME makes the strict branch silently inert.
       let resolvedStore = storeDir;
       try {
         resolvedStore = await realpath(storeDir);
@@ -326,12 +304,6 @@ function defaultDaemonPidAlive(socketPath: string): () => Promise<boolean> {
   };
 }
 
-// Deliberately lenient where evidence is missing and strict where it is
-// present: a title carrying `store=` must name THIS store (so another
-// store's daemon on a recycled pid cannot suppress the wake), but a title
-// without it still counts — the daemon's setproctitle call is best-effort,
-// and treating a title-less daemon as dead would reintroduce the kill this
-// whole path exists to prevent.
 export function titleIsDaemonOfStore(psOutput: string, storeRoot: string): boolean {
   if (!psOutput.includes(DAEMON_TITLE_MARKER)) {
     return false;
@@ -345,9 +317,6 @@ export function titleIsDaemonOfStore(psOutput: string, storeRoot: string): boole
   return claimed === storeRoot || claimed.startsWith(`${storeRoot} `);
 }
 
-// No `-k`: that flag TERMINATES the running instance first, and a wrapper
-// never has the evidence to justify a kill — by the time this runs the
-// caller has established the daemon is unreachable AND its pid is gone.
 export function kickstartArgs(uid: number): string[] {
   return ["kickstart", `gui/${uid}/${LAUNCHD_LABEL}`];
 }
@@ -366,9 +335,8 @@ export function defaultSpawnDoctorAuto(
 ): () => Promise<void> {
   return async () => {
     const fn = spawnFn ?? (await import("node:child_process")).spawn;
-    // Fire-and-forget: the reflex must never hold the MCP session open or
-    // surface heal noise into it. `iai-mcp` resolves from PATH; a missing
-    // binary is swallowed by the caller's catch.
+    // Fire-and-forget: the reflex must never hold the MCP session open or surface heal
+    // noise into it.
     const child = fn("iai-mcp", ["doctor", "--auto"], {
       detached: true,
       stdio: "ignore",

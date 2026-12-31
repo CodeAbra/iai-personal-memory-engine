@@ -14,20 +14,10 @@ pytestmark = pytest.mark.skipif(
     reason="POSIX paths + atomic rename",
 )
 
-# The large-N cap tests seed thousands of events with UNIQUE tags and drain
-# them; each drained event runs an unindexed tag lookup. On the in-tree storage
-# engine that lookup is an O(N) table scan walked in Python (the native sqlite3
-# backend answers it in C), so over a growing table the drain is O(N^2) and the
-# large-N variants are too slow for the default correctness gate. They are
-# marked slow ONLY on the engine backend: on the native backend they run in the
-# default gate (fast), and on the engine backend they run under --runslow. The
-# drain logic itself is correct on both — its assertions are unchanged, and the
-# small-file cap test below stays in the default gate on both backends.
 _ENGINE_BACKEND = os.environ.get("LILLI_STORAGE_DRIVER", DEFAULT_STORAGE_DRIVER) == "lilli"
 
 
 def _slow_on_lilli(fn):
-    """Mark a test slow only on the in-tree engine backend; no-op otherwise."""
     return pytest.mark.slow(fn) if _ENGINE_BACKEND else fn
 
 

@@ -158,49 +158,33 @@ def test_optimize_lance_storage_deprecation_alias(tmp_path: Path) -> None:
 def test_optimize_with_absent_standby_does_not_taint_future_cycles(
     tmp_path: Path,
 ) -> None:
-    """When db._hnsw_standby is None at the moment OPTIMIZE_HIPPO runs,
-    the standby-absent fallback in _rebuild_hnsw_in_child writes the loaded
-    index into db._hnsw. Subsequent _rebuild_index_from_sqlite cycles must
-    not raise the hnswlib RuntimeError on add_items(replace_deleted=True)."""
     from iai_mcp.maintenance import optimize_hippo_storage
 
     store = _make_store(tmp_path)
     tbl = store.db.open_table("records")
     tbl.add([_random_row() for _ in range(8)])
 
-    # Force the standby-absent path.
     store.db._hnsw_standby = None
 
     report = optimize_hippo_storage(store)
     assert "error" not in report["records"], report["records"].get("error")
 
-    # Re-allocate the standby and exercise the swap-then-rebuild cycle.
     from iai_mcp.hippo import HNSW_INITIAL_CAPACITY
     store.db._allocate_standby_index(HNSW_INITIAL_CAPACITY)
 
-    # The next two rebuilds drive the swap chain that historically
-    # surfaced the missing-flag RuntimeError.
     store.db._rebuild_index_from_sqlite()
-    store.db._rebuild_index_from_sqlite()  # this one used to raise
+    store.db._rebuild_index_from_sqlite()
 
 
 def test_repeated_optimize_does_not_taint_standby_buffer(
     tmp_path: Path,
 ) -> None:
-    """The primary crash path: OPTIMIZE_HIPPO loads a fresh index via
-    load_index into new_standby, swaps into db._hnsw, and the OLD active
-    becomes db._hnsw_standby. The NEXT _rebuild_index_from_sqlite operates
-    on db._hnsw_standby; the swap after that places the no-flag-loaded
-    index back into db._hnsw_standby. The third rebuild attempts
-    mark_deleted + add_items(replace_deleted=True) and raises before fix."""
     from iai_mcp.maintenance import optimize_hippo_storage
 
     store = _make_store(tmp_path)
     tbl = store.db.open_table("records")
     tbl.add([_random_row() for _ in range(8)])
 
-    # Two consolidation cycles + interleaved sqlite rebuilds drive the
-    # full swap chain that surfaces the latent crash.
     for _ in range(3):
         report = optimize_hippo_storage(store)
         assert "error" not in report["records"], report["records"].get("error")
@@ -209,9 +193,6 @@ def test_repeated_optimize_does_not_taint_standby_buffer(
 def test_consolidation_intent_set_during_vacuum_and_cleared_after(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The VACUUM window must be covered by the .consolidation-pending flag —
-    it is what makes clients refuse a new SHARED open and the watchdog cascade
-    defer its heavy read (Pitfall 6)."""
     from iai_mcp.maintenance import optimize_hippo_storage
 
     store = _make_store(tmp_path)

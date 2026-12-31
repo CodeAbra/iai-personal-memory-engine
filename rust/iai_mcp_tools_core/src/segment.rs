@@ -1,17 +1,3 @@
-//! LCODEIDX1 segment: whole-file BM25 postings, persisted with the same
-//! magic+CRC32+atomic-rename discipline as iai_mcp_vec_core's LVECIDX1.
-//!
-//! v1 payload is frozen: version byte, file table (path + content hash +
-//! mtime + size), path arena, then the whole-file postings CSR. A future
-//! version appends new sections behind a version bump; this reader hard-
-//! rejects any version other than 1 rather than skip-parse an unknown tail.
-//!
-//! One segment == one immutable file. `Segment::build` never writes to
-//! disk and `Segment::save`/`Segment::load` take an explicit path, so the
-//! incremental engine (index.rs) can give each batch's segment its own
-//! file name under a shared store root -- append writes exactly one new
-//! file, it never touches a prior one.
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
@@ -30,11 +16,6 @@ const VERSION: u8 = 1;
 #[cfg(test)]
 const SEGMENT_FILE: &str = "segment.lcidx";
 
-// Test-only counter on the segment-read path: incremented once per
-// `Segment::load` call, so a test can assert an incremental append never
-// opens a prior segment's file. Thread-local, not a shared global --
-// `cargo test` runs test functions concurrently on separate threads, and
-// a single crate-wide counter would pick up unrelated tests' loads.
 #[cfg(test)]
 thread_local! {
     static SEGMENT_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -70,8 +51,6 @@ pub(crate) struct Segment {
     pub(crate) postings: PostingsCsr,
 }
 
-/// FNV-1a 64-bit over raw file bytes -- a segment-local content identity
-/// check, never a cryptographic digest.
 fn content_hash64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -82,15 +61,13 @@ fn content_hash64(bytes: &[u8]) -> u64 {
 }
 
 impl Segment {
-    /// Tokenizes every given path's content into ONE in-memory segment.
-    /// Pure -- performs no disk writes.
     pub(crate) fn build(paths: &[PathBuf]) -> Result<Segment, SegmentError> {
         let mut token_freqs: Vec<HashMap<u32, u32>> = Vec::with_capacity(paths.len());
         let mut files: Vec<FileMeta> = Vec::with_capacity(paths.len());
         for p in paths {
-            // A file that races non-UTF-8/unreadable between an upstream
-            // pre-filter and this read must not abort the whole batch --
-            // skip just that file, keep indexing the rest.
+            // A file that races non-UTF-8/unreadable between an upstream pre-filter
+            // and this read must not abort the whole batch -- skip just that file,
+            // keep indexing the rest.
             let (freq, content_hash, mtime, size) = match read_file(p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -113,9 +90,6 @@ impl Segment {
         Ok(Segment { files, postings })
     }
 
-    /// Each file's (path, content_hash), in file-slot order -- lets an
-    /// append populate the manifest's path index from the segment it just
-    /// built in memory, without ever reopening the segment from disk.
     pub(crate) fn file_hashes(&self) -> Vec<(String, u64)> {
         self.files
             .iter()
@@ -123,12 +97,6 @@ impl Segment {
             .collect()
     }
 
-    /// Builds a new segment from `paths`, skipping any path whose content
-    /// hash matches `prior_index` (unchanged -- the append-time no-op) and
-    /// returning the prior (segment_id, file_id) of any path whose hash
-    /// differs, for the caller to tombstone. Reads each path's bytes once,
-    /// via the same `read_file` call `build` uses; never opens a prior
-    /// segment file.
     pub(crate) fn build_incremental(
         paths: &[PathBuf],
         prior_index: &HashMap<String, (u32, u32, u64)>,
@@ -205,8 +173,6 @@ impl Segment {
         }
         payload.extend_from_slice(&path_arena);
 
-        // Deterministic order (sorted by compact_index) so load() rebuilds
-        // the same HashMap contents without depending on iteration order.
         let token_lookup_len = self.postings.token_lookup.len() as u32;
         payload.extend_from_slice(&token_lookup_len.to_le_bytes());
         let mut lookup_entries: Vec<(u32, u32)> = self
@@ -236,8 +202,6 @@ impl Segment {
         payload.extend_from_slice(&self.postings.avg_len.to_le_bytes());
         payload.extend_from_slice(&self.postings.total_len.to_le_bytes());
 
-        // CRC over the payload only -- magic is written and checked
-        // separately, matching LVECIDX1's exact convention.
         let crc = crc32fast::hash(&payload);
 
         let tmp = path.with_extension("tmp-codeidx");
@@ -278,8 +242,6 @@ impl Segment {
         need(off, 1)?;
         let version = payload[off];
         off += 1;
-        // Fail closed on any version this reader does not understand --
-        // never forward-skip an unrecognized tail.
         if version != VERSION {
             return Err(SegmentError::Corrupt(format!(
                 "unsupported segment version {version}"
@@ -289,9 +251,6 @@ impl Segment {
         need(off, 4)?;
         let n = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        // Reject before allocating -- a corrupt/adversarial `n` must fail
-        // closed here, never reach `Vec::with_capacity` (whose OOM path is
-        // an uncatchable process abort, not a catchable panic).
         need(off, n.saturating_mul(30))?;
 
         struct RawEntry {
@@ -345,7 +304,6 @@ impl Segment {
         let token_lookup_len =
             u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        // Same before-allocation bound as `file_table` above.
         need(off, token_lookup_len.saturating_mul(8))?;
 
         let mut token_lookup: HashMap<u32, u32> = HashMap::with_capacity(token_lookup_len);
@@ -399,13 +357,6 @@ impl Segment {
             return Err(SegmentError::Corrupt("trailing bytes after payload".into()));
         }
 
-        // Referential integrity: every decoded cross-reference must stay
-        // in-bounds relative to the arrays it indexes into, checked here
-        // so a corrupt-but-CRC-valid file fails closed on load rather than
-        // panicking downstream in `index::search`/`compaction::compact`.
-        // Monotonicity alone bounds every `post_offsets` entry within
-        // `post_doc_slots`/`post_tfs`, since those are sized exactly from
-        // `post_offsets.last()` (`total_postings` above).
         if post_offsets.windows(2).any(|w| w[0] > w[1]) {
             return Err(SegmentError::Corrupt("non-monotonic post_offsets".into()));
         }
@@ -511,8 +462,6 @@ mod tests {
         assert_eq!(loaded.files[0].path, f1.to_string_lossy());
         assert_eq!(loaded.files[1].path, f2.to_string_lossy());
 
-        // Independently recompute expected content_hash/mtime/size and
-        // compare against what load() reconstructed from the payload.
         let (_, expected_hash_1, expected_mtime_1, expected_size_1) = read_file(&f1).unwrap();
         assert_eq!(loaded.files[0].content_hash, expected_hash_1);
         assert_eq!(loaded.files[0].mtime, expected_mtime_1);
@@ -571,8 +520,6 @@ mod tests {
 
         let good = dir.join(SEGMENT_FILE);
         let mut raw = std::fs::read(&good).unwrap();
-        // Payload starts right after magic(8) + crc(4); the version byte
-        // is the payload's first byte.
         raw[12] = 2;
         let payload = raw[12..].to_vec();
         let new_crc = crc32fast::hash(&payload);
@@ -601,8 +548,6 @@ mod tests {
 
         let good = dir.join(SEGMENT_FILE);
         let mut raw = std::fs::read(&good).unwrap();
-        // payload[0] is the version byte; payload[1..5] is the file_table
-        // count `n` -- payload itself starts at raw[12] (magic+crc).
         let n_off = 12 + 1;
         raw[n_off..n_off + 4].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
         let payload = raw[12..].to_vec();
@@ -610,9 +555,6 @@ mod tests {
         raw[8..12].copy_from_slice(&new_crc.to_le_bytes());
         std::fs::write(&good, &raw).unwrap();
 
-        // A declared count this large would try to reserve ~128GB via
-        // `Vec::with_capacity` pre-fix; the length check must reject it
-        // before that allocation is ever attempted.
         let result = Segment::load(&good);
         assert!(
             result.is_err(),
@@ -632,9 +574,6 @@ mod tests {
         std::fs::write(&f2, "dog bird").unwrap();
         let mut segment = Segment::build(&[f1, f2]).unwrap();
 
-        // Corrupt a valid postings entry to reference a doc slot that does
-        // not exist -- `save` will still produce a CRC-valid file, since
-        // the CRC covers whatever the in-memory payload actually is.
         assert!(!segment.postings.post_doc_slots.is_empty());
         segment.postings.post_doc_slots[0] = 9999;
         let good = dir.join(SEGMENT_FILE);
@@ -656,8 +595,6 @@ mod tests {
 
         let f1 = dir.join("good1.txt");
         std::fs::write(&f1, "hello world").unwrap();
-        // Never created -- simulates a file that raced away (deleted)
-        // between an upstream pre-filter and this read.
         let missing = dir.join("does-not-exist.txt");
         let bad = dir.join("bad.bin");
         std::fs::write(&bad, [0xFFu8, 0xFE, 0x00, 0x01]).unwrap();

@@ -173,7 +173,7 @@ def test_concurrent_scan_safe(wrappers_dir: Path) -> None:
                     wrappers_dir, own_pid, f"uuid-cc-{i}", now
                 )
                 written.append(p)
-        except BaseException as exc:  # noqa: BLE001 — surface in test
+        except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
     scanner = HeartbeatScanner(wrappers_dir)

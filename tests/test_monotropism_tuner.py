@@ -1,9 +1,3 @@
-"""B1 recall-signal plumbing (pre-rank community-gate top-1 + K + backend
-threaded out of ``_recall_core`` to the ``retrieval_used`` emit) and the
-nightly step's gate-id -> name remap seam + all-rows ``profile_tuned``
-redaction.
-"""
-
 from __future__ import annotations
 
 import json
@@ -43,21 +37,11 @@ def _restore_live_profile():
     core._profile_hydrated_stores.update(saved_hydrated)
 
 
-# ---------------------------------------------------------------------------
-# _RecallCoreResult defaults (l0 fast-path never threads a gate)
-# ---------------------------------------------------------------------------
-
-
 def test_recall_core_result_gate_fields_default_null() -> None:
     result = _RecallCoreResult()
     assert result.cue_community_id is None
     assert result.community_k is None
     assert result.community_backend is None
-
-
-# ---------------------------------------------------------------------------
-# _recall_core threads the pre-rank gate top-1/K/backend to the result
-# ---------------------------------------------------------------------------
 
 
 def test_recall_core_threads_gate_top1_k_backend(tmp_path, monkeypatch) -> None:
@@ -75,10 +59,6 @@ def test_recall_core_threads_gate_top1_k_backend(tmp_path, monkeypatch) -> None:
     graph, assignment, rich_club = build_runtime_graph(store)
 
     fake_top1 = uuid4()
-    # community_scores (the gate's per-query candidate-pool scoring) and
-    # mid_regions (the corpus-stable community grouping) are deliberately
-    # different sizes here -- community_k must come from mid_regions, never
-    # from the pool-restricted scores dict.
     fake_scores = {fake_top1: 0.9, uuid4(): 0.5, uuid4(): 0.4, uuid4(): 0.1}
     monkeypatch.setattr(
         _pipeline_mod, "_community_gate_scored",
@@ -98,11 +78,6 @@ def test_recall_core_threads_gate_top1_k_backend(tmp_path, monkeypatch) -> None:
     assert result.community_k != len(fake_scores)
     assert result.community_backend == "leiden-custom"
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# _apply_post_rank_pipeline: threading + null-gating at the emit
-# ---------------------------------------------------------------------------
 
 
 def _seed_hit(store: MemoryStore) -> MemoryHit:
@@ -178,8 +153,6 @@ def test_emit_nulls_gate_id_below_k_floor(tmp_path) -> None:
 
 
 def test_emit_defaults_null_when_no_gate_args_passed(tmp_path) -> None:
-    """Mirrors the pre-existing task_support_probe call, which omits the
-    three new kwargs entirely -- the keyword-only defaults must not raise."""
     store = MemoryStore(path=tmp_path / "store")
     hit = _seed_hit(store)
     _apply_post_rank_pipeline(
@@ -199,11 +172,6 @@ def test_emit_defaults_null_when_no_gate_args_passed(tmp_path) -> None:
     data = query_events(store, kind="retrieval_used", limit=10)[0]["data"]
     assert data["cue_community_id"] is None
     assert data["community_k"] is None
-
-
-# ---------------------------------------------------------------------------
-# Nightly step: gate-id -> name remap seam
-# ---------------------------------------------------------------------------
 
 
 def _seed_retrieval_used_gate_rows(
@@ -253,7 +221,6 @@ def test_first_night_empty_map_is_skipped_no_signal(tmp_path, monkeypatch) -> No
     monkeypatch.setattr("iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: now)
 
     gate_cid = str(uuid4())
-    # No community_names saved at all -- the honest first-night state.
     assert load_community_names(store) == {}
     _seed_retrieval_used_gate_rows(
         store, gate_cid=gate_cid, k=K_MIN, count=20, now=now,
@@ -296,18 +263,11 @@ def test_gate_id_absent_from_map_contributes_nothing(tmp_path, monkeypatch) -> N
     assert row["reason"] == "skipped_no_signal"
 
 
-# ---------------------------------------------------------------------------
-# B6: single all-rows redaction, including a populated dict on a no-signal row
-# ---------------------------------------------------------------------------
-
-
 def test_populated_dict_redacted_on_skipped_no_signal_row(tmp_path, monkeypatch) -> None:
     store = MemoryStore(path=tmp_path / "store")
     now = datetime.now(timezone.utc)
     monkeypatch.setattr("iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: now)
 
-    # No retrieval_used events at all this window -- guaranteed no signal --
-    # but the knob already carries a populated, previously-tuned dict.
     core._profile_state.clear()
     core._profile_state.update(default_state())
     core._profile_state["monotropism_depth"] = {"music": 0.4}
@@ -322,7 +282,6 @@ def test_populated_dict_redacted_on_skipped_no_signal_row(tmp_path, monkeypatch)
     assert row["reason"] == "skipped_no_signal"
     assert row["from"] == {"keys": 1}
     assert row["to"] == {"keys": 1}
-    # No topic name string anywhere in the whole written event.
     assert "music" not in json.dumps(data)
 
 
@@ -353,11 +312,6 @@ def test_moved_row_dict_redacted_to_key_count(tmp_path, monkeypatch) -> None:
 
 
 def test_user_pin_freezes_the_whole_dict_even_above_the_auto_cap(tmp_path, monkeypatch) -> None:
-    """A knob-level pin (must_haves truth #6) is a promise about the
-    DURABLE value -- the generic pin branch short-circuits before the spec
-    ever runs, so a manual >0.7 set survives untouched, uncapped, undecayed,
-    and its from/to are still redacted (site #1, the only append fed by the
-    durable blob rather than work_state)."""
     store = MemoryStore(path=tmp_path / "store")
     now = datetime.now(timezone.utc)
     monkeypatch.setattr("iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: now)

@@ -1,16 +1,3 @@
-"""Guard against drift across the manually-synced native-extension `.pyi` stubs.
-
-Stub generation is a 3-stage manual pipeline: `cargo run --bin stub_gen -p
-iai_mcp_native` writes into a gitignored staging dir, a dev hand-flattens
-into the tracked `rust/iai_mcp_native/iai_mcp_native/*.pyi` copies, then
-hand-mirrors into `src/*.pyi`. Nothing else enforces the three stay equal or
-current against the Rust source -- a stale-but-syntactically-valid stub would
-ship silently.
-
-Always-on checks are cheap (file reads only, no cargo). The regen-diff check
-is opt-in (`IAI_MCP_STUB_GATE`) since it invokes `cargo run`.
-"""
-
 from __future__ import annotations
 
 import os
@@ -25,7 +12,6 @@ _RUST_STUB_DIR = _REPO_ROOT / "rust" / "iai_mcp_native" / "iai_mcp_native"
 _SRC_STUB_DIR = _REPO_ROOT / "src"
 _STAGED_STUB_DIR = _REPO_ROOT / "rust" / "iai_mcp_native" / "stubs" / "iai_mcp_native"
 
-# (logical name, tracked rust copy, tracked src mirror, staged regen output)
 _STUB_TRIPLES = [
     (
         "__init__",
@@ -79,21 +65,12 @@ def test_tracked_stub_copies_carry_expected_symbols(name, rust_copy, src_copy, _
     "name,rust_copy,src_copy,_staged", _STUB_TRIPLES, ids=[t[0] for t in _STUB_TRIPLES]
 )
 def test_rust_and_src_stub_copies_match(name, rust_copy, src_copy, _staged):
-    """The rust/ and src/ tracked mirrors must be byte-identical.
-
-    Catches the "flattened into rust/ but forgot src/" half of the drift
-    failure scenario without needing a fresh cargo regen.
-    """
     assert rust_copy.read_text() == src_copy.read_text(), (
         f"{name}: rust/ and src/ tracked stub copies differ -- "
         f"re-flatten the same staged regen output into both."
     )
 
 
-# ---------------------------------------------------------------------------
-# Regen-diff (opt-in): catches "forgot to regenerate at all" against the
-# live Rust source. Heavy relative to the two checks above (invokes cargo).
-# ---------------------------------------------------------------------------
 _STUB_GATE_ENABLED = bool(os.environ.get("IAI_MCP_STUB_GATE"))
 
 

@@ -1,21 +1,3 @@
-"""Coverage for the boot-fleet low-priority single-flight gate.
-
-`iai_mcp.retrieve.background_store_work` bounds worst-case concurrent
-lock-holders in the daemon's boot background fleet (graph rebuild, sigma,
-foraging, deferred-capture drain) to 1, without ever gating recall itself
-(reader isolation already keeps recall off the writer path).
-
-Five groups:
-1. serialization -- observed max concurrency == 1, fair ordering
-2. completion under contention -- a long holder + waiters all complete
-3. deferral -- a busy gate yields False so the caller skips its cycle (a
-   stampede of timed-out tasks summed resident sets past the watchdog kill);
-   only a BROKEN gate (acquire raising) yields True without the lock
-4. recall ungated -- source-level wiring pin (dispatch never touches the gate)
-5. wiring pins -- each of the four boot launch sites routes its heavy body
-   through the gate (source-level, mirroring the lifecycle-tick pause-gate
-   test idiom for async closures with no construction seam)
-"""
 from __future__ import annotations
 
 import inspect
@@ -26,11 +8,6 @@ import time
 import pytest
 
 from iai_mcp import retrieve
-
-
-# ---------------------------------------------------------------------------
-# Group 1: serialization -- observed max concurrency == 1, fair ordering
-# ---------------------------------------------------------------------------
 
 
 class TestSerialization:
@@ -65,8 +42,6 @@ class TestSerialization:
             f"observed concurrency {max_active} > 1 -- the gate must bound "
             f"concurrent lock-holders to exactly 1"
         )
-        # Every start must be immediately followed by its own end (no
-        # interleaving) -- proves total ordering, not just a max-count bound.
         assert len(order) == 8
         for i in range(0, 8, 2):
             start_n = order[i].split("-")[1]
@@ -77,11 +52,6 @@ class TestSerialization:
             )
 
     def test_no_task_starved_past_max_wait_budget(self) -> None:
-        # 4 contending workers, each retrying up to 5 times with a 0.05s
-        # bounded wait -- total budget per worker is well above the 4-way
-        # contention's worst case (3 * ~0.05s body time), so every worker
-        # must finish inside its own retry budget without falling back to
-        # fail-open (i.e. every worker actually acquired the gate).
         acquired_via_gate = [False] * 4
         lock = threading.Lock()
 
@@ -104,11 +74,6 @@ class TestSerialization:
             "4-way contention -- a False here means a worker was starved past "
             "its bounded-wait budget"
         )
-
-
-# ---------------------------------------------------------------------------
-# Group 2: completion under contention -- a long holder + waiters all complete
-# ---------------------------------------------------------------------------
 
 
 class TestCompletionUnderContention:
@@ -143,12 +108,6 @@ class TestCompletionUnderContention:
         assert set(completed) == {"long-holder", "waiter-0", "waiter-1", "waiter-2"}, (
             f"not all 4 tasks completed under contention: {completed!r}"
         )
-
-
-# ---------------------------------------------------------------------------
-# Group 3: deferral -- a busy gate yields False (caller skips its cycle);
-# only a BROKEN gate yields True without holding the lock
-# ---------------------------------------------------------------------------
 
 
 class TestDeferral:
@@ -196,9 +155,6 @@ class TestDeferral:
         ), "a warning must be logged when acquire itself raises"
 
     def test_no_release_on_never_acquired(self, monkeypatch) -> None:
-        # If acquire never returns True, release() must never be called --
-        # otherwise a real semaphore would raise ValueError on an unbalanced
-        # release once the monkeypatch is removed.
         release_calls = []
         monkeypatch.setattr(
             retrieve._BACKGROUND_STORE_WORK_GATE, "acquire", lambda timeout=None: False,
@@ -216,10 +172,6 @@ class TestDeferral:
         )
 
     def test_real_semaphore_not_corrupted_after_deferral(self) -> None:
-        # End-to-end sanity: after a deferral episode (forced via a very
-        # short max_wait against a currently-held gate), the real semaphore
-        # must still be usable by a subsequent caller -- no leaked permit,
-        # no corrupted internal count.
         outer_entered = threading.Event()
         release_outer = threading.Event()
 
@@ -234,8 +186,6 @@ class TestDeferral:
         t.start()
         assert outer_entered.wait(timeout=5.0), "outer holder never entered the gate"
 
-        # A short-budget caller contends against the held gate and defers
-        # (never blocks the test, never runs its body).
         ran = []
         with retrieve.background_store_work(
             "defers-while-held", max_wait_s=0.05, max_retries=1, backoff_base_s=0.01,
@@ -248,16 +198,9 @@ class TestDeferral:
         t.join(timeout=5.0)
         assert not t.is_alive()
 
-        # The gate must still be acquirable now that the outer holder released.
         acquired = retrieve._BACKGROUND_STORE_WORK_GATE.acquire(timeout=1.0)
         assert acquired, "the real semaphore must not be left corrupted/exhausted"
         retrieve._BACKGROUND_STORE_WORK_GATE.release()
-
-
-# ---------------------------------------------------------------------------
-# Group 4: recall ungated -- source-level wiring pin (dispatch never touches
-# the gate; recall preempts by construction, not by priority)
-# ---------------------------------------------------------------------------
 
 
 class TestRecallUngated:
@@ -271,13 +214,6 @@ class TestRecallUngated:
             "must always preempt the background fleet"
         )
         assert "_BACKGROUND_STORE_WORK_GATE" not in src
-
-
-# ---------------------------------------------------------------------------
-# Group 5: wiring pins -- each of the four launch sites routes its heavy body
-# through the gate (source-level assertion, mirroring the lifecycle-tick
-# pause-gate test idiom for async closures with no construction seam)
-# ---------------------------------------------------------------------------
 
 
 class TestLaunchSiteWiring:
@@ -340,9 +276,6 @@ class TestLaunchSiteWiring:
         assert gate_idx < call_idx
 
     def test_preload_ready_set_still_in_finally(self) -> None:
-        # The gate wiring must not disturb the existing preload_ready.set()
-        # finally-block contract -- a gate failure or exception inside the
-        # gated body must still signal preload readiness.
         from iai_mcp import daemon as _daemon_module
 
         src = inspect.getsource(_daemon_module)
@@ -356,9 +289,6 @@ class TestLaunchSiteWiring:
         assert finally_idx < set_idx
 
     def test_all_four_sites_use_distinct_names(self) -> None:
-        # Each site should identify itself distinctly in the gate's debug/
-        # warning logs (observability for a prod-scale regression) -- not a
-        # behavioral requirement, but a documented naming contract.
         from iai_mcp import daemon as _daemon_module
 
         src = inspect.getsource(_daemon_module)
@@ -372,11 +302,6 @@ class TestLaunchSiteWiring:
             assert f'background_store_work("{name}")' in src, (
                 f"expected a background_store_work(\"{name}\") call site"
             )
-
-
-# ---------------------------------------------------------------------------
-# Cross-cutting: the gate module-level object itself
-# ---------------------------------------------------------------------------
 
 
 class TestGatePrimitive:
@@ -395,8 +320,6 @@ class TestGatePrimitive:
             ):
                 raise ValueError("boom inside the gated body")
 
-        # The gate must be released despite the body raising -- prove by
-        # immediately re-acquiring it directly.
         acquired = retrieve._BACKGROUND_STORE_WORK_GATE.acquire(timeout=1.0)
         assert acquired, "gate was not released after an exception inside the body"
         retrieve._BACKGROUND_STORE_WORK_GATE.release()

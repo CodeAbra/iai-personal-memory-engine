@@ -1,33 +1,3 @@
-"""Discovery-stage candidate-membership capture and miss-cause classification
-for the recall retrieval-verdict measurement.
-
-``capture_discovery_membership`` dispatches one ``memory_recall`` cue
-through the real production entry point (``core.dispatch``) and observes,
-per discovery source (ANN cosine, exact-cosine authority, graph-edge
-2-hop spread, rich-club), which ids it returned -- reconciled against the
-ids that actually survived into the assembled per-call candidate pool (the
-fresh ``MemoryGraph`` node set the production code builds immediately
-before ranking). A gold id a source returned but that its own per-source
-cap then dropped is reported as never-surviving-into-the-pool, never as
-in-pool.
-
-The capture wraps (never replaces) whatever is currently installed at
-each of the four discovery call sites plus the fresh per-call graph
-construction: a caller-supplied test stub is honored exactly as
-production code is, since the wrapper always delegates to the callable it
-found at wrap time and restores it afterward.
-
-``classify_miss_cause`` maps one gold id's discovery-membership summary
-onto exactly one of four miss causes: discovery-excluded (never survived
-into the post-cap pool, whether never returned by any source or returned
-and then capped out), 2-hop-spread-did-not-reach (a caller-supplied signal
-that the only structurally possible discovery path was a graph edge to an
-already-discovered node, and that edge does not exist), rank/budget
-dropped (survived into the pool but fell outside the budget-packed
-top-K), and lexical-cold-or-IDF-gated (the only rescue path was the
-lexical lane and it contributed nothing).
-"""
-
 from __future__ import annotations
 
 import sys
@@ -62,10 +32,6 @@ ALL_CAUSES = (
 
 @dataclass
 class DiscoveryMembership:
-    """Per-cue discovery-stage capture: which of the four sources returned
-    each id (raw, as returned by that source) and which ids actually
-    survived into the assembled post-cap candidate pool."""
-
     raw_sources: "dict[str, set]"
     post_cap_ids: set
     response: dict = field(default_factory=dict)
@@ -79,15 +45,6 @@ class DiscoveryMembership:
     def gold_membership(
         self, gold_id: Any, *, spread_edge_missing: bool = False,
     ) -> "GoldMembership":
-        """Project this cue-level capture down to one gold id's membership
-        summary -- the shape ``classify_miss_cause`` consumes.
-
-        A gold id returned by at least one source but absent from the
-        post-cap pool did not survive that source's own per-source cap
-        (spread top-5 each, rich-club top-50, exact-authority live
-        filter) -- it is discovery-excluded, never in-pool, regardless of
-        the raw return.
-        """
         sources = self.sources_for(gold_id)
         in_pool = gold_id in self.post_cap_ids
         capped_out = bool(sources) and not in_pool
@@ -102,9 +59,6 @@ class DiscoveryMembership:
 
 @dataclass(frozen=True)
 class GoldMembership:
-    """A single gold record's discovery-membership summary, reconciled
-    against the post-cap candidate pool for one dispatched cue."""
-
     gold_id: Any
     in_post_cap_pool: bool
     returned_by_sources: "frozenset[str]" = frozenset()
@@ -113,14 +67,6 @@ class GoldMembership:
 
 
 def _patch_instance_attr(obj: Any, name: str, new_value: Any):
-    """Patch an instance attribute, returning (original_value, restore).
-
-    ``restore`` reverts to the exact pre-patch state: if no instance-level
-    attribute existed (the common case -- the callable was resolved via
-    the class), restoring deletes the shadow rather than re-setting it, so
-    a store reused across many captures never accumulates a permanent
-    instance-level shadow of its own class methods.
-    """
     had_instance_attr = name in obj.__dict__
     original = getattr(obj, name)
     setattr(obj, name, new_value)
@@ -135,11 +81,6 @@ def _patch_instance_attr(obj: Any, name: str, new_value: Any):
 
 
 def capture_discovery_membership(store: Any, params: dict) -> DiscoveryMembership:
-    """Dispatch one ``memory_recall`` cue through the real production entry
-    point and reconcile what each of the four discovery sources returned
-    against what actually survived into the assembled post-cap candidate
-    pool (the fresh per-call ``MemoryGraph`` node set).
-    """
     from iai_mcp import core
     from iai_mcp import graph as graph_mod
     from iai_mcp import runtime_graph_cache as rgc
@@ -216,13 +157,6 @@ def capture_discovery_membership(store: Any, params: dict) -> DiscoveryMembershi
         graph_mod.MemoryGraph.__init__ = original_graph_init
         graph_mod.MemoryGraph.add_node = original_add_node
 
-    # The fresh, per-call candidate pool graph (core/__init__.py's
-    # `graph = MemoryGraph()`, populated only from `_candidate_recs`) is
-    # the only `MemoryGraph` this dispatch call constructs -- residency for
-    # the live recall path is a non-graph, id-keyed LRU
-    # (`_RankIndexHandle.resident`), never a second `MemoryGraph` instance.
-    # `getattr` stays defensive (never None-unsafe) against any future
-    # store attribute reintroducing a second graph identity to exclude.
     builder_graph = getattr(store, "_rank_builder_graph", None)
     pool_candidates = [g for g in created_graphs if g is not builder_graph]
     if len(pool_candidates) != 1:
@@ -239,25 +173,6 @@ def capture_discovery_membership(store: Any, params: dict) -> DiscoveryMembershi
 def classify_miss_cause(
     membership: GoldMembership, rank_context: dict, lexical_context: dict,
 ) -> str:
-    """Classify one confirmed miss into exactly one of the four causes.
-
-    ``rank_context`` carries ``in_budget_topk`` (bool): whether the gold
-    id, if it survived into the post-cap pool, also made the final
-    budget-packed top-K.
-
-    ``lexical_context`` carries ``lexical_only_rescue`` (bool, the ONLY
-    structurally possible rescue path for this miss was the lexical lane)
-    and ``lexical_contributed`` (bool, the lexical lane actually served
-    the gold id).
-
-    Priority, evaluated in order, so every miss lands in exactly one
-    category:
-      1. survived into the pool but missed the budget cutoff -> rank/budget dropped
-      2. returned by a source but dropped by that source's own cap -> discovery excluded
-      3. the only structural path was a graph edge that does not exist -> spread did not reach
-      4. the only rescue path was the lexical lane and it contributed nothing -> lexical cold/gated
-      5. otherwise -> discovery excluded (never returned by any source, no known edge, no lexical path)
-    """
     if membership.in_post_cap_pool:
         if rank_context.get("in_budget_topk", False):
             raise ValueError(

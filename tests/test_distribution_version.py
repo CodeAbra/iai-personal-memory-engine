@@ -1,8 +1,3 @@
-"""Version resolution must survive the wheel context — no pyproject.toml
-on disk, metadata under the `iai-pme` distribution name. The source
-checkout reads pyproject first, which masked exactly this defect on the
-published wheel (`iai --version` -> `0+unknown`).
-"""
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError
@@ -34,6 +29,4 @@ def test_no_metadata_at_all_degrades_to_sentinel(monkeypatch):
 
 
 def test_this_environment_resolves_a_real_version():
-    # The dev venv carries metadata under one of the two names; the chain
-    # must find it without touching pyproject.
     assert iai_mcp._distribution_version() != "0+unknown"

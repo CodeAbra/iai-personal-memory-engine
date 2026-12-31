@@ -1,13 +1,3 @@
-"""Unit contract for ExactCosineIndex — the resident exact-cosine matrix.
-
-This class is pure host-side numpy + stdlib threading: it never imports
-hippo, sqlite, crypto, hnswlib, or the frozen projection. All tests in this
-file construct the index directly with synthetic float32 blobs; no
-MemoryStore, no store directory, no embedder.
-
-All tests are deterministic (seeded numpy RNG), single-process.
-"""
-
 from __future__ import annotations
 
 import struct
@@ -24,19 +14,11 @@ EMBED_DIM = 384
 _TOP_K_TIE_TOL = 1e-6
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
 def _vec_to_blob(vec: np.ndarray) -> bytes:
-    """Pack a float32 vector into a raw little-endian blob, mirroring the
-    store's on-disk embedding encoding."""
     return struct.pack(f"<{len(vec)}f", *vec.astype(np.float32).tolist())
 
 
 def _random_rows(n: int, seed: int, dim: int = EMBED_DIM) -> list[tuple[str, bytes]]:
-    """Build n (record_id, blob) rows from a seeded RNG, unnormalized."""
     rng = np.random.default_rng(seed)
     rows = []
     for i in range(n):
@@ -46,14 +28,12 @@ def _random_rows(n: int, seed: int, dim: int = EMBED_DIM) -> list[tuple[str, byt
 
 
 def _decode_matrix(rows: list[tuple[str, bytes]], dim: int = EMBED_DIM) -> np.ndarray:
-    """Decode a row list into a raw (unnormalized) float32 matrix, in row order."""
     return np.stack(
         [np.frombuffer(blob, dtype=np.float32) for _, blob in rows]
     ).reshape(len(rows), dim)
 
 
 def _normalize_rows(m: np.ndarray) -> np.ndarray:
-    """L2-normalize each row; zero-norm rows stay zero."""
     norms = np.linalg.norm(m, axis=1, keepdims=True)
     safe = np.where(norms == 0, 1.0, norms)
     out = m / safe
@@ -64,8 +44,6 @@ def _normalize_rows(m: np.ndarray) -> np.ndarray:
 def _brute_force_top_k(
     rows: list[tuple[str, bytes]], cue: np.ndarray, k: int
 ) -> list[tuple[str, float]]:
-    """Reference brute-force cosine top-k: normalize all rows, dot with unit cue,
-    argsort descending, truncate to k."""
     ids = [rid for rid, _ in rows]
     m = _decode_matrix(rows)
     m_norm = _normalize_rows(m)
@@ -92,13 +70,6 @@ def _assert_top_k_tie_tolerant(
     cue_seed: int,
     tol: float = _TOP_K_TIE_TOL,
 ) -> None:
-    """Compare a brute-force reference top-k against an index result: scores
-    are checked positionally within tol (a real rank error carries its own
-    far-off score into that slot, so this still catches it); the full top-k
-    id multiset must match exactly (membership is never weakened); and
-    within each contiguous run of adjacent EXPECTED-score gaps under tol,
-    only the id SET over that run must match — a within-tolerance tie is a
-    legitimate floating-point id-order coin-flip, not a rank error."""
     assert len(got) == len(expected), (
         f"k={k} cue_seed={cue_seed}: length mismatch "
         f"expected={len(expected)} got={len(got)}"
@@ -135,17 +106,7 @@ def _assert_top_k_tie_tolerant(
         start = end + 1
 
 
-# ---------------------------------------------------------------------------
-# Build + top_k exactness
-# ---------------------------------------------------------------------------
-
-
 def test_build_top_k_matches_brute_force_reference():
-    """build 500 rows, query 50 cues at k in {1, 5, 10, 200}: scores are
-    checked positionally against the brute-force reference within 1e-6, and
-    the full top-k id multiset must match exactly; id order is exact except
-    within a score-tie group (adjacent expected scores within 1e-6), where
-    float rounding may reorder the tied entries."""
     rows = _random_rows(500, seed=1)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(rows)
@@ -162,24 +123,10 @@ def test_build_top_k_matches_brute_force_reference():
 
 
 def test_top_k_boundary_tie_matches_stable_argsort_reference_exactly():
-    """When the score at the k-boundary ties with scores just outside the
-    partition (duplicate-capture embeddings, or several zero-norm rows),
-    top_k must select and order EXACTLY what a full stable argsort over the
-    whole array would: the lowest original indices among the tied group,
-    never a partition-dependent subset.
-
-    Regression guard for the dropped argpartition fast path: an
-    argpartition-based selection gives no guarantee about which
-    boundary-tied elements land inside the partition, so this test
-    constructs a corpus with an intentional tie straddling k exactly and
-    repeats the query many times to catch any run-to-run nondeterminism.
-    """
     rng = np.random.default_rng(500)
     base = rng.random(EMBED_DIM).astype(np.float32)
     blob = _vec_to_blob(base)
 
-    # 12 rows share the IDENTICAL embedding (exact cosine tie against any
-    # cue), interleaved with distinct rows so original-index order matters.
     rows: list[tuple[str, bytes]] = []
     for i in range(6):
         rows.append((f"distinct-{i}", _vec_to_blob(rng.random(EMBED_DIM).astype(np.float32))))
@@ -192,13 +139,10 @@ def test_top_k_boundary_tie_matches_stable_argsort_reference_exactly():
     idx.build(rows)
 
     cue = _random_cue(seed=501)
-    k = 10  # cuts straight through the 12-row tied group
+    k = 10
 
     expected = _brute_force_top_k(rows, cue, k)
 
-    # Repeat the query many times: an argpartition-based selection could
-    # legally vary run to run for the same warm matrix; a full stable
-    # argsort cannot.
     for _ in range(25):
         got = idx.top_k(cue, k)
         assert got is not None
@@ -207,8 +151,6 @@ def test_top_k_boundary_tie_matches_stable_argsort_reference_exactly():
             f"reference: expected={expected} got={got}"
         )
 
-    # Also exercise the all-zero-norm tie case: many zero vectors, cue cuts
-    # through the tied-at-0.0 group.
     zero_rows: list[tuple[str, bytes]] = [
         (f"zero-{i}", _vec_to_blob(np.zeros(EMBED_DIM, dtype=np.float32)))
         for i in range(12)
@@ -227,7 +169,6 @@ def test_top_k_boundary_tie_matches_stable_argsort_reference_exactly():
 
 
 def test_top_k_descending_order():
-    """Result scores are strictly non-increasing (descending cos order)."""
     rows = _random_rows(200, seed=2)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(rows)
@@ -242,7 +183,6 @@ def test_top_k_descending_order():
 
 
 def test_top_k_k_greater_than_n_returns_all_rows():
-    """top_k(k=10) on a 3-row index returns 3 pairs, descending."""
     rows = _random_rows(3, seed=3)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(rows)
@@ -253,11 +193,6 @@ def test_top_k_k_greater_than_n_returns_all_rows():
     assert len(got) == 3
     scores = [s for _, s in got]
     assert scores == sorted(scores, reverse=True)
-
-
-# ---------------------------------------------------------------------------
-# Cold contract
-# ---------------------------------------------------------------------------
 
 
 def test_cold_index_is_warm_false():
@@ -272,7 +207,6 @@ def test_cold_index_top_k_returns_none():
 
 
 def test_cold_index_upsert_is_noop():
-    """upsert on a cold index is a no-op; len stays 0."""
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     assert len(idx) == 0
 
@@ -282,11 +216,6 @@ def test_cold_index_upsert_is_noop():
     assert len(idx) == 0
     assert idx.is_warm is False
     assert idx.top_k(vec, 1) is None
-
-
-# ---------------------------------------------------------------------------
-# invalidate()
-# ---------------------------------------------------------------------------
 
 
 def test_invalidate_marks_cold_and_subsequent_build_restores():
@@ -300,7 +229,6 @@ def test_invalidate_marks_cold_and_subsequent_build_restores():
     cue = _random_cue(seed=11)
     assert idx.top_k(cue, 5) is None
 
-    # A subsequent build restores exact answers.
     idx.build(rows)
     assert idx.is_warm
     expected = _brute_force_top_k(rows, cue, 5)
@@ -309,14 +237,7 @@ def test_invalidate_marks_cold_and_subsequent_build_restores():
     assert [i for i, _ in got] == [i for i, _ in expected]
 
 
-# ---------------------------------------------------------------------------
-# upsert-new == rebuild
-# ---------------------------------------------------------------------------
-
-
 def test_upsert_new_rows_matches_fresh_rebuild():
-    """build N rows, upsert M new rows, assert top_k over any cue equals a
-    fresh build of the N+M row set (byte-consistency with the rebuild path)."""
     base_rows = _random_rows(100, seed=20)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(base_rows)
@@ -344,15 +265,7 @@ def test_upsert_new_rows_matches_fresh_rebuild():
         )
 
 
-# ---------------------------------------------------------------------------
-# upsert-replace
-# ---------------------------------------------------------------------------
-
-
 def test_upsert_replace_existing_id_overwrites_vector():
-    """upsert an EXISTING id with a different vector; the old vector is gone
-    (a cue equal to the old vector no longer scores ~1.0 for that id; a cue
-    equal to the new vector does); len unchanged."""
     rows = _random_rows(10, seed=40)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(rows)
@@ -366,7 +279,6 @@ def test_upsert_replace_existing_id_overwrites_vector():
 
     assert len(idx) == before_len
 
-    # Cue equal to the OLD vector must no longer rank target_id at ~1.0.
     old_top = idx.top_k(old_vec, 1)
     assert old_top is not None
     top_id, top_score = old_top[0]
@@ -376,7 +288,6 @@ def test_upsert_replace_existing_id_overwrites_vector():
             f"(score={top_score}) — upsert did not overwrite in place"
         )
 
-    # Cue equal to the NEW vector must rank target_id at ~1.0.
     new_top = idx.top_k(new_vec, 1)
     assert new_top is not None
     new_top_id, new_top_score = new_top[0]
@@ -387,14 +298,7 @@ def test_upsert_replace_existing_id_overwrites_vector():
     )
 
 
-# ---------------------------------------------------------------------------
-# Capacity growth
-# ---------------------------------------------------------------------------
-
-
 def test_capacity_growth_all_rows_answered_exactly():
-    """build 4 rows then upsert 100 more one at a time; all 104 answered
-    exactly (exercises amortized doubling, no strict perf gate)."""
     base_rows = _random_rows(4, seed=50)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(base_rows)
@@ -418,30 +322,21 @@ def test_capacity_growth_all_rows_answered_exactly():
     assert got == expected
 
 
-# ---------------------------------------------------------------------------
-# Zero-norm guard
-# ---------------------------------------------------------------------------
-
-
 def test_zero_norm_row_accepted_and_never_raises_or_outranks():
-    """A zero-vector row is accepted, normalized form stays zeros, never
-    appears in top-k above any positive-cos row, and never raises."""
     rows = _random_rows(20, seed=60)
     zero_vec = np.zeros(EMBED_DIM, dtype=np.float32)
     rows.append(("zero-id", _vec_to_blob(zero_vec)))
 
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
-    idx.build(rows)  # must not raise
+    idx.build(rows)
 
     cue = _random_cue(seed=61)
     got = idx.top_k(cue, len(rows))
     assert got is not None
 
-    # zero-id's score must be 0.0 (never positive, never NaN).
     zero_score = dict(got)["zero-id"]
     assert zero_score == 0.0
 
-    # zero-id must not rank above any row with a positive score.
     scores_by_id = dict(got)
     positive_scores = [s for rid, s in scores_by_id.items() if rid != "zero-id" and s > 0]
     if positive_scores:
@@ -455,29 +350,20 @@ def test_zero_norm_row_accepted_and_never_raises_or_outranks():
             "zero-norm row ranked above a positive-cos row"
         )
 
-    # upsert a zero vector too — must not raise.
     idx.upsert("zero-id-2", zero_vec)
     got2 = idx.top_k(cue, len(idx))
     assert got2 is not None
     assert dict(got2)["zero-id-2"] == 0.0
 
 
-# ---------------------------------------------------------------------------
-# Non-finite coercion
-# ---------------------------------------------------------------------------
-
-
 def test_nonfinite_row_build_coerced_to_zeros_and_counted():
-    """A NaN row and an inf row in the build set are coerced to zeros, ranked
-    below every positive-cos row, and counted; the clean rows' scores are
-    unchanged vs a rebuild with only the clean rows."""
     clean_rows = _random_rows(20, seed=80)
     nan_row = ("nan-id", _vec_to_blob(np.full(EMBED_DIM, np.nan, dtype=np.float32)))
     inf_row = ("inf-id", _vec_to_blob(np.full(EMBED_DIM, np.inf, dtype=np.float32)))
     rows = clean_rows + [nan_row, inf_row]
 
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
-    idx.build(rows)  # must not raise
+    idx.build(rows)
     assert idx.coerced_row_total == 2
 
     cue = _random_cue(seed=81)
@@ -502,15 +388,13 @@ def test_nonfinite_row_build_coerced_to_zeros_and_counted():
 
 
 def test_nonfinite_row_upsert_coerced_and_counted():
-    """A NaN row upserted into a warm index scores 0.0, is counted, never
-    raises, and does not poison the other ids' scores."""
     rows = _random_rows(20, seed=82)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(rows)
     before = idx.coerced_row_total
 
     nan_vec = np.full(EMBED_DIM, np.nan, dtype=np.float32)
-    idx.upsert("nan-upsert-id", nan_vec)  # must not raise
+    idx.upsert("nan-upsert-id", nan_vec)
 
     assert idx.coerced_row_total == before + 1
 
@@ -528,9 +412,6 @@ def test_nonfinite_row_upsert_coerced_and_counted():
 
 
 def test_nonfinite_cue_fully_coerced_no_nan_scores():
-    """An all-NaN/inf cue coerces to zero, top_k returns no NaN, every score
-    is 0.0, the result is deterministic across repeats, and each call is
-    counted."""
     rows = _random_rows(30, seed=84)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(rows)
@@ -548,9 +429,6 @@ def test_nonfinite_cue_fully_coerced_no_nan_scores():
 
 
 def test_partial_nonfinite_cue_keeps_finite_direction():
-    """A cue with SOME non-finite components zeroes only those; the finite
-    components still normalize to a real direction, producing a meaningful
-    (non-all-zero) ranking with no NaN."""
     rows = _random_rows(30, seed=85)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(rows)
@@ -574,21 +452,7 @@ def test_partial_nonfinite_cue_keeps_finite_direction():
     assert [i for i, _ in got] == [i for i, _ in expected]
 
 
-# ---------------------------------------------------------------------------
-# Residual RuntimeWarning reproduction attempt (matmul at top_k's `active @
-# cue_unit`) — escalating order per the diagnosis protocol: (1) a
-# near-zero-but-nonzero-norm row through top_k directly, (2) the same row
-# through a fresh build immediately followed by a query, mirroring the
-# rebuild-then-query shape of the pending-embed-pass chain. Neither attempt
-# is expected to raise given prior probing; this suite records the outcome
-# as evidence rather than assuming it.
-# ---------------------------------------------------------------------------
-
-
 def _first_float32_value_with_nonzero_norm(dim: int) -> float:
-    """Smallest-magnitude single-component value whose float32 L2 norm over
-    a `dim`-length vector is nonzero (everything smaller underflows to an
-    exact-zero norm during squaring)."""
     for exponent in range(-46, -9):
         candidate = 10.0**exponent
         vec = np.zeros(dim, dtype=np.float32)
@@ -599,11 +463,6 @@ def _first_float32_value_with_nonzero_norm(dim: int) -> float:
 
 
 def test_near_zero_nonzero_norm_row_matmul_reproduction_attempt():
-    """Attempt 1: a row whose norm is nonzero but many orders of magnitude
-    below a well-formed unit vector's norm — a plausible on-disk degenerate
-    embedding — queried directly via top_k with RuntimeWarning promoted to
-    an error. Records whether the matmul (or the normalization feeding it)
-    raises; a pass here means NOT-REPRODUCED for this construction."""
     tiny = _first_float32_value_with_nonzero_norm(EMBED_DIM)
     degenerate = np.zeros(EMBED_DIM, dtype=np.float32)
     degenerate[0] = tiny
@@ -615,17 +474,12 @@ def test_near_zero_nonzero_norm_row_matmul_reproduction_attempt():
     cue = _random_cue(seed=90)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        got = idx.top_k(cue, 1)  # must not raise on this construction
+        got = idx.top_k(cue, 1)
     assert got is not None
     assert np.isfinite(got[0][1])
 
 
 def test_rebuild_then_query_matmul_reproduction_attempt():
-    """Attempt 2: mirrors the pending-embed-pass shape (a build immediately
-    followed by a query in the same call, exercising whatever FP state a
-    prior op in this thread may have left) using the same degenerate row.
-    Records whether the matmul raises under that ordering; a pass here means
-    NOT-REPRODUCED for this construction too."""
     tiny = _first_float32_value_with_nonzero_norm(EMBED_DIM)
     degenerate = np.zeros(EMBED_DIM, dtype=np.float32)
     degenerate[0] = tiny
@@ -636,15 +490,12 @@ def test_rebuild_then_query_matmul_reproduction_attempt():
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         idx.build(clean_rows + [("degenerate-id", _vec_to_blob(degenerate))])
-        got = idx.top_k(cue, len(clean_rows) + 1)  # must not raise on this construction
+        got = idx.top_k(cue, len(clean_rows) + 1)
     assert got is not None
     assert all(np.isfinite(score) for _, score in got)
 
 
 def test_healthy_normalization_bit_identical():
-    """Over ~300 healthy float32 vectors, `_normalize_row` is a bit-identical
-    no-op vs the pre-coercion three-line reference, and neither counter moves
-    across a full build/top_k/upsert cycle on clean data."""
     from iai_mcp.store._exact_index import _normalize_row
 
     rng = np.random.default_rng(87)
@@ -672,9 +523,6 @@ def test_healthy_normalization_bit_identical():
 
 
 def test_build_upsert_bit_identical_same_vector():
-    """The same vector normalized via build vs via upsert produces byte-
-    identical resident rows (direct byte-identity, complementing the
-    score-level rebuild test above)."""
     v = _random_cue(seed=88)
 
     built_idx = ExactCosineIndex(embed_dim=EMBED_DIM)
@@ -689,15 +537,7 @@ def test_build_upsert_bit_identical_same_vector():
     assert built_row.tobytes() == upsert_row.tobytes()
 
 
-# ---------------------------------------------------------------------------
-# Thread safety
-# ---------------------------------------------------------------------------
-
-
 def test_thread_safety_writer_upsert_reader_top_k():
-    """One writer thread upserting 200 rows while a reader thread calls top_k
-    in a loop — no exception, every returned list is internally consistent
-    (descending scores, no duplicate ids)."""
     base_rows = _random_rows(50, seed=70)
     idx = ExactCosineIndex(embed_dim=EMBED_DIM)
     idx.build(base_rows)
@@ -746,14 +586,7 @@ def test_thread_safety_writer_upsert_reader_top_k():
     assert len(idx) == 250
 
 
-# ---------------------------------------------------------------------------
-# Purity: no hippo/sqlite/crypto/hnswlib import
-# ---------------------------------------------------------------------------
-
-
 def test_module_imports_no_hippo_or_store_machinery():
-    """Statically assert the module's import list contains no hippo/sqlite/
-    crypto import — the class is pure host-side numpy + stdlib threading."""
     import ast
     import iai_mcp.store._exact_index as mod
 
@@ -772,11 +605,9 @@ def test_module_imports_no_hippo_or_store_machinery():
         assert "hippo" not in name.lower(), f"module imports hippo-adjacent name: {name}"
         assert name not in forbidden, f"module imports forbidden dependency: {name}"
 
-    # No AES/crypto machinery either.
     for name in imported_names:
         assert "crypto" not in name.lower(), f"module imports crypto machinery: {name}"
 
-    # Allowed: numpy + stdlib only.
     allowed_stdlib = {
         "__future__",
         "threading",
@@ -793,16 +624,6 @@ def test_module_imports_no_hippo_or_store_machinery():
 
 
 def test_module_import_does_not_pull_in_hippo_subprocess():
-    """Loading the module FILE directly (bypassing the ``iai_mcp.store``
-    parent package's own ``__init__.py``, which legitimately imports hippo
-    for unrelated store machinery) never touches iai_mcp.hippo or sqlite3.
-
-    This isolates the module's OWN import list from its parent package's —
-    a submodule import always runs the parent package's ``__init__.py``
-    first as an unavoidable consequence of Python import mechanics, so the
-    purity claim under test is about ``_exact_index.py`` itself, loaded via
-    ``importlib.util`` under a throwaway module name with no package context.
-    """
     import subprocess
 
     code = (
@@ -834,17 +655,7 @@ def test_module_import_does_not_pull_in_hippo_subprocess():
     assert "OK" in result.stdout
 
 
-# ---------------------------------------------------------------------------
-# Tie-tolerant comparison helper
-# ---------------------------------------------------------------------------
-
-
 def test_tie_tolerant_comparison_accepts_intra_tie_flip_and_rejects_real_errors():
-    """Exercise `_assert_top_k_tie_tolerant` directly on hand-built (id,
-    score) lists: an intra-tie id-order flip is accepted, a real rank error
-    (a differently-scored id in a slot) is rejected by the positional score
-    check, and a membership change (an id absent from the reference) is
-    rejected by the multiset check."""
     expected = [
         ("a", 0.90),
         ("b", 0.70),
@@ -853,8 +664,6 @@ def test_tie_tolerant_comparison_accepts_intra_tie_flip_and_rejects_real_errors(
         ("e", 0.30),
     ]
 
-    # Case A: adjacent within-tolerance-tied entries (c, d) swapped in
-    # position — accepted.
     intra_tie_flip = [
         ("a", 0.90),
         ("b", 0.70),
@@ -864,7 +673,6 @@ def test_tie_tolerant_comparison_accepts_intra_tie_flip_and_rejects_real_errors(
     ]
     _assert_top_k_tie_tolerant(expected, intra_tie_flip, k=5, cue_seed=0)
 
-    # Case B: a real rank error — two far-apart-scored entries swapped.
     real_rank_error = [
         ("e", 0.30),
         ("b", 0.70),
@@ -875,9 +683,6 @@ def test_tie_tolerant_comparison_accepts_intra_tie_flip_and_rejects_real_errors(
     with pytest.raises(AssertionError):
         _assert_top_k_tie_tolerant(expected, real_rank_error, k=5, cue_seed=0)
 
-    # Case C: a membership change — an id absent from expected, placed at a
-    # within-tolerance score slot so the positional score check alone would
-    # pass.
     membership_error = [
         ("a", 0.90),
         ("b", 0.70),

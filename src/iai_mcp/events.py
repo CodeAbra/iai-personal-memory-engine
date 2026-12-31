@@ -19,10 +19,6 @@ from iai_mcp.crypto import (
 from iai_mcp.store import EVENTS_TABLE, MemoryStore
 from iai_mcp.store._purge_registry import register_store_purge
 
-# Several literals mean "the caller supplied no session id"; a cross-kind join
-# must reject every member of UNATTRIBUTED_SESSION_IDS, since one shared literal
-# cannot distinguish two unrelated callers. Producers keep their own literal --
-# bench/proc_corpus_census.py partitions on "-" specifically.
 UNATTRIBUTED_SESSION_IDS: frozenset[str] = frozenset({"-", "unknown"})
 
 
@@ -51,15 +47,9 @@ TELEMETRY_RGC_WORKER_SUCCESS: str = "rgc_worker_success"
 TELEMETRY_RGC_WORKER_JIT_WARMUP: str = "rgc_worker_jit_warmup"
 TELEMETRY_RGC_WORKER_TIMEOUT: str = "rgc_worker_timeout"
 TELEMETRY_RGC_WORKER_CRASH: str = "rgc_worker_crash"
-# Emitted from save() when the encoded snapshot exceeds 80% of MAX_CACHE_BYTES;
-# rate-limited to one event per generation window.
 TELEMETRY_RGC_SNAPSHOT_NEAR_LIMIT: str = "rgc_snapshot_near_limit"
 TELEMETRY_EMBED_NONFINITE: str = "embed_nonfinite_rejected"
 
-# Emit-then-raise on a genuine fault: rank/role/codec-marker fail-loud
-# signals plus two pipeline fault kinds. A suppressed recursive probe
-# (claim_check) must still surface these -- they never fire on a happy
-# read-only path.
 _FAIL_LOUD_KINDS: frozenset[str] = frozenset({
     TELEMETRY_RANK_DEFICIENCY,
     TELEMETRY_ROLE_SATURATION,
@@ -163,7 +153,7 @@ def write_event(
             buf = get_buffer()
             if buf is not None:
                 buf.trigger_stc(store, kind)
-    except Exception as exc:  # noqa: BLE001 -- STC trigger must never crash write_event
+    except Exception as exc:  # noqa: BLE001
         logging.getLogger(__name__).warning(
             "stc_trigger_failed",
             extra={
@@ -189,7 +179,7 @@ def emit_best_effort(
             return
         write_event(store, kind, data, severity=severity,
                     session_id=session_id, buffered=True)
-    except Exception:  # noqa: BLE001 -- telemetry must never break the caller
+    except Exception:  # noqa: BLE001
         try:
             logging.getLogger(__name__).debug("telemetry_emit_failed %s", kind)
         except Exception:  # noqa: BLE001
@@ -206,7 +196,6 @@ def query_events(
     session_id: str | None = None,
     since_exclusive: bool = False,
 ) -> list[dict]:
-    # Lazy import — avoids a circular at module load between events <-> store/_store.
     from iai_mcp.store._store import _normalize_ts_for_compare
 
     sql_parts: list[str] = [
@@ -225,11 +214,6 @@ def query_events(
         where_parts.append("session_id = ?")
         params.append(session_id)
     if since is not None:
-        # events.ts is always written by write_event via the raw-datetime
-        # default adapter (space-form, full-microsecond TEXT). Normalize the
-        # boundary to T-form then swap separator to match the stored shape,
-        # so lexicographic TEXT compare is correct AND microsecond-precise
-        # (SQLite's datetime() func truncates to second resolution).
         op = ">" if since_exclusive else ">="
         where_parts.append(f"ts {op} ?")
         params.append(_normalize_ts_for_compare(since).replace("T", " "))
@@ -249,7 +233,7 @@ def query_events(
             ad = str(row["id"]).encode("ascii")
             try:
                 raw_data = decrypt_field(raw_data, store._key(), associated_data=ad)
-            except Exception as exc:  # noqa: BLE001 -- AEAD raises bare InvalidTag; one bad row must not fail the query
+            except Exception as exc:  # noqa: BLE001
                 logging.getLogger(__name__).debug("event_decrypt_failed", extra={"id": row["id"], "err": str(exc)[:80]})
                 raw_data = "{}"
         try:

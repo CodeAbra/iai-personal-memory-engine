@@ -1,7 +1,3 @@
-"""Deferred-capture spool encryption: lines encrypt with the store's key
-FILE (never keychain/passphrase — writers run inside editor hooks), keyless
-stores fall back to plaintext, readers accept both wire formats, tampered
-ciphertext degrades to a skipped line, and the AAD constant is pinned."""
 from __future__ import annotations
 
 import json
@@ -138,8 +134,6 @@ def test_decode_defers_ciphertext_without_key(spool_env) -> None:
     import iai_mcp.capture as capture_mod
 
     capture_mod._spool_key_cache.clear()
-    # A missing key is NOT line corruption: the typed error keeps every
-    # advancing reader from walking the file toward permanent failure.
     with pytest.raises(SpoolKeyUnavailable):
         _decode_spool_line(line)
 
@@ -155,7 +149,7 @@ def test_missing_key_defers_live_drain_without_advancing_offset(spool_env) -> No
 
     capture_mod._spool_key_cache.clear()
 
-    class _Store:  # never reached: decode defers before any store use
+    class _Store:
         pass
 
     counts = drain_active_live_captures(_Store(), exclude_session_id="-")
@@ -215,7 +209,6 @@ def test_rotation_recovers_lines_under_a_retained_older_generation(spool_env) ->
     )
 
     gen2 = _secrets.token_bytes(32)
-    # A re-run passes the current key plus every retained prior generation.
     changed = _rotate_one_spool_file(f, [gen1, gen0], gen2)
     assert changed == 2
     lines = f.read_text(encoding="utf-8").splitlines()
@@ -239,8 +232,6 @@ def test_spool_key_resolves_from_home_not_env_store(
     os.chmod(other_key_path, 0o600)
     monkeypatch.setenv("IAI_MCP_STORE", str(other_store))
 
-    # The spool dir is home-fixed, so its key must be too — a hook without
-    # the env and a daemon with it have to agree on one key.
     assert _spool_key() == home_key
 
 
@@ -257,7 +248,6 @@ def test_spool_key_cache_invalidates_on_key_file_change(spool_env) -> None:
     key_path = spool_env / ".crypto.key"
     key_path.write_bytes(new_key)
     os.chmod(key_path, 0o600)
-    # Force a distinct mtime even on coarse filesystems.
     st = key_path.stat()
     os.utime(key_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
@@ -331,8 +321,6 @@ def test_doctor_warns_on_spool_soft_cap(spool_env, monkeypatch) -> None:
 
 
 def test_spool_aad_is_pinned_constant() -> None:
-    # A filename AAD would break the spool's in-place renames
-    # (.processing/.partial/.permanent-failed) — the AAD must stay constant.
     from iai_mcp.capture import _SPOOL_AAD
 
     assert _SPOOL_AAD == b"iai-mcp:deferred-spool:v1"
@@ -418,8 +406,6 @@ def test_torn_ciphertext_tail_blocks_clean_rotation(spool_env) -> None:
     old_key = _plant_key(spool_env)
     spool_dir = spool_env / ".deferred-captures"
     spool_dir.mkdir(parents=True, exist_ok=True)
-    # A crashed writer left only the leading fragment of a ciphertext line —
-    # once the append completes it needs the outgoing generation.
     (spool_dir / "sess.live.jsonl").write_bytes(b"iai:enc:v1:AAAA")
 
     class _Store:

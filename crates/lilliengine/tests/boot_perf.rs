@@ -1,14 +1,3 @@
-//! Regression tests: COUNT(*) and projected scans on a wide-embedding table
-//! must NOT copy row payloads.
-//!
-//! A bare `SELECT COUNT(*) FROM records` must walk leaf-page headers only
-//! (zero full scans, zero payload copies).  A filtered COUNT and a 2-column
-//! projected SELECT must decode only the referenced columns and not pull the
-//! large embedding BLOB into memory for every row.
-//!
-//! `projected_decode_parity` is a permanent correctness fence and must stay
-//! GREEN alongside the rest.
-
 use std::collections::BTreeMap;
 
 use lillibrain::{Store, Value};
@@ -22,15 +11,6 @@ use lilliengine::plan::plan_select;
 use lilliengine::rowcodec::encode_row;
 use tempfile::tempdir;
 
-// ---------------------------------------------------------------------------
-// Wide-embedding fixture
-//
-// Each row carries a multi-KB BLOB in the `embedding` column so a
-// full-payload copy is observably distinct from a key-only walk.  The schema
-// mirrors the real records table (vec_label INTEGER PK AUTOINCREMENT, id,
-// tombstoned_at, embedding_pending, plus the wide embedding BLOB).
-// ---------------------------------------------------------------------------
-
 const DDL_RECORDS: &str = "CREATE TABLE IF NOT EXISTS records ( \
     vec_label        INTEGER PRIMARY KEY AUTOINCREMENT , \
     id               TEXT NOT NULL UNIQUE , \
@@ -39,12 +19,8 @@ const DDL_RECORDS: &str = "CREATE TABLE IF NOT EXISTS records ( \
     embedding_pending INTEGER , \
     embedding        BLOB NOT NULL )";
 
-/// Each synthetic embedding is 1536 bytes (4 * 384 floats, matching the real
-/// production blob size of a 384-d float embedding).
 const EMBEDDING_BYTES: usize = 4 * 384;
 
-/// Number of rows to seed.  Large enough that a full-payload scan is
-/// measurably distinct from a key-only walk; small enough for sub-second CI.
 const N_ROWS: i64 = 2_000;
 
 struct WideFixture {
@@ -67,10 +43,8 @@ impl WideFixture {
 
         store.begin_write().unwrap();
         for k in 1..=N_ROWS {
-            // embedding: deterministic repeating byte pattern for each row
             let byte = (k % 256) as u8;
             let blob = vec![byte; EMBEDDING_BYTES];
-            // tombstoned_at: NULL for even rows, "2024-01-01 00:00:00" for odd
             let tombstoned_at = if k % 2 == 0 {
                 Value::Null
             } else {
@@ -81,7 +55,7 @@ impl WideFixture {
                 Value::Text(format!("id-{k:06}")),
                 Value::Text("episodic".to_string()),
                 tombstoned_at,
-                Value::Int(0), // embedding_pending = 0
+                Value::Int(0),
                 Value::Blob(blob),
             ];
             store
@@ -139,10 +113,6 @@ impl WideFixture {
     }
 }
 
-// ---------------------------------------------------------------------------
-// A bare COUNT(*) must use a key-only walk that never increments
-// full_scan_count().
-// ---------------------------------------------------------------------------
 #[test]
 fn count_star_is_key_only() {
     let f = WideFixture::new();
@@ -164,21 +134,15 @@ fn count_star_is_key_only() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// A filtered COUNT(*) WHERE tombstoned_at IS NULL touches only two narrow
-// columns.  The full embedding BLOB must not be copied for every row.
-// ---------------------------------------------------------------------------
 #[test]
 fn filtered_count_skips_wide_column() {
     let f = WideFixture::new();
 
-    // Reference: count via a full-decode path so we know the expected value.
     let reference = f.run_sql("SELECT COUNT ( * ) FROM records WHERE tombstoned_at IS NULL");
     let expected_count = match reference.rows[0][0].1 {
         Value::Int(n) => n,
         _ => panic!("expected integer count"),
     };
-    // Half the rows have tombstoned_at = NULL (even k), so the count is N_ROWS/2.
     assert_eq!(
         expected_count,
         N_ROWS / 2,
@@ -200,15 +164,10 @@ fn filtered_count_skips_wide_column() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// A 2-column projected SELECT (id, tier) that excludes the large embedding
-// BLOB must not copy the blob for every row.
-// ---------------------------------------------------------------------------
 #[test]
 fn projected_select_skips_wide_column() {
     let f = WideFixture::new();
 
-    // Reference result via full decode.
     let reference = f.run_sql("SELECT id , tier FROM records WHERE tombstoned_at IS NULL");
     let expected_row_count = reference.rows.len();
     assert_eq!(expected_row_count, (N_ROWS / 2) as usize);
@@ -229,13 +188,6 @@ fn projected_select_skips_wide_column() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Correctness fence: column-selective decoding of the narrow columns
-// (id, tier) must return the same values as a full decode of the same
-// columns. The corpus includes a NUL-byte embedding (all-zero row), a
-// maximum-size blob, and an odd-valued tombstoned row so edge cases are
-// exercised.
-// ---------------------------------------------------------------------------
 #[test]
 fn projected_decode_parity() {
     let dir = tempdir().unwrap();
@@ -247,8 +199,6 @@ fn projected_decode_parity() {
     meta.create_table(&store, &mut catalog, &mut root_map, DDL_RECORDS)
         .unwrap();
 
-    // Seed a diverse corpus: NUL bytes, emoji (multi-byte UTF-8), CJK text,
-    // max-size blob, and a tombstoned row so the parity holds across all cases.
     let cases: Vec<(i64, &str, &str, Value, usize)> = vec![
         (1, "id-nul", "episodic", Value::Null, EMBEDDING_BYTES),
         (2, "id-emoji", "semantic", Value::Null, 16),
@@ -279,7 +229,6 @@ fn projected_decode_parity() {
     }
     store.commit().unwrap();
 
-    // Full decode reference: SELECT * returns all columns.
     let full_stmt = parse("SELECT * FROM records").unwrap();
     let full_select = match full_stmt {
         Stmt::Select(s) => s,
@@ -289,7 +238,6 @@ fn projected_decode_parity() {
     let full_rs =
         execute_select(&full_plan, &store, &catalog, &root_map, None, None, None).unwrap();
 
-    // Build a lookup: id -> (tier, tombstoned_at) from the full decode.
     let id_idx = full_rs.columns.iter().position(|c| c == "id").unwrap();
     let tier_idx = full_rs.columns.iter().position(|c| c == "tier").unwrap();
     let tomb_idx = full_rs
@@ -308,7 +256,6 @@ fn projected_decode_parity() {
         full_map.insert(id, (row[tier_idx].1.clone(), row[tomb_idx].1.clone()));
     }
 
-    // Projected decode: SELECT id, tier, tombstoned_at (no embedding).
     let proj_stmt = parse("SELECT id , tier , tombstoned_at FROM records").unwrap();
     let proj_select = match proj_stmt {
         Stmt::Select(s) => s,
@@ -351,19 +298,6 @@ fn projected_decode_parity() {
     }
 }
 
-// ===========================================================================
-// Persisted column-index load/generation-gate contracts
-//
-// A fresh engine open that finds a valid `records.colindex` sidecar loads the
-// persisted column indexes instead of full-scanning the table on the first
-// `col IN (...)` read. The load is gated by a per-table monotonic write
-// generation (meta-persisted, bumped inside every committed DML's transaction
-// scope) plus a row-count and columns-set check, so ANY committed write since
-// the persist — including a same-key in-place UPDATE of an indexed column,
-// which leaves the row count unchanged — discards the stale entry and falls
-// back to the lazy, always-correct rebuild.
-// ===========================================================================
-
 const DDL_EDGES: &str = "CREATE TABLE IF NOT EXISTS edges ( \
     src TEXT NOT NULL , \
     dst TEXT NOT NULL , \
@@ -372,17 +306,12 @@ const DDL_EDGES: &str = "CREATE TABLE IF NOT EXISTS edges ( \
 const DDL_IDX_SRC: &str = "CREATE INDEX idx_edges_src ON edges (src)";
 const DDL_IDX_DST: &str = "CREATE INDEX idx_edges_dst ON edges (dst)";
 
-/// A store directory (not just a file) so the sidecar path (derived from the
-/// store file's parent) is easy to reason about across copy/reopen.
 struct EdgeFixture {
     dir: tempfile::TempDir,
     store_path: std::path::PathBuf,
 }
 
 impl EdgeFixture {
-    /// A fresh store with the `edges` table + `{src, dst}` declared indexes,
-    /// seeded with `n` rows whose `src`/`dst` values are distinct per row so
-    /// every row is independently addressable by a `col IN (...)` probe.
     fn seeded(n: i64) -> EdgeFixture {
         let dir = tempdir().unwrap();
         let store_path = dir.path().join("records.lilli");
@@ -422,8 +351,6 @@ impl EdgeFixture {
     }
 }
 
-/// Query one `src` value's rows via a `col IN (...)` read, returning the
-/// matched `dst` values sorted (order-insensitive comparison).
 fn probe_src(conn: &mut Connection, src: &str) -> Vec<String> {
     let mut cur = conn
         .execute(
@@ -443,20 +370,12 @@ fn probe_src(conn: &mut Connection, src: &str) -> Vec<String> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// persisted_col_index_loads_without_scan
-//
-// Persist, drop, reopen: a `col IN (...)` read — including on a value never
-// queried before the persist — must issue zero full scans and return the
-// same rows as a fresh lazy-built control connection on an unpersisted copy.
-// ---------------------------------------------------------------------------
 #[test]
 fn persisted_col_index_loads_without_scan() {
     let f = EdgeFixture::seeded(50);
 
     {
         let mut conn = f.open();
-        // Build lazily via one representative read, then persist.
         let _ = probe_src(&mut conn, "src-000000");
         conn.persist_col_indexes().unwrap();
     }
@@ -467,8 +386,6 @@ fn persisted_col_index_loads_without_scan() {
 
     let mut loaded = f.open();
     loaded.reset_full_scan_count();
-    // A value NEVER queried before the persist (persist self-builds the WHOLE
-    // table, not just the probed value).
     let held_out = probe_src(&mut loaded, "src-000049");
     assert_eq!(
         loaded.full_scan_count(),
@@ -477,8 +394,6 @@ fn persisted_col_index_loads_without_scan() {
     );
     assert_eq!(held_out, vec!["dst-000049".to_string()]);
 
-    // Cross-check against a fresh lazy-built control connection over an
-    // unpersisted copy of the same store contents.
     let control_dir = tempdir().unwrap();
     std::fs::copy(
         f.dir.path().join("records.lilli"),
@@ -497,13 +412,6 @@ fn persisted_col_index_loads_without_scan() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// stale_generation_discards_and_lazy_rebuilds
-//
-// Persist; INSERT more rows (bumps the write generation); reopen: the read
-// is correct (includes the new rows) and the lazy fallback fired
-// (full_scan_count() > 0) — the stale sidecar was not trusted.
-// ---------------------------------------------------------------------------
 #[test]
 fn stale_generation_discards_and_lazy_rebuilds() {
     let f = EdgeFixture::seeded(20);
@@ -511,7 +419,6 @@ fn stale_generation_discards_and_lazy_rebuilds() {
         let mut conn = f.open();
         let _ = probe_src(&mut conn, "src-000000");
         conn.persist_col_indexes().unwrap();
-        // A committed write AFTER the persist advances the table's generation.
         conn.execute(
             "INSERT INTO edges (src, dst, edge_type) VALUES (?, ?, ?)",
             vec![
@@ -539,13 +446,6 @@ fn stale_generation_discards_and_lazy_rebuilds() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// equal_count_update_discards_sidecar
-//
-// The case a count-only fingerprint would falsely admit: a same-key in-place
-// UPDATE of an indexed column value (row count unchanged). Reopen must NOT
-// return the stale (old-value) posting and must lazily rebuild.
-// ---------------------------------------------------------------------------
 #[test]
 fn equal_count_update_discards_sidecar() {
     let f = EdgeFixture::seeded(10);
@@ -553,11 +453,6 @@ fn equal_count_update_discards_sidecar() {
         let mut conn = f.open();
         let _ = probe_src(&mut conn, "src-000000");
         conn.persist_col_indexes().unwrap();
-        // Same-key in-place UPDATE of an INDEXED column (src) — row count
-        // unchanged, the exact case a count-only gate would falsely admit.
-        // Do the post-persist write on a REOPENED connection (not the
-        // persisting one) so the disk-seeded generation mirror is pinned
-        // rather than reusing the persisting connection's in-memory bump.
     }
     {
         let mut writer = f.open();
@@ -591,13 +486,6 @@ fn equal_count_update_discards_sidecar() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// loaded_then_repersisted_equals_from_tree_rebuild (no-self-seal)
-//
-// A loaded-then-re-persisted sidecar must be equivalent (normalized postings)
-// to one persisted from a pure from-tree rebuild at the same generation — a
-// wrongly-trusted map is never laundered into a freshly-matching stamp.
-// ---------------------------------------------------------------------------
 #[test]
 fn loaded_then_repersisted_equals_from_tree_rebuild() {
     let f = EdgeFixture::seeded(15);
@@ -607,7 +495,6 @@ fn loaded_then_repersisted_equals_from_tree_rebuild() {
         conn.persist_col_indexes().unwrap();
     }
 
-    // Copy A: open (loads the sidecar) -> persist again.
     let dir_a = tempdir().unwrap();
     let path_a = dir_a.path().join("records.lilli");
     std::fs::copy(f.dir.path().join("records.lilli"), &path_a).unwrap();
@@ -617,7 +504,6 @@ fn loaded_then_repersisted_equals_from_tree_rebuild() {
         conn_a.persist_col_indexes().unwrap();
     }
 
-    // Copy B: delete the sidecar -> open (lazy from-tree build) -> persist.
     let dir_b = tempdir().unwrap();
     let path_b = dir_b.path().join("records.lilli");
     std::fs::copy(f.dir.path().join("records.lilli"), &path_b).unwrap();
@@ -631,8 +517,6 @@ fn loaded_then_repersisted_equals_from_tree_rebuild() {
     assert_envelopes_equal(&envelope_a, &envelope_b);
 }
 
-/// Decode a persisted-envelope file into a normalized, comparable shape:
-/// per-table (generation, row_count, sorted columns, sorted postings).
 fn decode_envelope(
     path: &std::path::Path,
 ) -> Vec<(
@@ -691,13 +575,6 @@ fn assert_envelopes_equal(
     );
 }
 
-// ---------------------------------------------------------------------------
-// read_only_open_loads_sidecar
-//
-// open_read_only routes through the same from_store load seam: a RO
-// connection over a persisted store loads-not-rebuilds for free, and never
-// writes the sidecar itself.
-// ---------------------------------------------------------------------------
 #[test]
 fn read_only_open_loads_sidecar() {
     let f = EdgeFixture::seeded(12);
@@ -719,8 +596,6 @@ fn read_only_open_loads_sidecar() {
          with zero full scans"
     );
 
-    // persist_col_indexes on the RO connection must not create/modify the file:
-    // a read-only mount is a bypass-safe no-op (Ok, untouched file), not an error.
     let result = ro.persist_col_indexes();
     assert!(
         result.is_ok(),
@@ -733,12 +608,6 @@ fn read_only_open_loads_sidecar() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// garbage_sidecar_falls_back_lazily
-//
-// A torn/garbage sidecar file must be treated as absent: no error at open,
-// correct results, and the lazy fallback fires (full_scan_count() > 0).
-// ---------------------------------------------------------------------------
 #[test]
 fn garbage_sidecar_falls_back_lazily() {
     let f = EdgeFixture::seeded(8);
@@ -763,12 +632,6 @@ fn garbage_sidecar_falls_back_lazily() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// persist_refuses_inside_open_transaction
-//
-// persist_col_indexes must err when called inside an open outer transaction
-// (persist only committed state); the on-disk sidecar must be unchanged.
-// ---------------------------------------------------------------------------
 #[test]
 fn persist_refuses_inside_open_transaction() {
     let f = EdgeFixture::seeded(5);
@@ -786,12 +649,6 @@ fn persist_refuses_inside_open_transaction() {
     conn.execute("ROLLBACK", vec![]).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// cbor_map_shape_round_trip
-//
-// The envelope containing a HashMap with (String, String) tuple keys must
-// round-trip byte-stably through ciborium.
-// ---------------------------------------------------------------------------
 #[test]
 fn cbor_map_shape_round_trip() {
     let f = EdgeFixture::seeded(6);
@@ -813,14 +670,11 @@ fn cbor_map_shape_round_trip() {
         !edges_table.index.map_is_empty(),
         "the edges ColIndex map must be populated"
     );
-    // edges keys on its composite PK, not an `id` column, so its persisted
-    // id-index stays the unbuilt placeholder (the load path skips it).
     assert!(
         !edges_table.id_index.is_built(),
         "the edges table has no id column to index"
     );
 
-    // Re-encode and re-decode to confirm the round trip is stable.
     let mut reencoded = Vec::new();
     ciborium::ser::into_writer(&envelope, &mut reencoded).unwrap();
     let redecoded: lilliengine::conn::PersistedColIndexes =
@@ -828,16 +682,6 @@ fn cbor_map_shape_round_trip() {
     assert_eq!(redecoded.tables.len(), envelope.tables.len());
 }
 
-// ---------------------------------------------------------------------------
-// persisted_id_index_serves_warm_boot_without_scan
-//
-// The id→row-key index rides the same sidecar under the same write-generation
-// fingerprint as the ColIndex. After persist + reopen, a `WHERE id = ?` read
-// AND update must resolve by the loaded id map with zero full scans — the
-// first `id = ?` lookup after a cold boot otherwise pays a whole-table
-// ensure_built scan to build the map. A cold (unpersisted) control still pays
-// that build scan, proving the sidecar is what removes it.
-// ---------------------------------------------------------------------------
 #[test]
 fn persisted_id_index_serves_warm_boot_without_scan() {
     const DDL_R: &str = "CREATE TABLE IF NOT EXISTS records ( \
@@ -868,13 +712,10 @@ fn persisted_id_index_serves_warm_boot_without_scan() {
             seq,
         )
         .unwrap();
-        // Persist self-builds the whole id-index (no representative read needed).
         conn.persist_col_indexes().unwrap();
     }
     assert!(sidecar.exists(), "persist must create the sidecar");
 
-    // --- WARM: reopen (loads the sidecar), then a WHERE id = ? update must be
-    //     scan-free (the loaded id map serves the point lookup). ---
     {
         let mut warm = Connection::open(store_path.to_str().unwrap(), 0).unwrap();
         warm.reset_full_scan_count();
@@ -892,18 +733,10 @@ fn persisted_id_index_serves_warm_boot_without_scan() {
         );
     }
 
-    // --- COLD control: an unpersisted copy pays the ensure_built build scan on
-    //     its first id = ? lookup, proving the sidecar is what removes it. ---
     {
         let cold_dir = tempdir().unwrap();
         let cold_path = cold_dir.path().join("records.lilli");
         std::fs::copy(&store_path, &cold_path).unwrap();
-        // no sidecar copied → lazy build path. The build's whole-table walk
-        // is not a counted "full scan" (the old >=1 assertion actually
-        // measured the colgen first-touch meta scan, which the replay-time
-        // mirror seeding removed), so the control asserts the direct signal:
-        // without a sidecar no built index exists before the first id
-        // lookup, and the lookup builds it.
         let mut cold = Connection::open(cold_path.to_str().unwrap(), 0).unwrap();
         assert!(
             !cold.id_index_ready("records"),
@@ -923,13 +756,6 @@ fn persisted_id_index_serves_warm_boot_without_scan() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// persisted_ordered_index_loads_built
-//
-// Build the ORDER BY index lazily via one ordered read, persist, reopen: the
-// fresh connection must hold the ordered index pre-built (no population scan)
-// and serve the same rows as the connection that built it.
-// ---------------------------------------------------------------------------
 #[test]
 fn persisted_ordered_index_loads_built() {
     fn probe_ordered(conn: &mut Connection) -> Vec<String> {

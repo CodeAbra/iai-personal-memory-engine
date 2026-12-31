@@ -149,11 +149,6 @@ def test_reembed_table_swap_and_dimension_metadata_are_atomic(tmp_path, monkeypa
     store = _fresh_store(tmp_path, 384, monkeypatch)
     _seed_records(store, _DimEmbedder(384), n=2)
 
-    # Both storage-driver connection wrappers reject instance-attribute
-    # assignment on `execute` (delegate to a read-only-attribute driver
-    # object); patch the wrapper CLASS instead, which class-level setattr
-    # reaches directly, and delegate every non-matching statement to the
-    # original bound method unchanged.
     conn_cls = type(store.db._conn)
     _orig_execute = conn_cls.execute
 
@@ -201,7 +196,7 @@ def test_reopen_rebuilds_stale_hnsw_after_dimension_migration(tmp_path, monkeypa
     from iai_mcp.migrate import migrate_reembed_to_current_dim
 
     migrate_reembed_to_current_dim(store, target)
-    store.db.close()  # persists the still-live pre-restart 384d HNSW buffer
+    store.db.close()
 
     from iai_mcp.store import MemoryStore
 

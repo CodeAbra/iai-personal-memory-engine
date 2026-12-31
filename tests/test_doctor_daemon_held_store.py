@@ -14,10 +14,6 @@ def _raise_lock_held(*_a, **_kw):
 
 
 def test_f_warns_on_lock_held_on_direct_shared_open(monkeypatch, tmp_path) -> None:
-    """A SHARED read-only open coexists with the daemon's steady-state
-    SHARED lock, so reaching a lock error on it means something unexpected
-    holds the store exclusively -- a real WARN, never the old blind
-    "held by the live daemon -- normal" PASS."""
     import iai_mcp.store as _store_mod
 
     (tmp_path / "hippo").mkdir(parents=True)
@@ -60,8 +56,6 @@ def test_f_warns_on_sqlite_database_locked_on_direct_shared_open(
 def test_f_still_fails_on_real_open_error_daemon_down(monkeypatch, tmp_path) -> None:
     import iai_mcp.store as _store_mod
 
-    # The open-error scenario requires an EXISTING store file — an
-    # absent store now short-circuits to the no-store WARN row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -82,8 +76,6 @@ def test_f_still_fails_on_real_open_error_daemon_down(monkeypatch, tmp_path) -> 
 def test_f_still_fails_on_other_operational_error(monkeypatch, tmp_path) -> None:
     import iai_mcp.store as _store_mod
 
-    # The open-error scenario requires an EXISTING store file — an
-    # absent store now short-circuits to the no-store WARN row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -101,8 +93,6 @@ def test_f_still_fails_on_other_operational_error(monkeypatch, tmp_path) -> None
 
 
 def test_t_benign_when_daemon_holds_store(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -120,8 +110,6 @@ def test_t_benign_when_daemon_holds_store(monkeypatch, tmp_path) -> None:
 
 
 def test_t_benign_on_lock_held_during_events_query(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -139,8 +127,6 @@ def test_t_benign_on_lock_held_during_events_query(monkeypatch, tmp_path) -> Non
 
 
 def test_t_still_warns_on_genuine_query_failure(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -162,8 +148,6 @@ def test_t_still_warns_on_genuine_query_failure(monkeypatch, tmp_path) -> None:
 
 
 def test_u_benign_when_daemon_holds_store(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -181,8 +165,6 @@ def test_u_benign_when_daemon_holds_store(monkeypatch, tmp_path) -> None:
 
 
 def test_u_benign_on_lock_held_during_events_query(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -200,8 +182,6 @@ def test_u_benign_on_lock_held_during_events_query(monkeypatch, tmp_path) -> Non
 
 
 def test_u_still_warns_on_genuine_query_failure(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))

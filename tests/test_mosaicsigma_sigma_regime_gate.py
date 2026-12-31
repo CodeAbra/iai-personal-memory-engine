@@ -113,7 +113,7 @@ def test_sigma_regime_matches_baseline_on_mandatory_6_plus_optional_live(
     regime_ours = classify_regime(mg.node_count(), sigma_ours)
     regime_oracle = classify_regime(mg.node_count(), sigma_oracle_live)
     assert regime_ours == regime_oracle, (
-        f"GRAPH-03 regime equality violation for {fixture_name}: "
+        f"regime equality violation for {fixture_name}: "
         f"ours regime={regime_ours} sigma_ours={sigma_ours:.4f} "
         f"oracle regime={regime_oracle} sigma_oracle_live={sigma_oracle_live:.4f} "
         f"(fixture historical sigma was {fx.get('sigma')}; this is documented "
@@ -180,7 +180,7 @@ def test_main_install_does_not_load_networkx() -> None:
         "import iai_mcp; "  # noqa: F401
         "assert 'networkx' not in sys.modules, "
         "'iai_mcp top-level import triggered a networkx load -- "
-        "GRAPH-01 eviction invariant violated'"
+        "networkx eviction invariant violated'"
     )
     result = subprocess.run(
         [sys.executable, "-c", check_script],
@@ -190,7 +190,7 @@ def test_main_install_does_not_load_networkx() -> None:
     )
     assert result.returncode == 0, (
         "iai_mcp top-level import triggered a networkx load -- "
-        "GRAPH-01 eviction invariant violated. networkx must remain in "
+        "networkx eviction invariant violated. networkx must remain in "
         "[dev] extras only and be lazy-imported by MemoryGraph.__init__. "
         f"stderr: {result.stderr.decode(errors='replace')[:500]}"
     )

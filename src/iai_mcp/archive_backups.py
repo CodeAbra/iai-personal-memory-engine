@@ -33,7 +33,7 @@ def archive_stuck_backups(
             archive_dir.chmod(0o700)
         except OSError:
             log.warning("archive_stuck_backups: chmod failed for %s", archive_dir)
-    except Exception:  # noqa: BLE001 -- top-level fail-safe
+    except Exception:  # noqa: BLE001
         log.warning("archive_stuck_backups: setup failed", exc_info=True)
         return counts
 
@@ -50,7 +50,7 @@ def archive_stuck_backups(
                 continue
             shutil.move(str(src), str(dst))
             counts["moved"] += 1
-        except Exception:  # noqa: BLE001 -- per-file fail-safe
+        except Exception:  # noqa: BLE001
             log.warning(
                 "archive_stuck_backups: failed to archive %s", src, exc_info=True
             )

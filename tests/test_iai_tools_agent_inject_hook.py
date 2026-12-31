@@ -1,9 +1,3 @@
-"""Table-driven behavior coverage for the iai-tools-agent-inject PreToolUse hook.
-
-Field detection scans an ORDERED candidate-key list -- prompt, request,
-objective, question, query, task -- and injects into the FIRST key the
-payload actually has. Every row hard-codes the exact stdin payload.
-"""
 from __future__ import annotations
 
 import json
@@ -69,13 +63,10 @@ def _assert_injected(proc: subprocess.CompletedProcess, field: str, orig_value: 
     return updated
 
 
-# --- Ordered candidate-key field detection ------------------------------
-
 @pytestmark_skip_win
 def test_prompt_key_injected():
     proc = _run_hook({"tool_name": "Task", "tool_input": {"prompt": "do X", "subagent_type": "foo"}})
     updated = _assert_injected(proc, "prompt", "do X")
-    # other keys survive untouched
     assert updated["subagent_type"] == "foo", updated
 
 
@@ -89,7 +80,6 @@ def test_non_prompt_candidate_key_injected_when_prompt_absent():
 def test_earlier_ordered_key_wins_when_multiple_present():
     proc = _run_hook({"tool_name": "Task", "tool_input": {"prompt": "P", "request": "R"}})
     updated = _assert_injected(proc, "prompt", "P")
-    # non-matched sibling key is untouched
     assert updated["request"] == "R", updated
 
 
@@ -99,8 +89,6 @@ def test_each_remaining_candidate_key_supported(field):
     proc = _run_hook({"tool_name": "Task", "tool_input": {field: "value"}})
     _assert_injected(proc, field, "value")
 
-
-# --- Fail-open guards -----------------------------------------------------
 
 @pytestmark_skip_win
 def test_no_candidate_key_present_fails_open():
@@ -155,8 +143,6 @@ def test_fail_open_on_missing_jq(tmp_path):
     )
     _assert_allow_no_op(proc)
 
-
-# --- Neutral wording: no evasion/bypass framing ---------------------------
 
 _FORBIDDEN_FRAMING = (
     "ev" + "asion",

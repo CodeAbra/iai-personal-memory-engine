@@ -24,9 +24,6 @@ def step_dream_decay(
     except (OSError, ValueError, RuntimeError, StoreError, AttributeError) as exc:
         logger.debug("non-critical plasticity_gain load failed: %s", exc)
 
-    # Deferral between chunks reuses the standard bookkeeping; committed
-    # chunks stay applied (their edges carry a fresh updated_at, so the
-    # resumed run skips them via the grace window — restart-idempotent).
     def _defer(chunk_no: int) -> bool:
         return self._check_interrupt(
             SleepStep.DREAM_DECAY, chunk_no, interrupt_check,

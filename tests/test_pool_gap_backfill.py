@@ -1,13 +1,3 @@
-"""Direct unit coverage for `_recall_core`'s pool-gap backfill: the
-best-effort fetch that resolves a graph pool member whose node has an
-embedding but has not yet received its "surface" payload merge -- the
-exact split a concurrent reader can observe between
-`_make_graph_sync_hook`'s `add_node` and `set_node_payload` calls against
-a shared, warm graph. Confirmed unreachable via the sole production
-dispatch call path (which always builds a fresh, atomically-populated
-graph), but reachable by any direct `_recall_core`/`recall_for_response`
-caller wired to a shared graph -- exactly what this file exercises.
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -36,10 +26,6 @@ def _build_base_store(tmp_path: Path, embedder: _BenchEmbedder, n: int = 8) -> M
 
 
 def test_pool_gap_backfill_serves_split_write_node_bounded(tmp_path):
-    """A node whose graph payload carries an embedding but no "surface" key
-    is still resolved and served, via exactly one bounded
-    store.get_batch call -- proving the backfill fires and stays capped on
-    the real split-write shape, not just in the synthetic-pool test below."""
     embedder = _BenchEmbedder(base_seed=0, dim=384)
     store = _build_base_store(tmp_path, embedder)
     graph, assignment, rich_club = build_runtime_graph(store)
@@ -50,9 +36,6 @@ def test_pool_gap_backfill_serves_split_write_node_bounded(tmp_path):
     flush_record_buffer(store)
     flush_edge_buffer(store)
 
-    # Split-write: only the embedding half of _make_graph_sync_hook's pair
-    # fires here -- set_node_payload (the "surface" merge) never runs,
-    # mirroring the exact gap a concurrent reader of a warm bundle can see.
     graph.add_node(target_rec.id, community_id=None, embedding=target_rec.embedding)
     assert "surface" not in graph.get_payload(target_rec.id)
 
@@ -91,9 +74,6 @@ def test_pool_gap_backfill_serves_split_write_node_bounded(tmp_path):
 
 
 def test_pool_gap_backfill_truncates_oversized_gap(tmp_path, monkeypatch):
-    """The backfill batch stays capped even when the pool-vs-cache gap
-    itself is far larger than the cap -- proves the slice bound directly,
-    independent of whether any individual id happens to resolve."""
     embedder = _BenchEmbedder(base_seed=1, dim=384)
     store = _build_base_store(tmp_path, embedder)
     graph, assignment, rich_club = build_runtime_graph(store)

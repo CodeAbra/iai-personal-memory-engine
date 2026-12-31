@@ -1,21 +1,3 @@
-"""Salvage torn .permanent-failed-*.jsonl files.
-
-When ``write_deferred_captures`` wrote directly to its final ``.jsonl``
-path (before the atomic ``.tmp`` + ``os.replace`` fix), a concurrent drain
-could claim a half-streamed file, fail to parse mid-record, and ultimately
-walk the file through ``.failed-attempt-N`` → ``.permanent-failed-*``,
-quarantining real captures that were merely interrupted.
-
-This recovery migration walks each ``.permanent-failed-*.jsonl`` file,
-trims it to the last newline-terminated record, re-deferres the
-salvageable prefix into ``.deferred-captures/`` for normal drain, and
-moves the original to ``.deferred-captures/.quarantine/`` so the operator
-can inspect it.
-
-Soft-recovery only: the original file is preserved verbatim under
-``.quarantine/``; nothing is hard-deleted. Idempotent — a second run
-finds no torn files to salvage and does no work.
-"""
 from __future__ import annotations
 
 import logging
@@ -34,7 +16,6 @@ def _salvage_one(
     *,
     dry_run: bool,
 ) -> tuple[int, int]:
-    """Return (salvaged_records, dropped_bytes) for a single file."""
     try:
         raw = src.read_bytes()
     except OSError as exc:
@@ -102,11 +83,6 @@ def migrate_salvage_torn_permanent_failed(
     deferred_dir: Path | None = None,
     dry_run: bool = False,
 ) -> dict:
-    """Salvage torn ``.permanent-failed-*.jsonl`` files.
-
-    Returns a dict with keys: files_salvaged, records_salvaged,
-    bytes_dropped, dry_run.
-    """
     if deferred_dir is None:
         deferred_dir = Path.home() / ".iai-mcp" / ".deferred-captures"
     deferred_dir = Path(deferred_dir)

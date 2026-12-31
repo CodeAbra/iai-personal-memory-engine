@@ -1,14 +1,3 @@
-"""Every rank term must be provably ALIVE on production-shaped input.
-
-A formula term that cannot move any live ranking is silent dead weight
-in the signal budget. Each test builds a minimal pair where exactly one
-signal differs and asserts the gap is a material fraction of that term's
-expected contribution — bare ordering would pass on float noise.
-
-Spread-activation liveness is exercised by test_full_recall_spread_profile
-(it needs the entity-anchor provenance pipeline); community liveness by
-the reason test in test_rank_score_honesty.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -33,8 +22,6 @@ def _unit(i: int) -> list[float]:
 
 
 def _build(tmp_path, specs: list[dict]):
-    """Insert records exactly as specified — embeddings chosen BEFORE
-    insert, one graph build, no post-hoc mutation of the pool."""
     store = MemoryStore(path=tmp_path / "store")
     recs: list[MemoryRecord] = []
     now = datetime.now(timezone.utc)
@@ -108,8 +95,6 @@ def test_aaak_is_alive(tmp_path):
         {"vec": CUE_VEC, "text": "plain twin"},
     ] + [{"vec": _unit(i)} for i in range(1, 5)]
     recs, scores, _, _ = _scores(tmp_path, specs)
-    # Anchor overlap: cue {liveness, probe} vs entity {liveness} = 0.5
-    # Jaccard; the gap must be a material fraction of W_AAAK * 0.5 = 0.15.
     assert scores[recs[0].id] - scores[recs[1].id] > 0.1, (
         "an entity anchor matching the cue must lift an otherwise "
         f"identical record by ~W_AAAK*overlap; gap "
@@ -119,9 +104,6 @@ def test_aaak_is_alive(tmp_path):
 
 
 def test_degree_is_alive_when_cosine_discriminates(tmp_path):
-    # A discriminating pool: distinct real similarities, head spread far
-    # above the flat-cosine guard, plus one identical-embedding pair that
-    # differs only in earned connectivity.
     rng = np.random.default_rng(3)
     shared = np.asarray(CUE_VEC) + rng.normal(scale=0.05, size=EMBED_DIM)
     shared = (shared / np.linalg.norm(shared)).tolist()
@@ -142,8 +124,6 @@ def test_degree_is_alive_when_cosine_discriminates(tmp_path):
         cue="liveness probe", session_id="s-live-deg",
     )
     scores = {h.record_id: h.score for h in result.scored_hits}
-    # The hub's deg_norm is ~1.0 vs the leaf's 0.0; the gap must be a
-    # material fraction of the degree weight (0.1 before literal scaling).
     assert scores[recs[0].id] - scores[recs[1].id] > 0.05, (
         "with cosine discriminating, earned connectivity must still lift "
         f"an otherwise identical record; gap "
@@ -158,7 +138,6 @@ def test_age_is_alive(tmp_path):
         {"vec": CUE_VEC, "text": "old twin", "created_at": old_ts},
     ] + [{"vec": _unit(i)} for i in range(1, 5)]
     recs, scores, _, _ = _scores(tmp_path, specs)
-    # A 400-day-old record pays the full age penalty W_AGE * 1.0 = 0.05.
     assert scores[recs[0].id] - scores[recs[1].id] > 0.03, (
         "an old record must pay a material age penalty against a fresh "
         f"twin; gap {scores[recs[0].id] - scores[recs[1].id]:.4f}"

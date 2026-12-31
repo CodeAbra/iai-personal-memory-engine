@@ -1,14 +1,3 @@
-"""Priming cache: what usually comes next, read from `_hippo_meta`.
-
-Built nightly from `proc_transitions` (PK src,dst,source) into one encrypted
-blob with two sub-dicts -- `seed_to_chunks` (record_id -> list[chunk_id],
-LIST because one src can start several transitions) and `chunk_members`
-(chunk_id -> [src, dst]). Tombstoned chunks are excluded by construction --
-build() filters against the records table's tombstoned_at column, never
-priming toward a dead chunk. Cached as a per-store-instance attribute; the
-blob changes at most nightly, so per-store-generation lifetime is correct.
-`invalidate(store)` forces a re-read after a persist.
-"""
 from __future__ import annotations
 
 import json
@@ -28,10 +17,6 @@ _CACHE_ATTR: str = "_prime_cache"
 
 
 def _dead_chunk_ids(db: Any, chunk_ids: set[str]) -> set[str]:
-    """chunk_ids whose records row is tombstoned -- the same liveness
-    predicate chunk.py's _live_transition_chunk_id uses (tombstoned_at IS
-    NULL means live). Chunked IN-windows, no MIN() in SELECT: both drivers.
-    """
     dead: set[str] = set()
     ordered = sorted(chunk_ids)
     for start in range(0, len(ordered), 400):
@@ -109,9 +94,7 @@ def load(store: Any) -> dict[str, dict]:
 
 
 def _load_uncached(store: Any) -> dict[str, dict]:
-    # Boot-warmup calls this -- like retrieval_weight_cache.load(), it must
-    # never raise. The whole read (raw DB fetch included, not just
-    # decrypt/parse) is inside the guard.
+    # Boot-warmup calls this -- like retrieval_weight_cache.load(), it must never raise.
     try:
         db = _hippo_db(store)
         if db is None:
@@ -131,8 +114,6 @@ def _load_uncached(store: Any) -> dict[str, dict]:
                 value, store._key(), associated_data=PRIME_CACHE_AAD,
             )
         except (InvalidTag, ValueError, CryptoKeyError):
-            # Fail-safe: never overwrite ciphertext this process cannot open
-            # -- a miss here is silent, not destructive.
             return {}
         try:
             payload = json.loads(plaintext)
@@ -142,7 +123,7 @@ def _load_uncached(store: Any) -> dict[str, dict]:
             "seed_to_chunks": payload.get("seed_to_chunks", {}),
             "chunk_members": payload.get("chunk_members", {}),
         }
-    except Exception:  # noqa: BLE001 -- the recall boot path must never raise on this read
+    except Exception:  # noqa: BLE001
         return {}
 
 

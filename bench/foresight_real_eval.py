@@ -1,17 +1,3 @@
-"""Foresight precision/recall over the labelled real-thread fixture.
-
-Replays every labelled cue as a live conversational turn against a read-only
-COPY of the operator's own store and scores what the next-turn pack would
-have injected. Two numbers matter:
-
-- pack-hit-rate: cues whose pack contains at least one labelled relevant
-  record (the anticipation found the thread);
-- labelled-precision: of the injected items, how many are labelled relevant
-  for their cue (labels are not exhaustive, so this is a floor, reported
-  for trend, not gated).
-
-Run: .venv/bin/python bench/foresight_real_eval.py
-"""
 from __future__ import annotations
 
 import json
@@ -44,7 +30,6 @@ def run_eval(copy_root: "Path | None" = None) -> dict:
     if copy_root is None:
         prepared = os.environ.get("IAI_MCP_FORESIGHT_EVAL_STORE")
         if prepared:
-            # A pre-copied store (made outside any HOME-sandboxed context).
             copy_root = Path(prepared).expanduser()
         else:
             copy_root = Path(tempfile.mkdtemp(prefix="foresight-eval-"))

@@ -1,5 +1,3 @@
-"""Proves serve() never touches the POSIX transport on the Windows branch."""
-
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +10,6 @@ def test_serve_does_not_touch_start_unix_server_on_windows(monkeypatch):
     from iai_mcp.socket_server import SocketServer
 
     monkeypatch.setattr(ipc_mod, "IS_WINDOWS", True)
-    # If any code path still references this attribute, it fails loudly.
     monkeypatch.delattr(asyncio, "start_unix_server", raising=False)
 
     called = {}

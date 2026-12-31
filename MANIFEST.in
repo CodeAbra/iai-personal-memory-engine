@@ -1,12 +1,16 @@
-recursive-include rust *.rs *.toml *.lock
-recursive-include rust/iai_mcp_native/src *
-recursive-include rust/iai_mcp_embed_core/src *
-recursive-include rust/iai_mcp_graph_core/src *
+# Rust workspace: building from the source archive needs all of it
+include Cargo.toml
+include Cargo.lock
+include rust-toolchain.toml
+recursive-include rust *.rs *.toml
+recursive-include crates *.rs *.toml
+# compiled into the native extension
+include fixtures/golden/hdc/projection.bin
 
-# Type stubs for the native extension — staged beside the compiled .so at wheel time
+# Type stubs, staged beside the compiled extension in the wheel
 include rust/iai_mcp_native/iai_mcp_native/*.pyi
 include rust/iai_mcp_native/iai_mcp_native/py.typed
-# Flat stubs beside where an editable-install flat extension resolves
+# The same stubs for an editable install
 include src/iai_mcp_native.pyi
 include src/embed.pyi
 include src/graph.pyi
@@ -15,10 +19,12 @@ include src/py.typed
 # Deploy files: launchd plist, systemd unit, hook scripts
 recursive-include src/iai_mcp/_deploy *
 
-# TS wrapper source — so an sdist-to-wheel rebuild can compile the wrapper
+# MCP wrapper source, compiled while the wheel is built
 recursive-include mcp-wrapper/src *
 include mcp-wrapper/package.json
 include mcp-wrapper/package-lock.json
 include mcp-wrapper/tsconfig.json
 prune mcp-wrapper/node_modules
 prune mcp-wrapper/dist
+
+prune tests

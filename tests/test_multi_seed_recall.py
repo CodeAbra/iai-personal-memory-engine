@@ -1,13 +1,3 @@
-"""Exercise for multi-seed widening.
-
-``_pick_seeds`` stays a fixed cosine+centrality blend (n=3); the recall path
-unconditionally unions additional seed ids from ``fts_hits`` (an
-exact-substring match already computed for ranking) into the seed set,
-capped at ``MULTI_SEED_CAP``, unless ``IAI_MCP_MULTI_SEED_OFF=true``.
-
-Dual-driver: every test parametrizes ``LILLI_STORAGE_DRIVER`` since each
-dispatch exercises a real ``MemoryStore`` insert + recall round-trip.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -22,7 +12,7 @@ from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import MemoryRecord
 from tests._helpers import stub_embedder_for_store
 
-_DIM = 16  # small synthetic dim; avoids loading the Rust embedder
+_DIM = 16
 
 
 @pytest.fixture(autouse=True)
@@ -63,8 +53,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder — a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -79,7 +67,6 @@ def _seeded_vec(seed: int) -> list[float]:
 
 
 def _orthogonal_vec(seed: int) -> list[float]:
-    """A unit vector with near-zero cosine similarity to _seeded_vec(seed)."""
     rng = np.random.default_rng(seed + 9000)
     v = rng.random(_DIM).astype(np.float32) - 0.5
     return (v / np.linalg.norm(v)).tolist()
@@ -140,8 +127,6 @@ _FTS_MARKER = "zzz-exact-substring-marker-zzz"
 
 
 def _mild_cosine_vec(cue_vec: list[float], seed: int, weight: float = 0.3) -> list[float]:
-    """A vector with SOME cosine similarity to cue_vec -- dominates the
-    cosine+centrality seed blend without being an exact match."""
     rng = np.random.default_rng(seed)
     noise = rng.random(_DIM).astype(np.float32) - 0.5
     v = np.array(cue_vec, dtype=np.float32) * weight + noise * (1.0 - weight)
@@ -150,20 +135,11 @@ def _mild_cosine_vec(cue_vec: list[float], seed: int, weight: float = 0.3) -> li
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_fts_hit_promoted_to_seed(driver, _make_store, monkeypatch):
-    """An fts_hits id (exact substring match, near-zero cosine to the cue,
-    NOT among the base-3 cosine+centrality seeds) MUST be promoted into the
-    seed set — observable via activation_trace (union of seed_ids and their
-    2-hop spread)."""
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     store = _make_store(driver)
     cue_vec = _seeded_vec(41)
-    # fts_hits matches when the WHOLE cue text is a substring of a record's
-    # literal_surface — so the cue itself must be the marker, contained
-    # verbatim inside the target record's surface.
     cue_text = _FTS_MARKER
 
-    # The fts target: near-zero cosine to the cue (orthogonal), so the base
-    # cosine+centrality blend does NOT naturally pick it as one of the top 3.
     fts_id = uuid4()
     fts_rec = _make_rec(fts_id, f"contains {_FTS_MARKER} verbatim", _orthogonal_vec(41))
     store.insert(fts_rec)
@@ -188,8 +164,6 @@ def test_fts_hit_promoted_to_seed(driver, _make_store, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_multi_seed_off_toggle_disables_promotion(driver, _make_store, monkeypatch):
-    """IAI_MCP_MULTI_SEED_OFF=true disables the fts_hits promotion and its
-    trace mark, even on the same fixture that promotes by default."""
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     monkeypatch.setenv("IAI_MCP_MULTI_SEED_OFF", "true")
     store = _make_store(driver)
@@ -217,12 +191,10 @@ def test_multi_seed_off_toggle_disables_promotion(driver, _make_store, monkeypat
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_seed_count_never_exceeds_multi_seed_cap(driver, _make_store, monkeypatch):
-    """Even with many fts_hits candidates, the total seed count post-union
-    must never exceed MULTI_SEED_CAP."""
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     store = _make_store(driver)
     cue_vec = _seeded_vec(61)
-    cue_text = _FTS_MARKER  # fts_hits matches when the cue is a substring of the surface
+    cue_text = _FTS_MARKER
 
     fts_ids = []
     for i in range(10):
@@ -256,12 +228,10 @@ def test_seed_count_never_exceeds_multi_seed_cap(driver, _make_store, monkeypatc
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_no_new_store_calls_from_multi_seed_widen(driver, _make_store, monkeypatch):
-    """The fts_hits union reuses ids already resident in the pool/records
-    cache — it must not trigger any new store round trip."""
     monkeypatch.setenv("IAI_MCP_RECALL_TRACE", "1")
     store = _make_store(driver)
     cue_vec = _seeded_vec(71)
-    cue_text = _FTS_MARKER  # fts_hits matches when the cue is a substring of the surface
+    cue_text = _FTS_MARKER
 
     fts_id = uuid4()
     store.insert(_make_rec(fts_id, f"contains {_FTS_MARKER} verbatim", _orthogonal_vec(71)))
@@ -285,10 +255,4 @@ def test_no_new_store_calls_from_multi_seed_widen(driver, _make_store, monkeypat
     resp = _dispatch_recall(store, cue_vec, cue_text)
     marks = {name for name, _ms in resp.get("_recall_trace_ms", [])}
     assert "multi_seed" in marks
-    # get_batch may legitimately be called for anti-hits/pool fallback, but the
-    # multi-seed union itself (a pure id_to_idx lookup) must not add an extra
-    # per-seed store round trip. This is a smoke bound, not a strict zero.
-    # One additional bounded call backfills session_id/captured_at on any
-    # graph/rank-view-sourced finalist (anti-hit or hit); it is O(finalists),
-    # never O(seeds) or O(candidate pool).
     assert calls["n"] <= 4

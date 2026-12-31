@@ -1,12 +1,3 @@
-"""End-to-end round-trip: a REAL `iai_tools_execd` daemon, spawned by
-`tools_exec_client`, driven through its public `run`/`fetch` API.
-
-On the local dev box this exercises the AF_UNIX path (proving the harness
-end-to-end); on windows-latest CI the exact same test exercises the
-TCP-loopback + mandatory token-handshake path -- the platform branch lives
-entirely inside `tools_exec_client`/`iai_tools_execd`, not in this test.
-"""
-
 from __future__ import annotations
 
 import os
@@ -19,9 +10,6 @@ import pytest
 
 
 def _e2e_execd_bin() -> str:
-    """Resolves the real `iai_tools_execd` binary via the env override only
-    -- never an un-suffixed path guess, which would silently self-skip on
-    Windows and leave a "green" job that never actually ran anything."""
     env = os.environ.get("IAI_TOOLS_EXECD_BIN")
     if not env:
         pytest.skip(
@@ -38,12 +26,6 @@ _TEST_IDLE_SECS = 1.0
 @pytest.fixture
 def e2e_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "iai-tools-root"
-    # AF_UNIX's sun_path is capped at ~104 bytes on macOS -- pytest's own
-    # tmp_path nests several directories deep and overflows that, so on
-    # POSIX the socket/port/token files live in their own short-path
-    # directory directly under /tmp. That directory does not exist on
-    # Windows runners (no AF_UNIX length limit there either), so the
-    # Windows branch uses the default temp root instead.
     sock_dir = Path(
         tempfile.mkdtemp(
             prefix="iai-tools-e2e-",

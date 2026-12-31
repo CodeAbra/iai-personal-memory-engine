@@ -1,13 +1,3 @@
-"""The raw-SQL direct-write path (`write_turn_direct`, used while the daemon
-is down) must stamp `directive` and `directive_source` in the SAME INSERT as
-the record itself -- never a follow-up UPDATE after the insert has already
-committed. A two-step insert-then-update can half-fail: the record lands
-with `directive_source=explicit-command` in its provenance but `directive`
-stuck at its insert-time default, an orphan state with no reconciliation.
-
-Covers both write branches (`_insert_row_with_embedding` eager-embed and
-`insert_pending_row` deferred-embed) on both storage drivers.
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -30,10 +20,6 @@ def _select_driver(driver: str, monkeypatch) -> None:
 
 
 def _forbid_table_update(monkeypatch) -> None:
-    """Any records-table UPDATE during the write proves the write is NOT
-    atomic -- a genuinely single-INSERT write never needs a follow-up
-    UPDATE call at all."""
-
     def _raise(self, *args, **kwargs):
         raise AssertionError(
             "direct-write directive stamping must not issue a follow-up "
@@ -48,8 +34,6 @@ def _forbid_table_update(monkeypatch) -> None:
 def test_deferred_embed_directive_lands_atomically(
     hermetic_store: Path, monkeypatch, driver
 ) -> None:
-    """insert_pending_row branch: directive=True lands with the insert, and
-    no follow-up UPDATE is issued."""
     _select_driver(driver, monkeypatch)
     _forbid_table_update(monkeypatch)
 
@@ -82,8 +66,6 @@ def test_deferred_embed_directive_lands_atomically(
 def test_eager_embed_directive_lands_atomically(
     hermetic_store: Path, monkeypatch, driver
 ) -> None:
-    """_insert_row_with_embedding branch: directive=True lands with the
-    insert, and no follow-up UPDATE is issued."""
     _select_driver(driver, monkeypatch)
 
     import iai_mcp.direct_write as dw
@@ -122,8 +104,6 @@ def test_eager_embed_directive_lands_atomically(
 def test_directive_false_never_stamps_or_sets_flag(
     hermetic_store: Path, monkeypatch, driver, deferred_embedding
 ) -> None:
-    """A plain non-directive write never sets the flag or the provenance
-    stamp -- a control case for the atomic-write assertions above."""
     _select_driver(driver, monkeypatch)
 
     import iai_mcp.direct_write as dw

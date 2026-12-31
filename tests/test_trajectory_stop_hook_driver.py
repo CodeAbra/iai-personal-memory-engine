@@ -103,10 +103,6 @@ def test_driver_exception_is_swallowed_and_turn_capture_still_succeeds(tmp_path,
 
 
 def test_dedup_survives_a_flooded_trajectory_metric_stream(tmp_path, monkeypatch):
-    # An unrelated writer pushing hundreds of trajectory_metric rows under
-    # OTHER sessions must never evict this session's own dedup key from a
-    # fixed-size lookback window -- the same horizon-eviction failure mode
-    # the detector fix (plan 01) addresses at the metric-read layer.
     store_root = _isolate_store(tmp_path, monkeypatch)
     from iai_mcp.cli import cmd_capture_turn_deferred
     from iai_mcp.events import query_events, write_event
@@ -141,14 +137,6 @@ def test_dedup_survives_a_flooded_trajectory_metric_stream(tmp_path, monkeypatch
 
 @pytest.mark.perf
 def test_driver_stays_well_under_the_stop_hook_timeout_at_scale(tmp_path, monkeypatch):
-    # The Stop hook's `capture-turn-deferred` invocation carries a 30s
-    # wall-clock timeout (iai-mcp-session-capture.sh); this benches the
-    # trajectory driver alone at a corpus scale well beyond a single-user
-    # store, so a regression here fails loudly instead of shipping unnoticed.
-    # Seed count is bounded by per-event write cost on the slower storage
-    # driver -- 3k rows already exercises the index-bounded query path the
-    # driver relies on (see _trajectory_last_recorded); the per-call cost
-    # this asserts on does not grow with corpus size beyond that point.
     import time
 
     store_root = _isolate_store(tmp_path, monkeypatch)

@@ -1,9 +1,3 @@
-//! Proves the standalone `iai_tools_run --fetch <run_id>` CLI surface
-//! rejects a malicious run_id rather than reading/writing outside the
-//! artifact root -- the fourth surface (core fetch, daemon fetch, this CLI,
-//! the Python client) `artifact::validate_run_id` must protect by
-//! construction.
-
 use std::path::Path;
 use std::process::Command;
 

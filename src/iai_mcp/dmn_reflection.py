@@ -25,9 +25,6 @@ class ReflectionAgent:
         cutoff = now - timedelta(hours=window_hours)
 
         def _parse_created(raw) -> "datetime | None":
-            # created_at arrives as a datetime on one driver and an ISO string
-            # on the other; a parser that handles only one shape silently
-            # skips EVERY record and reports an empty day.
             if isinstance(raw, datetime):
                 dt = raw
             elif isinstance(raw, str):
@@ -41,8 +38,6 @@ class ReflectionAgent:
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt
 
-        # Columns-only stream: the window count needs no record decrypt — the
-        # only surfaces decrypted are the five community-label records below.
         captured_count = 0
         community_counts: Counter = Counter()
         community_newest: dict[str, tuple[datetime, str]] = {}
@@ -53,10 +48,7 @@ class ReflectionAgent:
             created = _parse_created(row.get("created_at"))
             if created is None or created < cutoff:
                 continue
-            # Reflections must never re-ingest prior reflections. The tag is
-            # the reliable plaintext marker (provenance_json is encrypted at
-            # rest on a keyed store, so the provenance probe below only works
-            # on plaintext stores — a secondary net, not the gate).
+            # Reflections must never re-ingest prior reflections.
             tags_raw = row.get("tags_json") or ""
             if isinstance(tags_raw, str) and '"dmn_reflection"' in tags_raw:
                 continue
@@ -90,8 +82,8 @@ class ReflectionAgent:
             except (ValueError, TypeError):
                 continue
             label = _first_50_chars(getattr(rec, "literal_surface", "") if rec else "")
-            # A reflection record identified by its surface prefix must not
-            # become a topic.
+            # A reflection record identified by its surface prefix must not become a
+            # topic.
             if label and not label.startswith("Daily reflection:"):
                 topics.append(label)
 
@@ -119,14 +111,10 @@ class ReflectionAgent:
             "ts": now.isoformat(),
         }
 
-        # A real embedding, never a zero vector: zero-vector records score
-        # 0.000 against every cue yet still occupy ANN slots — they surface as
-        # junk hits on every degraded recall lane. Embed failure marks the
-        # record so the pipeline step SKIPS the insert instead of storing junk.
         try:
             from iai_mcp.embed import embedder_for_store
             embedding = list(embedder_for_store(store).embed(literal_surface))
-        except Exception:  # noqa: BLE001 -- reflection must not raise on embed
+        except Exception:  # noqa: BLE001
             embedding = [0.0] * int(store.embed_dim)
             provenance_entry["embed_failed"] = True
 
@@ -177,40 +165,25 @@ class MetaAnalyst:
         capture_count = 0
         sleep_cycles_count = 0
         breach_count = 0
-        erasure_count = 0
 
         for ev in events_list:
             kind = ev.get("kind") or ""
-            # The event vocabulary the store actually writes: every dispatch
-            # emits recall_dispatched, every insert passes the
-            # pattern-separation gate.
             if kind == "recall_dispatched":
                 recall_count += 1
             elif kind == "pattern_separation_pass":
                 capture_count += 1
             elif kind == "cls_consolidation_run":
-                # The one per-completed-cycle event that lands in the store
-                # events table (sleep_step_completed goes only to the
-                # lifecycle-log sink and is invisible to query_events).
                 sleep_cycles_count += 1
             elif kind == "essential_variable_breach":
                 breach_count += 1
-            elif kind == "erasure_agent_pass":
-                erasure_count += 1
 
-        if (capture_count + erasure_count) > 0:
-            average_record_count_delta = float(
-                capture_count - erasure_count
-            )
-        else:
-            average_record_count_delta = 0.0
+        average_record_count_delta = float(capture_count)
 
         return {
             "recall_count": recall_count,
             "capture_count": capture_count,
             "sleep_cycles_count": sleep_cycles_count,
             "breach_count": breach_count,
-            "erasure_count": erasure_count,
             "average_record_count_delta": average_record_count_delta,
             "window_hours": int(window_hours),
             "generated_at": now.isoformat(),

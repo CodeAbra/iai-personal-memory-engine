@@ -1,7 +1,3 @@
-"""Capture-time budget gate rejects on count OR token overflow, distinct
-reason, still captured as ordinary memory -- accepted set stays intact and
-within the render budget."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -81,10 +77,6 @@ def test_count_boundary_rejects_eleventh_directive(driver, store, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_token_boundary_rejects_overflow_while_count_stays_under_cap(driver, store, monkeypatch):
-    """Fewer than DIRECTIVE_MAX_COUNT live directives, but their projected
-    rendered tokens already sit near DIRECTIVE_BUDGET_TOKENS: one more
-    near-max-length directive must be rejected on TOKEN grounds, proving the
-    gate bounds tokens independently of count."""
     _select_driver(driver, monkeypatch)
 
     n_seed = 9

@@ -1,17 +1,3 @@
-//! Hyperdimensional computing kernels for the memory substrate.
-//!
-//! Provides the three hypervector tiers used across the brain: binary spatter
-//! codes (BSC) for episodic memory, Fourier holographic reduced
-//! representations (FHRR) for semantic memory, and sparse vector-symbolic
-//! arithmetic (sparse VSA) for procedural memory. Also applies the frozen
-//! 384-to-10000 SimHash projection that lifts embedder vectors into the
-//! hypervector space.
-//!
-//! This crate carries the bit-level kernels only; higher-level memory policy
-//! lives in the host. The crate API takes raw bytes and floats and returns raw
-//! bytes and floats — no secret material and no persistence handle crosses this
-//! boundary, and no telemetry is emitted here.
-
 pub mod bsc;
 pub mod codebook;
 pub mod errors;
@@ -21,9 +7,6 @@ pub mod sparse;
 
 use pyo3::prelude::*;
 
-/// Register the hypervector kernels on a Python module owned by the wrapper
-/// crate. Mirrors the embedder and graph crates so the wrapper mounts all
-/// native sub-modules uniformly.
 pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(projection::project, m)?)?;
 

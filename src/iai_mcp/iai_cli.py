@@ -51,9 +51,6 @@ def _format_hits(hits: list[dict], *, max_surface_chars: int = 200) -> str:
 
 
 def _print_refusal_exit(message: str, *, json_mode: bool) -> int:
-    # One carrier for the CLI half of the refusal wire contract — recall and
-    # temporal-recall must emit the identical document or scripts keying on
-    # error_code/rc 2 see the verbs drift apart.
     import json as _json
 
     from iai_mcp.errors import ERR_EMBEDDER_REFUSAL
@@ -82,10 +79,6 @@ def cmd_recall(args: argparse.Namespace) -> int:
     try:
         _recall_read_timeout = max(0.5, float(_raw_rt))
     except (ValueError, TypeError):
-        # Must survive a consolidating daemon: real hits measured at 5-8s
-        # during a heavy sleep window, and a slow true answer beats an
-        # instant recency-junk fallback. Warm-path recall stays ~20ms —
-        # this ceiling only bites while the daemon is grinding.
         _recall_read_timeout = 10.0
 
     resp = _send_jsonrpc_request(
@@ -117,11 +110,10 @@ def cmd_recall(args: argparse.Namespace) -> int:
         )
 
         _refusal_types: tuple = (EmbedderConfigError, EmbedIdentityMismatch)
-    except Exception:  # noqa: BLE001 -- refusal detection is best-effort:
-        # an unimportable embed stack must still leave bank-fallback alive.
+    except Exception:  # noqa: BLE001
         REEMBED_RUNBOOK_HINT = None
-        # Must stay a FLAT tuple: a nested empty tuple in an except clause
-        # raises TypeError at match time instead of matching nothing.
+        # Must stay a FLAT tuple: a nested empty tuple in an except clause raises
+        # TypeError at match time instead of matching nothing.
         _refusal_types = ()
 
     from iai_mcp.errors import ERR_EMBEDDER_REFUSAL
@@ -129,13 +121,8 @@ def cmd_recall(args: argparse.Namespace) -> int:
     def _refusal_exit(message: str) -> int:
         return _print_refusal_exit(message, json_mode=json_mode)
 
-    # An embedder-selection refusal from the daemon is misconfiguration
-    # the degraded rails would hit identically — surface it, never
-    # relabel it as an unreachable daemon.
     if isinstance(resp, dict) and isinstance(resp.get("error"), dict):
         _err_msg = str(resp["error"].get("message") or "")
-        # The typed wire code is authoritative; the message hint stays as
-        # a fallback for a daemon predating the code.
         if resp["error"].get("code") == ERR_EMBEDDER_REFUSAL or (
             REEMBED_RUNBOOK_HINT and REEMBED_RUNBOOK_HINT in _err_msg
         ):
@@ -187,7 +174,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
             pass
 
     print(_color("(daemon unreachable — bank-fallback)", color=_DIM), file=sys.stderr)
-    completed = subprocess.run(  # noqa: S603 -- argv list, no shell
+    completed = subprocess.run(  # noqa: S603
         ["iai-mcp", "bank-recall", "--query", cue, "--limit", str(limit)],
         capture_output=True,
         text=True,
@@ -202,12 +189,6 @@ def cmd_recall(args: argparse.Namespace) -> int:
 
 
 def cmd_temporal_recall(args: argparse.Namespace) -> int:
-    """Time-bounded recall: as_of (records) + changed_since (events).
-
-    Daemon-up path: JSON-RPC `memory_temporal_recall`.
-    Daemon-down path: opens HippoDB SHARED 0.25s read-only in-process and
-    materialises the AES key via CryptoKey(store_root).get_or_create().
-    """
     import json as _json
 
     from iai_mcp.cli import _send_jsonrpc_request
@@ -222,10 +203,6 @@ def cmd_temporal_recall(args: argparse.Namespace) -> int:
     try:
         _recall_read_timeout = max(0.5, float(_raw_rt))
     except (ValueError, TypeError):
-        # Must survive a consolidating daemon: real hits measured at 5-8s
-        # during a heavy sleep window, and a slow true answer beats an
-        # instant recency-junk fallback. Warm-path recall stays ~20ms —
-        # this ceiling only bites while the daemon is grinding.
         _recall_read_timeout = 10.0
 
     rpc_params: dict[str, Any] = {"limit": limit}
@@ -292,13 +269,6 @@ def _cmd_temporal_recall_direct(
     limit: int,
     json_mode: bool,
 ) -> int:
-    """Daemon-down direct rail for cmd_temporal_recall.
-
-    Records: degraded_temporal_recall(store_root, cue, as_of, limit).
-    Events: open HippoDB SHARED 0.25s read-only, parameterised SELECT under
-    _conn_lock; AES key via CryptoKey(store_root).get_or_create(); ascii AAD
-    for the events table.
-    """
     import json as _json
     import logging as _logging
     from pathlib import Path as _Path
@@ -335,7 +305,7 @@ def _cmd_temporal_recall_direct(
                 limit=limit,
             )
             hits_out = list(raw_hits or [])
-        except Exception as exc:  # noqa: BLE001 -- direct-rail must never crash
+        except Exception as exc:  # noqa: BLE001
             _logging.getLogger(__name__).debug(
                 "direct_temporal_records_failed err=%s", str(exc)[:120],
             )
@@ -382,20 +352,11 @@ def _read_events_direct(
     changed_since_norm: str,
     limit: int,
 ) -> list[dict]:
-    """Daemon-down events read: SHARED HippoDB + parameterised SELECT + per-row
-    AES decrypt with ascii AAD. Mirrors events.py::query_events inline loop but
-    sources the AES key from CryptoKey(store_root).get_or_create() because no
-    MemoryStore instance exists in this code path.
-    """
     import logging as _logging
 
     from iai_mcp.crypto import CryptoKey, decrypt_field, is_encrypted
     from iai_mcp.hippo import AccessMode, HippoDB
 
-    # events.ts is written by write_event() via the default datetime adapter
-    # (space-form TEXT). The events.py read path normalises the boundary to
-    # T-form then swaps to space-form for raw lexicographic compare; mirror
-    # that here so the direct-rail matches the daemon-up semantics.
     boundary = changed_since_norm.replace("T", " ")
 
     sql = (
@@ -416,7 +377,7 @@ def _read_events_direct(
         with db._conn_lock:
             cursor = db._conn.execute(sql, (boundary, int(limit)))
             raw_rows = [dict(r) for r in cursor.fetchall()]
-    except Exception as exc:  # noqa: BLE001 -- direct-rail fail-soft
+    except Exception as exc:  # noqa: BLE001
         _logging.getLogger(__name__).debug(
             "direct_temporal_events_open_failed err=%s", str(exc)[:120],
         )
@@ -434,7 +395,7 @@ def _read_events_direct(
     crypto_key: bytes | None = None
     try:
         crypto_key = CryptoKey(store_root=store_root).get_or_create()
-    except Exception as exc:  # noqa: BLE001 -- no key available: leave ciphertext as-is
+    except Exception as exc:  # noqa: BLE001
         _logging.getLogger(__name__).debug(
             "direct_temporal_events_key_unavailable err=%s", str(exc)[:80],
         )
@@ -448,7 +409,7 @@ def _read_events_direct(
             try:
                 aad = str(row.get("id") or "").encode("ascii")
                 raw_data = decrypt_field(raw_data, crypto_key, associated_data=aad)
-            except Exception as exc:  # noqa: BLE001 -- AEAD raises bare InvalidTag; one bad row must not fail the query
+            except Exception as exc:  # noqa: BLE001
                 _logging.getLogger(__name__).debug(
                     "event_decrypt_failed id=%s err=%s",
                     row.get("id"), str(exc)[:80],
@@ -542,16 +503,13 @@ def cmd_ask(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_status(args: argparse.Namespace) -> int:  # noqa: ARG001 -- argparse contract
+def cmd_status(args: argparse.Namespace) -> int:  # noqa: ARG001
     from iai_mcp.claude_cli import verify_credentials_subscription
     from iai_mcp.cli import _send_jsonrpc_request
 
     daemon_state = "DOWN"
     record_count = "?"
     regime = "?"
-    # status_light answers from the corpus-count cache and the cached
-    # topology snapshot only — a status probe must never trigger the deep
-    # graph compute (a poller once stacked those into an hours-long burn).
     resp = _send_jsonrpc_request("status_light", {})
     if isinstance(resp, dict):
         result = resp.get("result")
@@ -583,14 +541,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     use_json = getattr(args, "json", False)
     is_directive = getattr(args, "directive", False)
 
-    # Only this user-run command mints a directive; the memory_capture
-    # RPC/tool cannot. Goes through capture_turn directly (not the RPC, and
-    # not the lighter write_turn_direct) so the directive budget gate and
-    # the synchronous directive-cache refresh both still apply.
     if is_directive:
-        # FIRST statement -- non-overridable refusal, no --yes/--force/env
-        # bypass: the invoker (a model on the Bash tool) controls every
-        # flag it types, so any override defeats the gate.
         if not sys.stdin.isatty():
             print(
                 "error: --directive requires an interactive terminal",
@@ -600,9 +551,9 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
         from iai_mcp.directive_marker import is_directive_marker
 
-        # Second guard, after isatty(): the flag alone must never be
-        # sufficient to mint a directive from arbitrary text -- only text
-        # anchored with the typed "standing directive:" marker proceeds.
+        # Second guard, after isatty(): the flag alone must never be sufficient to mint
+        # a directive from arbitrary text -- only text anchored with the typed "standing
+        # directive:" marker proceeds.
         if not is_directive_marker(text):
             print(
                 "error: --directive requires text beginning with the "
@@ -629,13 +580,13 @@ def cmd_capture(args: argparse.Namespace) -> int:
                 )
                 if result.get("status") == "inserted" and result.get("record_id"):
                     landed = store.get(UUID(result["record_id"]))
-            except Exception as exc:  # noqa: BLE001 -- CLI boundary: translate, never traceback
+            except Exception as exc:  # noqa: BLE001
                 print(f"capture failed: {exc}", file=sys.stderr)
                 return 1
         finally:
             try:
                 store.close()
-            except Exception:  # noqa: BLE001 -- close-after-capture must not fail user
+            except Exception:  # noqa: BLE001
                 pass
 
         if result.get("status") != "inserted" or landed is None:
@@ -647,10 +598,6 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
         rid = result["record_id"]
 
-        # Budget-full downgrade: capture_turn still inserted the text, just
-        # not as a directive -- a distinct outcome from failure, so it must
-        # not print "capture failed" or exit 1 (the caller would re-submit
-        # and duplicate the ordinary-tier record).
         if not landed.directive:
             reason = result.get("reason", "directive budget full")
             if use_json:
@@ -749,14 +696,11 @@ def cmd_directive_list(args: argparse.Namespace) -> int:
     finally:
         try:
             store.close()
-        except Exception:  # noqa: BLE001 -- close-after-command must not fail user
+        except Exception:  # noqa: BLE001
             pass
 
 
 def cmd_directive_remove(args: argparse.Namespace) -> int:
-    # FIRST statement -- non-overridable refusal, no --yes/--force/env
-    # bypass: the invoker (a model on the Bash tool) controls every flag it
-    # types, so any override defeats the gate.
     if not sys.stdin.isatty():
         print(
             "error: directive remove requires an interactive terminal",
@@ -791,7 +735,7 @@ def cmd_directive_remove(args: argparse.Namespace) -> int:
     finally:
         try:
             store.close()
-        except Exception:  # noqa: BLE001 -- close-after-command must not fail user
+        except Exception:  # noqa: BLE001
             pass
 
 
@@ -802,12 +746,6 @@ def _resolve_store_root():
 
 
 def cmd_import(args: argparse.Namespace) -> int:
-    """One-command cold-start: seed an empty store from the user's existing
-    Claude Code and/or Codex CLI transcripts through the same O(N)
-    `capture_transcript` spine live capture uses -- never a new ingest path,
-    never a parallel writer. Re-running is idempotent for free via the
-    existing exact-key idem tag. `--dry-run` never opens the store.
-    """
     from pathlib import Path
 
     from iai_mcp.import_sessions import (
@@ -902,15 +840,12 @@ def cmd_import(args: argparse.Namespace) -> int:
         finally:
             try:
                 store.close()
-            except Exception:  # noqa: BLE001 -- close-after-import must not fail user
+            except Exception:  # noqa: BLE001
                 pass
     return 0
 
 
 def _open_store_shared(store_root=None):
-    """Awake-path store open: SHARED coexists with the daemon's lock, and a
-    non-owning handle never persists the hnsw index (disk hnsw is derived
-    data owned by the daemon's rebuild)."""
     from iai_mcp.hippo import AccessMode
     from iai_mcp.store import MemoryStore
 
@@ -940,9 +875,6 @@ def _daemon_alive() -> bool:
 
 
 def _relay_rpc(method: str, params: dict, timeout: float = 900.0):
-    """One JSON-RPC call over the daemon socket (the same wire brainview's
-    relay uses). Returns the result payload, or {"status": "daemon_down"|
-    "error", ...} — transport failures never raise into a CLI command."""
     import json as _json
     import socket as _socket
     import time as _time
@@ -986,12 +918,9 @@ def _is_relay_failure(res) -> bool:
 
 
 def _open_store_shared_or_fail(purpose: str):
-    """Direct store open with the engine/lock rejections translated into a
-    clean actionable line on stderr. Returns None on failure — the caller
-    exits 1 instead of dumping a traceback from a headline user command."""
     try:
         return _open_store_shared()
-    except Exception as exc:  # noqa: BLE001 -- CLI boundary: translate, never traceback
+    except Exception as exc:  # noqa: BLE001
         msg = str(exc)
         name = type(exc).__name__
         if "locked" in msg.lower() or name in (
@@ -1136,19 +1065,6 @@ def cmd_last(args: argparse.Namespace) -> int:
 
 
 def cmd_upload(args: argparse.Namespace) -> int:
-    """Ingest a single file into memory in-process.
-
-    Reads the bytes off disk, extracts text via the suffix dispatcher,
-    chunks into ~256-token windows with ~20% overlap, and captures each
-    chunk through the shared spine with a content-bound source_uuid so
-    re-uploading the same file is idempotent (the second run reinforces
-    every chunk instead of inserting). Provenance carries the source
-    filename and chunk index so retrieval can scope to uploaded content.
-
-    Open the store directly — never through the daemon socket — because
-    the socket capture handler does not forward source_uuid, which would
-    silently defeat the content-hash dedup contract.
-    """
     import hashlib
     from pathlib import Path
 
@@ -1188,8 +1104,6 @@ def cmd_upload(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # Cap extracted text size to guard against PDF decompression bombs and
-    # large plaintext amplification; operator-overridable via env var.
     _MAX_EXTRACTED_CHARS = int(
         os.environ.get("IAI_UPLOAD_MAX_CHARS", 20_000_000)
     )
@@ -1210,8 +1124,6 @@ def cmd_upload(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # Cap chunk count to prevent unbounded embed+insert work per upload call;
-    # operator-overridable via env var.
     _MAX_CHUNKS = int(os.environ.get("IAI_UPLOAD_MAX_CHUNKS", 5000))
     if len(chunks) > _MAX_CHUNKS:
         print(
@@ -1222,11 +1134,6 @@ def cmd_upload(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # Shared session_id across all uploads so identical chunks across
-    # different files dedup at the exact-key path (idem tag derives from
-    # session_id + role + source_uuid). The filename + chunk_index travel
-    # on provenance_extra for traceability; the optional --session-id
-    # override lets callers scope a single upload to a custom session.
     session_id = getattr(args, "session_id", None) or "upload"
 
     store = _open_store_shared_or_fail("upload")
@@ -1255,9 +1162,6 @@ def cmd_upload(args: argparse.Namespace) -> int:
                     "filename": path.name,
                     "chunk_index": i,
                 },
-                # Bulk ingest needs the cosine near-dup gate, same as study:
-                # the idem key only dedups byte-identical chunks, so an
-                # overlapping re-upload would otherwise insert cos>=0.95 twins.
                 near_dup_gate=True,
             )
             status = result.get("status", "skipped")
@@ -1267,7 +1171,7 @@ def cmd_upload(args: argparse.Namespace) -> int:
     finally:
         try:
             store.close()
-        except Exception:  # noqa: BLE001 -- close-after-upload must not fail user
+        except Exception:  # noqa: BLE001
             pass
 
     if getattr(args, "json", False):
@@ -1294,8 +1198,6 @@ def cmd_upload(args: argparse.Namespace) -> int:
 
 
 def _teach_relay_file(path, session_id: str, reconcile: bool, source_name=None):
-    """Relay one file to the live daemon's teach verb (the daemon is the
-    single writer on the production engine — while it is alive, IT studies)."""
     import base64 as _b64
 
     content_b64 = _b64.b64encode(path.read_bytes()).decode("ascii")
@@ -1308,9 +1210,6 @@ def _teach_relay_file(path, session_id: str, reconcile: bool, source_name=None):
 
 
 def _teach_directory_relay(root, session_id: str, reconcile: bool) -> "dict | None":
-    """Relay every studyable file under root through the daemon, aggregating
-    the same totals study_directory reports. Returns None if the relay died
-    mid-run (caller falls back to the clean error path)."""
     from iai_mcp.study import iter_study_files
 
     totals: dict = {
@@ -1349,12 +1248,6 @@ def _teach_directory_relay(root, session_id: str, reconcile: bool) -> "dict | No
 
 
 def cmd_teach(args: argparse.Namespace) -> int:
-    """Study a file: ingest through the shared spine, then weave it into
-    existing memory (Hebbian links to related prior records, contradiction
-    reconciliation, schema induction). While the daemon is alive it is the
-    single writer on the production engine, so teach RELAYS through its
-    socket; daemon-down opens the store directly — the awake path works
-    either way."""
     from pathlib import Path
 
     from iai_mcp.study import study_document
@@ -1390,7 +1283,7 @@ def cmd_teach(args: argparse.Namespace) -> int:
             finally:
                 try:
                     store.close()
-                except Exception:  # noqa: BLE001 -- close-after-study must not fail user
+                except Exception:  # noqa: BLE001
                     pass
         if getattr(args, "json", False):
             import json as _json
@@ -1415,8 +1308,6 @@ def cmd_teach(args: argparse.Namespace) -> int:
 
     report = None
     if _daemon_alive():
-        # The daemon-side teach verb caps decoded content at 25 MB; a bigger
-        # file needs the direct path, which needs the writer the daemon holds.
         if size > 25 * 1024 * 1024:
             print(
                 f"teach failed: {path.name} is {size // (1024 * 1024)} MB — the "
@@ -1438,7 +1329,6 @@ def cmd_teach(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        # daemon_down mid-call: fall through to the direct path below.
 
     if report is None:
         try:
@@ -1478,7 +1368,7 @@ def cmd_teach(args: argparse.Namespace) -> int:
         finally:
             try:
                 store.close()
-            except Exception:  # noqa: BLE001 -- close-after-study must not fail user
+            except Exception:  # noqa: BLE001
                 pass
 
     if getattr(args, "json", False):
@@ -1498,10 +1388,6 @@ def cmd_teach(args: argparse.Namespace) -> int:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
-    """Hybrid lexical+semantic scoped search. While the daemon is alive it
-    answers over its socket (same memory_search dispatch, live store);
-    daemon-down opens the store in-process — the awake hippocampus answers
-    either way."""
     from iai_mcp import core as _core
 
     query = (getattr(args, "query", None) or "").strip()
@@ -1517,7 +1403,6 @@ def cmd_search(args: argparse.Namespace) -> int:
         )
         if not _is_relay_failure(relayed) and isinstance(relayed, dict):
             resp = relayed
-        # daemon_down/error mid-call: fall through to the direct path.
 
     if resp is None:
         store = _open_store_shared_or_fail("search")
@@ -1530,7 +1415,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         finally:
             try:
                 store.close()
-            except Exception:  # noqa: BLE001 -- close-after-search must not fail user
+            except Exception:  # noqa: BLE001
                 pass
     if getattr(args, "json", False):
         import json as _json
@@ -1545,11 +1430,6 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    """Keep studying a directory: restudy changed files, fade deleted ones.
-    The live counterpart of `iai teach <dir>` — memory follows the tree.
-    Each tick picks its backend: a live daemon gets the relay (it is the
-    single writer); a dead one gets a direct store, yielded back the moment
-    the daemon returns."""
     import time as _time
     from pathlib import Path
 
@@ -1587,10 +1467,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
         while True:
             if _daemon_alive():
                 if store is not None:
-                    # Yield the single-writer engine back to the daemon.
                     try:
                         store.close()
-                    except Exception:  # noqa: BLE001 -- yield must not stop the watch
+                    except Exception:  # noqa: BLE001
                         pass
                     store = None
                 study_fn = _relay_study_fn
@@ -1606,7 +1485,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             )
             if changes["studied"] or changes["faded"]:
                 print(_color(
-                    f"  studied={changes['studied']}  faded={changes['faded']}  "
+                    f"  studied={changes['studied']}  removed={changes['faded']}  "
                     f"superseded={changes['superseded_chunks']}"
                 ))
             _time.sleep(interval)
@@ -1616,7 +1495,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         if store is not None:
             try:
                 store.close()
-            except Exception:  # noqa: BLE001 -- close-after-watch must not fail user
+            except Exception:  # noqa: BLE001
                 pass
     return 0
 
@@ -1694,8 +1573,6 @@ def cmd_lang(args: argparse.Namespace) -> int:
     print(f"embedder: {model_key}")
     print(f"languages: {', '.join(langs) if langs else '(english-only default)'}")
     if model_key != before_key:
-        # The switch is inert until the store is re-embedded: the identity
-        # guard refuses to mix vector generations, by design.
         print(
             "\nembedder changed — the store must be re-embedded before the "
             "daemon will serve it:\n"
@@ -1745,8 +1622,6 @@ def cmd_reflect(args: argparse.Namespace) -> int:
     if note:
         print(f"  {note}")
     for name in SUPPORTED_REFLECTION_PROVIDERS:
-        # Same resolution ladder the daemon uses — a bare which() would
-        # report a binary the service PATH cannot see.
         resolved = resolve_provider_bin(name)
         print(
             f"  {name}: {'CLI found at ' + resolved if resolved else 'CLI not found'}"
@@ -1757,7 +1632,6 @@ def cmd_reflect(args: argparse.Namespace) -> int:
 
 
 def cmd_brain(args: argparse.Namespace) -> int:
-    """Serve the local brain-view dashboard (loopback only, daemon-free)."""
     from iai_mcp.brainview import BRAINVIEW_DEFAULT_PORT, serve
 
     port = getattr(args, "port", None) or BRAINVIEW_DEFAULT_PORT
@@ -1814,7 +1688,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Recall what was committed to memory by a point in time, "
             "optionally scoped to the records-ledger changed window. "
-            "Honest scope: as_of returns what was committed by time t, "
+            "Scope: as_of returns what was committed by time t, "
             "NOT what was true on date t. Daemon-down operation supported."
         ),
     )
@@ -1850,7 +1724,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_upload = sub.add_parser(
         "upload",
-        help="Ingest a file into memory (txt/md/csv/pdf)",
+        help="Ingest a file into memory (documents, Office files, e-books, source code)",
         description=(
             "Chunks the file (~256 tokens, ~20% overlap) and captures "
             "each chunk as an episodic memory tagged with the source "
@@ -1886,7 +1760,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Daemon-down operation supported."
         ),
     )
-    p_teach.add_argument("path", help="Path to file to study (txt/md/csv/pdf)")
+    p_teach.add_argument("path", help="File or directory to study (same formats as upload)")
     p_teach.add_argument(
         "--session-id",
         default=None,
@@ -1950,7 +1824,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_watch = sub.add_parser(
         "watch",
-        help="Keep studying a directory (restudy changes, fade deletions)",
+        help="Keep studying a directory (restudies changed files)",
     )
     p_watch.add_argument("path", nargs="?", default=".", help="Directory to watch")
     p_watch.add_argument("--interval", type=int, default=30, help="Scan period, sec")
@@ -1965,8 +1839,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "records as glowing nodes (tier-colored, community-ringed, "
             "pinned-marked), Hebbian and contradicts synapses, lifecycle "
             "state, and the event feed. You can capture a new memory "
-            "(through the shared dedup-gated spine) or hint a record into "
-            "the forgetting queue — there is deliberately NO delete."
+            "(through the shared dedup-gated spine), pin one, hide one from "
+            "recall or bring it back; there is no delete."
         ),
     )
     p_brain.add_argument(
@@ -2012,7 +1886,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "directive",
         help="List or remove standing-order directives",
         description="Manage standing-order directives minted via "
-        "`iai capture --directive` or a genuine `remove directive:` chat "
+        "`iai capture --directive` or a real `remove directive:` chat "
         "turn. `remove` requires an interactive terminal and retires "
         "(flips the flag, never deletes) the record.",
     )
@@ -2039,8 +1913,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser(
         "status",
         help="Short health summary (daemon + records + subscription)",
-        description="User-tier health summary. For the 17-row operator "
-        "checklist run `iai-mcp doctor` instead.",
+        description="Short health summary. For the full checklist run "
+        "`iai-mcp doctor`.",
     )
     p_status.set_defaults(func=cmd_status)
 

@@ -1,8 +1,3 @@
-"""Reflection provider selection and the vendor-CLI adapter: config-over-env
-with fail-loud unknown/corrupt configs, allow-list child environment (no
-foreign key material or endpoint overrides), locked-down argv with the prompt
-on stdin, resolution ladder shared by daemon and CLI, output cap, and insight
-routing that skips Anthropic-only machinery for non-claude providers."""
 from __future__ import annotations
 
 import asyncio
@@ -59,8 +54,6 @@ def test_unknown_provider_refuses(tmp_path, monkeypatch) -> None:
 
 
 def test_corrupt_config_refuses_not_reroutes(tmp_path, monkeypatch) -> None:
-    """An unreadable config must refuse — a silent claude default would
-    reroute the nightly call away from the user's chosen vendor."""
     from iai_mcp.reflection_provider import (
         configured_reflection_provider,
         set_reflection_provider,
@@ -92,8 +85,6 @@ def fake_path(tmp_path, monkeypatch):
 
 
 def test_gemini_adapter_argv_and_stdin_prompt(fake_path) -> None:
-    """The prompt travels on stdin (argv is world-readable via ps) and the
-    argv carries the read-only flags: plan approval mode, no extensions."""
     from iai_mcp.reflection_provider import _invoke_subscription_cli
 
     _fake_bin(fake_path, "gemini", 'printf "ARGV:%s\\n" "$@"; printf "STDIN:"; cat -')
@@ -126,8 +117,6 @@ def test_codex_adapter_argv_and_stdin_prompt(fake_path) -> None:
 
 
 def test_adapter_runs_in_a_scratch_cwd(fake_path) -> None:
-    """The vendor child must never inherit the daemon's working directory
-    (the service manager pins the user's home)."""
     from iai_mcp.reflection_provider import _invoke_subscription_cli
 
     _fake_bin(fake_path, "gemini", "pwd; cat - >/dev/null")
@@ -185,9 +174,6 @@ def test_oversized_output_is_refused(fake_path) -> None:
 
 
 def test_child_env_is_an_allowlist_no_key_material(fake_path, monkeypatch) -> None:
-    """Per denied variable, with values that cannot substring-alias: the
-    child dumps its whole environment and none of the planted key material
-    or endpoint overrides may appear in it."""
     from iai_mcp.reflection_provider import _invoke_subscription_cli
 
     _fake_bin(fake_path, "gemini", "cat - >/dev/null; env | sort")
@@ -212,8 +198,6 @@ def test_child_env_is_an_allowlist_no_key_material(fake_path, monkeypatch) -> No
 
 
 def test_resolution_ladder_finds_home_local_bin(tmp_path, monkeypatch) -> None:
-    """The daemon's service PATH omits ~/.local/bin; the ladder must find
-    the binary there anyway, and the env override must win outright."""
     from iai_mcp.reflection_provider import resolve_provider_bin
 
     home = tmp_path / "home"
@@ -297,8 +281,6 @@ def test_sync_on_a_running_loop_is_a_typed_failure(tmp_path, monkeypatch) -> Non
 def test_insight_routes_non_claude_without_anthropic_machinery(
     tmp_path, monkeypatch
 ) -> None:
-    """With a non-claude provider, the Anthropic credential check and the
-    claude budget must not run — they gate the wrong subscription."""
     import iai_mcp.insight as insight_mod
 
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -329,8 +311,6 @@ def test_insight_routes_non_claude_without_anthropic_machinery(
         )
     finally:
         store.close()
-    # An empty store has no evidence sources — the call must stop at the
-    # provenance gate, NOT at Anthropic credential machinery.
     assert result["reason"] in ("no_evidence_sources",), result
 
 
@@ -386,8 +366,6 @@ def test_insight_claude_path_still_checks_credentials(
 
 
 def test_unavailable_scratch_cwd_is_a_typed_refusal(fake_path, monkeypatch) -> None:
-    """A failed scratch dir must refuse, never fall back to the inherited
-    cwd — that would silently undo the workspace isolation."""
     import iai_mcp.reflection_provider as rp
 
     _fake_bin(fake_path, "gemini", "cat - >/dev/null; echo ok")
@@ -401,9 +379,6 @@ def test_cancellation_terminates_the_vendor_child(fake_path, monkeypatch) -> Non
     import iai_mcp.claude_cli as claude_cli
     import iai_mcp.reflection_provider as rp
 
-    # Binary resolution runs before the spawn: without a gemini on PATH the
-    # call refuses with provider_cli_missing_gemini and never reaches the
-    # cancellation under test.
     _fake_bin(fake_path, "gemini", "cat - >/dev/null")
 
     killed: list = []
@@ -455,8 +430,6 @@ def test_critic_passes_the_resolved_provider_down(tmp_path, monkeypatch) -> None
         return {"ok": True, "data": {"result": "[]"},
                 "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
 
-    # The critic imports the invoker inside the function body — patch the
-    # source module, not the critic's namespace.
     monkeypatch.setattr(
         "iai_mcp.reflection_provider.invoke_reflection_sync", _fake_sync
     )

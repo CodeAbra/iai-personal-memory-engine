@@ -1,9 +1,3 @@
-"""Table-driven proof that the secret-shaped-content gate recognizes real
-credential SHAPES, not just trigger words. One case per shape; PEM/OpenSSH
-private-key blocks and bare JWTs are the highest-value cases -- the shapes
-a trigger-word-only alphabet misses entirely.
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -31,7 +25,7 @@ PEM_OPENSSH = (
 )
 PEM_EC = (
     _BEGIN + "EC" + _PK
-    + "MHcCAQEEIBaVvaryOU3JkQjt7WMDeeMHXhTOfz+wpFhwZo1sJ8fZoAoGCCqGSM49\n"
+    + "MHcCAQEEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8goAoGCCqGSM49\n"
     + _END + "EC" + _PK
 )
 AWS_ACCESS_KEY_ID = "AKIA" + "ABCDEFGHIJKLMNOP"

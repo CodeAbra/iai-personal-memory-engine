@@ -1,5 +1,3 @@
-"""Shared helper for emitting golden fixtures (raw little-endian .bin + JSON manifest)."""
-
 from __future__ import annotations
 
 import hashlib
@@ -17,11 +15,6 @@ def write_golden(
     source: str,
     generated_by: str,
 ) -> str:
-    """Write a golden pair: `<stem>.bin` (raw bytes) and `<stem>.json` (manifest).
-
-    The sha256 in the manifest is computed over the exact bytes written to
-    `<stem>.bin`. Returns the hex digest.
-    """
     path_stem = Path(path_stem)
     path_stem.parent.mkdir(parents=True, exist_ok=True)
 

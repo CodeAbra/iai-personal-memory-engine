@@ -273,26 +273,26 @@ def test_dry_run_preserves_regular_insert(
         pre_id = rec_dup.id
         fresh_store.insert(rec_dup)
         assert rec_dup.id == pre_id, (
-            f"dry-run R7: rec.id must NOT be mutated; "
+            f"dry run: rec.id must NOT be mutated; "
             f"got {rec_dup.id}, expected fresh {pre_id}"
         )
         inserted_ids.add(str(rec_dup.id))
 
     tbl = fresh_store.db.open_table(RECORDS_TABLE)
     assert tbl.count_rows() == 10, (
-        f"dry-run R7: all 10 inserts must land; got {tbl.count_rows()}"
+        f"dry run: all 10 inserts must land; got {tbl.count_rows()}"
     )
 
     edges_tbl = fresh_store.db.open_table(EDGES_TABLE)
     edges_df = edges_tbl.to_pandas()
     seed_edges = edges_df[edges_df["edge_type"] == "pattern_separation_seed"]
     assert len(seed_edges) == 0, (
-        f"dry-run R7: zero seed edges; got {len(seed_edges)}"
+        f"dry run: zero seed edges; got {len(seed_edges)}"
     )
 
     events = _events_in_insert_order(fresh_store)
     assert len(events) == 10, (
-        f"dry-run R7: exactly 10 pattern_separation_pass events; "
+        f"dry run: exactly 10 pattern_separation_pass events; "
         f"got {len(events)}"
     )
 
@@ -412,11 +412,11 @@ def test_gate_does_not_mutate_record_embedding(
     gate_hits = assign_pattern.findall(gate_src)
     insert_hits = assign_pattern.findall(insert_src)
     assert gate_hits == [], (
-        f"R4: pattern_separation_gate body MUST NOT assign to record.embedding; "
+        f"pattern_separation_gate body MUST NOT assign to record.embedding; "
         f"found {len(gate_hits)} match(es) -> {gate_hits}"
     )
     assert insert_hits == [], (
-        f"R4: MemoryStore.insert body MUST NOT assign to record.embedding; "
+        f"MemoryStore.insert body MUST NOT assign to record.embedding; "
         f"found {len(insert_hits)} match(es) -> {insert_hits}"
     )
 
@@ -425,7 +425,7 @@ def test_gate_does_not_mutate_record_embedding(
     original_embedding = list(rec_isolated.embedding)
     action_empty, payload_empty = fresh_store.pattern_separation_gate(rec_isolated)
     assert rec_isolated.embedding == original_embedding, (
-        f"R4: gate on empty store mutated record.embedding; "
+        f"gate on empty store mutated record.embedding; "
         f"original={original_embedding}, after={rec_isolated.embedding}"
     )
     assert action_empty == GateAction.INSERT, (
@@ -442,7 +442,7 @@ def test_gate_does_not_mutate_record_embedding(
     original_new_embedding = list(rec_new.embedding)
     action_hit, payload_hit = fresh_store.pattern_separation_gate(rec_new)
     assert rec_new.embedding == original_new_embedding, (
-        f"R4: gate with matching hit mutated record.embedding; "
+        f"gate with matching hit mutated record.embedding; "
         f"original={original_new_embedding}, after={rec_new.embedding}"
     )
     assert action_hit == GateAction.SKIP, (

@@ -1,3 +1,4 @@
+"""Token count of the memory payload an assistant receives at session start."""
 from __future__ import annotations
 
 import json
@@ -5,7 +6,6 @@ import os
 import sys
 from typing import Callable
 
-import sys
 from pathlib import Path
 _SRC_PATH = str(Path(__file__).resolve().parent.parent / "src")
 _ROOT_PATH = str(Path(__file__).resolve().parent.parent)
@@ -146,17 +146,13 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(
         prog="bench.tokens",
-        description=(
-            "Session-start token bench. Also included: "
-            "--wake-depth for measuring the lazy <=30-tok payload vs the "
-            "eager dump vs the deep variant."
-        ),
+        description=__doc__,
     )
     parser.add_argument(
         "--wake-depth",
         choices=("minimal", "standard", "deep"),
         default="minimal",
-        help="Session-start payload mode (default: minimal per D5-02).",
+        help="session-start payload size (default: minimal)",
     )
     args = parser.parse_args(argv)
     result = run_token_bench(wake_depth=args.wake_depth)

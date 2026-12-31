@@ -185,10 +185,6 @@ def test_invalid_session_id_never_touches_state(tmp_path, monkeypatch):
 
 
 def test_user_turn_keyed_by_prompt_id_via_cli_mirror(tmp_path, monkeypatch):
-    """cmd_capture_turn_deferred shares _parse_transcript_obj with the daemon
-    walk, so the promptId re-key for role:user must propagate here with no
-    separate edit — the join key the CLI surface stamps must match the one
-    the immediate stdin capture would have stamped for the same prompt."""
     monkeypatch.setenv("HOME", str(tmp_path))
     from iai_mcp.cli import cmd_capture_turn_deferred
 
@@ -298,7 +294,6 @@ def test_reconcile_drop_one_spool_event_reports_partial(tmp_path, monkeypatch):
     live = deferred_captures_dir() / "R2.live.jsonl"
     lines = live.read_text().splitlines()
     assert len(lines) == 3, f"expected header + 2 events, got {lines}"
-    # Drop the second event line: a spool write that never landed.
     live.write_text("\n".join(lines[:2]) + "\n")
 
     recon = reconcile_session_capture(
@@ -313,9 +308,6 @@ def test_reconcile_drop_one_spool_event_reports_partial(tmp_path, monkeypatch):
 
 
 def test_reconcile_malformed_transcript_line_non_vacuous(tmp_path, monkeypatch):
-    """A malformed-but-complete transcript line must land in parse_failed --
-    proving expected_turns is independent of the live parse that silently
-    drops the same line, distinguishing this case from a plain spool drop."""
     monkeypatch.setenv("HOME", str(tmp_path))
     from iai_mcp.cli import cmd_capture_turn_deferred
     from iai_mcp.capture import reconcile_session_capture
@@ -477,8 +469,6 @@ def test_durable_leg_flags_shortfall_when_insert_never_landed(
         "session_id": "T4",
         "cwd": "/tmp",
     }
-    # Too-short text: written to spool (captured) but skipped at drain
-    # (never durable) -- exactly the gap the durable leg exists to catch.
     event = {
         "text": "ok",
         "cue": "session T4 turn",
@@ -506,12 +496,6 @@ def test_durable_leg_flags_shortfall_when_insert_never_landed(
 def test_insert_failed_first_line_skips_durable_leg_reconciliation(
     tmp_path, monkeypatch, caplog,
 ):
-    """A pass that makes zero progress (the only new line hits
-    insert-failed and breaks immediately, before the offset ever advances)
-    must not enter the durable-leg reconciliation -- entering it here would
-    compare captured_turns against durable_turns for a session with
-    genuinely nothing new to report this pass, producing a spurious
-    shortfall log line every subsequent pass with no new information."""
     monkeypatch.setenv("HOME", str(tmp_path))
     import iai_mcp.capture as capture_mod
     from iai_mcp.capture import deferred_captures_dir, drain_active_live_captures

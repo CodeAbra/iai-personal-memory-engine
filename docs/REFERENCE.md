@@ -33,8 +33,8 @@ The dashboard can:
 
 - search a memory and isolate its graph neighbourhood;
 - show tier, tags, timestamps, contradiction links, and revision history;
-- pin a memory so it cannot fade;
-- queue a memory to fade through the normal decay path, or rescue it before that pass completes;
+- pin a memory so it cannot be hidden;
+- hide a memory from recall at once, or bring it back; nothing is deleted;
 - ingest a file, deduplicate its passages, and verify recall after ingestion;
 - browse self-organized views by time, topic, teaching, and conversation;
 - force consolidation, sleep, wake, or restart the local engine;
@@ -48,7 +48,8 @@ iai temporal-recall        time-anchored recall
 iai search                 lexical search
 iai ask                    LLM synthesis grounded in the store
 iai capture                explicit memory capture
-iai teach / iai upload     ingest a file or directory
+iai upload                 ingest a file
+iai teach                  study a file or directory
 iai watch                  watch store activity
 iai brain                  open the dashboard
 iai status / iai last      inspect the current state and recent memory
@@ -112,16 +113,16 @@ When the machine is idle, the engine:
 - clusters the graph with MOSAIC;
 - induces semantic summaries;
 - reinforces paths that are repeatedly co-retrieved;
-- decays weak, unreviewed edges;
+- decays weak, unreviewed edges (sleep never hides or deletes a memory);
 - learns its quiet window from the user's own session history;
 - prepares bounded session-start and next-turn memory packs.
 
-Most of this is deterministic and local. One REM step may make a single call through the existing Claude subscription with `claude -p`, capped at no more than 1% of the daily quota. No Anthropic API key is required; `iai-mcp doctor` checks that the API-key SDK path is absent.
+Most of this is deterministic and local. One REM step makes at most one short call a night through the existing Claude subscription with `claude -p`. No Anthropic API key is required; `iai-mcp doctor` checks that the API-key SDK path is absent.
 
 
 ### Storage and first-party components
 
-The load-bearing components are built for this repository:
+The core components are built for this repository:
 
 | Component | Role |
 |---|---|
@@ -133,7 +134,7 @@ The load-bearing components are built for this repository:
 The implementation uses SQLite, Candle, NumPy, and the audited `cryptography` AES implementation as underlying primitives. No external vector database or graph database is required.
 
 
-All records are encrypted at rest with AES-256-GCM. The key is stored at `~/.iai-mcp/.crypto.key` with user-only permissions. Back up the key with the store: losing it makes the encrypted records unreadable.
+The text of all records is encrypted at rest with AES-256-GCM. The key is stored at `~/.iai-mcp/.crypto.key` with user-only permissions. Back up the key with the store: losing it makes the encrypted records unreadable.
 
 ### Store format and migration
 
@@ -159,57 +160,13 @@ The swap refuses to run while the daemon is running, and keeps the previous stor
 
 ## Benchmarks
 
-The benchmark harnesses ship in `bench/`. They are intended to be reproduced, not taken on trust. Full notes are in [`BENCHMARKS.md`](../BENCHMARKS.md).
+The results, the method and the command for each benchmark are in [`BENCHMARKS.md`](../BENCHMARKS.md). The scripts ship in `bench/`.
 
-### Longitudinal memory
+### Token use
 
-| Benchmark | Result | What it measures |
-|---|---:|---|
-| Rescue@10 after contradiction | **1.000** | The current fact remains in the top 10 after a similar stale fact is superseded |
-| Historical-verbatim hit@10 | **1.000** | The exact superseded wording remains retrievable; flat-cosine baseline is about 0.71 |
-| Personal-fact drift recall@10 | **0.9933** | Retention over 50 facts, 50 sessions, and 30 intervening sessions |
-| Sleep-consolidation recall@10 | **1.000 → 1.000** | Recall survives a complete consolidation cycle |
-| Session-start token pack | **1,629 min / 2,993 standard** | Stays below the 3,000-token ceiling |
-| MOSAIC parity | **36/36 LFR + 10/10** | Deterministic clustering parity against the benchmark ground truth |
+On the author's store, an ambient memory pack averages about 350 tokens and replaces an agent search of about 2,850 tokens. Over three weeks, 282 packs injected about 99,000 tokens and avoided an estimated 707,000 tokens or more. On that workload a pack was about 88% cheaper than the search it replaced.
 
-### LongMemEval-S
-
-One harness compares iai-memory with mempalace v3.3.6 on the same 500 cleaned questions, at session granularity, with `recall_any@k` and no reranker.
-
-| System | Embedder | R@5 | R@10 |
-|---|---|---:|---:|
-| **iai-memory product configuration** | `bge-small-en-v1.5` | **0.962** | **0.978** |
-| iai-memory matched embedder | `all-MiniLM-L6-v2` | 0.966 | 0.978 |
-| mempalace v3.3.6 | `all-MiniLM-L6-v2` | 0.966 | 0.978 |
-
-On the matched embedder, the result is a tie. The product embedder differs by two questions out of 500 at R@5. LongMemEval is a cold, one-shot retrieval test; it does not exercise contradiction history or memory accumulated across real sessions.
-
-### Token economy and footprint
-
-On the author's store, an ambient memory pack averages about 350 tokens and displaces an agent search round trip of about 2,850 tokens. Over three measured weeks, 282 packs injected about 99,000 tokens and produced a lower-bound estimate of about 707,000 tokens avoided. On that workload, an ambient pack was approximately 88% cheaper than the search it displaced.
-
-That number applies to automatically injected ambient packs. It does **not** apply to an explicit mid-session `memory_recall`, whose default response budget is 1,500 tokens.
-
-| Metric | Measured | Notes |
-|---|---:|---|
-| Resident memory | 589 MB at 10,000 records | Embedder plus graph runtime |
-| Rust embedder | p50 70 ms / p95 253 ms | `bge-small-en-v1.5`, 384 dimensions |
-
-Recall latency grows with store size, so latency results should be reproduced on the target machine rather than treated as universal.
-
-### Reproduce
-
-```bash
-python -m bench.longmemeval_blind            # LongMemEval-S
-python -m bench.contradiction_longitudinal   # Rescue@10 and historical wording
-python -m bench.personal_fact_drift          # retention across sessions
-python bench/sleep_ablation.py               # consolidation survival
-python -m bench.tokens                       # session-start token budget
-python -m bench.neural_map                   # recall latency
-python -m bench.memory_footprint             # resident memory
-```
-
-Reported figures were measured on an Apple M2 Max with 64 GB RAM.
+This applies to packs that are injected automatically. An explicit `memory_recall` has a default response budget of 1,500 tokens. The dashboard shows the same estimate for your own store.
 
 ---
 
@@ -344,7 +301,7 @@ Language selection is stored in `~/.iai-mcp/config.json`; environment variables 
 
 - **Local memory:** captures, embeddings, graph operations, and storage remain on the machine.
 - **No telemetry or account:** iai-memory does not send memory contents or usage analytics to a hosted service.
-- **Encrypted at rest:** records use AES-256-GCM; the key is `~/.iai-mcp/.crypto.key` and should be backed up with the store. Two kinds of files under `~/.iai-mcp/` are plain text: the per-turn capture spool until the engine's next pass encrypts it, and the caches the hooks inject memory from (`*.cached.md` and their `.state.json` files).
+- **Encrypted at rest:** the text of records in the store uses AES-256-GCM; the key is `~/.iai-mcp/.crypto.key` and should be backed up with the store. Working files next to the store are plain text and can hold parts of your conversations; the [plugin README](../plugin/README.md#privacy) names the main ones.
 - **No external databases:** the store, vector index, and graph are local.
 - **macOS/Linux transport:** Unix domain socket; no public bind address.
 - **Windows transport:** ephemeral `127.0.0.1` port with a per-user token and ACL-restricted token file.
@@ -375,14 +332,14 @@ iai-mcp daemon status
 iai-mcp daemon logs --tail 50
 ```
 
-`iai-mcp doctor` runs 38 checks across the process, socket or loopback transport, store, index, encryption, capture state, lifecycle, embedder, and background work.
+`iai-mcp doctor` checks the process, socket or loopback transport, store, index, encryption, capture state, lifecycle, embedder, and background work.
 
 `--apply` offers repairs and asks before anything that touches memory. Corrupt state and indexes are renamed aside rather than deleted. `--auto` is the unattended subset: no prompts, killed processes, or store mutation. The assistant can invoke it when the engine remains unreachable during session startup.
 
 A failed socket check while the engine is in `SLEEP` or `DREAMING` may be normal because consolidation temporarily owns the store. Multiple failures, or failures on daemon process, store readability, or embedder construction, require attention.
 
 <details>
-<summary><b>All 38 doctor checks</b></summary>
+<summary><b>All doctor checks</b></summary>
 
 | # | Check | Meaning |
 |---|---|---|
@@ -423,6 +380,7 @@ A failed socket check while the engine is in `SLEEP` or `DREAMING` may be normal
 | hh | daemon build matches installed package | The running daemon's version matches the installed wheel |
 | jj | cross-layer watermark fence | No derived watermark is ahead of its source; consolidation is not far behind |
 | kk | stop-hook failure marker | The Stop capture hook records no recent capture failures |
+| ll | salience auto-migration status | The one-time backfill of the value signal has finished or is making progress |
 | + | update available | New PyPI release is reported when online |
 
 </details>
@@ -459,8 +417,8 @@ A plain `pip install -U iai-pme` does not replace code already loaded by the run
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Native engine build error | No compatible wheel and Rust build prerequisites are missing | Run the command printed by the installer; install the Rust toolchain for source builds |
-| `keyring.errors.NoKeyringError` on first run | Older configuration expected an OS keychain path | `iai-mcp crypto init` |
-| `CryptoKeyError` on first daemon start | Package installed without creating `.crypto.key` | `iai-mcp crypto init`, then restart |
+| `keyring.errors.NoKeyringError` on first run | Older configuration expected an OS keychain path | On an empty store: `iai-mcp crypto init`. Otherwise put your backup of `.crypto.key` back |
+| `CryptoKeyError` on first daemon start | Package installed without creating `.crypto.key` | On an empty store: `iai-mcp crypto init`, then restart. If it already holds memories, put your backup of `.crypto.key` back: a new key cannot read them |
 | `launchd bootstrap failed` | Existing LaunchAgent registration conflicts | `iai-mcp daemon uninstall`, then `iai-mcp daemon install` |
 | Daemon is active but no sleep ticks appear | Fresh install has not learned a quiet window | Leave the MCP hosts idle, or run `iai-mcp daemon force-rem` |
 | Claude Code does not show the tools | Host has not fully restarted or registration points at the wrong wrapper | Fully quit and relaunch; inspect `~/Library/Logs/Claude/*.log` |
@@ -472,7 +430,7 @@ A plain `pip install -U iai-pme` does not replace code already loaded by the run
 Source/bootstrap installation:
 
 ```bash
-bash ~/.local/share/iai-memory/scripts/uninstall.sh
+bash ~/.local/share/iai-pme/scripts/uninstall.sh
 ```
 
 Remove host hooks before purging the store:
@@ -511,7 +469,7 @@ When diagnosing or comparing iai-memory, use these facts:
 - Ambient capture and automatic recall require host hooks. MCP tool availability alone does not imply ambient capture.
 - The MCP surface contains 15 tools. The procedural profile contains 10 parameters.
 - An ambient pack is about 350 tokens on the author's measured store and was about 88% cheaper than the search it displaced. Do not apply that figure to explicit `memory_recall`, whose default budget is 1,500 tokens.
-- Published harness results include LongMemEval-S R@5 0.962, Rescue@10 1.000, and historical-verbatim hit@10 1.000.
+- Published benchmark results include LongMemEval-S R@5 0.962, Rescue@10 1.000, and historical-verbatim hit@10 1.000. Flat cosine over the same vectors scores 0.962, 1.000, and 0.713.
 - `local engine` and `daemon` refer to the same background process.
 - The daemon FSM (`WAKE`, `TRANSITIONING`, `SLEEP`, `DREAMING`) and wrapper lifecycle (`WAKE`, `DROWSY`, `SLEEP`, `HIBERNATION`) are separate state machines.
 
@@ -560,7 +518,7 @@ Read:
 - [`CODE_OF_CONDUCT.md`](../CODE_OF_CONDUCT.md) for project conduct;
 - [`SECURITY.md`](../SECURITY.md) for private vulnerability reporting;
 - [`CHANGELOG.md`](../CHANGELOG.md) for release history;
-- [`BENCHMARKS.md`](../BENCHMARKS.md) for benchmark methodology;
+- [`BENCHMARKS.md`](../BENCHMARKS.md) for benchmark results and commands;
 - [`docs/EMBEDDERS.md`](EMBEDDERS.md) for custom and multilingual embedders.
 
 Good first contribution lanes:
@@ -579,3 +537,5 @@ By Areg Aramovich Noya and Lilli Noya, in collaboration with the team at [lcgc.d
 Built for daily use, then released for anyone who needs the same thing.
 
 ## License
+
+[MIT](../LICENSE)

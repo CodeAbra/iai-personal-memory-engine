@@ -1,17 +1,3 @@
-//! Trunk-page freelist over the pager.
-//!
-//! Freed pages are recorded on a chain of trunk pages so they can be reused
-//! before the file is extended. A trunk page stores a pointer to the next
-//! trunk, a count of free leaf page numbers, and the leaf page numbers
-//! themselves. Allocation prefers a freed page over extending the file; the
-//! trunk chain is walked with a cycle guard bounded by the file size so a
-//! corrupted chain is rejected rather than looped.
-//!
-//! Trunk layout (big-endian, one page):
-//!   `[0:4]`  next trunk page number (0 = end of chain)
-//!   `[4:8]`  count of leaf page numbers stored here
-//!   `[8:]`   `count` leaf page numbers, 4 bytes each
-
 use crate::consts::{HDR_FIRST_FREELIST_OFFSET, HDR_FREELIST_COUNT_OFFSET, PAGE_CRC_COVERED};
 use crate::error::{Result, StoreError};
 use crate::pager::Pager;
@@ -19,7 +5,6 @@ use crate::pager::Pager;
 const TRUNK_FIXED_SIZE: usize = 8;
 const TRUNK_ENTRY_SIZE: usize = 4;
 
-/// Decoded contents of a trunk page.
 struct TrunkPage {
     next_trunk: u32,
     leaf_pages: Vec<u32>,
@@ -58,17 +43,10 @@ impl TrunkPage {
     }
 }
 
-/// Maximum leaf entries a trunk page can hold without colliding with the
-/// per-page checksum slot.
 fn max_leaves(page_size: usize) -> usize {
     (PAGE_CRC_COVERED.min(page_size) - TRUNK_FIXED_SIZE) / TRUNK_ENTRY_SIZE
 }
 
-/// Allocate one page number, preferring the freelist over file extension.
-///
-/// When the freelist is empty the file is extended. Otherwise a leaf page is
-/// popped from the head trunk; when the head trunk's leaf list is empty the
-/// trunk page itself is recycled and the chain advances.
 pub fn alloc_page(pager: &Pager) -> Result<u32> {
     let first_trunk = pager.first_freelist_trunk()?;
     if first_trunk == 0 {
@@ -84,7 +62,6 @@ pub fn alloc_page(pager: &Pager) -> Result<u32> {
         pager.update_header_u32(HDR_FREELIST_COUNT_OFFSET, count.saturating_sub(1))?;
         Ok(allocated)
     } else {
-        // The head trunk holds no leaves; recycle the trunk page itself.
         pager.update_header_u32(HDR_FIRST_FREELIST_OFFSET, trunk.next_trunk)?;
         let count = pager.freelist_count()?;
         pager.update_header_u32(HDR_FREELIST_COUNT_OFFSET, count.saturating_sub(1))?;
@@ -92,10 +69,6 @@ pub fn alloc_page(pager: &Pager) -> Result<u32> {
     }
 }
 
-/// Push `page_no` onto the freelist.
-///
-/// The page is appended to the head trunk's leaf list. When the head trunk is
-/// full (or none exists) `page_no` becomes a new trunk pointing at the old head.
 pub fn free_page(pager: &Pager, page_no: u32) -> Result<()> {
     let first_trunk = pager.first_freelist_trunk()?;
     let page_size = pager.page_size();
@@ -116,10 +89,6 @@ pub fn free_page(pager: &Pager, page_no: u32) -> Result<()> {
     let trunk_data = pager.read_page(first_trunk)?;
     let mut trunk = TrunkPage::decode(&trunk_data)?;
 
-    // Double-free tripwire: freeing a page already recorded on the freelist
-    // would let alloc_page hand the same page out twice, aliasing two records
-    // onto one page. The head-trunk check is O(1) and catches the common
-    // immediate double-free; debug builds additionally scan the whole chain.
     if page_no == first_trunk || trunk.leaf_pages.contains(&page_no) {
         return Err(StoreError::FreelistCorruption {
             detail: format!("double free: page {page_no} is already on the head trunk"),
@@ -152,12 +121,6 @@ pub fn free_page(pager: &Pager, page_no: u32) -> Result<()> {
     Ok(())
 }
 
-/// Collect every page number currently on the freelist chain.
-///
-/// Walks the trunk chain from the header's first-trunk pointer, collecting each
-/// trunk page and each leaf page. The walk is bounded by the file size: a
-/// repeated page or a page number beyond the file extent is rejected as
-/// [`StoreError::FreelistCorruption`].
 pub fn freelist_pages(pager: &Pager) -> Result<std::collections::HashSet<u32>> {
     let mut result = std::collections::HashSet::new();
     let db_size = pager.db_size()?;
@@ -217,13 +180,11 @@ mod tests {
     fn freelist_free_then_alloc_reuses_page_without_growth() {
         let (_d, path) = temp_db();
         let p = Pager::open(&path).unwrap();
-        // Allocate a page by extending, then free it.
         let pno = alloc_page(&p).unwrap();
         let size_after_alloc = p.db_size().unwrap();
         free_page(&p, pno).unwrap();
         assert_eq!(p.freelist_count().unwrap(), 1);
 
-        // Re-allocating must return the freed page and not grow the file.
         let reused = alloc_page(&p).unwrap();
         assert_eq!(reused, pno, "freelist must be preferred over extend");
         assert_eq!(p.db_size().unwrap(), size_after_alloc);
@@ -249,7 +210,6 @@ mod tests {
         got.insert(alloc_page(&p).unwrap());
         got.insert(alloc_page(&p).unwrap());
 
-        // All three freed pages came back, none leaked, file did not grow.
         let mut want = std::collections::HashSet::new();
         want.insert(a);
         want.insert(b);
@@ -265,8 +225,6 @@ mod tests {
         let p = Pager::open(&path).unwrap();
         let a = alloc_page(&p).unwrap();
         let b = alloc_page(&p).unwrap();
-        // Free two distinct pages onto the head trunk, then free `a` again: the
-        // duplicate must be rejected rather than handed out twice by alloc.
         free_page(&p, a).unwrap();
         free_page(&p, b).unwrap();
         let count_before = p.freelist_count().unwrap();
@@ -283,11 +241,8 @@ mod tests {
     fn freelist_trunk_chain_grows_past_one_trunk_without_leak() {
         let (_d, path) = temp_db();
         let p = Pager::open(&path).unwrap();
-        // Free enough pages to overflow a single trunk's leaf capacity, forcing
-        // the new-trunk branch and a multi-trunk chain. Reallocation must return
-        // every freed page, none leaked or handed out twice.
         let cap = max_leaves(p.page_size());
-        let n = cap + cap / 2; // one and a half trunks' worth
+        let n = cap + cap / 2;
         let mut allocated: Vec<u32> = (0..n).map(|_| alloc_page(&p).unwrap()).collect();
         let stable = p.db_size().unwrap();
 
@@ -318,8 +273,6 @@ mod tests {
     fn freelist_cycle_is_detected() {
         let (_d, path) = temp_db();
         let p = Pager::open(&path).unwrap();
-        // Build a self-referential trunk: a page whose next_trunk points to
-        // itself, set as the head of the chain.
         let trunk_no = alloc_page(&p).unwrap();
         let self_cycle = TrunkPage {
             next_trunk: trunk_no,
@@ -338,9 +291,6 @@ mod tests {
     fn trunk_decode_rejects_out_of_range_leaf_count() {
         let (_d, path) = temp_db();
         let p = Pager::open(&path).unwrap();
-        // Stamp a trunk page whose declared leaf_count exceeds the page capacity.
-        // A naive decoder slice-indexes past the buffer and panics; decode must
-        // surface a typed FreelistCorruption instead.
         let trunk_no = alloc_page(&p).unwrap();
         let mut page = vec![0u8; p.page_size()];
         let bogus = (max_leaves(p.page_size()) + 1) as u32;

@@ -1,5 +1,3 @@
-"""Legacy machine-notification blobs must be quarantinable: journaled,
-snapshotted, reversible, and blind to real memories."""
 from __future__ import annotations
 
 import json
@@ -109,9 +107,6 @@ def _count_tombstoned_but_live(store) -> int:
 
 
 def test_quarantined_record_still_served_on_direct_recency_rail(tmp_path):
-    """A write that removes a record must not leave it reachable on the
-    direct-recency read rail: every write that sets ``tombstoned_at`` must
-    derive ``live`` from the same value in the same write."""
     from iai_mcp.hippo import direct_recency_rows_from_store
     from iai_mcp.migrate._blob_quarantine import quarantine_notification_blobs
     from iai_mcp.store._buffers import flush_record_buffer
@@ -151,10 +146,6 @@ def test_quarantined_record_still_served_on_direct_recency_rail(tmp_path):
 
 
 def test_quarantined_record_still_served_from_warm_caches(tmp_path):
-    """A record a maintenance verb removes must be evicted from the resident
-    in-process caches, not just the SQLite row: a stale recency-buffer entry
-    or a stale exact-cosine matrix row keeps serving a removed record until
-    the process restarts."""
     from iai_mcp.migrate._blob_quarantine import quarantine_notification_blobs
     from iai_mcp.store._buffers import flush_record_buffer
 
@@ -192,9 +183,6 @@ def test_quarantined_record_still_served_from_warm_caches(tmp_path):
         failures.append("removed record is still resident in the recency buffer")
     if str(blob) in matrix_after:
         failures.append("removed record is still served by the exact-cosine matrix")
-    # A surviving record must still come back from both structures — proves
-    # the empty/absent case above is a genuine eviction, not an empty result
-    # from an unrelated buffer/matrix-rebuild failure.
     if str(memory) not in buffered_after:
         failures.append(
             "the surviving record dropped out of the recency buffer too "
@@ -209,8 +197,6 @@ def test_quarantined_record_still_served_from_warm_caches(tmp_path):
 
 
 def test_quarantined_record_absent_from_recall_hits_and_anti_hits(tmp_path):
-    """A record removed by the sweep must not surface through the full
-    recall pipeline, as either a hit or an anti-hit."""
     from iai_mcp.migrate._blob_quarantine import quarantine_notification_blobs
     from iai_mcp.store._buffers import flush_record_buffer
 

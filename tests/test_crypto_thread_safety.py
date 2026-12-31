@@ -1,13 +1,3 @@
-"""Concurrent-burst hardening for the at-rest field codec.
-
-The zstd envelope ships short-lived `ZstdCompressor` / `ZstdDecompressor`
-instances inside `encrypt_field` / `decrypt_field` precisely because the
-python-zstandard library documents that those instances are not thread-safe.
-These tests pin that contract: 16 threads hit the codec under a synchronized
-barrier so any future regression that re-introduces a shared mutable codec
-state surfaces here, not in production.
-"""
-
 from __future__ import annotations
 
 import secrets

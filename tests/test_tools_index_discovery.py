@@ -1,9 +1,3 @@
-"""Confirms the code-index CLI's discovery call sites pass an explicit
-max_files=sys.maxsize into iter_study_files, never relying on its
-bounded 500-file default -- a caller that omits this silently indexes
-only a truncated prefix of the real corpus with no error raised.
-"""
-
 from __future__ import annotations
 
 import argparse

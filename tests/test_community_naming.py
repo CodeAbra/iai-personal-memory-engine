@@ -14,11 +14,6 @@ from iai_mcp.lilli.profile.community_names import (
 from iai_mcp.store import MemoryStore
 
 
-# ---------------------------------------------------------------------------
-# Pure derivation
-# ---------------------------------------------------------------------------
-
-
 def _corpus_df(*surfaces: str) -> dict:
     from iai_mcp.store._lexical_index import tokenize
 
@@ -40,11 +35,6 @@ OTHER_DOC = "alice wrote a grocery list for the week ahead"
 
 
 def test_coherent_corpus_yields_alpha_topic_word() -> None:
-    # "alice" recurs in every document (a name is common across a personal
-    # corpus, low idf); "jazz" is shared by every member but rarer
-    # corpus-wide, so it -- not the ubiquitous name -- wins the topic slot.
-    # Every one-off word (club, trio, midnight, records, ...) appears in
-    # exactly one of the 4 members (25% < the 30% membership gate).
     corpus_df = _corpus_df(*JAZZ_MEMBERS, OTHER_DOC)
     name = derive_community_name(
         JAZZ_MEMBERS, corpus_df, n_docs=len(JAZZ_MEMBERS) + 1,
@@ -62,8 +52,6 @@ NO_SHARED_VOCAB_MEMBERS = [
 
 
 def test_incoherent_community_yields_none() -> None:
-    # 4 members, zero words shared between any two -- every candidate's
-    # membership fraction (1/4 = 0.25) falls below the 0.30 gate.
     corpus_df = _corpus_df(*NO_SHARED_VOCAB_MEMBERS)
     name = derive_community_name(
         NO_SHARED_VOCAB_MEMBERS, corpus_df, n_docs=len(NO_SHARED_VOCAB_MEMBERS),
@@ -80,10 +68,6 @@ EDGE_MEMBERS = [
 
 
 def test_hysteresis_keeps_prior_name_despite_new_edge_ahead() -> None:
-    # "trio" clears the 30% membership gate (2 of 4 members) and, being
-    # rarer corpus-wide than "jazz" (shared by all 4), edges ahead on raw
-    # score -- but "jazz" (the prior name) still clears the qualifying gate
-    # this night, so hysteresis keeps it.
     corpus_df = _corpus_df(*EDGE_MEMBERS, OTHER_DOC)
     n_docs = len(EDGE_MEMBERS) + 1
     fresh = derive_community_name(EDGE_MEMBERS, corpus_df, n_docs=n_docs)
@@ -105,11 +89,6 @@ def test_hysteresis_flips_when_prior_drops_out_of_qualifying_set() -> None:
 
 
 def test_compound_prior_can_never_survive_hysteresis() -> None:
-    # Documents why the step persists a separate pre-disambiguation
-    # base_index alongside reverse_index: the tokenizer that builds the
-    # qualifying set never emits a hyphen, so a compound display name fed
-    # back in as prior_name can never be found -- hysteresis must compare
-    # against the bare token, never the disambiguated display name.
     corpus_df = _corpus_df(*JAZZ_MEMBERS, OTHER_DOC)
     name = derive_community_name(
         JAZZ_MEMBERS, corpus_df, n_docs=len(JAZZ_MEMBERS) + 1,
@@ -120,8 +99,6 @@ def test_compound_prior_can_never_survive_hysteresis() -> None:
 
 
 def test_df_zero_token_never_scored() -> None:
-    # "jazz" tokenized in members but absent from the supplied corpus_df --
-    # an unindexed token must not fabricate a name via a spurious idf spike.
     corpus_df = {}
     name = derive_community_name(JAZZ_MEMBERS, corpus_df, n_docs=4)
     assert name is None
@@ -195,11 +172,6 @@ def test_derive_second_term_excludes_top_token() -> None:
 
 
 def test_derive_second_term_hysteresis_keeps_prior_despite_new_edge_ahead() -> None:
-    # EDGE_MEMBERS: excluding "jazz", "trio" edges ahead of "alice" fresh
-    # (higher idf, rarer corpus-wide) -- but a still-qualifying prior second
-    # term ("alice") must survive, the same protection base-name hysteresis
-    # gets, so a compound display name's disambiguation term does not churn
-    # night to night while the underlying topic is unchanged.
     corpus_df = _corpus_df(*EDGE_MEMBERS, OTHER_DOC)
     n_docs = len(EDGE_MEMBERS) + 1
     fresh = derive_second_term(EDGE_MEMBERS, corpus_df, n_docs=n_docs, exclude="jazz")
@@ -221,9 +193,6 @@ def test_derive_second_term_hysteresis_flips_when_prior_drops_out() -> None:
 
 
 def test_derive_second_term_prior_equal_to_exclude_is_never_returned() -> None:
-    # A base name can never also win the second slot -- if `prior_name`
-    # happens to equal `exclude` (a stale caller bug), hysteresis must not
-    # hand the base token back out as the disambiguator.
     corpus_df = _corpus_df(*EDGE_MEMBERS, OTHER_DOC)
     n_docs = len(EDGE_MEMBERS) + 1
     result = derive_second_term(
@@ -231,11 +200,6 @@ def test_derive_second_term_prior_equal_to_exclude_is_never_returned() -> None:
     )
     assert result != "jazz"
     assert result == "trio"
-
-
-# ---------------------------------------------------------------------------
-# AES storage round-trip
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -296,11 +260,6 @@ def test_fresh_load_reflects_latest_save(store) -> None:
     save_community_names(store, reverse_index={"c1": "film"}, provenance={})
     loaded = load_community_names(store)
     assert loaded["reverse_index"] == {"c1": "film"}
-
-
-# ---------------------------------------------------------------------------
-# Boot-cache
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)

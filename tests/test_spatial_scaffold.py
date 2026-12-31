@@ -57,14 +57,14 @@ def _make_record(
 def _make_store(tmp_path: Path) -> MemoryStore:
     return MemoryStore(str(tmp_path / "store"), user_id="alice")
 
-def test_R1_fresh_store_has_wing_room_drawer_columns(tmp_path: Path) -> None:
+def test_fresh_store_has_wing_room_drawer_columns(tmp_path: Path) -> None:
     s = _make_store(tmp_path)
     names = s.db.open_table(RECORDS_TABLE).schema.names
     assert "wing" in names, names
     assert "room" in names, names
     assert "drawer" in names, names
 
-def test_R2_spatial_tagger_path_heuristic_correctness() -> None:
+def test_spatial_tagger_path_heuristic_correctness() -> None:
     wing, room, drawer = SpatialTagger.tag(
         None, "/Users/alice/Desktop/IAI-MCP/src/iai_mcp/store.py",
     )
@@ -92,7 +92,7 @@ def test_R2_spatial_tagger_path_heuristic_correctness() -> None:
         assert r is None, (empty, r)
         assert d is None, (empty, d)
 
-def test_R3_insert_path_auto_tag_populates_columns(
+def test_insert_path_auto_tag_populates_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_SPATIAL_AUTO_TAG", "true")
@@ -104,7 +104,7 @@ def test_R3_insert_path_auto_tag_populates_columns(
         provenance=[{
             "source_path": "/Users/alice/Desktop/IAI-MCP/src/iai_mcp/store.py",
             "ts": datetime.now(timezone.utc).isoformat(),
-            "cue": "alice testing R3 positive path",
+            "cue": "alice testing the positive path",
             "session_id": "s1",
         }],
     )
@@ -120,7 +120,7 @@ def test_R3_insert_path_auto_tag_populates_columns(
     assert row["room"] == "iai_mcp", row["room"]
     assert row["drawer"] == "store", row["drawer"]
 
-def test_R3_insert_path_skip_when_auto_tag_disabled(
+def test_insert_path_skip_when_auto_tag_disabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_SPATIAL_AUTO_TAG", "false")
@@ -131,7 +131,7 @@ def test_R3_insert_path_skip_when_auto_tag_disabled(
         provenance=[{
             "source_path": "/Users/alice/Desktop/IAI-MCP/src/iai_mcp/store.py",
             "ts": datetime.now(timezone.utc).isoformat(),
-            "cue": "alice testing R3 negative path",
+            "cue": "alice testing the negative path",
             "session_id": "s1",
         }],
     )
@@ -156,7 +156,7 @@ def test_R3_insert_path_skip_when_auto_tag_disabled(
     events = query_events(s, kind="spatial_tag_pass")
     assert events == [], events
 
-def test_R5_dry_run_no_mutation_but_event_emitted(
+def test_dry_run_no_mutation_but_event_emitted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IAI_MCP_SPATIAL_AUTO_TAG", "true")
@@ -168,7 +168,7 @@ def test_R5_dry_run_no_mutation_but_event_emitted(
         provenance=[{
             "source_path": "/Users/alice/Desktop/IAI-MCP/src/iai_mcp/store.py",
             "ts": datetime.now(timezone.utc).isoformat(),
-            "cue": "alice testing R5 dry-run",
+            "cue": "alice testing the dry run",
             "session_id": "s1",
         }],
     )
@@ -211,14 +211,14 @@ def test_R5_dry_run_no_mutation_but_event_emitted(
         ("IAI_MCP_SPATIAL_DRY_RUN", "maybe"),
     ],
 )
-def test_R4_invalid_env_var_raises_ValueError_naming_var(
+def test_invalid_env_var_raises_ValueError_naming_var(
     monkeypatch: pytest.MonkeyPatch, env_var: str, bad_value: str,
 ) -> None:
     monkeypatch.setenv(env_var, bad_value)
     with pytest.raises(ValueError, match=env_var):
         _load_spatial_config()
 
-def test_R4_defaults_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_defaults_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in (
         "IAI_MCP_SPATIAL_AUTO_TAG",
         "IAI_MCP_SPATIAL_DEFAULT_WING",
@@ -231,5 +231,5 @@ def test_R4_defaults_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.default_wing == "general"
     assert cfg.dry_run is True
 
-if __name__ == "__main__":  # pragma: no cover -- direct-run convenience
+if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))

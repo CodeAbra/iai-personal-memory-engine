@@ -31,7 +31,7 @@ def _stamp_identity_audit_liveness(
             "liveness_processed": processed,
             "liveness_spec_version": _LIVENESS_SPEC_VERSION,
         })
-    except Exception as exc:  # noqa: BLE001 -- diagnostic instrumentation must never break the audit
+    except Exception as exc:  # noqa: BLE001
         logger.debug("identity_audit_liveness_append_failed: %s", exc)
 
 
@@ -49,7 +49,7 @@ async def continuous_audit(
             alerts, candidates, processed = await asyncio.to_thread(
                 detect_drift_anomaly, store, 5,
             )
-        except Exception as exc:  # noqa: BLE001 -- daemon must never die
+        except Exception as exc:  # noqa: BLE001
             logger.warning("identity_audit_s5_failed", extra={"err": str(exc)[:200]})
             try:
                 await asyncio.to_thread(
@@ -59,7 +59,7 @@ async def continuous_audit(
                     {"stage": "s5", "error": str(exc)[:500]},
                     severity="warning",
                 )
-            except Exception:  # noqa: BLE001 -- event write failure is non-fatal
+            except Exception:  # noqa: BLE001
                 pass
         else:
             await asyncio.to_thread(
@@ -68,7 +68,7 @@ async def continuous_audit(
 
         try:
             await asyncio.to_thread(compute_and_emit, store)
-        except Exception as exc:  # noqa: BLE001 -- daemon must never die
+        except Exception as exc:  # noqa: BLE001
             logger.warning("identity_audit_sigma_failed", extra={"err": str(exc)[:200]})
             try:
                 await asyncio.to_thread(
@@ -78,7 +78,7 @@ async def continuous_audit(
                     {"stage": "sigma", "error": str(exc)[:500]},
                     severity="warning",
                 )
-            except Exception:  # noqa: BLE001 -- event write failure is non-fatal
+            except Exception:  # noqa: BLE001
                 pass
 
         try:

@@ -1,9 +1,3 @@
-"""Unit coverage for `_embed_query_via_subprocess`'s error paths: the
-exact crashes it was consolidated to fix (unhandled IndexError on empty
-output, unhandled TimeoutExpired, and an unparseable last line) must now
-all raise the single well-defined `EmbedWorkerError` instead.
-"""
-
 from __future__ import annotations
 
 import subprocess

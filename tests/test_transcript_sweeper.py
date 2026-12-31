@@ -1,7 +1,3 @@
-"""`iai-mcp cowork install`/`uninstall` install and remove the background
-sweeper (a scheduled process, never a task inside the memory daemon), and
-`sweep_once` never double-captures a transcript the Stop hook already
-captured today."""
 from __future__ import annotations
 
 import argparse
@@ -56,11 +52,6 @@ def _record_unloads(monkeypatch, calls: list) -> None:
         calls.append(paths)
 
     monkeypatch.setattr(cowork_mod, "_issue_sweeper_unload", _fake_unload)
-
-
-# ---------------------------------------------------------------------------
-# Task 1: install writes and loads a scheduled sweeper.
-# ---------------------------------------------------------------------------
 
 
 def test_install_writes_launchd_unit_and_flag(cowork_env, monkeypatch):
@@ -180,11 +171,6 @@ def test_install_source_never_writes_marketplace_registration():
     assert "_patch_cowork_settings" not in source
 
 
-# ---------------------------------------------------------------------------
-# Task 2: uninstall reverses all five categories; the probe and the
-# plugin-registration write path are retired.
-# ---------------------------------------------------------------------------
-
 _ACCT = "11111111-2222-4333-8444-555555555555"
 _DEVICE = "66666666-7777-4888-9999-aaaaaaaaaaaa"
 
@@ -250,8 +236,6 @@ def test_uninstall_strips_legacy_registration_never_installed_by_current_version
     }
     (dev / "cowork_settings.json").write_text(json.dumps(legacy_settings), encoding="utf-8")
 
-    # current version never ran install -- no unit, no flag -- uninstall
-    # must still strip what an OLDER version wrote.
     assert cmd_cowork_uninstall(argparse.Namespace()) == 0
 
     data = json.loads((dev / "cowork_settings.json").read_text())
@@ -392,7 +376,6 @@ def test_uninstall_warns_about_unreversed_retired_hook_mutation(cowork_env, monk
     assert "warning:" in out
     assert str(settings_path) in out
     assert "iai-mcp-cowork-probe" in out
-    # The unreversible entry is never silently removed or overwritten.
     data = json.loads(settings_path.read_text())
     assert data["hooks"]["SessionStart"]
 
@@ -450,12 +433,6 @@ def test_cowork_probe_files_removed_from_tree():
     pkg_root = _P(iai_mcp.__file__).resolve().parent
     hook_script = pkg_root / "_deploy" / "hooks" / "iai-mcp-cowork-probe.sh"
     assert not hook_script.exists()
-
-
-# ---------------------------------------------------------------------------
-# Task 3: a shared-home transcript seen by both the Stop hook and the sweep
-# is captured exactly once.
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -556,15 +533,11 @@ def test_dedup_collapses_double_staging_to_one_row_per_turn(sweep_store_env):
         ],
     )
 
-    # The Stop-hook path: stages the whole transcript once, directly.
     write_deferred_captures(
         session_id=session_id, transcript_path=transcript_path,
         cwd=str(transcript_path.parent),
     )
 
-    # The sweep path, guard disabled: stages the SAME transcript
-    # independently, proving the store-side dedup carries the guarantee
-    # even without the skip guard's help.
     summary = sweep_once(roots=[claude_root], skip_receipted_sessions=False)
     assert summary["sessions_staged"] == 1
 

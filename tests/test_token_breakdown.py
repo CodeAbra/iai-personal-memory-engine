@@ -1,6 +1,3 @@
-"""Report-shape unit test for bench/token_breakdown.py on a small synthetic
-seeded store -- deterministic, no real-store access. Modeled on
-tests/test_session_start_budget_uat.py's seed pattern."""
 from __future__ import annotations
 
 import json
@@ -63,9 +60,6 @@ def test_report_shape_on_synthetic_store(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(
         json.dumps({"identity": {"name": "alice", "languages": "en", "role": "developer"}})
     )
-    # _compose_session_start_payload's standard branch calls
-    # iai_mcp.capture.read_pending_live_events(), which resolves
-    # Path.home()/".iai-mcp" regardless of IAI_MCP_STORE.
     monkeypatch.setattr("iai_mcp.capture.read_pending_live_events", lambda *a, **k: [])
 
     store = MemoryStore(path=tmp_path / "store")
@@ -96,24 +90,18 @@ def test_report_shape_on_synthetic_store(tmp_path, monkeypatch):
         assert "pct_chars" in comp
         assert "pct_tiktoken_tokens" in comp
 
-    # rich-club membership was seeded non-empty -> the index-vs-content
-    # sub-split must be present with both units on both sides.
     assert report["rich_club_split"] is not None
     for side in ("index_age", "content"):
         assert side in report["rich_club_split"]
         for unit_key in ("chars", "chars4_tokens", "tiktoken_tokens"):
             assert unit_key in report["rich_club_split"][side]
 
-    # chars is exact arithmetic (no rounding): the raw-field sum plus the
-    # diffed scaffolding must equal the authoritative rendered total exactly.
     sum_component_chars = sum(
         report["components"][name]["chars"]
         for name in ("l0", "l1", "l2", "recent_thread", "rich_club")
     )
     assert sum_component_chars + report["scaffolding"]["chars"] == report["total"]["chars"]
 
-    # token units round per-field; allow a small tolerance for the rounding
-    # drift instead of demanding byte-exact additivity across units.
     sum_component_chars4 = sum(
         report["components"][name]["chars4_tokens"]
         for name in ("l0", "l1", "l2", "recent_thread", "rich_club")

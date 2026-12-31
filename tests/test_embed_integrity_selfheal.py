@@ -1,14 +1,3 @@
-"""The nightly embedding-integrity self-heal: two cursor-bounded scan lanes.
-
-Lane A flags active rows whose stored vector is all-zero (a write bug or a
-crash between blob and flag), Lane B re-embeds a rotating sample of rows and
-flags those whose stored vector has drifted from ``embed(literal_surface)`` (a
-historical capture bug, or an embedder-model swap). Both feed a shared,
-resident-set-bounded write-back that re-embeds each flagged row from its intact
-text — the encryption/verbatim boundary is never touched.
-
-Hermetic: a tmp store path, an in-process deterministic embedder, no daemon.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -42,8 +31,6 @@ def _isolated_keyring(monkeypatch):
 
 
 class _DeterministicEmbedder:
-    """Maps text to a stable unit vector by content (no model load)."""
-
     def __init__(self, dim: int) -> None:
         self._dim = dim
 
@@ -115,16 +102,11 @@ def _pending_flag(store, rid) -> int:
     return int(row[0] or 0)
 
 
-# ---------------------------------------------------------------------------
-# Lane A: zero-vector autoheal
-# ---------------------------------------------------------------------------
-
 def test_zero_vector_active_row_autoheals(store, emb):
     text = "The daemon consolidates memories only during the nightly sleep cycle."
     rid = _insert(store, text, [0.0] * store.embed_dim)
     flush_record_buffer(store)
 
-    # Seed-time proof: it actually landed as an all-zero, non-pending row.
     assert not any(_stored(store, rid)), "seed must be all-zero before heal"
     assert _pending_flag(store, rid) == 0, "seed row must be active (not pending)"
     count_before = store.active_records_count()
@@ -136,7 +118,6 @@ def test_zero_vector_active_row_autoheals(store, emb):
     healed = _stored(store, rid)
     assert any(healed), "vector must no longer be all-zero"
     assert cosine(healed, list(emb.embed(text))) > 0.98
-    # AES/verbatim boundary untouched, flag unchanged, count unchanged.
     assert store.get(rid).literal_surface == text
     assert _pending_flag(store, rid) == 0
     assert store.active_records_count() == count_before, (
@@ -144,14 +125,9 @@ def test_zero_vector_active_row_autoheals(store, emb):
     )
 
 
-# ---------------------------------------------------------------------------
-# Lane B: text/embedding-mismatch autoheal
-# ---------------------------------------------------------------------------
-
 def test_mismatched_active_row_autoheals(store, emb):
     correct = "Orbital mechanics govern how a satellite holds a stable trajectory."
     wrong = "Sourdough fermentation depends on wild yeast and ambient temperature."
-    # A few matching rows so the flagged fraction stays below the breaker.
     for i in range(9):
         t = f"unrelated healthy record number {i} with its own distinct content"
         _insert(store, t, list(emb.embed(t)))
@@ -170,10 +146,6 @@ def test_mismatched_active_row_autoheals(store, emb):
     assert cosine(post, list(emb.embed(wrong))) < 0.5, "the vector actually changed"
 
 
-# ---------------------------------------------------------------------------
-# Budget truncation retries the SAME window next cycle (not a full rotation)
-# ---------------------------------------------------------------------------
-
 def test_rss_truncated_write_back_retries_next_cycle_not_next_rotation(
     store, emb, monkeypatch,
 ):
@@ -183,8 +155,6 @@ def test_rss_truncated_write_back_retries_next_cycle_not_next_rotation(
     ]
     flush_record_buffer(store)
 
-    # First resident-set reading (the pass baseline) is small; every later
-    # reading is huge, so the soft cap trips before the SECOND write window.
     calls = {"n": 0}
 
     def fake_rss():
@@ -193,8 +163,6 @@ def test_rss_truncated_write_back_retries_next_cycle_not_next_rotation(
 
     monkeypatch.setattr(HippoDB, "_reembed_rss_bytes", staticmethod(fake_rss))
 
-    # zero_scan_batch=3 == corpus size, so cursor_wrapped_a is False and a
-    # HELD cursor ("") is distinguishable from an ADVANCED cursor (a real id).
     r1 = store.db.selfheal_degraded_embeddings(
         emb, embedder_for_zero_lane=emb,
         zero_scan_batch=3, batch_size=2, rss_soft_cap_bytes=1,
@@ -208,7 +176,6 @@ def test_rss_truncated_write_back_retries_next_cycle_not_next_rotation(
     healed_count = sum(1 for r in rids if any(_stored(store, r)))
     assert healed_count == 2
 
-    # Next cycle re-examines the SAME window and heals the remaining row.
     calls["n"] = 0
     r2 = store.db.selfheal_degraded_embeddings(
         emb, embedder_for_zero_lane=emb,
@@ -223,10 +190,6 @@ def test_rss_truncated_write_back_retries_next_cycle_not_next_rotation(
     assert all(any(_stored(store, r)) for r in rids), "all three healed within two cycles"
 
 
-# ---------------------------------------------------------------------------
-# The cursor rotates and re-sweeps the whole corpus
-# ---------------------------------------------------------------------------
-
 def test_cursor_wraps_and_resweeps(store, emb):
     wrong = "one shared wrong provenance label reused for every seeded row"
     rids = [
@@ -238,8 +201,6 @@ def test_cursor_wraps_and_resweeps(store, emb):
     total_healed = 0
     wrapped = False
     for _ in range(3):
-        # Breaker disabled (fraction 1.1 is unreachable) so this isolates the
-        # cursor-wrap behavior from the mass-mismatch path.
         r = store.db.selfheal_degraded_embeddings(
             emb, embedder_for_zero_lane=emb,
             sample_size=2, mass_mismatch_fraction=1.1,
@@ -254,10 +215,6 @@ def test_cursor_wraps_and_resweeps(store, emb):
         assert cosine(_stored(store, rid), list(emb.embed(text))) > 0.98
 
 
-# ---------------------------------------------------------------------------
-# The mass-mismatch circuit breaker: heal NOTHING on a systemic signal
-# ---------------------------------------------------------------------------
-
 def test_mass_mismatch_trips_circuit_breaker(store, emb):
     wrong = "single shared wrong label across every degraded row in the sample"
     for i in range(20):
@@ -269,8 +226,6 @@ def test_mass_mismatch_trips_circuit_breaker(store, emb):
     ]
     flush_record_buffer(store)
 
-    # 10 flagged / 30 compared = 0.33 > 0.20, and 30 >= the min-sample floor,
-    # so this reads as SYSTEMIC drift, not sparse per-row corruption.
     result = store.db.selfheal_degraded_embeddings(emb, embedder_for_zero_lane=emb)
 
     assert result["mass_mismatch_detected"] is True
@@ -280,20 +235,12 @@ def test_mass_mismatch_trips_circuit_breaker(store, emb):
         assert cosine(_stored(store, rid), list(emb.embed(wrong))) > 0.999, (
             "no row's embedding may change when the breaker trips"
         )
-    # The window was fully examined (intentionally held) so the cursor advances
-    # — it re-reports every cycle rather than going silent.
     cur = store.db._load_embed_integrity_cursor()
     assert cur.get("sample_sweeps_completed", 0) >= 1
 
 
 def test_low_sample_systemic_drift_defers_not_mass_rewrites(store, emb):
-    """On a small store the fraction is not trustworthy as systemic, so the
-    breaker must NOT rewrite the flagged rows into a possibly-drifted space: it
-    defers, holds its cursor, and flags low_sample. Nothing is healed."""
     wrong = "one shared wrong label so every drifted small-store row reads low"
-    # 5 healthy + 5 drifted = 10 comparable rows, below the 25 min-mass floor.
-    # 5/10 = 0.5 > 0.20 would trip the breaker on a trusted-size sample, but 10
-    # rows is too small to call systemic — the low_sample defer must engage.
     for i in range(5):
         t = f"healthy small-store record number {i} with its own distinct content"
         _insert(store, t, list(emb.embed(t)))
@@ -322,17 +269,11 @@ def test_low_sample_systemic_drift_defers_not_mass_rewrites(store, emb):
         assert store.get(rid).literal_surface == (
             f"drifted small-store record number {i} with recoverable text"
         ), "literal_surface stays intact so --reembed-from-text can recover"
-    # The cursor is held so the window is re-examined next cycle (once more rows
-    # can be compared), rather than advanced past an undecided window.
     cur = store.db._load_embed_integrity_cursor()
     assert cur.get("sample_last_id", "") == "", "a deferred low-sample lane holds its cursor"
 
 
 def test_permanent_writeback_fault_is_bounded_not_livelocked(store, emb, monkeypatch):
-    """A method-level write-back fault holds the lane cursor to retry, but a
-    permanent storage fault must not hold it forever. After a bounded number of
-    consecutive faults at one window the lane advances past it and the retry
-    budget resets, so the lane cannot livelock on one broken window."""
     from iai_mcp.hippo import _db as dbmod
 
     text = "a zero row whose write-back keeps failing at the storage layer"
@@ -344,7 +285,6 @@ def test_permanent_writeback_fault_is_bounded_not_livelocked(store, emb, monkeyp
 
     monkeypatch.setattr(store.db, "_reembed_write_ids", boom)
 
-    # Cycles below the bound: the fault holds the window; the counter climbs.
     for expected in range(1, dbmod.EMBED_INTEGRITY_MAX_WRITEBACK_RETRIES):
         r = store.db.selfheal_degraded_embeddings(emb, embedder_for_zero_lane=emb)
         assert r["zero_found"] == 1
@@ -353,20 +293,13 @@ def test_permanent_writeback_fault_is_bounded_not_livelocked(store, emb, monkeyp
         cur = store.db._load_embed_integrity_cursor()
         assert cur.get("zero_writeback_faults", 0) == expected
 
-    # The bound-reaching cycle force-advances past the window and resets the
-    # budget — the lane does not hold the same window forever.
     store.db.selfheal_degraded_embeddings(emb, embedder_for_zero_lane=emb)
     cur = store.db._load_embed_integrity_cursor()
     assert cur.get("zero_writeback_faults", 0) == 0, (
         "reaching the retry bound resets the counter (the window is advanced past)"
     )
-    # literal_surface was never touched, so the row stays recoverable.
     assert store.get(rid).literal_surface == text
 
-
-# ---------------------------------------------------------------------------
-# Identity mismatch: skip Lane B, still heal Lane A via the bypass
-# ---------------------------------------------------------------------------
 
 def test_identity_mismatch_skips_lane_b_still_heals_lane_a(
     store, emb, pipeline, monkeypatch,
@@ -402,10 +335,8 @@ def test_identity_mismatch_skips_lane_b_still_heals_lane_a(
     assert done is True
     assert result["sample_lane_skipped"] is True
     assert result["zero_lane_embedder_unavailable"] is False
-    # Lane A healed the zero row through the explicitly-bypassed embedder.
     assert result["zero_healed"] == 1
     assert cosine(_stored(store, zero_rid), list(emb.embed(zero_text))) > 0.98
-    # Lane B never ran, so the mismatched-but-nonzero row is untouched.
     assert cosine(_stored(store, mismatch_rid), list(emb.embed(wrong))) > 0.999
     assert ("embed_integrity_selfheal", "warning") in captured
 
@@ -435,10 +366,6 @@ def test_identity_mismatch_bypass_also_fails_detects_only(
     assert not any(_stored(store, zero_rid)), "nothing written when no embedder resolves"
 
 
-# ---------------------------------------------------------------------------
-# End-to-end: recall reaches a healed zero-vector record
-# ---------------------------------------------------------------------------
-
 def test_recall_reaches_healed_zero_vector_record(store, emb):
     for i in range(4):
         t = f"an unrelated decoy record number {i} about assorted topics"
@@ -455,13 +382,7 @@ def test_recall_reaches_healed_zero_vector_record(store, emb):
     assert str(rid) in hit_ids, "the healed record must be reachable by similarity recall"
 
 
-# ---------------------------------------------------------------------------
-# Never-raise contract
-# ---------------------------------------------------------------------------
-
 def test_step_never_raises_on_embed_failure(store, pipeline, monkeypatch):
-    """An embedder that raises inside the write-back yields normal counts with
-    nothing healed — the per-row guard swallows it, the step never raises."""
     import iai_mcp.embed as embmod
     import iai_mcp.events as evmod
 
@@ -497,15 +418,11 @@ def test_step_never_raises_on_embed_failure(store, pipeline, monkeypatch):
 
 
 def test_drift_lane_defers_to_a_waiting_foreground(store, emb):
-    """When a foreground read arrives mid-sample, the drift lane stops, holds
-    its cursor, and heals nothing — sleep never starves the awake path."""
     wrong = "one shared wrong label so every seeded row reads as drifted"
     for i in range(40):
         _insert(store, f"drifted record number {i} with its own recoverable text", list(emb.embed(wrong)))
     flush_record_buffer(store)
 
-    # False on the caller's pre-lane check, True at the first in-loop yield
-    # (row 32), so the lane is entered and then interrupted partway through.
     calls = {"n": 0}
 
     def interrupt():
@@ -524,9 +441,6 @@ def test_drift_lane_defers_to_a_waiting_foreground(store, emb):
 
 
 def test_foreground_deferred_lane_reports_warning(store, emb, pipeline, monkeypatch):
-    """A drift lane deferred to a waiting foreground carried its whole window
-    into the next cycle: the step is found-but-not-fully-healed and must emit
-    warning, not info (the observability half of the defer path)."""
     import iai_mcp.embed as embmod
     import iai_mcp.events as evmod
 
@@ -541,15 +455,11 @@ def test_foreground_deferred_lane_reports_warning(store, emb, pipeline, monkeypa
 
     monkeypatch.setattr(evmod, "write_event", spy_we)
 
-    # Healthy, nonzero rows: nothing is zero and nothing drifts, so the deferral
-    # is the ONLY not-fully-healed signal — without it the step would read info.
     for i in range(5):
         t = f"a healthy nonzero record number {i} with its own content"
         _insert(store, t, list(emb.embed(t)))
     flush_record_buffer(store)
 
-    # False on the step's top-level interrupt check, True at the drift lane's
-    # pre-lane foreground check, so Lane B defers before it scans a single row.
     calls = {"n": 0}
 
     def interrupt():
@@ -568,8 +478,6 @@ def test_foreground_deferred_lane_reports_warning(store, emb, pipeline, monkeypa
 
 
 def test_step_never_raises_when_selfheal_itself_raises(store, pipeline, monkeypatch):
-    """If the whole self-heal call raises, the step's outer guard returns
-    (True, {'error': ...}) rather than propagating and quarantining the cycle."""
     import iai_mcp.embed as embmod
 
     monkeypatch.setattr(

@@ -1,10 +1,3 @@
-//! Byte-for-byte exact-substring scan over the whole-file manifest's
-//! currently-indexed file set. Unlike the tokenizing lanes (`tokenize.rs`
-//! drops short runs and hashes surviving tokens), this scan re-reads raw
-//! bytes and compares them literally -- no case-folding, no decode, no
-//! parser -- so it is the one lane that can PROVE a literal's absence
-//! rather than report an honest "unknown".
-
 use std::fs;
 use std::io::Read as _;
 use std::path::Path;
@@ -12,12 +5,6 @@ use std::path::Path;
 use crate::index::{self, IndexError};
 use crate::snippet::MAX_SNIPPET_READ_BYTES;
 
-/// Result of one literal scan: `hits` is (absolute path, 1-based
-/// first-match line), one entry per file containing the literal --
-/// presence only, no per-file occurrence count (an early-exit scan on
-/// first match cannot cheaply count further occurrences). Every manifest
-/// entry lands in exactly one of `files_scanned` / `files_truncated` /
-/// `files_unreadable`, so the three sum to `n_files`.
 pub struct LiteralScanResult {
     pub hits: Vec<(String, u32)>,
     pub files_scanned: u64,
@@ -27,18 +14,10 @@ pub struct LiteralScanResult {
     pub generation: u64,
 }
 
-/// 1-based line number of the first `\n`-delimited line containing byte
-/// offset `match_offset` in `buf` -- counts `\n` bytes up to the offset,
-/// never delegates to the fuzzy tokenizer-anchored `select_snippet` (which
-/// can pick the wrong line for a literal the tokenizer would drop).
 fn line_of_offset(buf: &[u8], match_offset: usize) -> u32 {
     1 + buf[..match_offset].iter().filter(|&&b| b == b'\n').count() as u32
 }
 
-/// First byte offset of `needle` in `haystack`, or `None`. Hand-rolled
-/// (no `regex`/`memchr` dependency): scans for the needle's first byte,
-/// then compares the full tail -- bounded, no backtracking beyond a
-/// single candidate-offset retry per mismatch.
 fn find_literal(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -55,18 +34,6 @@ fn find_literal(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Scans every file in the whole-file manifest under `store_root` for the
-/// exact byte sequence `literal`. Reads `file_index` (paths) and
-/// `generation` off ONE `index::load_manifest` bind -- never a torn N/G
-/// pair. An empty `literal` yields no hits (there is nothing to prove
-/// present or absent). Each file's read is capped at
-/// `MAX_SNIPPET_READ_BYTES`; a read that hits the cap with no in-prefix
-/// match is excluded from `files_scanned` (unproven absence) and counted
-/// in `files_truncated` instead -- a truncated read that DOES match is
-/// still a valid hit. A file that fails to open/read is excluded from
-/// `files_scanned` and counted in `files_unreadable`, mirroring
-/// `Segment::build`'s skip-and-continue discipline (never `?`-propagates
-/// one bad file out of the whole scan).
 pub fn scan(store_root: &Path, literal: &str) -> Result<LiteralScanResult, IndexError> {
     let set = index::load_manifest(store_root)?;
     let n_files = set.file_index.len() as u64;
@@ -168,8 +135,6 @@ mod tests {
 
     #[test]
     fn same_literal_in_two_files_returns_both_hits() {
-        // Proves the loop early-exits per FILE (not the whole scan after
-        // the first matching file): both files must be found as hits.
         let dir = std::env::temp_dir().join(format!("exactscan-twofiles-{}", std::process::id()));
         stdfs::create_dir_all(&dir).unwrap();
         let store_root = dir.join("store");
@@ -231,9 +196,6 @@ mod tests {
         stdfs::create_dir_all(&dir).unwrap();
         let store_root = dir.join("store");
 
-        // Index a SMALL file first (under the admission cap), THEN grow it
-        // on disk past the read cap with the literal in the unread tail --
-        // reversed order would keep the file out of file_index entirely.
         let a = write_file(&dir, "alpha.txt", b"small content, indexed first\n");
         append_batch(&store_root, &[a.clone()]).unwrap();
 

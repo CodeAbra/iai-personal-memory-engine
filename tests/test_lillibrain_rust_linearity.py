@@ -1,18 +1,3 @@
-"""Insert-scaling gate through the native store surface.
-
-Proves the durable shape of the record store at load: inserts are linear in the
-row count (doubling the rows roughly doubles the wall time, never quadruples
-it), throughput holds its floor at thirty thousand records, the largest-key
-lookup the insert path relies on stays cheap (tree-height cost, independent of
-the row count), the insert path issues no whole-tree walk, and the working-set
-resident memory plateaus flat across successive batches rather than climbing
-without bound.
-
-Runs hermetic and single-process: a temp store with the fast drive-sync escape,
-the resident set sampled in-process by reading this process's own size. Nothing
-restarts, nothing is shared.
-"""
-
 from __future__ import annotations
 
 from tests.conftest_shared import retry_once_on_assertion
@@ -44,26 +29,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-# --- committed gates --------------------------------------------------------
-#
-# These mirror the Rust-side committed thresholds (the proven post-fix profile):
-# throughput floor, the doubling-time linearity bound, and the per-insert
-# largest-key-lookup cost bound. They live here as plain module constants so the
-# host-side gate is self-contained and reads the same numbers the engine asserts.
-
 INSERT_ROWS_PER_S_FLOOR = 1500.0
 DOUBLING_TIME_RATIO_MAX = 2.2
-# The marshalling overhead of per-insert FFI calls widens the constant factor
-# relative to the in-Rust bench, so the host-side throughput floor carries the
-# same algorithmic floor (the linearity shape is marshalling-invariant).
 
-# The largest-key lookup descends the tree once; at thirty thousand records the
-# tree is a few levels deep, so a tight loop of lookups reads a small constant
-# number of pages each, never a count that scales with the rows.
 MAX_KEY_READS_BOUND = 64
 
-# Record geometry mirrors the real store: a 1536 B float32 embedding plus a
-# ciphertext-sized tail, ~1656 B, below the overflow threshold (inline cells).
 RECORD_LEN = 1656
 
 
@@ -83,7 +53,6 @@ def _new_store(path: Path):
 
 
 def _insert_batch(s, root: int, lo: int, hi: int) -> float:
-    """Insert keys [lo, hi) in one transaction. Returns elapsed seconds."""
     start = time.perf_counter()
     s.begin_write()
     for key in range(lo, hi):
@@ -92,13 +61,8 @@ def _insert_batch(s, root: int, lo: int, hi: int) -> float:
     return time.perf_counter() - start
 
 
-# --- tests ------------------------------------------------------------------
-
-
 @retry_once_on_assertion
 def test_insert_linear_and_throughput(tmp_path: Path) -> None:
-    """t(20k) <= 2.2x t(10k); 30k no super-linear blowup; >= 1500 rows/s; no walk."""
-    # Each size into a fresh tree so the measurement is the pure insert cost.
     s10, r10 = _new_store(tmp_path / "n10k.lilli")
     s10.reset_full_scan_count()
     t10 = _insert_batch(s10, r10, 0, 10_000)
@@ -125,40 +89,28 @@ def test_insert_linear_and_throughput(tmp_path: Path) -> None:
         f"| walks(10k/20k/30k)={walks_10}/{walks_20}/{walks_30}"
     )
 
-    # No whole-tree walk on the insert path — the linear-sweep regression absent.
     assert walks_10 == 0 and walks_20 == 0 and walks_30 == 0, (
         "insert path issued a whole-tree walk — the row-count-quadratic regression"
     )
 
-    # Doubling the rows at most ~doubles the time.
     assert ratio_20 <= DOUBLING_TIME_RATIO_MAX, (
         f"insert is not linear: t(20k)/t(10k)={ratio_20:.3f} > {DOUBLING_TIME_RATIO_MAX}"
     )
-    # Tripling the rows shows no super-linear blowup. This 30k/10k bound is the
-    # secondary check; the load-bearing linearity proof is t(20k)/t(10k) above
-    # plus the zero whole-tree-walk assertion. t(10k) is measured before the
-    # cache/allocator is warm, so it runs artificially small and inflates this
-    # ratio on a cold single-shot run; the slack here absorbs that cold-start
-    # noise without weakening the primary linearity gate.
     THIRTY_K_RATIO_MAX = 3.6
     assert ratio_30 <= THIRTY_K_RATIO_MAX, (
         f"insert blows up at 30k: t(30k)/t(10k)={ratio_30:.3f} > {THIRTY_K_RATIO_MAX}"
     )
-    # Throughput holds its floor at scale.
     assert rps_30 >= INSERT_ROWS_PER_S_FLOOR, (
         f"insert throughput below floor at 30k: {rps_30:.1f} rows/s"
     )
 
 
 def test_max_key_cheap_at_30k(tmp_path: Path) -> None:
-    """After 30k inserts, the largest-key lookup is tree-height cheap, not O(rows)."""
     s, root = _new_store(tmp_path / "maxkey.lilli")
     _insert_batch(s, root, 0, 30_000)
 
     assert s.max_key(root) == 29_999
 
-    # A tight loop of largest-key lookups reads a small constant per call (one
-    # header per tree level), independent of the 30k rows.
     s.reset_read_count()
     s.reset_full_scan_count()
     iterations = 200
@@ -178,15 +130,6 @@ def test_max_key_cheap_at_30k(tmp_path: Path) -> None:
     )
 
 
-# The plateau measurement reads whole-process RSS, so it can only measure the
-# store's own working set in a process whose residual is quiet. Inside the full
-# suite the host process carries hundreds of MB of residual from thousands of
-# prior tests (embedder model, JIT arenas, numpy pools); the OS decommits that
-# stale residual back during the sampling window, which makes whole-process RSS
-# *fall* mid-plateau and inflates the spread — the inverse signature of a leak.
-# Running the measurement in a fresh child process removes that residual at the
-# root: the child's RSS reflects only the store's bounded page cache. This mirrors
-# the child-process RSS pattern used for the runtime-graph centrality proof.
 _PLATEAU_WORKER = textwrap.dedent(
     """
     import json, os, subprocess, sys
@@ -246,13 +189,6 @@ def _measure_plateau_in_child(
     cache_pages: int,
     worker_src: str = _PLATEAU_WORKER,
 ) -> list[float]:
-    """Run the plateau fill+sample in a fresh child and return its RSS samples.
-
-    The child process starts with no residual working set, so its whole-process
-    RSS is the store's own footprint alone — free of the host suite's decommit
-    noise. Returns the ``fill_batches`` baseline plus one sample per steady-state
-    batch (``plateau_batches + 1`` values).
-    """
     proc = subprocess.run(
         [
             sys.executable, "-c", worker_src,
@@ -277,23 +213,6 @@ def _measure_plateau_in_child(
 
 @retry_once_on_assertion
 def test_rss_plateau_across_batches(tmp_path: Path) -> None:
-    """Working-set RSS plateaus flat once the bounded page cache is saturated.
-
-    The bounded page cache (8192 pages, ~64 MB) fills as the first records land,
-    so the resident set ramps during cache-fill and then flattens. The durable
-    property is that beyond saturation the working set stops growing — inserting
-    further rows adds no resident memory. The gate samples past the fill cliff
-    and asserts those steady-state samples are flat: a per-row leak would keep
-    climbing through them.
-
-    The fill and sampling run in a fresh child process. Whole-process RSS is the
-    only observable for a bounded working set, and inside the full suite the host
-    process carries hundreds of MB of residual from prior tests that the OS
-    decommits during the sampling window — that reclamation makes host RSS fall
-    mid-plateau and inflates the spread with noise unrelated to this store. A
-    fresh child has no such residual, so its RSS tracks only this store's own
-    cache; the plateau shape is then the store's alone.
-    """
     per_batch = 5_000
     fill_batches = 7
     plateau_batches = 6
@@ -317,16 +236,10 @@ def test_rss_plateau_across_batches(tmp_path: Path) -> None:
         f"| baseline={baseline:.0f} final={final:.0f} spread={spread:.0f}"
     )
 
-    # Past cache saturation the resident set is flat: the spread across the
-    # steady-state samples stays within allocator noise, not a monotonic ramp.
-    # Inserting these batches added rows worth tens of MB of payload; a leak
-    # would surface them here, a bounded working set does not.
     assert spread <= 24.0, (
         f"working-set RSS not flat past cache saturation: spread {spread:.0f} MB "
         f"(samples={[round(x) for x in plateau]}) — suspected per-row leak"
     )
-    # No late monotonic ramp: the final steady-state sample does not exceed the
-    # first by more than allocator noise.
     assert final <= baseline + 16.0, (
         f"RSS still rising past saturation: final={final:.0f} baseline={baseline:.0f}"
     )

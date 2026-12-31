@@ -67,8 +67,6 @@ def _make_record(vec: list[float], text: str) -> MemoryRecord:
 
 
 def test_centrality_row_warn_when_no_events(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -86,8 +84,6 @@ def test_centrality_row_warn_when_no_events(monkeypatch, tmp_path) -> None:
 
 
 def test_centrality_row_warn_when_median_above_threshold(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -112,8 +108,6 @@ def test_centrality_row_warn_when_median_above_threshold(monkeypatch, tmp_path) 
 
 
 def test_centrality_row_pass_when_median_below_threshold(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
@@ -136,8 +130,6 @@ def test_centrality_row_pass_when_median_below_threshold(monkeypatch, tmp_path) 
 
 
 def test_centrality_row_emits_health_concern_when_warn(monkeypatch, tmp_path) -> None:
-    # The stubbed-open scenario presumes an existing store file; an
-    # absent one now short-circuits to the no-store skip row.
     (tmp_path / "hippo").mkdir(parents=True)
     (tmp_path / "hippo" / "brain.sqlite3").write_bytes(b"x")
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))

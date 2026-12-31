@@ -1,7 +1,3 @@
-"""Dormancy contract for the parked FHRR entity-bind design: the mint-side
-encoder and the entity-bind tag constant are retained substrate, but neither
-may be referenced from any production module.
-"""
 from __future__ import annotations
 
 import ast
@@ -12,12 +8,10 @@ SRC_ROOT = REPO_ROOT / "src" / "iai_mcp"
 
 _DORMANT_SYMBOLS = ("from_embedding_fhrr", "FHRR_ENTITY_BIND_TAG")
 
-_ALLOWED_MODULES: set[str] = set()  # relative to SRC_ROOT -- empty: no production module may reference either dormant symbol
+_ALLOWED_MODULES: set[str] = set()
 
 
 def _references_symbol(path: Path, symbol: str) -> bool:
-    # AST-only scope: catches import/attribute/name references, not a
-    # dynamic getattr()/importlib lookup built from a string literal.
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     for node in ast.walk(tree):
         if isinstance(node, ast.alias) and node.name == symbol:

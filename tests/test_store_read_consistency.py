@@ -5,13 +5,6 @@ from uuid import uuid4
 
 import pytest
 
-# The two WAL-cross-visibility tests below assert SQLite WAL cross-visibility
-# between two concurrently-open connections; the native engine uses
-# independent pagers per open store and has no multi-connection snapshot
-# analog (and read_consistency_interval has no production consumer there).
-# The native engine's durable at-rest persistence across reopen is proven by
-# test_store_raw.py::test_open_store_raw_lilli_returns_engine_conn. Each such
-# test therefore sets the legacy driver itself before opening any store.
 
 def _make_record(store):
     from iai_mcp.types import MemoryRecord

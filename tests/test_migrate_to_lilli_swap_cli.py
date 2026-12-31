@@ -1,15 +1,3 @@
-"""CLI surface for the in-place hippo/ swap: ``iai-mcp migrate-to-lilli --swap``.
-
-Drives the real argument parser and the real command functions against a
-legacy-format store built by the swap module's own fixture builder (imported,
-never duplicated). Covers the two mutation gates (``--apply`` and ``--yes``),
-the dry-run preview, a completed apply, a real blocker, the already-native
-no-op, and that the pre-existing non-swap invocation is untouched.
-
-Hermetic: tmp HOME + tmp store, single process, no xdist. Fixtures use
-``alice``.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -35,8 +23,6 @@ def _today_utc() -> str:
 def test_swap_parses_without_dst_but_dst_required_without_swap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
-    """--swap with no --dst parses cleanly; without --swap, no --dst fails
-    at the command body with a clear error and a non-zero exit."""
     ns = _parse(
         ["migrate-to-lilli", "--src", str(tmp_path / "hippo" / "brain.sqlite3"), "--swap"]
     )
@@ -59,9 +45,6 @@ def test_swap_parses_without_dst_but_dst_required_without_swap(
 def test_apply_without_confirmation_gate_never_calls_swap_function(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
-    """--apply without --yes exits non-zero and never invokes the swap
-    function in apply mode -- assert on the decision, not an absent side
-    effect."""
     root = tmp_path / "live"
     root.mkdir()
     _build_legacy_source_with_file_key(root, monkeypatch=monkeypatch, n=5)
@@ -98,8 +81,6 @@ def test_apply_without_confirmation_gate_never_calls_swap_function(
 def test_swap_alone_prints_dry_run_report_and_writes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
-    """--swap with neither --apply nor --yes previews and exits zero without
-    any filesystem write."""
     root = tmp_path / "live"
     root.mkdir()
     _build_legacy_source_with_file_key(root, monkeypatch=monkeypatch, n=5)
@@ -127,8 +108,6 @@ def test_swap_alone_prints_dry_run_report_and_writes_nothing(
 def test_swap_apply_with_both_gates_performs_the_swap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
-    """--swap --apply --yes calls the swap function in apply mode and prints
-    the resulting summary."""
     root = tmp_path / "live"
     root.mkdir()
     _build_legacy_source_with_file_key(root, monkeypatch=monkeypatch, n=6)
@@ -153,9 +132,6 @@ def test_swap_apply_with_both_gates_performs_the_swap(
 def test_blockers_exit_nonzero_with_each_blocker_on_its_own_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
-    """A real blocker (a same-day backup dir already present) makes the
-    apply-mode command exit non-zero and print each blocker on its own
-    line."""
     root = tmp_path / "live"
     root.mkdir()
     _build_legacy_source_with_file_key(root, monkeypatch=monkeypatch, n=4)
@@ -181,10 +157,6 @@ def test_blockers_exit_nonzero_with_each_blocker_on_its_own_line(
 def test_swap_apply_oserror_is_caught_and_reported_not_raised(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
-    """An OSError raised by swap_migrated_store (the crash-safety path this
-    phase's own test proves reachable on the second swap rename) is caught
-    at the CLI surface and reported as a pointer to the marker/backup/
-    staging paths, not a raw traceback."""
     root = tmp_path / "live"
     root.mkdir()
     src_db = root / "hippo" / "brain.sqlite3"
@@ -213,8 +185,6 @@ def test_swap_apply_oserror_is_caught_and_reported_not_raised(
 def test_already_native_store_prints_noop_and_exits_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
-    """A store already in the native format reports the no-op and exits
-    zero, regardless of mode."""
     root = tmp_path / "live"
     root.mkdir()
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "lilli")
@@ -236,9 +206,6 @@ def test_already_native_store_prints_noop_and_exits_zero(
 def test_without_swap_flag_reaches_the_original_migration_path_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Without --swap the command still delegates to the pre-existing
-    migrate + verify path with the same arguments, and never touches the
-    swap command function."""
     src = str(tmp_path / "hippo" / "brain.sqlite3")
     dst = str(tmp_path / "dst")
 
@@ -289,10 +256,6 @@ def test_without_swap_flag_reaches_the_original_migration_path_unchanged(
 
 
 def test_help_text_names_the_gates_and_the_dated_backup(capsys):
-    """The migration command's help text states the swap, apply, and
-    confirmation flags, and that the previous store is kept under a dated
-    backup. There is no separate --dry-run flag: omitting --apply already
-    previews without writing anything."""
     parser = _build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["migrate-to-lilli", "--help"])

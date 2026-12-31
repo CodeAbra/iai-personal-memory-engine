@@ -1,9 +1,3 @@
-"""Tripwire: foresight stays off the awake recall path, structurally and
-behaviorally — the same guard family working_tier already has. Foresight
-owns exactly the machinery a future author would be tempted to reuse inside
-memory_recall (exact-authority confirm, confidence floor, corrector probe);
-wiring any of it in would couple recall to the working tier transitively
-and put anticipation on the awake path."""
 from __future__ import annotations
 
 import re
@@ -54,9 +48,6 @@ def test_recall_dispatch_modules_never_import_foresight():
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_cap_denylist_immutable_across_refresh_pack(driver, tmp_path, monkeypatch):
-    """The Cyrillic-fallback cue-derivation lane may only READ
-    entity_anchors._CAP_DENYLIST; mutating it would change what entity_tags()
-    writes to tags_json/aaak_index — a write-path violation."""
     _select_driver(driver, monkeypatch)
     from iai_mcp import entity_anchors, foresight
     from iai_mcp.capture import capture_turn
@@ -69,12 +60,12 @@ def test_cap_denylist_immutable_across_refresh_pack(driver, tmp_path, monkeypatc
     store = MemoryStore(path=tmp_path)
     capture_turn(
         store, cue="",
-        text="Explain carpathy and remember the humanizer skill for the telegram post.",
+        text="Explain the tide table and remember the sextant check for the evening crossing.",
         tier="episodic", session_id="purity-seed", role="user", live_turn=True,
     )
     flush_record_buffer(store)
 
-    cue_text = "carpathy humanizer skill telegram post"
+    cue_text = "tide table sextant check evening crossing"
     vec = embed_query(embedder_for_store(store), cue_text)
     foresight.refresh_pack(
         store, cue_text=cue_text, cue_embedding=vec, session_id="purity-query",

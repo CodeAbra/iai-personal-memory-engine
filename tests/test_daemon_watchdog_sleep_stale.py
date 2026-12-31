@@ -1,27 +1,3 @@
-"""Hermetic tests for the sleep-cycle staleness predicate and its
-`_watchdog_tick` integration.
-
-The predicate `_check_sleep_cycle_staleness(state, now)` decides whether
-the daemon's lifecycle has been parked in SLEEP with an unadvancing
-consolidation cycle for longer than a configurable threshold. When true,
-the watchdog tick fires the operator-facing `daemon_sleep_cycle_stale`
-event at most once per stuck cycle. Dedup is durable: the tick queries
-the events ledger for a prior event whose payload `sleep_cycle_started_at`
-matches the current cycle's identity, so the same wedge does not re-emit
-after a daemon restart. An in-process attribute cache primes the fast-path
-for subsequent ticks within one process lifetime.
-
-Tests are hermetic: no real `~/.iai-mcp/` interaction. State is injected
-via monkeypatch on `iai_mcp.lifecycle_state.load_state`; the watchdog's
-in-memory dedup state is reset between cases via `monkeypatch.setattr`
-on `daemon._last_sleep_stale_started_at`; the ledger query is intercepted
-via monkeypatch on `iai_mcp.daemon.query_events` (alias resolved by the
-late import inside the tick). One regression test
-(`test_first_tick_on_stale_state_emits_without_attr_init`) deliberately
-skips the dedup-reset so the call-site's `getattr(_pkg(), ..., "")`
-default-empty contract is pinned against the package-vs-submodule
-attribute trap.
-"""
 from __future__ import annotations
 
 import logging
@@ -69,9 +45,6 @@ def _state(
     }
 
 
-# ---- predicate-only tests ----
-
-
 class TestPredicate:
     def test_wake_state_is_never_stale(self):
         state = _state(
@@ -105,8 +78,6 @@ class TestPredicate:
         assert ctx["crisis_mode"] is False
 
     def test_attempt_gt_1_is_not_stale(self):
-        # attempt >= 2 means the cycle has retried — quarantine/retry band,
-        # outside the scope of this predicate.
         state = _state(
             LifecycleState.SLEEP.value,
             _progress(NOW - timedelta(days=10), attempt=2),
@@ -114,11 +85,6 @@ class TestPredicate:
         assert daemon._check_sleep_cycle_staleness(state, NOW)[0] is False
 
     def test_attempt_0_step_body_hang_is_stale(self):
-        # attempt=0 is the on-disk shape for a true step-body hang: after the
-        # prior step completes _save_progress writes attempt=0, and if the next
-        # step's body blocks forever no further save runs, leaving attempt=0.
-        # Also covers a clean-defer-loop wedge (no prior exception → attempt
-        # preserved at 0 via prior.get("attempt", 0)).
         state = _state(
             LifecycleState.SLEEP.value,
             _progress(NOW - timedelta(days=10), attempt=0),
@@ -128,7 +94,6 @@ class TestPredicate:
         assert ctx["attempt"] == 0
 
     def test_attempt_negative_is_not_stale(self):
-        # Defensive: a corrupt negative attempt value must not fire.
         state = _state(
             LifecycleState.SLEEP.value,
             _progress(NOW - timedelta(days=10), attempt=-1),
@@ -136,7 +101,6 @@ class TestPredicate:
         assert daemon._check_sleep_cycle_staleness(state, NOW)[0] is False
 
     def test_live_wedge_shape_matches_stale(self):
-        # Exact shape from a real wedged lifecycle_state.json on disk.
         state = _state(
             LifecycleState.SLEEP.value,
             _progress(
@@ -165,7 +129,6 @@ class TestPredicate:
         assert daemon._check_sleep_cycle_staleness(state, NOW)[0] is False
 
     def test_naive_started_at_treated_as_utc(self):
-        # Defensive: if a future writer drops the tz suffix, predicate stays sane.
         naive_iso = (NOW - timedelta(days=10)).replace(tzinfo=None).isoformat()
         state = _state(
             LifecycleState.SLEEP.value,
@@ -174,13 +137,9 @@ class TestPredicate:
         assert daemon._check_sleep_cycle_staleness(state, NOW)[0] is True
 
 
-# ---- emit + dedup integration tests ----
-
-
 class TestWatchdogTickEmits:
     @pytest.fixture
     def env(self, tmp_path, monkeypatch):
-        # Mirror tests/test_daemon_watchdog.py:191-222 fixture shape.
         log_path = tmp_path / ".daemon-watchdog.log"
         fd = os.open(
             str(log_path),
@@ -188,13 +147,10 @@ class TestWatchdogTickEmits:
             0o600,
         )
         monkeypatch.setattr(daemon, "_WATCHDOG_LOG_FD", fd)
-        # Bypass cold-start grace (default 600s); 1200s uptime > 600s.
         monkeypatch.setattr(
             daemon, "_daemon_started_monotonic", time.monotonic() - 1200.0,
         )
         monkeypatch.setattr(daemon.os, "kill", lambda p, s: None)
-        # Reset the cycle-dedup state between tests so a previous test's
-        # successful emit does not suppress the next test's first emit.
         monkeypatch.setattr(daemon, "_last_sleep_stale_started_at", "")
 
         class _Ns:
@@ -301,10 +257,6 @@ class TestWatchdogTickEmits:
         )
 
     def test_durable_dedup_suppresses_emit_on_restart(self, env, monkeypatch):
-        """Same on-disk wedge (same started_at) must NOT re-emit after a daemon
-        restart.  Simulates a restart by clearing the in-process dedup key and
-        injecting a ledger that already contains the prior event for that cycle.
-        """
         import iai_mcp.events as _events_mod
 
         started_at = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
@@ -321,7 +273,6 @@ class TestWatchdogTickEmits:
             "iai_mcp.lifecycle_state.load_state",
             lambda path=None: stale_state,
         )
-        # Ledger already has one event for this cycle (from before the restart).
         prior_ledger = [
             {"data": {"sleep_cycle_started_at": started_at}, "kind": "daemon_sleep_cycle_stale"}
         ]
@@ -338,8 +289,6 @@ class TestWatchdogTickEmits:
         async def _probe_ok(_sock, _t):
             return True
 
-        # Simulate a post-restart tick: in-process dedup was cleared by the
-        # fixture's monkeypatch.setattr(daemon, "_last_sleep_stale_started_at", "").
         daemon._watchdog_tick(
             object(),
             env.sock_path,
@@ -354,9 +303,6 @@ class TestWatchdogTickEmits:
         assert stale_emits == [], "durable dedup must suppress re-emit on restart"
 
     def test_durable_dedup_primes_inprocess_fastpath(self, env, monkeypatch):
-        """After ledger-dedup suppresses the first tick, subsequent ticks must
-        NOT re-hit the ledger (in-process fast-path should be primed).
-        """
         import iai_mcp.events as _events_mod
 
         started_at = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
@@ -401,8 +347,6 @@ class TestWatchdogTickEmits:
                 rss_fn=lambda: 300 * 1024 * 1024,
             )
 
-        # Ledger should be read exactly once (first tick); ticks 2 and 3 use
-        # the in-process fast-path and skip the DB hit.
         assert len(ledger_reads) == 1, (
             f"expected 1 ledger read, got {len(ledger_reads)}"
         )
@@ -425,7 +369,6 @@ class TestWatchdogTickEmits:
         async def _probe_ok(_sock, _t):
             return True
 
-        # MUST NOT raise.
         daemon._watchdog_tick(
             object(),
             env.sock_path,
@@ -447,7 +390,6 @@ class TestWatchdogTickEmits:
         async def _probe_ok(_sock, _t):
             return True
 
-        # MUST NOT raise.
         daemon._watchdog_tick(
             object(),
             env.sock_path,
@@ -459,7 +401,6 @@ class TestWatchdogTickEmits:
         )
 
     def test_kill_path_still_fires_when_socket_down(self, env, monkeypatch):
-        """Staleness check must not perturb the existing kill path."""
         stale_state = _state(
             LifecycleState.SLEEP.value,
             _progress(datetime.now(timezone.utc) - timedelta(days=10)),
@@ -482,7 +423,7 @@ class TestWatchdogTickEmits:
             return False
 
         consec = 0
-        for _ in range(3):  # DEBOUNCE_N
+        for _ in range(3):
             _interval, consec = daemon._watchdog_tick(
                 object(),
                 env.sock_path,
@@ -495,27 +436,9 @@ class TestWatchdogTickEmits:
         assert kill_calls == [(os.getpid(), signal.SIGKILL)]
 
 
-# ---- regression: package-vs-submodule attribute trap (PLAN-CHECK HIGH) ----
-
-
 def test_first_tick_on_stale_state_emits_without_attr_init(
     tmp_path, monkeypatch, caplog,
 ):
-    """First tick on a stale state must emit cleanly even when the dedup
-    state attribute has NEVER been written to the package object.
-
-    Pins the call-site's `getattr(_pkg(), "_last_sleep_stale_started_at", "")`
-    default-empty contract against the package-vs-submodule attribute trap:
-    the new module-scope `_last_sleep_stale_started_at: str = ""` lives in
-    `_watchdog.py`, but `_pkg()` returns the `iai_mcp.daemon` PACKAGE — and
-    the variable is not visible on the package object until the first
-    `setattr(_pkg(), ..., started_at)` call. Without `getattr(..., "")`,
-    this FIRST tick would AttributeError, the outer try/except would swallow
-    it at DEBUG level, and the alert would silently never emit in production.
-
-    Deliberately does NOT pre-`setattr(daemon, "_last_sleep_stale_started_at", "")`.
-    """
-    # Set up the watchdog environment minus the dedup-state reset.
     log_path = tmp_path / ".daemon-watchdog.log"
     fd = os.open(
         str(log_path),
@@ -528,11 +451,6 @@ def test_first_tick_on_stale_state_emits_without_attr_init(
     )
     monkeypatch.setattr(daemon.os, "kill", lambda p, s: None)
 
-    # CRITICAL: do NOT pre-set _last_sleep_stale_started_at. Cooperate with
-    # other tests in the suite by snapshot+restore around this case so any
-    # later test's fixture starts from the same baseline. The fixture used
-    # by TestWatchdogTickEmits already resets to "", so it self-heals if it
-    # runs after this one.
     pkg = daemon
     sentinel = object()
     had_attr = hasattr(pkg, "_last_sleep_stale_started_at")
@@ -564,7 +482,6 @@ def test_first_tick_on_stale_state_emits_without_attr_init(
             return True
 
         with caplog.at_level(logging.WARNING, logger="iai_mcp.daemon._watchdog"):
-            # SHOULD NOT raise, SHOULD NOT warn-log, SHOULD emit exactly once.
             daemon._watchdog_tick(
                 object(),
                 str(tmp_path / ".daemon.sock"),
@@ -577,15 +494,12 @@ def test_first_tick_on_stale_state_emits_without_attr_init(
 
         stale_emits = [e for e in emitted if e[0] == "daemon_sleep_cycle_stale"]
         assert len(stale_emits) == 1
-        # No AttributeError warning logged at WARNING+ level.
         attr_err_warnings = [
             r for r in caplog.records
             if r.levelno >= logging.WARNING and "AttributeError" in r.getMessage()
         ]
         assert attr_err_warnings == []
     finally:
-        # Restore the prior attribute state so subsequent tests are not
-        # affected by this test's deletion.
         if had_attr and prev is not sentinel:
             setattr(pkg, "_last_sleep_stale_started_at", prev)
         try:

@@ -43,14 +43,10 @@ SALIENCE_LEVEL_RANK: dict[str, int] = {
 }
 
 CLS_SUMMARY_PREFIX_MARKER: str = "Cluster summary ("
-"""Fixed boilerplate prefix the rich_club renderer strips before capping cls_summary lines."""
 
 CLS_SUMMARY_PREFIX_RE = re.compile(
     r"\A" + re.escape(CLS_SUMMARY_PREFIX_MARKER) + r"\d+ records, lang=[\w-]+\): "
 )
-"""Full boilerplate pattern: marker + record count + language tag. Anchored
-at string start (`\\A`) so any match method, not only `.match()`, stays
-leading-only."""
 
 SEMANTIC_PRUNED_TIER: str = "semantic_pruned"
 TIER_ENUM = frozenset({
@@ -100,7 +96,7 @@ class MemoryRecord:
     hv_tier: str = "bsc"
     structure_hv_payload: bytes = field(default=b"")
     embedding_pending: int = 0
-    role: str | None = None  # denormalized projection of the role:<x> tag; None when absent
+    role: str | None = None
     epistemic_status: str = "unknown"
     salience_level: str = "unflagged"
     valence: float = 0.0
@@ -186,9 +182,8 @@ class RecallResponse:
     cue_mode: str = "concept"
     patterns_observed: list[dict] = field(default_factory=list)
     ann_path_used: bool = False
-    # Call-local IAI_MCP_STAGE_PROFILE sub-stage timers -- never read from a
-    # module global here, a concurrent request must not see another
-    # request's timings.
+    # Call-local IAI_MCP_STAGE_PROFILE sub-stage timers -- never read from a module global
+    # here, a concurrent request must not see another request's timings.
     stage_timings: dict = field(default_factory=dict)
 
 

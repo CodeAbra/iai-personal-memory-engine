@@ -1,10 +1,3 @@
-"""Ambient recall co-firing: transcript -> used_ids -> retrieval_cofired.
-
-Isolated from `capture.py` on purpose -- this parses untrusted, model-influenced
-`tool_result` content, so the attack surface stays out of the hot ambient-capture
-parser. The hook subprocess has no store; `write_cofire_spool` stages the record,
-`drain_cofire_spool` is the only writer of the `retrieval_cofired` event.
-"""
 from __future__ import annotations
 
 import json
@@ -25,10 +18,6 @@ RECALL_TOOL_NAME_SUBSTR = "memory_recall"
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
-# Every tool_result.content shape classify_tool_result_shape can emit, save
-# the open-ended other_* catch-all. A shape observed in a real transcript
-# corpus that is NOT in this set is an unclassified gap -- see
-# tests/test_cofire_shape_coverage.py.
 KNOWN_SHAPES: frozenset[str] = frozenset({
     "str_error",
     "str_other_json",
@@ -40,28 +29,12 @@ KNOWN_SHAPES: frozenset[str] = frozenset({
     "dict_other",
 })
 
-# Subset of KNOWN_SHAPES the extractor deliberately dispositions: either
-# genuinely extracts hits from (str_hits_json, list_text_hits_json) or
-# intentionally skips with no hits (str_error). A shape observed in
-# tests/fixtures/cofire/observed_shapes.json that is NOT in this set is an
-# undispositioned gap -- see tests/test_cofire_wiring.py's coverage gate.
 HANDLED_SHAPES: frozenset[str] = frozenset({
     "list_text_hits_json", "str_hits_json", "str_error",
 })
 
 
 def classify_tool_result_shape(content: Any) -> str:
-    """Stable shape key for a memory_recall tool_result.content value.
-
-    Read-only classification, never raises. The keys this returns are exactly
-    KNOWN_SHAPES plus the open-ended other_* catch-all for anything not
-    otherwise matched.
-
-    Deliberately independent of bench/cofire_shape_probe.py's copy: cofire.py
-    needs this at runtime without bench/ installed, and bench/ must stay
-    store-free at import time. tests/test_cofire_shape_coverage.py pins the
-    two in agreement.
-    """
     if isinstance(content, str):
         try:
             parsed = json.loads(content)
@@ -93,17 +66,11 @@ def _cofire_spool_dir() -> Path:
     return _spool_root() / ".cofire-spool"
 
 
-# Bounds every hit array before compute_used_ids' O(hits^2 x spans) scan.
 HIT_ARRAY_CAP = 64
 
 
 def _extract_hit_arrays(parsed: dict) -> "tuple[list[str], list[str]]":
-    """Given a dict already known to carry a `hits` list, pull (hit_ids,
-    hit_surfaces). A hit with a missing/empty/non-string record_id is dropped
-    entirely (both lists stay index-aligned) -- an empty id must never flow
-    into a persisted event. Dedupe by record_id (first occurrence kept) must
-    run before HIT_ARRAY_CAP truncation, not after.
-    """
+    """A hit with a missing/empty/non-string record_id is dropped entirely (both lists stay index-aligned) -- an empty id must never flow into a persisted event."""
     hit_ids: list[str] = []
     hit_surfaces: list[str] = []
     seen_ids: set = set()
@@ -124,12 +91,6 @@ def _extract_hit_arrays(parsed: dict) -> "tuple[list[str], list[str]]":
 
 
 def _parse_list_hits(content: Any) -> "tuple[list[str], list[str]] | tuple[None, None]":
-    """LIST-shape tool_result.content -> (hit_ids, hit_surfaces), ranked order.
-
-    Non-list or unparsable content yields (None, None); never raises. Kept
-    for a shape hosts can still emit, not the dominant real-traffic shape
-    (see _parse_str_hits_json).
-    """
     if not isinstance(content, list):
         return None, None
     for block in content:
@@ -149,11 +110,6 @@ def _parse_list_hits(content: Any) -> "tuple[list[str], list[str]] | tuple[None,
 
 
 def _parse_str_hits_json(content: Any) -> "tuple[list[str], list[str]] | tuple[None, None]":
-    """STR-shape tool_result.content -> (hit_ids, hit_surfaces): json.loads
-    the string; malformed/partial JSON degrades to (None, None), never
-    raises. This is the 149x real-traffic shape and the primary extraction
-    path.
-    """
     if not isinstance(content, str):
         return None, None
     try:
@@ -166,13 +122,6 @@ def _parse_str_hits_json(content: Any) -> "tuple[list[str], list[str]] | tuple[N
 
 
 def _parse_hits(content: Any) -> "tuple[list[str], list[str]] | tuple[None, None]":
-    """Shape-dispatched hit extraction for a memory_recall tool_result.content.
-
-    str_hits_json is the primary real-traffic path; list_text_hits_json stays
-    supported for hosts that still emit it. Any other classified (e.g.
-    str_error) or unclassified shape yields (None, None) and never raises on
-    the capture path; an unclassified shape is logged.
-    """
     shape = classify_tool_result_shape(content)
     if shape == "str_hits_json":
         return _parse_str_hits_json(content)
@@ -184,17 +133,6 @@ def _parse_hits(content: Any) -> "tuple[list[str], list[str]] | tuple[None, None
 
 
 def _scan_assistant_text(transcript_objs: "list[dict]", start_idx: int) -> "tuple[str, bool]":
-    """Assistant text following a tool_result -> (text, closed).
-
-    A user turn carrying conversational text (not just tool_result plumbing)
-    closes the window -- mirrors capture.py's _has_conversational_text
-    boundary. The next memory_recall tool_use also closes the window (even
-    mid-turn, before that block) -- otherwise two back-to-back recalls with
-    no intervening text turn let the first absorb the second's response.
-    `closed` is False when transcript_objs runs out before either boundary is
-    hit -- the caller (extract_recall_pairs_carrying) carries the recall
-    forward to the next hook window instead of resolving it here.
-    """
     texts: list[str] = []
     for obj in transcript_objs[start_idx:]:
         if not isinstance(obj, dict):
@@ -228,21 +166,11 @@ def _scan_assistant_text(transcript_objs: "list[dict]", start_idx: int) -> "tupl
 
 
 def _following_assistant_text(transcript_objs: "list[dict]", start_idx: int) -> str:
-    """Assistant text following a tool_result, same window only. See
-    _scan_assistant_text for the window-boundary-aware form."""
     text, _closed = _scan_assistant_text(transcript_objs, start_idx)
     return text
 
 
 def extract_recall_pairs(transcript_objs: "list[dict]") -> "list[dict]":
-    """memory_recall tool_use + its tool_result -> ranked pairs.
-
-    Yields {hit_ids, hit_surfaces, assistant_text} per recall call.
-    str_hits_json (the 149x real-traffic shape) is the primary path;
-    list_text_hits_json stays supported for hosts that still emit it. A call
-    whose tool_result content is neither shape yields nothing for that call
-    (never raises).
-    """
     pending_ids: set = set()
     pairs: list[dict] = []
     for idx, obj in enumerate(transcript_objs):
@@ -277,9 +205,6 @@ def extract_recall_pairs(transcript_objs: "list[dict]") -> "list[dict]":
     return pairs
 
 
-# Same bound as HIT_ARRAY_CAP -- the carried pending_recall payload written
-# into turnstate.json can never exceed what extraction already capped it to;
-# mirrors the existing `pending` (tool-trailer) cap.
 PENDING_RECALL_HITS_CAP = HIT_ARRAY_CAP
 
 
@@ -287,15 +212,6 @@ def extract_recall_pairs_carrying(
     transcript_objs: "list[dict]",
     carried_pending: "dict | None" = None,
 ) -> "tuple[list[dict], dict | None]":
-    """Window-boundary-aware co-fire extraction for the live per-turn hook.
-
-    Same shape dispatch as extract_recall_pairs, but a trailing recall whose
-    window has not closed within transcript_objs is returned as `pending`
-    (JSON-safe, bounded) instead of a pair, so the caller can carry it into
-    the next hook call's turnstate snapshot instead of dropping it.
-    `carried_pending` (from a prior call) is resolved first against this
-    window's leading assistant text. Never raises.
-    """
     pending_ids: set = set()
     pairs: list[dict] = []
     trailing_pending: "dict | None" = None
@@ -363,36 +279,13 @@ def extract_recall_pairs_carrying(
 
 
 def _is_full_rank_echo(hit_ids: "list[str]", used_ids: "list[str]") -> bool:
-    """True when used_ids covers every hit_id in exact rank order.
-
-    A verbatim, in-order echo of the whole returned list ("here's what I
-    recalled: A, B, C") is indistinguishable from genuine full-list use by
-    bare substring presence -- this is the self-confirmation trap re-entering
-    on the read side. A genuine co-firing signal is SELECTIVE (a proper
-    subset) or reordered relative to rank; full-coverage-in-rank-order is
-    suspect and gets suppressed by the caller, never a partial or reordered
-    match. Precision of this rule is unmeasured (v1 heuristic).
-    """
     return bool(hit_ids) and used_ids == list(hit_ids)
 
 
 def compute_used_ids(
     hit_ids: "list[str]", hit_surfaces: "list[str]", assistant_text: str,
 ) -> "list[str]":
-    """record_ids reflected in assistant_text, ordered by first-mention position.
-
-    Membership and order both depend only on the assistant's own generated
-    text -- never on hit_ids' rank order and never on set iteration, or the
-    self-confirmation trap (the ranker agreeing with itself) reappears under
-    a new name. The overlap scan is bounded to
-    CORRECTION_CANDIDATE_TEXT_SCAN_CAP so a long transcript window cannot
-    turn this into an unbounded regex/scan over adversarial-capable text. A
-    full-coverage, rank-order echo is suppressed -- see _is_full_rank_echo.
-
-    A hit's own occurrence must not be strictly nested inside a longer
-    sibling hit's occurrence -- a shorter surface riding in on a longer
-    quoted one is the sibling's evidence, not its own.
-    """
+    """A hit's own occurrence must not be strictly nested inside a longer sibling hit's occurrence -- a shorter surface riding in on a longer quoted one is the sibling's evidence, not its own."""
     scanned = (assistant_text or "")[:CORRECTION_CANDIDATE_TEXT_SCAN_CAP]
     spans_by_hit: "list[tuple[str, list[tuple[int, int]]]]" = []
     for hit_id, surface in zip(hit_ids, hit_surfaces):
@@ -428,11 +321,7 @@ def compute_used_ids(
 def write_cofire_spool(
     session_id: str, hit_ids: "list[str]", used_ids: "list[str]",
 ) -> Path:
-    """Append one JSON line to the co-fire spool -- record_ids only, never
-    literal_surface (verbatim fence). Sibling of, and never the same
-    directory as, .deferred-captures: that dir is drained straight into
-    episodic memory, and a co-firing record must never land there.
-    """
+    """Sibling of, and never the same directory as, .deferred-captures: that dir is drained straight into episodic memory, and a co-firing record must never land there."""
     if not _SESSION_ID_RE.fullmatch(session_id or ""):
         raise ValueError(f"invalid session_id for spool path: {session_id!r}")
     spool_dir = _cofire_spool_dir()
@@ -459,17 +348,13 @@ def write_cofire_spool(
         fh.flush()
         try:
             os.fsync(fh.fileno())
-        except OSError as exc:  # noqa: BLE001 -- fsync is best-effort
+        except OSError as exc:  # noqa: BLE001
             log.debug("cofire_spool_fsync_failed: %s", exc)
     return path
 
 
 def drain_cofire_spool(store: MemoryStore) -> dict:
-    """Drain .cofire-spool into retrieval_cofired events, never
-    retrieval_reinforced. Each consumed file is removed; a malformed line is
-    logged and skipped, never raised (the drain must not wedge on one bad
-    record).
-    """
+    """Each consumed file is removed; a malformed line is logged and skipped, never raised (the drain must not wedge on one bad record)."""
     spool_dir = _cofire_spool_dir()
     counts = {"files": 0, "events": 0}
     if not spool_dir.exists():

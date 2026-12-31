@@ -36,12 +36,6 @@ class ProvenanceWriteQueue:
         overflow_dir: "Path | None" = None,
     ) -> None:
         self._store = store
-        # Bind the overflow directory to THIS queue's own store root once, at
-        # construction. It must never be re-derived from a process-global path at
-        # poll time: multiple queues in one process would otherwise all resolve to
-        # the same directory and drain each other's spilled batches into the wrong
-        # store. The store root already anchors at the install home, so the resolved
-        # path is unchanged in normal operation.
         if overflow_dir is not None:
             self._overflow_dir = Path(overflow_dir)
         else:
@@ -119,7 +113,7 @@ class ProvenanceWriteQueue:
                 + str(len(pairs))
                 + "}\n"
             )
-        except Exception:  # noqa: BLE001 -- stderr emission is best-effort
+        except Exception:  # noqa: BLE001
             pass
 
 
@@ -144,7 +138,7 @@ class ProvenanceWriteQueue:
                     + _json_str(str(exc))
                     + ',"n_pairs":' + str(len(pairs)) + '}\n'
                 )
-            except Exception:  # noqa: BLE001 -- stderr emission is best-effort
+            except Exception:  # noqa: BLE001
                 pass
 
     def _drain_overflow_dir(self) -> int:
@@ -180,7 +174,7 @@ class ProvenanceWriteQueue:
                         '{"event":"provenance_queue_spill_drain_failed","error":'
                         + _json_str(str(exc)) + '}\n'
                     )
-                except Exception:  # noqa: BLE001 -- stderr + rename is best-effort
+                except Exception:  # noqa: BLE001
                     pass
         return n_re_enqueued
 
@@ -192,10 +186,10 @@ class ProvenanceWriteQueue:
             except queue.Empty:
                 try:
                     self._drain_overflow_dir()
-                except Exception:  # noqa: BLE001 -- worker must never die (Rule 1)
+                except Exception:  # noqa: BLE001
                     logger.debug("provenance_overflow_drain_error", exc_info=True)
                 continue
-            except Exception:  # noqa: BLE001 -- worker must never die (Rule 1)
+            except Exception:  # noqa: BLE001
                 logger.debug("provenance_queue_get_error", exc_info=True)
                 continue
             if item is _STOP:
@@ -249,7 +243,7 @@ class ProvenanceWriteQueue:
             return
         try:
             self._store.append_provenance_batch(pairs, records_cache=None)
-        except Exception as exc:  # noqa: BLE001 -- Rule 1: recall must never fail
+        except Exception as exc:  # noqa: BLE001
             logger.warning("provenance_queue_flush_failed", extra={"n_pairs": len(pairs), "err": str(exc)[:200]})
             try:
                 sys.stderr.write(
@@ -259,7 +253,7 @@ class ProvenanceWriteQueue:
                     + _json_str(str(exc))
                     + "}\n"
                 )
-            except Exception:  # noqa: BLE001 -- stderr emission is best-effort
+            except Exception:  # noqa: BLE001
                 pass
 
     def _atexit_flush(self) -> None:
@@ -267,7 +261,7 @@ class ProvenanceWriteQueue:
             if self._started:
                 self.flush(timeout=2.0)
                 self.stop()
-        except Exception:  # noqa: BLE001 -- atexit must never raise
+        except Exception:  # noqa: BLE001
             pass
 
 

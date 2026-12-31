@@ -1,13 +1,3 @@
-"""``doctor`` daemon-build-skew check: (hh) daemon build matches installed package.
-
-Catches a still-running, supervised daemon left on an old build after an
-in-place package upgrade -- a class the sleep-path source-digest check
-(ff) cannot see, since its stamp covers only the sleep-pipeline roots and an
-upgrade of the storage layer leaves those untouched. Every case is driven
-from a fixture status payload; no test reaches a real socket, store or
-daemon.
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -93,7 +83,6 @@ def test_status_reply_without_version_field_passes_and_names_the_restart(
 def test_versions_agree_but_digest_diverges_stays_passing_and_mentions_stamp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The non-duplication contract with (ff): one skew, one warning."""
     from iai_mcp.doctor import check_hh_daemon_build_skew
 
     _patch_probe(

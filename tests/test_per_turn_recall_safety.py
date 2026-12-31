@@ -1,15 +1,3 @@
-"""Hermetic safety coverage for the per-turn-recall hook: bounded stdin,
-strict session-id parsing, additive socket-path selection, symlink-safe
-cache/state reads, a flock-protected ledger, and socket-ownership/deadline/
-render-timeout guards -- all fail-open, none of them reordering or removing
-the working-tier/live-state/agent-registry/directives emitters or their
-double-fire suppression gate.
-
-Never runs against the owner's live store or a real daemon socket -- every
-fixture here builds a throwaway HOME with fake cache files and, where a
-socket is needed, a local AF_UNIX listener bound under the test's own
-temp directory.
-"""
 from __future__ import annotations
 
 import ast
@@ -48,8 +36,6 @@ class _HookRuntime:
 
 @pytest.fixture
 def _hook_runtime():
-    # Short root: AF_UNIX socket paths have a ~104 byte OS limit, well below
-    # what pytest's deeply nested default tmp_path produces.
     root = Path(tempfile.mkdtemp(prefix="iai-safe-", dir="/tmp"))
     runtime = _HookRuntime(
         root, root / "home", root / "store", root / "bin",
@@ -98,9 +84,6 @@ def _run_hook(
             writer = child.stdin
 
             def _feed() -> None:
-                # The hook's bounded reader may stop draining before every
-                # byte lands (that is the cap doing its job) -- a resulting
-                # broken pipe here is an expected outcome, not a test error.
                 try:
                     writer.write(payload)
                     writer.flush()
@@ -109,7 +92,6 @@ def _run_hook(
 
             feeder = threading.Thread(target=_feed, daemon=True)
             feeder.start()
-            # communicate() must not close this writer to manufacture an EOF.
             child.stdin = None
             stdout, stderr = child.communicate(timeout=timeout)
             feeder.join(timeout=3)
@@ -132,8 +114,6 @@ def _run_hook(
 
 
 class _RecallPeer:
-    """Minimal fake daemon: accept once, read to newline, send a fixed reply."""
-
     def __init__(self, path: Path, reply: bytes) -> None:
         self.path, self.reply = path, reply
         self.requests: list[dict] = []
@@ -172,10 +152,6 @@ class _RecallPeer:
                 pass
 
 
-# ---------------------------------------------------------------------------
-# Bounded stdin: a host that never closes stdin must not hang the turn.
-# ---------------------------------------------------------------------------
-
 def test_oversized_stdin_is_capped_and_turn_completes(_hook_runtime: _HookRuntime) -> None:
     payload = b'{"session_id":"sess-cap","prompt":"' + b"x" * 200_000 + b'"}'
     started = time.monotonic()
@@ -186,7 +162,7 @@ def test_oversized_stdin_is_capped_and_turn_completes(_hook_runtime: _HookRuntim
 
 
 def test_stalled_stdin_completes_under_the_read_deadline(_hook_runtime: _HookRuntime) -> None:
-    payload = b'{"session_id":"sess-stall","promp'  # deliberately incomplete
+    payload = b'{"session_id":"sess-stall","promp'
     started = time.monotonic()
     result = _run_hook(_hook_runtime, payload, hold_open=True)
     elapsed = time.monotonic() - started
@@ -206,10 +182,6 @@ def test_stalled_stdin_still_renders_unrelated_emitters(_hook_runtime: _HookRunt
         "a malformed/incomplete stdin must not suppress session-independent emitters"
     )
 
-
-# ---------------------------------------------------------------------------
-# Strict JSON parse: a duplicate session_id key is malformed, not last-wins.
-# ---------------------------------------------------------------------------
 
 def test_duplicate_session_id_key_is_rejected_not_last_wins(
     _hook_runtime: _HookRuntime,
@@ -250,10 +222,6 @@ def test_absent_session_id_stays_silent_on_scoped_emitters(
     assert b"<iai-mcp-working-tier>" not in result.stdout
 
 
-# ---------------------------------------------------------------------------
-# Socket-path selection: additive override, current default when unset.
-# ---------------------------------------------------------------------------
-
 def test_iai_daemon_socket_path_override_is_honored(_hook_runtime: _HookRuntime) -> None:
     custom_sock = _hook_runtime.root / "custom.sock"
     default_sock = _hook_runtime.store / ".daemon.sock"
@@ -280,11 +248,6 @@ def test_absent_override_falls_back_to_current_default(_hook_runtime: _HookRunti
     assert b"alice waters the garden" in result.stdout
 
 
-# ---------------------------------------------------------------------------
-# Structural fence: the pre-existing emitters and double-fire gate stay
-# defined and ordered exactly as before this hardening pass.
-# ---------------------------------------------------------------------------
-
 def test_pre_existing_emitters_and_gate_are_still_defined_in_order() -> None:
     source = _HOOK.read_text(encoding="utf-8")
     required_emitters = [
@@ -307,19 +270,10 @@ def test_pre_existing_emitters_and_gate_are_still_defined_in_order() -> None:
 
 
 def test_at_most_two_python3_invocations_per_run() -> None:
-    # Interpreter-invocation convention: exactly two spawn sites per run --
-    # the validation preamble and emit_socket_recall's own render call.
-    # Later guards must reuse one of these two, never add a third spawn site.
     source = _HOOK.read_text(encoding="utf-8")
-    assert source.count('python3 -c "$_STDIN_PREAMBLE"') == 1
-    assert source.count("python3 - <<'PYEOF'") == 1
+    assert source.count('python3 -I -X utf8 -c "$_STDIN_PREAMBLE"') == 1
+    assert source.count("python3 -I -X utf8 - <<'PYEOF'") == 1
 
-
-# ---------------------------------------------------------------------------
-# Positive co-existence: foresight and working-tier fire together in the
-# same turn, and live-state does not double-fire underneath the
-# working-tier block that already carried the same content.
-# ---------------------------------------------------------------------------
 
 def test_working_tier_and_foresight_coexist_without_live_state_double_fire(
     _hook_runtime: _HookRuntime,
@@ -342,11 +296,6 @@ def test_working_tier_and_foresight_coexist_without_live_state_double_fire(
         "carried this turn's live state, even while foresight independently fires"
     )
 
-
-# ---------------------------------------------------------------------------
-# Symlink-safe cache/state reads: a symlinked cache/state path is rejected,
-# not followed, and the turn still renders (other emitters unaffected).
-# ---------------------------------------------------------------------------
 
 def test_symlinked_working_tier_cache_is_rejected(_hook_runtime: _HookRuntime) -> None:
     secret = _hook_runtime.root / "secret.md"
@@ -385,8 +334,6 @@ def test_symlinked_foresight_pack_is_rejected(_hook_runtime: _HookRuntime) -> No
 
 
 def test_symlinked_foresight_state_is_rejected(_hook_runtime: _HookRuntime) -> None:
-    # A symlinked .state.json must not let a spoofed session_id authorize a
-    # pack that would otherwise be session-scope-blocked.
     sid = "sess-fssym"
     (_hook_runtime.store / f".next-turn-pack.{sid}.cached.md").write_text(
         "anticipated: real pack content\n", encoding="utf-8",
@@ -396,9 +343,6 @@ def test_symlinked_foresight_state_is_rejected(_hook_runtime: _HookRuntime) -> N
     (_hook_runtime.store / f".next-turn-pack.{sid}.state.json").symlink_to(spoofed_state)
     result = _run_hook(_hook_runtime, f'{{"session_id":"{sid}","prompt":"hi"}}'.encode())
     assert result.returncode == 0
-    # A rejected (absent) state file is "unknown" -> session_scope_blocks
-    # fails open, so the real pack still renders; the point under test is
-    # that the SYMLINK ITSELF was never opened/followed (no crash, no hang).
     assert b"anticipated: real pack content" in result.stdout
 
 
@@ -415,13 +359,6 @@ def test_symlink_rejection_does_not_block_other_emitters(
     assert result.returncode == 0
     assert b"<iai-mcp-directives>" in result.stdout
 
-
-# ---------------------------------------------------------------------------
-# Unit-level coverage of the embedded safe-read helper: post-open fstat
-# rejects a non-regular descriptor (the TOCTOU-class case O_NOFOLLOW alone
-# does not cover), and O_NOFOLLOW being unavailable fails closed even for an
-# otherwise legitimate regular file.
-# ---------------------------------------------------------------------------
 
 def _load_embedded_helpers(*names: str) -> dict:
     source = _HOOK.read_text(encoding="utf-8")
@@ -465,10 +402,6 @@ def test_o_nofollow_unavailable_fails_closed_for_a_legitimate_file(
     assert data == b""
     assert mtime == 0
 
-
-# ---------------------------------------------------------------------------
-# Foresight-served ledger: flock-protected, size-capped, never symlink-followed.
-# ---------------------------------------------------------------------------
 
 def test_foresight_ledger_is_written_when_pack_served(
     _hook_runtime: _HookRuntime,
@@ -537,7 +470,7 @@ def test_foresight_ledger_survives_concurrent_writers(
     lines = ledger.read_text(encoding="utf-8").splitlines()
     assert len(lines) == len(packs), "flock must serialize writes, not lose or merge any"
     for line in lines:
-        json.loads(line)  # every line parses cleanly -- no interleaved partial writes
+        json.loads(line)
 
 
 def test_held_ledger_lock_does_not_block_the_turn_past_the_deadline(
@@ -584,12 +517,6 @@ def test_symlinked_ledger_path_is_not_followed(_hook_runtime: _HookRuntime) -> N
     assert result.returncode == 0
     assert canary.read_text(encoding="utf-8") == "untouched\n"
 
-
-# ---------------------------------------------------------------------------
-# Socket-ownership check: only a real AF_UNIX socket owned by the current
-# euid, with neither the socket nor its parent group/other-writable, is
-# ever connected to. Every rejection degrades emit_socket_recall silently.
-# ---------------------------------------------------------------------------
 
 def test_safe_socket_path_rejects_missing_or_non_socket(tmp_path: Path) -> None:
     helpers = _load_embedded_helpers("_safe_socket_path")
@@ -666,15 +593,7 @@ def test_unsafe_socket_does_not_block_other_emitters(_hook_runtime: _HookRuntime
     assert b"alice" not in result.stdout
 
 
-# ---------------------------------------------------------------------------
-# Single wall-clock deadline spans connect+send+recv: a peer that accepts
-# the connection and reads the request but never replies must not hang the
-# turn past the configured socket timeout.
-# ---------------------------------------------------------------------------
-
 class _StallPeer:
-    """Accepts one connection, reads the request, then replies never."""
-
     def __init__(self, path: Path) -> None:
         self.path = path
 
@@ -704,7 +623,7 @@ class _StallPeer:
                         break
             except OSError:
                 pass
-            time.sleep(3)  # never sends a reply
+            time.sleep(3)
 
 
 def test_ipc_deadline_covers_the_full_exchange_not_just_connect(
@@ -724,13 +643,6 @@ def test_ipc_deadline_covers_the_full_exchange_not_just_connect(
     assert result.stdout == b""
 
 
-# ---------------------------------------------------------------------------
-# Render timeout: a slow/huge renderer cannot block the turn, and the
-# SIGALRM handler/timer are restored even after firing.
-# ---------------------------------------------------------------------------
-
-# This test asserts ITIMER_REAL is disarmed after the guard, so it must not run
-# under pytest-timeout's signal method (which itself arms ITIMER_REAL).
 @pytest.mark.timeout(method="thread")
 def test_render_timeout_prevents_a_hanging_renderer_and_restores_state(
     monkeypatch: pytest.MonkeyPatch,

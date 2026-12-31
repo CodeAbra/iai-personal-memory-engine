@@ -1,11 +1,3 @@
-"""Hippo store, SQLite, HNSW index, native embedder, CQRS-event, AVX2 and SDK-presence health checks.
-
-Read-only probes of the storage layer. They open the store at most read-only and
-never touch key material. Some checks read through the daemon's socket while it
-holds the store, falling back to a direct SHARED read-only open (which coexists
-with the daemon's own post-boot SHARED hold) when the daemon is down.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -22,20 +14,18 @@ from iai_mcp.hippo import open_store_conn
 try:
     from iai_mcp.lillibrain.sql.parser import ParseError as _LilliParseError
 except Exception:
-    _LilliParseError = ()  # type: ignore[assignment]  # empty tuple never matches
+    _LilliParseError = ()  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
 
 def _resolve_hippo_db_path(*args, **kwargs):
-    # re-fetch the package attribute per call so monkeypatches stay visible
     from iai_mcp import doctor as _pkg
 
     return _pkg._resolve_hippo_db_path(*args, **kwargs)
 
 
 def _hippo_expected_schema_version():
-    # re-fetch the package attribute per call so a future monkeypatch stays visible
     from iai_mcp import doctor as _pkg
 
     return _pkg._HIPPO_EXPECTED_SCHEMA_VERSION
@@ -81,7 +71,7 @@ def check_h_crypto_file_state() -> CheckResult:
             pass
         except _keyring_errors.KeyringError:
             keyring_probe_failed = True
-        except Exception as e:  # noqa: BLE001 — defensive against keyring backend quirks
+        except Exception as e:  # noqa: BLE001
             logger.debug("check_h: keyring probe failed: %s", e)
             keyring_probe_failed = True
 
@@ -163,10 +153,6 @@ def check_i_hippo_db_size() -> CheckResult:
 
 
 def check_gg_store_format() -> CheckResult:
-    """The backing file's on-disk format, from its 16-byte header only.
-
-    Never constructs a store and never calls the raw-open helper.
-    """
     from iai_mcp.hippo._db import _resolve_effective_driver
 
     name = "(gg) store format"
@@ -208,8 +194,6 @@ def check_gg_store_format() -> CheckResult:
 def check_w_no_permanent_failed() -> CheckResult:
     import fnmatch
 
-    # Single authority for the spool location — the spool is home-fixed and
-    # IAI_MCP_STORE never names its parent directory.
     from iai_mcp.capture import deferred_captures_dir
 
     deferred_dir = deferred_captures_dir()
@@ -241,9 +225,6 @@ def check_w_no_permanent_failed() -> CheckResult:
             status="WARN",
         )
 
-    # Soft cap only — the spool is never evicted (lossless wins over bounded);
-    # a swollen backlog means the drain is not keeping up and the operator
-    # must be told loudly.
     try:
         cap_mb = int(os.environ.get("IAI_MCP_SPOOL_SOFT_CAP_MB", "100"))
     except ValueError:
@@ -287,12 +268,6 @@ def _deferred_at_rest_age_sec() -> float:
 
 
 def _live_spool_pending(deferred_dir: Path) -> "tuple[int, list[str]]":
-    """Read-only pending-beyond-persisted-offset count for stale live spools.
-
-    Only ``.live.jsonl`` files older than ``_deferred_at_rest_age_sec()`` are
-    considered -- a fresher file is normal ~30s wake-sweep cadence lag on an
-    actively-capturing session, not a stranded spool.
-    """
     from iai_mcp.capture import _LIVE_ACTIVE_RE, capture_state_dir
 
     total_pending = 0
@@ -322,7 +297,8 @@ def _live_spool_pending(deferred_dir: Path) -> "tuple[int, list[str]]":
                 raw_lines = fh.readlines()
         except OSError:
             continue
-        # Completeness rule must match the drain writer (capture.py): a torn tail is not drainable.
+        # Completeness rule must match the drain writer (capture.py): a torn tail is not
+        # drainable.
         complete_lines = [ln for ln in raw_lines if ln.endswith("\n")]
         event_lines = max(0, len(complete_lines) - 1)
 
@@ -343,12 +319,6 @@ def _live_spool_pending(deferred_dir: Path) -> "tuple[int, list[str]]":
 
 
 def check_ee_deferred_capture_backlog_at_rest() -> CheckResult:
-    """FAIL when the deferred-capture spool holds undrained events at rest.
-
-    Covers both the rotated/crashed/quarantine backlog (`enumerate_backlog`)
-    AND stale `.live.jsonl` files past their persisted drain offset -- the
-    latter is structurally invisible to `check_w_no_permanent_failed`.
-    """
     from iai_mcp.capture import deferred_captures_dir
     from iai_mcp.deferred_drain import _count_events, enumerate_backlog
 
@@ -402,12 +372,6 @@ _STOP_HOOK_FAILURE_FAIL_THRESHOLD = 2
 
 
 def check_kk_stop_hook_failures() -> CheckResult:
-    """WARN/FAIL on recent Stop-hook capture failures (CLI-not-found or
-    capture-turn-deferred nonzero/timeout) recorded in the durable marker;
-    PASS when the marker is absent or holds only failures outside the
-    recent window -- a single old blip does not keep failing this check
-    forever, and later successful hook fires are trusted to have moved on.
-    """
     import json as _json
     from datetime import datetime
 
@@ -521,7 +485,6 @@ def check_aa_capture_state_hygiene() -> CheckResult:
 
 
 def check_x_no_collapsed_timestamps() -> CheckResult:
-    """Warn when many episodic records share an identical created_at (time-collapsed session)."""
     db_path = _resolve_hippo_db_path()
     if not db_path.exists():
         return CheckResult(
@@ -562,9 +525,6 @@ def check_x_no_collapsed_timestamps() -> CheckResult:
             detail="no collapsed timestamp groups found",
             status="PASS",
         )
-    # Groups the rederive repair already visited and left in place are
-    # verified batch history (their transcripts really carry one second),
-    # not damage — only groups formed AFTER the last repair warrant a WARN.
     last_repair = None
     try:
         _eng2 = open_store_conn(db_path, read_only=True)
@@ -624,11 +584,11 @@ def check_z_avx2_support() -> CheckResult:
 
     try:
         avx2_ok = has_avx2()
-    except Exception as exc:  # noqa: BLE001 -- defensive against probe quirks
+    except Exception as exc:  # noqa: BLE001
         try:
             from iai_mcp.store import CPU_HAS_AVX2
             avx2_ok = CPU_HAS_AVX2
-        except Exception:  # noqa: BLE001 -- store may itself be unimportable
+        except Exception:  # noqa: BLE001
             avx2_ok = True
         logger.debug(
             "check_z: has_avx2() probe failed: %s; fallback=%s",
@@ -690,13 +650,13 @@ def check_r_hippo_hnsw_loadable() -> CheckResult:
 
         idx = _vi.Index(space="cosine", dim=EMBED_DIM)
         idx.load_index(str(hnsw_path), max_elements=0)
-    except Exception as exc:  # noqa: BLE001 — surface any load failure
-        logger.debug("check_r: hnswlib.load_index failed: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("check_r: vector index load failed: %s", exc)
         return CheckResult(
             name="(r) hippo hnsw index",
             passed=False,
             detail=(
-                f"hnswlib.load_index failed: {type(exc).__name__}: {exc} "
+                f"vector index load failed: {type(exc).__name__}: {exc} "
                 "(restart the daemon to trigger automatic rebuild)"
             ),
             status="FAIL",
@@ -771,13 +731,6 @@ _EXACT_INDEX_COERCIONS_CHECK_NAME = "(dd) exact-index coercions"
 
 
 def _hippo_compacted_verdict(ts_value: object, now: "object") -> CheckResult:
-    """Shared PASS/WARN verdict for check_t, fed by either read path.
-
-    ``ts_value`` is either an aware datetime (the direct path — ``query_events``
-    always returns a datetime ``ts``) or an ISO-8601 string (the socket path —
-    the dispatch isoformats it on the wire). Both paths must feed this single
-    function so the two routes can never diverge in verdict.
-    """
     from datetime import datetime as _dt
     from datetime import timezone as _tz
 
@@ -818,13 +771,6 @@ def _hippo_compacted_verdict(ts_value: object, now: "object") -> CheckResult:
 def _centrality_verdict(
     data_dicts: "list[dict]", *, emit_store: object = None,
 ) -> CheckResult:
-    """Shared PASS/WARN verdict for check_u, fed by either read path.
-
-    ``data_dicts`` are the ``recall_timing`` event ``data`` payloads. The
-    ``health_concern`` best-effort emit only fires when ``emit_store`` is
-    given (the direct path owns a store handle; the socket path is
-    read-only and intentionally drops the emit — nothing consumes it).
-    """
     import statistics
 
     if not data_dicts:
@@ -864,7 +810,7 @@ def _centrality_verdict(
                     data={"centrality_median_ms": float(median_ms)},
                     severity="warning",
                 )
-            except Exception as exc:  # noqa: BLE001 — telemetry best-effort
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("check_u: health_concern emit failed: %s", exc)
         return CheckResult(
             name=_CENTRALITY_CHECK_NAME,
@@ -887,13 +833,6 @@ def _centrality_verdict(
 
 
 def _check_t_via_socket(now: "object") -> CheckResult:
-    """Read the latest ``hippo_compacted`` event through the daemon socket.
-
-    Raises ``_SocketUnavailable`` when the daemon cannot be reached at all,
-    so the caller falls back to a direct store open; any other unusable
-    reply is a genuine WARN (the daemon answered, but the answer was not
-    usable) — never a blind PASS.
-    """
     from iai_mcp.cli import _send_jsonrpc_request
     from iai_mcp.doctor._lifecycle_checks import _SocketUnavailable
 
@@ -932,12 +871,6 @@ def _check_t_via_socket(now: "object") -> CheckResult:
 
 
 def _check_u_via_socket(now: "object") -> CheckResult:
-    """Read the last 24h of ``recall_timing`` events through the daemon socket.
-
-    Same fall-back contract as ``_check_t_via_socket``. The socket path is
-    read-only, so the ``health_concern`` best-effort emit is intentionally
-    dropped here (preserved on the direct branch only).
-    """
     from datetime import timedelta as _td
 
     from iai_mcp.cli import _send_jsonrpc_request
@@ -972,7 +905,6 @@ def _check_u_via_socket(now: "object") -> CheckResult:
 
 
 def _coercions_verdict(events: list[dict]) -> CheckResult:
-    """Shared PASS/WARN verdict for check_dd, fed by either read path."""
     coerced = [
         e for e in events if (e.get("data") or {}).get("action") == "coerced"
     ]
@@ -984,9 +916,6 @@ def _coercions_verdict(events: list[dict]) -> CheckResult:
             status="PASS",
         )
 
-    # A single build/cue emit can cover multiple coercions in one event
-    # (`count`), so event-count != coercion-count — the payload's own
-    # running `total` is exact on both lanes.
     row_total = max(
         (
             int(e["data"].get("total", 0))
@@ -1017,14 +946,6 @@ def _coercions_verdict(events: list[dict]) -> CheckResult:
 
 
 def _check_dd_via_socket() -> CheckResult:
-    """Read ``TELEMETRY_EMBED_NONFINITE`` coercion events through the daemon socket.
-
-    Same fall-back contract as ``_check_t_via_socket``/``_check_u_via_socket``:
-    ``_SocketUnavailable`` when the daemon cannot be reached at all, so the
-    caller falls back to a direct store open; any other unusable reply is a
-    genuine WARN (the daemon answered, but the answer was not usable) —
-    never a blind PASS.
-    """
     from iai_mcp.cli import _send_jsonrpc_request
     from iai_mcp.doctor._lifecycle_checks import _SocketUnavailable
     from iai_mcp.events import TELEMETRY_EMBED_NONFINITE
@@ -1047,10 +968,6 @@ def _check_dd_via_socket() -> CheckResult:
     result = resp["result"]
     events = result.get("events") if isinstance(result, dict) else None
     if events is None:
-        # A running daemon older than this check's own whitelist addition
-        # (`embed_nonfinite_rejected`) answers with `result.error`, not an
-        # exception -- surface it so this WARN self-diagnoses version skew
-        # instead of reading as a generic, unexplained socket failure.
         detail = "unable to read exact-index coercions via daemon socket"
         err = result.get("error") if isinstance(result, dict) else None
         if err:
@@ -1083,7 +1000,7 @@ def check_t_hippo_compacted_freshness() -> CheckResult:
         return _check_t_via_socket(now)
     except _SocketUnavailable:
         pass
-    except Exception as exc:  # noqa: BLE001 — a diagnostic must never crash the run
+    except Exception as exc:  # noqa: BLE001
         logger.debug("check_t: socket read failed: %s", exc)
         return CheckResult(
             name=_HIPPO_COMPACTED_CHECK_NAME,
@@ -1098,9 +1015,6 @@ def check_t_hippo_compacted_freshness() -> CheckResult:
         from iai_mcp.hippo import AccessMode
         from iai_mcp.store import MemoryStore
 
-        # SHARED + read-only coexists with the daemon's steady-state SHARED
-        # lock; reaching a lock error here means something unexpected holds
-        # the store exclusively, not a "daemon holds it, normal" condition.
         _store = MemoryStore(access_mode=AccessMode.SHARED, read_only=True)
         events = query_events(_store, kind="hippo_compacted", limit=1)
     except HippoLockHeldError as exc:
@@ -1119,7 +1033,7 @@ def check_t_hippo_compacted_freshness() -> CheckResult:
             detail=f"events query failed: {type(exc).__name__}: {exc}",
             status="WARN",
         )
-    except Exception as exc:  # noqa: BLE001 — probe failure is advisory
+    except Exception as exc:  # noqa: BLE001
         logger.debug("check_t: events query failed: %s", exc)
         return CheckResult(
             name=_HIPPO_COMPACTED_CHECK_NAME,
@@ -1164,7 +1078,7 @@ def check_u_recall_centrality_regression() -> CheckResult:
         return _check_u_via_socket(now)
     except _SocketUnavailable:
         pass
-    except Exception as exc:  # noqa: BLE001 — a diagnostic must never crash the run
+    except Exception as exc:  # noqa: BLE001
         logger.debug("check_u: socket read failed: %s", exc)
         return CheckResult(
             name=_CENTRALITY_CHECK_NAME,
@@ -1179,9 +1093,6 @@ def check_u_recall_centrality_regression() -> CheckResult:
         from iai_mcp.hippo import AccessMode
         from iai_mcp.store import MemoryStore
 
-        # SHARED + read-only coexists with the daemon's steady-state SHARED
-        # lock; reaching a lock error here means something unexpected holds
-        # the store exclusively, not a "daemon holds it, normal" condition.
         store = MemoryStore(access_mode=AccessMode.SHARED, read_only=True)
         since = now - _td(hours=24)
         events = query_events(store, kind="recall_timing", since=since, limit=1000)
@@ -1204,7 +1115,7 @@ def check_u_recall_centrality_regression() -> CheckResult:
             detail=f"events query failed: {type(exc).__name__}: {exc}",
             status="WARN",
         )
-    except Exception as exc:  # noqa: BLE001 — probe failure is advisory
+    except Exception as exc:  # noqa: BLE001
         logger.debug("check_u: events query failed: %s", exc)
         return CheckResult(
             name=_CENTRALITY_CHECK_NAME,
@@ -1253,17 +1164,6 @@ def check_v_native_embedder() -> CheckResult:
 
 
 def check_dd_exact_index_coercions() -> CheckResult:
-    """WARN when a non-finite (NaN/inf) row or query cue has been coerced to
-    zero at the exact-cosine authority index — the degradation is countable,
-    not invisible. Reads persisted ``TELEMETRY_EMBED_NONFINITE`` events
-    read-only; never the live in-process counter (a doctor-opened store gets
-    its own cold index with zero counters), never by calling ``exact_top_k``
-    or ``_build_exact_index_sync`` (a diagnostic must not trigger a
-    whole-corpus build). Tries the daemon socket first (reads through the
-    daemon's own already-open store handle, same as check_t/check_u) and
-    only falls back to a direct store open when the daemon is unreachable —
-    a direct open while the daemon holds the store always loses the native
-    engine's cross-process exclusive lock."""
     name = _EXACT_INDEX_COERCIONS_CHECK_NAME
     if not _store_file_present():
         return CheckResult(name=name, passed=True, detail="no store yet (skip)")
@@ -1274,7 +1174,7 @@ def check_dd_exact_index_coercions() -> CheckResult:
         return _check_dd_via_socket()
     except _SocketUnavailable:
         pass
-    except Exception as exc:  # noqa: BLE001 — a diagnostic must never crash the run
+    except Exception as exc:  # noqa: BLE001
         logger.debug("check_dd: socket read failed: %s", exc)
         return CheckResult(
             name=name,
@@ -1292,14 +1192,11 @@ def check_dd_exact_index_coercions() -> CheckResult:
         store = MemoryStore(
             access_mode=AccessMode.SHARED, read_only=True, persist_index=False,
         )
-        # No `since` window: legacy bad rows surface at the first cold build
-        # after ANY daemon start, so a 24h window on a long-up daemon would
-        # falsely PASS a still-degraded ranking.
         events = query_events(
             store, kind=TELEMETRY_EMBED_NONFINITE, severity="warning", limit=500
         )
         return _coercions_verdict(events)
-    except Exception as exc:  # noqa: BLE001 -- a diagnostic must never crash the run
+    except Exception as exc:  # noqa: BLE001
         return CheckResult(
             name=name,
             passed=True,
@@ -1315,18 +1212,6 @@ def check_dd_exact_index_coercions() -> CheckResult:
 
 
 def _store_file_present() -> bool:
-    """True when the store's database file already exists.
-
-    Every diagnostic (and the heal audit writer) must consult this before
-    MemoryStore(): opening an absent path CREATES an empty brain.sqlite3
-    whose driver the next daemon boot then misdetects — a doctor run on a
-    fresh host would invalidate its own no-store row within the same run.
-    Path resolution MIRRORS MemoryStore's (env, then the store module's
-    default) — an independent spelling here goes blind on a live store and
-    keeps minting at the virgin root. Fail-open on any resolution error:
-    the subsequent open then reports its own failure as one row instead of
-    a silent skip.
-    """
     try:
         from iai_mcp import store as _store_mod
 
@@ -1342,9 +1227,8 @@ def _read_store_meta_values(
 ) -> "dict[str, str | None]":
     from iai_mcp.hippo import AccessMode, HippoDB
 
-    # A diagnostic read must never CREATE a store: opening an absent path
-    # would mint an empty stdlib-driver brain.sqlite3 that a later lilli
-    # daemon boot then misdetects.
+    # A diagnostic read must never CREATE a store: opening an absent path would mint an
+    # empty stdlib-driver brain.sqlite3 that a later lilli daemon boot then misdetects.
     if not (store_root / "hippo" / "brain.sqlite3").exists():
         raise FileNotFoundError(f"store absent: {store_root}")
 
@@ -1371,14 +1255,6 @@ def _read_store_meta_values(
 
 
 def check_ii_embed_identity() -> CheckResult:
-    """Store vector-identity stamp vs the embedder the runtime would use.
-
-    Daemon up: the daemon's status payload is authoritative — it holds the
-    warm embedder that passed the boot guard. Daemon down: read the stamp
-    directly and compare against the configured embedder for the store's
-    dimension (allow_mismatch, so the comparison itself is reported rather
-    than raised).
-    """
     import asyncio as _asyncio
 
     name = "(ii) store embed identity"
@@ -1395,9 +1271,6 @@ def check_ii_embed_identity() -> CheckResult:
     if isinstance(status, dict) and not isinstance(
         status.get("embed_identity"), dict
     ):
-        # The daemon answered but carries no identity block: an older
-        # daemon or a broken boot wire. The direct read below would only
-        # hit the daemon's own store lock, so name the real remedy.
         return CheckResult(
             name, True,
             "daemon serves no identity block (pre-upgrade daemon or broken "
@@ -1435,7 +1308,6 @@ def check_ii_embed_identity() -> CheckResult:
             "the original embedder configuration",
         )
 
-    # Daemon down: direct read.
     try:
         from types import SimpleNamespace
 
@@ -1464,8 +1336,6 @@ def check_ii_embed_identity() -> CheckResult:
             )
         dim_raw = meta["embed_dim"]
         embed_dim = int(dim_raw) if dim_raw else None
-        # db=None skips the guard inside embedder construction; the
-        # comparison below is the diagnosis this row exists to report.
         runtime = effective_model_identity(
             embedder_for_store(
                 SimpleNamespace(db=None, embed_dim=embed_dim),
@@ -1500,12 +1370,6 @@ _WATERMARK_FENCE_CHECK_NAME = "(jj) cross-layer watermark fence"
 
 
 def check_jj_watermark_fence() -> CheckResult:
-    """FAIL on any impossible layer (derived>source); WARN on consolidation
-    lag past CONSOLIDATION_LAG_WARN_SEC; else PASS. Pack lag and a
-    never-run consolidation are reported in the message but never escalate
-    the status -- pack lag is the common, expected steady state (the
-    session-start hook's own serve-time STALE marker owns that user
-    surface) and a perpetually-WARN doctor row would be noise."""
     from iai_mcp import store as _store_mod
     from iai_mcp.watermark_fence import (
         CONSOLIDATION_LAG_WARN_SEC,
@@ -1557,18 +1421,12 @@ def check_jj_watermark_fence() -> CheckResult:
 
 _SALIENCE_AUTO_MIGRATION_CHECK_NAME = "(ll) salience auto-migration status"
 
-# Never an unbounded COUNT(*) on `records` -- the sleep gate itself avoids
-# that scan, and a diagnostic read must not reintroduce it. Past the cap
-# the check reports "≥cap" instead of an exact count.
+# Never an unbounded COUNT(*) on `records` -- the sleep gate itself avoids that scan, and a
+# diagnostic read must not reintroduce it.
 _LEGACY_UNFLAGGED_COUNT_CAP = 1000
 
 
 def _bounded_legacy_unflagged_count(conn, cap: int) -> "tuple[int, bool]":
-    """Bounded count of live legacy-unflagged records; returns
-    ``(count, capped)`` -- ``capped`` is True when the true count exceeds
-    ``cap``. Fetches at most ``cap + 1`` rows (never an unbounded scan, and
-    never a derived-table subquery -- the native SQL parser has no `FROM
-    (SELECT ...)` support, only a plain `LIMIT`-bounded SELECT)."""
     rows = conn.execute(
         "SELECT 1 FROM records WHERE tombstoned_at IS NULL"
         " AND salience_level = 'unflagged' LIMIT ?",
@@ -1581,11 +1439,6 @@ def _bounded_legacy_unflagged_count(conn, cap: int) -> "tuple[int, bool]":
 
 
 def check_ll_salience_auto_migration() -> CheckResult:
-    """Read-only surface for the one-time salience backfill migration:
-    born-native / pending / done / gave-up state plus attempts/last-error
-    from `_hippo_meta`, and a bounded remaining legacy-unflagged count.
-    Mirrors check_s_hippo_schema_version's read-only-open pattern; marker
-    keys are imported from the migrator module, never re-declared here."""
     from iai_mcp.migrate._salience_auto_migration import (
         MAX_ATTEMPTS,
         _ATTEMPTS_KEY,
@@ -1680,7 +1533,7 @@ def check_ll_salience_auto_migration() -> CheckResult:
 
 def check_p_anthropic_sdk_absent() -> CheckResult:
     try:
-        import anthropic  # noqa: F401 -- presence-probe only
+        import anthropic  # noqa: F401
         return CheckResult(
             name="(p) anthropic SDK absent",
             passed=True,

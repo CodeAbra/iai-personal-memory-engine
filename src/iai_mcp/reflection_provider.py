@@ -1,13 +1,3 @@
-"""Provider selection for the overnight reflection call.
-
-The reflection rides the user's own logged-in subscription CLI. The
-child process environment is built from an allow-list, so no vendor's
-API key or endpoint override can reach it; each CLI runs in its most
-restricted non-interactive mode with the prompt delivered on stdin. The
-provider is chosen by the store's config.json (``reflection.provider``)
-— config over environment, so a service environment can never silently
-reroute the call to a different vendor.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -19,16 +9,12 @@ from pathlib import Path
 SUPPORTED_REFLECTION_PROVIDERS = ("claude", "codex", "gemini")
 DEFAULT_REFLECTION_PROVIDER = "claude"
 
-#: A vendor CLI's zero-exit stdout above this size is refused: raw agent
-#: output becomes a stored memory record, and an unbounded banner/dump
-#: must never be minted as an insight.
+# A vendor CLI's zero-exit stdout above this size is refused: raw agent output becomes a stored
+# memory record, and an unbounded banner/dump must never be minted as an insight.
 REFLECTION_OUTPUT_MAX_BYTES = 8192
 
 _PROVIDER_BIN_ENV = {"codex": "IAI_MCP_CODEX_BIN", "gemini": "IAI_MCP_GEMINI_BIN"}
 
-#: Only these parent variables reach a non-claude vendor child. The CLIs
-#: authenticate from their own config directories under HOME; everything
-#: else — foreign API keys, endpoint overrides — is denied by absence.
 _CHILD_ENV_ALLOW = (
     "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
     "SHELL", "USER", "LOGNAME",
@@ -39,13 +25,6 @@ _STDIN_PREAMBLE = "Follow the instructions provided on stdin."
 
 
 def resolve_provider_bin(provider: str) -> "str | None":
-    """Absolute path (or PATH-resolvable name) of the provider's CLI.
-
-    The daemon runs under the service manager with a minimal PATH, so a
-    bare binary name resolves in a shell but not in production; the
-    ladder mirrors _resolve_claude_bin: explicit env override, PATH,
-    then the standard install locations. None when nothing resolves.
-    """
     if provider == "claude":
         from iai_mcp.claude_cli import _resolve_claude_bin
 
@@ -72,16 +51,12 @@ def resolve_provider_bin(provider: str) -> "str | None":
 
 
 def _provider_argv(provider: str, bin_path: str) -> "list[str] | None":
-    # Most-restricted non-interactive mode per CLI; the prompt itself
-    # travels on stdin, never in argv (argv is world-readable via ps).
     if provider == "codex":
         return [
             bin_path, "exec", "--sandbox", "read-only",
             "--skip-git-repo-check", "-",
         ]
     if provider == "gemini":
-        # --skip-trust trusts only the empty scratch cwd the child runs
-        # in; plan mode keeps every tool read-only.
         return [
             bin_path, "--approval-mode", "plan", "--skip-trust",
             "-e", "none", "-p", _STDIN_PREAMBLE,
@@ -98,10 +73,8 @@ def _subscription_child_env() -> dict[str, str]:
 
 
 def _reflection_cwd() -> "str | None":
-    # A dedicated empty directory: the vendor CLI must never treat the
-    # inherited working directory (the service manager pins the user's
-    # home) as its workspace. Callers refuse when this returns None — a
-    # fallback to the inherited cwd would silently undo the isolation.
+    # A dedicated empty directory: the vendor CLI must never treat the inherited working
+    # directory (the service manager pins the user's home) as its workspace.
     from iai_mcp.tz import store_root
 
     try:
@@ -113,9 +86,6 @@ def _reflection_cwd() -> "str | None":
 
 
 def _read_reflection_config() -> dict:
-    """The store config as a dict; raises ValueError when it exists but
-    cannot be parsed — a corrupt config must refuse, not silently reroute
-    the nightly call to the default vendor."""
     from iai_mcp.tz import store_config_path
 
     path = store_config_path()
@@ -131,13 +101,6 @@ def _read_reflection_config() -> dict:
 
 
 def configured_reflection_provider() -> str:
-    """The provider the store's config selects; fail-loud on unknown.
-
-    An unknown name or an unreadable config is a refusal, not a silent
-    fallback — a typo that quietly rerouted the nightly call to a
-    different vendor would spend the wrong subscription without a trace.
-    Only an absent config file defaults to claude.
-    """
     cfg = _read_reflection_config()
     raw = ((cfg.get("reflection") or {}).get("provider") or "").strip().lower()
     if not raw:
@@ -175,13 +138,6 @@ def set_reflection_provider(name: str) -> None:
 async def invoke_reflection_once(
     prompt: str, *, model: str = "haiku", provider: "str | None" = None,
 ) -> dict:
-    """One reflection call through the given (or configured) provider.
-
-    The claude provider keeps its full machinery (credential check and
-    budget happen at the caller). The adapter does not parse usage from
-    other providers' CLIs, so their token counts are reported as zero;
-    pacing comes from the nightly interval.
-    """
     if provider is None:
         provider = configured_reflection_provider()
     if provider == "claude":
@@ -194,13 +150,11 @@ async def invoke_reflection_once(
 def invoke_reflection_sync(
     prompt: str, *, model: str = "haiku", provider: "str | None" = None,
 ) -> dict:
-    """Synchronous variant for callers off the event loop (REM critic)."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         pass
     else:
-        # asyncio.run below would raise and leak an un-awaited coroutine.
         return {"ok": False, "reason": "sync_call_on_event_loop",
                 "cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0}
     if provider is None:
@@ -251,8 +205,8 @@ async def _invoke_subscription_cli(provider: str, prompt: str) -> dict:
         return {"ok": False, "reason": "timeout",
                 "cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0}
     except asyncio.CancelledError:
-        # A force-wake cancels the reflection; the vendor child must not
-        # keep running unsupervised.
+        # A force-wake cancels the reflection; the vendor child must not keep running
+        # unsupervised.
         await _terminate_then_kill(proc, FORCE_WAKE_GRACE_SEC)
         raise
     if proc.returncode != 0:
@@ -269,7 +223,5 @@ async def _invoke_subscription_cli(provider: str, prompt: str) -> dict:
     if not text:
         return {"ok": False, "reason": f"{provider}_empty_output",
                 "cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0}
-    # data.result mirrors the claude CLI's shape so every downstream
-    # consumer extracts the text the same way regardless of provider.
     return {"ok": True, "text": text, "data": {"result": text},
             "cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0}

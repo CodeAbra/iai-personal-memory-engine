@@ -1,12 +1,3 @@
-"""Session-start total payload stays within the measured token baseline: no
-directive truncated, the directive block stays within its own budget, and a
-minimum reservation survives for the rest of the payload.
-
-The baseline is MEASURED dynamically on a representative fixture composed
-through the real production path (assemble_session_start ->
-format_payload_as_markdown), never a hard-coded assumed figure.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -57,9 +48,6 @@ def _reset_working_tier_singleton():
 
 
 def _near_cap_live_state_fields() -> tuple[str, str, str]:
-    """Focus and next_action sized to exactly the per-field char cap they
-    fold through uncut; goal (unbounded) absorbs the remainder so the
-    rendered live-state block still lands just under CONT_BUDGET_TOKENS."""
     focus_chars = WORKING_TIER_MAX_GOAL_CHARS
     next_chars = WORKING_TIER_MAX_GOAL_CHARS
     overhead_chars = len("goal: \nfocus: \nnext action: ")
@@ -112,8 +100,6 @@ def _record(text: str, *, pinned: bool = False, detail_level: int = 1, community
 
 
 def _seed_representative_store(store: MemoryStore) -> list[UUID]:
-    """L0 + pinned L1 + rich club at a realistic operator-payload scale --
-    not the empty-store trivial case."""
     _seed_l0_identity(store)
 
     for i in range(8):
@@ -227,10 +213,6 @@ def test_full_directive_tier_no_truncation_within_total_budget(tmp_path):
 
 
 def test_full_directive_tier_and_live_state_joint_budget_no_truncation(tmp_path):
-    """The joint DIR+CONT budget proven against a REAL measured live-state
-    block (not the reserved constant) alongside a full directive tier --
-    nothing truncated, everything under the 3000-token session-start ceiling.
-    """
     store = MemoryStore(path=tmp_path)
     rich_club_ids = _seed_representative_store(store)
     assignment = _seed_community_assignment(store)
@@ -260,18 +242,12 @@ def test_full_directive_tier_and_live_state_joint_budget_no_truncation(tmp_path)
     )
 
     for text in seeded_texts:
-        # _clean_surface collapses/strips whitespace at render time -- a
-        # near-cap-length seed can land its exact-length cut on a trailing
-        # space; comparing the same normalized form on both sides still
-        # proves no CONTENT truncation occurred.
         expected = text.rstrip()
         assert expected in payload.directives, (
             f"directive {expected!r} missing from the rendered block -- truncation occurred"
         )
         assert expected in rendered
 
-    # open_task/update_task strip() the stored fields (verbatim body,
-    # boundary whitespace only) -- compare against the same normalized form.
     goal, focus, next_action = goal.strip(), focus.strip(), next_action.strip()
     assert goal in payload.live_state, "live-state goal truncated"
     assert focus in payload.live_state, "live-state focus truncated"
@@ -288,13 +264,6 @@ def test_full_directive_tier_and_live_state_joint_budget_no_truncation(tmp_path)
         f"{CONT_BUDGET_TOKENS}-token budget"
     )
 
-    # Fourth joint-budget term: the agent-registry block is never folded
-    # into assemble_session_start/format_payload_as_markdown (single
-    # injection source is the eager file, not the composed payload), so it
-    # is measured SEPARATELY off a real render_agent_registry_segment()
-    # call and added arithmetically -- never searched for inside `rendered`.
-    # Worst case: MAX_RUNNING_AGENTS pending agents, each pushing its
-    # rendered line to the per-line char cap.
     for i in range(MAX_RUNNING_AGENTS):
         register_running_agent(
             agent_id=f"joint-budget-agent-{i:02d}",
@@ -334,10 +303,6 @@ def test_full_directive_tier_and_live_state_joint_budget_no_truncation(tmp_path)
 
 
 def _seed_worst_case_store(store: MemoryStore) -> tuple[list[UUID], CommunityAssignment]:
-    """Deep-mode worst case: full L1 (10 pinned records), full L2 (7
-    communities), and a rich-club pool large enough to saturate the deep
-    2000-token cap -- large enough that the enforced per-block bounds sum
-    above the 3000-token session-start ceiling without a trim."""
     _seed_l0_identity(store)
 
     for i in range(10):
@@ -374,11 +339,6 @@ def _seed_worst_case_store(store: MemoryStore) -> tuple[list[UUID], CommunityAss
 
 
 def test_worst_case_deep_payload_trimmed_to_budget_directives_survive(tmp_path):
-    """Worst case: max directives + full L1 + full L2 + a saturated deep
-    rich-club. The rendered ceiling holds and every directive survives
-    verbatim -- proves the priority-ordered trim never mid-cuts a directive
-    even under maximum pressure, and behaves identically for the dict-shape
-    production input."""
     store = MemoryStore(path=tmp_path)
     rich_club_ids, assignment = _seed_worst_case_store(store)
 
@@ -416,17 +376,12 @@ def test_worst_case_deep_payload_trimmed_to_budget_directives_survive(tmp_path):
         "a payload this size would still get naive-tail-chopped by a caller's own marker budget"
     )
 
-    # cli/_capture.py::cmd_session_start's own truncation must be a no-op on
-    # this already-bounded payload -- proves the CLI serve path never
-    # mid-line-garbles it.
     cli_marker_suffix = f"\n\n{_AVAILABILITY_MARKER_HEALTHY}"
     cli_payload_budget = SESSION_START_CACHE_MAX_CHARS - len(cli_marker_suffix)
     assert _truncate_for_claude_code_hook(rendered, cap=cli_payload_budget) == rendered, (
         "the CLI hook cap truncated an already-bounded payload -- mid-line cut"
     )
 
-    # The recall hook's `head -c` cap enforces its cap on the cache FILE in
-    # bytes; proves it would also pass this payload through unmodified.
     hook_stale_suffix_bytes = len(f"\n\n{SESSION_START_MARKER_STALE}".encode("utf-8"))
     hook_cache_head_cap_bytes = SESSION_START_CACHE_MAX_CHARS - hook_stale_suffix_bytes
     assert rendered_bytes <= hook_cache_head_cap_bytes, (

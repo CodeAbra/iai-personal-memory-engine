@@ -1,5 +1,3 @@
-"""Shared flag: while set, a recursive recall (claim_check's probe)
-suppresses its own side effects; the read/rank/response path is unchanged."""
 from __future__ import annotations
 
 import contextvars

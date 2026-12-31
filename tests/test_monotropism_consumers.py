@@ -1,9 +1,3 @@
-"""Consumers 1 and 3 of monotropism_depth, rekeyed from `domain:` tags onto
-topic names resolved through the boot-cached community_names map -- the
-same resolution on write (the tuner) and read (these consumers), so they
-never drift.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -54,15 +48,7 @@ def _record(*, community_id=None, detail_level: int = 2, vec=None) -> MemoryReco
 
 @dataclass
 class _ViewWithoutCommunityId:
-    """A lightweight record view lacking `community_id` entirely (the
-    graph-sourced fast path) -- consumer 1 must degrade, never raise."""
-
     tags: list
-
-
-# ---------------------------------------------------------------------------
-# Consumer 1: profile_modulation_for_record
-# ---------------------------------------------------------------------------
 
 
 def test_consumer1_applies_gain_when_community_resolves_to_dict_key() -> None:
@@ -117,11 +103,6 @@ def test_consumer1_never_raises_on_view_without_community_id_attribute() -> None
     assert "monotropism_depth" not in gains
 
 
-# ---------------------------------------------------------------------------
-# Consumer 3: s4.monotropic_proactive_check
-# ---------------------------------------------------------------------------
-
-
 def test_consumer3_gate_reachable_only_above_theta(tmp_path) -> None:
     cid = uuid4()
     core.set_community_names({str(cid): "music"})
@@ -136,11 +117,9 @@ def test_consumer3_gate_reachable_only_above_theta(tmp_path) -> None:
 
 
 def test_consumer3_and_consumer1_resolve_the_same_name_for_the_same_record(tmp_path) -> None:
-    """Write/read parity: the same community_id resolves to the same map
-    key for both consumers, so neither silently drifts from the other."""
     cid = uuid4()
     core.set_community_names({str(cid): "music"})
-    depth = 0.9  # above S4_MONOTROPIC_THETA (0.7), a manual profile_set value
+    depth = 0.9
     state = {"monotropism_depth": {"music": depth}}
 
     rec = _record(community_id=cid, detail_level=5)
@@ -151,9 +130,6 @@ def test_consumer3_and_consumer1_resolve_the_same_name_for_the_same_record(tmp_p
     assert gains["monotropism_depth"] == pytest.approx(1.0 + depth)
 
     hints = monotropic_proactive_check(store, rec, state, session_id="t")
-    # No sibling records share the resolved name, so no contradiction fires
-    # -- but the gate itself (name resolves, depth clears theta) must not
-    # short-circuit before the detail/pairwise checks.
     assert hints == []
 
 
@@ -172,8 +148,6 @@ def test_consumer3_same_domain_rebuilt_by_resolved_name_not_by_tag(tmp_path) -> 
     store.insert(new_rec)
 
     state = {"monotropism_depth": {"music": 0.9}}
-    # A near-duplicate embedding on the music sibling should be scored; the
-    # film sibling (different resolved name) must never enter same_domain.
     music_sibling.embedding = list(new_rec.embedding)
     store.update(music_sibling)
 

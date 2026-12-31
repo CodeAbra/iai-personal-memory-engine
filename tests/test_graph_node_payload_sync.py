@@ -63,7 +63,7 @@ def _make_record(
     )
 
 
-def test_B1_insert_updates_graph_node(store):
+def test_insert_updates_graph_node(store):
     seed = _make_record(store, "seed", 0.5)
     store.insert(seed)
 
@@ -78,7 +78,7 @@ def test_B1_insert_updates_graph_node(store):
     assert "embedding" in payload
 
 
-def test_B2_update_mutates_node_payload(store):
+def test_update_mutates_node_payload(store):
     rec = _make_record(store, "before-update", 0.2)
     store.insert(rec)
     graph, _a, _rc = retrieve.build_runtime_graph(store)
@@ -95,7 +95,7 @@ def test_B2_update_mutates_node_payload(store):
     assert list(payload_after["embedding"])[0] == pytest.approx(0.9)
 
 
-def test_B3_delete_removes_node(store):
+def test_delete_removes_node(store):
     rec = _make_record(store, "to-be-deleted", 0.4)
     store.insert(rec)
     graph, _a, _rc = retrieve.build_runtime_graph(store)
@@ -105,7 +105,7 @@ def test_B3_delete_removes_node(store):
     assert rec.id not in set(graph.iter_nodes())
 
 
-def test_B4_hook_exception_does_not_break_store_insert(store, capsys):
+def test_hook_exception_does_not_break_store_insert(store, capsys):
     def _bad_hook(op, record):
         raise RuntimeError("hook is sad")
 
@@ -133,7 +133,7 @@ def test_B4_hook_exception_does_not_break_store_insert(store, capsys):
     assert found, "expected a JSON graph_sync_failed event on stderr"
 
 
-def test_B5_cold_start_restores_node_payload_from_cache(store):
+def test_cold_start_restores_node_payload_from_cache(store):
     rec = _make_record(store, "cached-payload", 0.25)
     store.insert(rec)
 
@@ -154,7 +154,7 @@ def test_B5_cold_start_restores_node_payload_from_cache(store):
     assert list(payload2["embedding"]) == expected_emb
 
 
-def test_B6_cache_version_bump_invalidates_old_cache(store):
+def test_cache_version_bump_invalidates_old_cache(store):
     cache_path = runtime_graph_cache._cache_path(store)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     with cache_path.open("w") as f:

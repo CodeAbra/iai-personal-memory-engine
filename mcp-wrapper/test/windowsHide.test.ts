@@ -1,4 +1,3 @@
-
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { EventEmitter } from "node:events";
@@ -40,9 +39,6 @@ function makeMockProc(): MockProc {
   return proc;
 }
 
-// One capturing spawnFn double per assertion, shared shape: record cmd/args/opts,
-// then emit stdout data (parseable JSON) followed by a clean exit so the caller's
-// promise resolves and the test can assert on the captured options object.
 function makeCapturingSpawn(payload: Record<string, unknown> = {}) {
   const calls: CapturedSpawn[] = [];
   const spawnFn = ((cmd: string, args: ReadonlyArray<string>, opts: Record<string, unknown>) => {

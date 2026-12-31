@@ -151,10 +151,6 @@ def test_live_spool_stale_and_pending_fails(iai_home):
 
 
 def test_live_spool_torn_trailing_line_not_double_counted(iai_home):
-    """A torn (no trailing newline) partial final line must not be counted as
-    a pending event: it mirrors the drain writer's own completeness rule, so
-    doctor's count matches what the drain would actually consider drainable.
-    """
     from iai_mcp.capture import deferred_captures_dir
     from iai_mcp.doctor._storage_checks import check_ee_deferred_capture_backlog_at_rest
 
@@ -188,7 +184,7 @@ def test_live_spool_torn_trailing_line_not_double_counted(iai_home):
         + "\n"
         + _json.dumps(complete_event, ensure_ascii=False)
         + "\n"
-        + _json.dumps(torn_event, ensure_ascii=False)  # deliberately no trailing "\n"
+        + _json.dumps(torn_event, ensure_ascii=False)
     )
     path.write_text(content)
     old_ts = time.time() - 3600

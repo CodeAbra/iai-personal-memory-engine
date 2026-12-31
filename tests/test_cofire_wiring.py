@@ -1,11 +1,3 @@
-"""Live-hook wiring for the ambient co-firing tracer.
-
-Targets the parser at the shape real traffic actually uses (str_hits_json,
-149x in this repo's corpus; the list_hits_used_unused shape occurs 0x) and
-proves the trigger stays additively inert on the sensitive per-turn capture
-path: byte-identical episodic output and turnstate cursor with the trigger
-off vs on.
-"""
 from __future__ import annotations
 
 import argparse
@@ -20,10 +12,6 @@ from iai_mcp.cofire import HANDLED_SHAPES, classify_tool_result_shape
 
 
 class _FrozenDateTime(datetime):
-    """Pins the episodic header's wall-clock `deferred_at` field so two
-    otherwise-identical capture calls a few milliseconds apart produce
-    byte-identical output -- real time drift is not a co-fire behavior."""
-
     @classmethod
     def now(cls, tz=None):
         return datetime(2026, 1, 1, tzinfo=tz or timezone.utc)
@@ -99,7 +87,6 @@ def test_string_error_shape_classified_and_skipped():
 def test_unknown_shape_is_a_logged_no_op_never_raises():
     assert classify_tool_result_shape(12345) not in HANDLED_SHAPES
     assert classify_tool_result_shape(None) not in HANDLED_SHAPES
-    # Never raises, no hits.
     objs = [{
         "message": {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "toolu_x", "content": {"weird": "shape"}},
@@ -129,12 +116,9 @@ def test_handled_shapes_covers_every_observed_shape():
 
 
 def test_handled_shapes_str_hits_json_genuinely_extracted_not_fail_safe_masked():
-    # A newly-observed shape that adds str_hits_json to HANDLED_SHAPES without
-    # real extraction would still pass the coverage gate above -- this pins
-    # non-vacuous coverage on the dominant real-traffic shape.
     objs = _load_fixture_objs(STR_HITS_JSON_PATH)
     pairs = cofire.extract_recall_pairs(objs)
-    assert pairs and pairs[0]["hit_ids"], "str_hits_json must be genuinely extracted"
+    assert pairs and pairs[0]["hit_ids"], "str_hits_json must be extracted"
 
 
 def test_cofire_off_kill_switch_skips_the_block_entirely(tmp_path, monkeypatch):
@@ -182,8 +166,6 @@ def test_carry_forward_across_hook_windows(tmp_path, monkeypatch):
     all_lines = STRADDLE_PATH.read_text(encoding="utf-8").splitlines(keepends=True)
     transcript = tmp_path / "t.jsonl"
 
-    # Window 1: tool_use + tool_result only -- the assistant text response has
-    # not arrived yet, so the recall must carry forward, not resolve or drop.
     transcript.write_text("".join(all_lines[:2]))
     rc1 = cmd_capture_turn_deferred(_build_args(STRADDLE_SESSION, transcript))
     assert rc1 == 0
@@ -196,8 +178,6 @@ def test_carry_forward_across_hook_windows(tmp_path, monkeypatch):
     assert pending, "an unresolved recall must be carried into turnstate.json"
     assert pending["hit_ids"] == [HIT_D, HIT_E]
 
-    # Window 2: the assistant's text response arrives, closed by the next
-    # user turn (the one whose UserPromptSubmit fired this hook call).
     with transcript.open("a", encoding="utf-8") as fh:
         fh.write("".join(all_lines[2:]))
     rc2 = cmd_capture_turn_deferred(_build_args(STRADDLE_SESSION, transcript))
@@ -290,8 +270,6 @@ def test_off_vs_on_byte_identical_episodic_output_and_turnstate(tmp_path, monkey
         assert key in snap_on, f"non-vacuity: {key} must be present in the ON turnstate snapshot"
         assert snap_off[key] == snap_on[key], f"turnstate.{key} diverged between OFF and ON"
     assert "pending_recall" not in snap_off, "the OFF run must never write the additive key"
-    # This fixture resolves within one window -- nothing straddles, so ON also
-    # carries nothing forward; pending_recall stays absent/empty either way.
     assert snap_on.get("pending_recall") in (None, {})
 
     off_spool_dir = off_root / ".iai-mcp" / ".cofire-spool"
@@ -301,10 +279,6 @@ def test_off_vs_on_byte_identical_episodic_output_and_turnstate(tmp_path, monkey
 
 
 def test_partial_batch_failure_does_not_resurrect_a_spooled_pending_recall(tmp_path, monkeypatch):
-    """A carried recall resolved and durably spooled in this call must never
-    be restored into turnstate.json by a later pair's spool-write failure
-    within the same batch -- restoring it fires a second, mis-attributed
-    retrieval_cofired event against an unrelated next-window transcript."""
     monkeypatch.delenv("IAI_MCP_COFIRE_OFF", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     from iai_mcp.cli import cmd_capture_turn_deferred
@@ -315,8 +289,6 @@ def test_partial_batch_failure_does_not_resurrect_a_spooled_pending_recall(tmp_p
 
     straddle_lines = STRADDLE_PATH.read_text(encoding="utf-8").splitlines(keepends=True)
 
-    # Window 1: tool_use + tool_result only -- no text yet, so D/E carry
-    # forward instead of resolving.
     transcript.write_text("".join(straddle_lines[:2]))
     rc1 = cmd_capture_turn_deferred(_build_args(session_id, transcript))
     assert rc1 == 0
@@ -324,9 +296,6 @@ def test_partial_batch_failure_does_not_resurrect_a_spooled_pending_recall(tmp_p
     spool_path = _cofire_spool_path(tmp_path, session_id)
     assert not spool_path.exists()
 
-    # Window 2: the carried D/E recall closes (its text arrives in the same
-    # assistant block that opens a second recall, B), and B also closes
-    # within this same window -- a two-pair batch.
     win2_objs = [
         {"message": {"role": "assistant", "content": [
             {"type": "text", "text": (
@@ -383,8 +352,6 @@ def test_partial_batch_failure_does_not_resurrect_a_spooled_pending_recall(tmp_p
         "be resurrected by a later pair's spool-write failure"
     )
 
-    # Window 3: an unrelated next turn -- proves no duplicate/mis-attributed
-    # retrieval_cofired event fires from a resurrected pending_recall.
     win3_obj = {"message": {"role": "user", "content": [
         {"type": "text", "text": "next unrelated turn"},
     ]}}
@@ -402,10 +369,6 @@ def test_partial_batch_failure_does_not_resurrect_a_spooled_pending_recall(tmp_p
 
 
 def test_resolved_pair_hit_arrays_are_capped_like_the_carried_branch():
-    """The closed-window (same-window resolved) branch of
-    extract_recall_pairs_carrying must bound hit array length exactly like
-    the carried-forward branch does -- an uncapped resolved branch feeds
-    compute_used_ids' O(hits^2) nested-span scan an unbounded input."""
     many_hits = [
         {"record_id": f"cap-hit-{i:04d}", "literal_surface": f"surface {i}"}
         for i in range(200)
@@ -432,8 +395,6 @@ def test_resolved_pair_hit_arrays_are_capped_like_the_carried_branch():
 
 
 def test_duplicate_record_id_in_hits_is_deduplicated_not_repeated_in_used_ids():
-    """A hits array with a repeated record_id (malformed/buggy daemon
-    response) must not let used_ids carry that id more than once."""
     content = json.dumps({"hits": [
         {"record_id": HIT_A, "literal_surface": "alpha surface"},
         {"record_id": HIT_A, "literal_surface": "alpha surface repeated"},
@@ -451,10 +412,6 @@ def test_duplicate_record_id_in_hits_is_deduplicated_not_repeated_in_used_ids():
 
 
 def test_distinct_hit_past_the_cap_survives_dedupe_of_earlier_duplicates():
-    """A distinct, genuinely-used hit sitting at raw index HIT_ARRAY_CAP must
-    survive extraction even when every entry before it shares one duplicate
-    record_id -- dedupe must run over the full raw list before the cap is
-    applied, not after."""
     dup_id = "dup-hit-0000"
     distinct_id = "distinct-hit-past-cap"
     hits = [

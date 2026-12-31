@@ -1,11 +1,3 @@
-"""Literal compaction acceptance: a real composed session-start payload,
-carrying a running agent alongside the focal phase/step, is served by the
-packaged session-recall hook when Claude Code fires it with source=compact.
-The composed cache is seeded non-empty so the hook's cache-hit branch (not
-the CLI-compose fallback) is what actually delivers the agent block, and the
-real $HOME cache is never read or written by the test.
-"""
-
 from __future__ import annotations
 
 import json
@@ -36,7 +28,7 @@ _REAL_CACHE_PATH = Path.home() / ".iai-mcp" / ".session-start-payload.cached.md"
 FOCAL_GOAL = "agent registry compaction focal goal"
 NEXT_ACTION = "prove the pending agent survives compaction alongside phase/step"
 AGENT_ROLE = "research"
-AGENT_ARTIFACT = "RESEARCH-280.md"
+AGENT_ARTIFACT = "RESEARCH-1.md"
 
 
 @pytest.fixture(autouse=True)
@@ -85,9 +77,6 @@ def test_compaction_delivers_agent_registry_alongside_focal_phase_step(tmp_path,
         expected_artifact=AGENT_ARTIFACT,
         agent_model="claude-sonnet-5",
     )
-    # Mirrors the production _persist_entry seam: the eager, session-agnostic
-    # continuity file is refreshed with both the focal live-state and the
-    # just-registered pending agent.
     write_continuity_cache(SimpleNamespace(root=store_root))
 
     store = MemoryStore(path=tmp_path / "lancedb")

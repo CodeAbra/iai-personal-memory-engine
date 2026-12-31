@@ -63,11 +63,6 @@ def test_session_start_payload_routed(short_socket_paths):
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore()
-    # Seed one active record so records_count > 0 and dispatch takes the
-    # real assemble_session_start -> _payload_to_json path instead of the
-    # empty-store early return; a directive record keeps this independent
-    # of the default wake_depth ("minimal"), since directives render at
-    # every wake_depth while recent_thread only renders above minimal.
     seed_result = capture_turn(
         store=store, cue="standing order marker",
         text="STANDING_ORDER_MARKER: never drop this on the wire",
@@ -99,10 +94,6 @@ def test_session_start_payload_routed(short_socket_paths):
         "a host reading the serialized brief loses session-continuity state "
         f"when this key is absent: {result}"
     )
-    # The populated-store path must actually have run, not just the keys'
-    # presence: the seeded directive text must be traceable on the wire, so
-    # a future _payload_to_json that hardcodes "" instead of reading the
-    # dataclass field fails this test.
     assert "STANDING_ORDER_MARKER" in result["directives"], result
 
 def test_profile_get_routed(short_socket_paths):

@@ -30,10 +30,6 @@ def step_cluster_replay(
     now = self._now()
     lookback_cutoff = now - timedelta(seconds=window_sec * lookback_windows)
 
-    # Stream only (id, last_reviewed) within the lookback window instead of
-    # materializing the full record corpus. The streaming surface cannot sort
-    # in SQL, so order in Python; the secondary id tie-break makes the window
-    # walk deterministic on equal timestamps.
     lookback_cutoff_str = lookback_cutoff.strftime("%Y-%m-%d %H:%M:%S")
     try:
         rows = list(

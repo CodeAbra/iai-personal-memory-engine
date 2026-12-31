@@ -10,7 +10,7 @@ The plugin carries the wiring; the engine itself is a Python package. Install
 the engine version this plugin expects:
 
 ```bash
-pip install "iai-pme==3.3.0"
+pip install "iai-pme==3.3.1"
 ```
 
 Then add the marketplace and install the plugin:
@@ -50,12 +50,12 @@ daemon yields empty output, and the session starts normally.
 
 ## Privacy
 
-The memory store at `~/.iai-mcp/` is encrypted at rest with AES-256-GCM, and
-embeddings are computed locally. There is no account and no telemetry. The
-hooks read this host's session transcripts under `~/.claude/projects/` to
-capture turns.
+The text of your memories in the store at `~/.iai-mcp/` is encrypted at rest
+with AES-256-GCM, and embeddings are computed locally. There is no account and
+no telemetry. The hooks read this host's session transcripts under
+`~/.claude/projects/` to capture turns.
 
-Two kinds of files under `~/.iai-mcp/` are not encrypted:
+Working files next to the store are not encrypted. The main ones:
 
 - **The capture spool.** To stay within its few-millisecond budget, the
   per-turn hook appends each prompt and reply as plain text (owner-only, mode
@@ -70,6 +70,18 @@ Two kinds of files under `~/.iai-mcp/` are not encrypted:
   the working-task summary and the next-turn pack (`~/.iai-mcp/*.cached.md`
   and their `.state.json` files). The engine rewrites them as it refreshes
   them, and they stay on disk until you delete the store.
+- **The offline copy.** After a sleep cycle the engine writes the first 200
+  characters of up to 1,000 memories, with their embeddings, to
+  `~/.iai-mcp/.memory-bank/processed/salience-top-N.jsonl` (owner-only, mode
+  0600). `iai-mcp bank-recall` searches it when the engine is not running.
+- **Recall queries.** `~/.iai-mcp/.deferred-provenance.jsonl` collects the text
+  of recall queries.
+- **Recent topics.** `~/.iai-mcp/user_model.json` holds the first 50 characters
+  of up to ten recent memories (owner-only, mode 0600).
+
+In the store itself, each memory's tags, its index line (which can hold names
+found in the text) and its embedding are not encrypted. Full-disk encryption
+such as FileVault covers all of this.
 
 ### Network
 
@@ -79,7 +91,7 @@ restart it with `iai-mcp daemon restart`.
 
 | What | When | Off switch |
 |---|---|---|
-| Nightly consolidation via `claude -p` | On by default. During the nightly sleep cycle it sends selected memories to Claude through your own Claude Code login to consolidate them, within at most 1% of your daily quota. | `IAI_MCP_REM_DISABLED=1` |
+| Nightly consolidation via `claude -p` | On by default. During the nightly sleep cycle one short call sends Claude up to three learned patterns and a recent surprising event, at most 500 characters of it, through your own Claude Code login, and stores the insight it returns. | `IAI_MCP_REM_DISABLED=1` |
 | Version check | Once a day, a request to pypi.org for the latest `iai-pme` release. | `IAI_MCP_VERSION_CHECK=0` |
 | Embedding model download | On first use, when the `bge-small-en-v1.5` weights are not yet in the Hugging Face cache (`~/.cache/huggingface/`). | `IAI_MCP_EMBED_OFFLINE=1` (the engine then fails loudly instead of downloading) |
 

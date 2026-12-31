@@ -121,7 +121,7 @@ def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
 
 HUB_DEGREE = 8
 HUB_COUNT = 5
-CUE_TEXT = "literal preservation cue marker R3"
+CUE_TEXT = "literal preservation cue marker"
 
 def _seed_verbatim_vs_hubs(tmp_path):
     from iai_mcp.retrieve import build_runtime_graph
@@ -178,7 +178,7 @@ def test_scale_constant_keys_match_profile_enum():
         "medium": 1.0,
         "loose": 1.5,
     }, (
-        "Scale map must use profile.py:87 enum keys "
+        "Scale map must use profile.py enum keys "
         "(`strong|medium|loose`), not `balanced/weak`. "
         f"Got {LITERAL_PRESERVATION_W_DEGREE_SCALE}"
     )
@@ -266,7 +266,7 @@ def test_literal_preservation_knob_moves_verbatim_position(tmp_path):
     )
     delta = pos_loose - pos_strong
     assert delta >= 3, (
-        f"R3 acceptance: position delta between strong and loose must be "
+        f"position delta between strong and loose must be "
         f">= 3. got pos_strong={pos_strong}, pos_loose={pos_loose}, "
         f"delta={delta}"
     )
@@ -383,10 +383,6 @@ def test_dispatch_end_to_end_knob_moves_verbatim_position(tmp_path, monkeypatch)
     (store, embedder, graph, assignment, rich_club,
      verbatim_id, hub_ids, cue_text) = _seed_verbatim_vs_hubs_separated(tmp_path)
 
-    # The exact-similarity authority pins an exact-cosine match at the head of
-    # the response regardless of the knob under test, which would swallow the
-    # position delta this test exercises. Disable it so this test keeps
-    # exercising the knob's end-to-end effect on the graph-ranked path.
     monkeypatch.setenv("IAI_MCP_EXACT_AUTHORITY_OFF", "1")
 
     stub_embedder_for_store(monkeypatch, embedder)
@@ -434,25 +430,6 @@ SEPARATED_VERBATIM_COS = 0.52
 
 
 def _seed_verbatim_vs_hubs_separated(tmp_path):
-    """Seed a population where the verbatim record lives in its own community,
-    distinct from every hub community, while the high-degree hubs share the
-    dispatch cue's gated neighborhood.
-
-    The dispatch path derives node degree from `hebbian` edges and selects the
-    community gate by max-node cosine to the cue. Two properties make the
-    strong-vs-loose position delta provable end-to-end:
-
-    1. Hubs carry real `hebbian` degree, so the W_DEGREE term is live in the
-       dispatch path (a `schema_instance_of`-only graph leaves that term inert).
-    2. The verbatim record is edgeless, so community detection places it in a
-       singleton community that differs from every hub community — it does not
-       inherit hub-cluster degree, and the separation is verified fail-loud
-       below.
-
-    The node count is pushed past the flat-assignment floor with filler clusters
-    that sit far from the cue, so community detection runs for real instead of
-    collapsing everything into one community.
-    """
     from iai_mcp.retrieve import build_runtime_graph
     from iai_mcp.store import MemoryStore
 

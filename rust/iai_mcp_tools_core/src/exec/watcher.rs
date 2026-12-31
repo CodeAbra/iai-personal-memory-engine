@@ -1,25 +1,14 @@
-//! Process-group timeout watcher: escalates SIGTERM -> grace -> SIGKILL to
-//! the child's whole process group so a forking child cannot orphan a
-//! grandchild past the deadline. Reaps the child on every terminal path --
-//! `std::process::Child` never reaps on Drop. On a platform with no process
-//! group, only the direct child is killed at the deadline; a forking
-//! grandchild can outlive it.
-
 use std::process::Child;
 use std::time::{Duration, Instant};
 
 use super::spawn::ProcGroup;
 use super::state::RunState;
 
-/// Wall-clock backstop for a run before escalation begins.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
-/// Window between SIGTERM and SIGKILL to the process group.
 pub const GRACE_SECS: u64 = 5;
 
-/// Terminal-state signal number for a deadline-driven kill.
 #[cfg(unix)]
 pub const KILL_SIGNAL: i32 = libc::SIGKILL;
-/// No POSIX signal concept on this platform; sentinel value only.
 #[cfg(not(unix))]
 pub const KILL_SIGNAL: i32 = -1;
 
@@ -40,11 +29,6 @@ impl Default for WatchConfig {
     }
 }
 
-/// Polls `child` for exit until `config.timeout`. On deadline: on unix,
-/// signals the whole process group with SIGTERM, then SIGKILL if it has not
-/// exited by `config.grace`; on a platform with no process group, kills the
-/// direct child only, with no grace phase. Every branch reaps exactly once
-/// before returning.
 pub fn watch(
     child: &mut Child,
     group: ProcGroup,
@@ -73,9 +57,6 @@ pub fn watch(
     }
 }
 
-/// Polls `try_wait` until the child exits or `budget` elapses. A `Some`
-/// return has already been reaped by `try_wait`; `None` means the budget
-/// ran out with the child still running.
 fn poll_until(child: &mut Child, budget: Duration) -> std::io::Result<Option<RunState>> {
     let deadline = Instant::now() + budget;
     loop {
@@ -107,8 +88,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Single choke point for spawning a test fixture -- isolates every
-    /// test in this module from `spawn_bounded`'s exact parameter list.
     fn spawn_fixture(dir: &Path, program: &str, args: &[String]) -> SpawnedChild {
         let stdout_file = open_tmp_file(dir, "stdout.log");
         let stderr_file = open_tmp_file(dir, "stderr.log");
@@ -152,9 +131,6 @@ mod tests {
     #[test]
     fn timeout_escalates_sigterm_then_sigkill_over_the_group() {
         let tmp = tempfile::tempdir().unwrap();
-        // Ignoring SIGTERM forces the watcher past the grace window into
-        // the SIGKILL branch -- SIG_IGN survives exec, so this covers the
-        // child whether or not the shell tail-call-execs into `sleep`.
         let mut spawned = spawn_fixture(
             tmp.path(),
             "sh",
@@ -221,9 +197,6 @@ mod tests {
         let state = watch(&mut spawned.child, group, &config).unwrap();
         assert!(matches!(state, RunState::TimedOut | RunState::Killed(_)));
 
-        // The kernel may take a moment to reparent/reap the orphaned
-        // grandchild after the group signal; poll briefly rather than
-        // asserting instantaneously.
         let gone = poll_for(Duration::from_secs(2), || !pid_is_alive(grandchild_pid));
         assert!(gone, "grandchild must not be running after the process-group kill");
     }

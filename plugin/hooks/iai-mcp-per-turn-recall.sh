@@ -1,42 +1,15 @@
 #!/bin/bash
-# Per-turn context injection for Claude Code (UserPromptSubmit hook).
-#
-# Daemon-independent by construction: reads ONLY daemon-emitted cache files
-# (the working-tier snapshot). No socket round-trip, no iai_mcp import — an
-# absent or sleeping daemon costs nothing and blocks nothing. A stale
-# snapshot (older than the freshness window) is ignored so a dead daemon can
-# never inject yesterday's task as the active one — with one exception: the
-# live-state emitter (goal/next-action only) ignores this freshness window
-# by design, so session continuity survives a daemon restart even when the
-# snapshot is stale.
-#
-# Live accelerator: IAI_MCP_PER_TURN_SOCKET_ACCEL additionally attempts a
-# live memory_recall over the daemon socket with a hard sub-second timeout,
-# via python3 stdlib only (still no iai_mcp import). Default ON — measured
-# warm round-trip overhead sits well under the 0.8s socket timeout, so the
-# current-turn cue takes priority over the lagged cache pack. Set to "0" to
-# opt back out; the cache path alone still honors the awake-memory invariant
-# when the accelerator is off or the daemon socket is absent.
-# IAI_MCP_RECALL_SOCKET_TIMEOUT overrides the 0.8s socket timeout (float
-# seconds); unset or unparseable falls back to 0.8.
-#
-# Always exits 0: context injection is best-effort, never a turn blocker.
 
 set -u
 
-# IAI_MCP_STORE is the canonical store-root variable; IAI_MCP_ROOT is kept
-# as a legacy fallback for environments installed before the rename.
 IAI_ROOT="${IAI_MCP_STORE:-${IAI_MCP_ROOT:-$HOME/.iai-mcp}}"
 CHANNEL="settings"
 [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && CHANNEL="plugin"
 FRESH_SEC="${IAI_MCP_WORKING_TIER_FRESH_SEC:-7200}"
 PACK_FRESH_SEC="${IAI_MCP_FORESIGHT_FRESH_SEC:-2700}"
-# Mirrors daemon_state.RUNNING_AGENT_TTL_HOURS (6h = 21600s); hardcoded,
-# never shelled out to python -- keep this value in sync by hand.
+# Mirrors daemon_state.RUNNING_AGENT_TTL_HOURS (6h = 21600s); hardcoded, never shelled out to
+# python -- keep this value in sync by hand.
 RUNNING_AGENT_TTL_SEC="${IAI_MCP_RUNNING_AGENT_TTL_SEC:-21600}"
-# Same-shell gate: set by emit_working_tier only on the path where it
-# actually emits a block, read by emit_live_state to suppress a duplicate.
-# Explicit local init (never an inherited/exported value) under set -u.
 _WORKING_TIER_EMITTED=""
 
 json_field() {
@@ -44,12 +17,6 @@ json_field() {
 }
 
 session_scope_blocks() {
-    # Shared session-scope comparison for a shared cache/state-file pair.
-    # Blocks (returns 0) ONLY when both sides are known and differ; unknown
-    # on either side -- no incoming id, no state file, no recorded id, or a
-    # recorded "-" (this codebase's own sentinel for "no known session id")
-    # -- fails open (returns 1). Used by every emitter reading a file
-    # another session may have written last.
     local state_file="$1"
     local incoming_sid="$2"
     local recorded_sid
@@ -66,8 +33,6 @@ _sid_safe_bash() {
 }
 
 clear_continuation_marker_fresh() {
-    # Proves the incoming sid was born via /clear, not WHICH window it
-    # continues -- rare concurrent-window cross-focus is an accepted gap.
     local sid_safe marker age
     sid_safe=$(_sid_safe_bash "$SESS_IN")
     [ -n "$sid_safe" ] || return 1
@@ -80,19 +45,6 @@ clear_continuation_marker_fresh() {
     [ "$age" -ge 0 ] && [ "$age" -le "$RUNNING_AGENT_TTL_SEC" ]
 }
 
-# At most two python3 spawns per run (this preamble + emit_socket_recall) --
-# never add a third.
-#
-# Malformed/duplicate-key stdin JSON -> session_id stays empty (fail open),
-# never a fallback to the greedy sed extraction below, which a duplicate-key
-# payload could steer.
-#
-# Every session-derived cache/state file is opened O_NOFOLLOW with a
-# post-open fstat regular-file re-check, then copied into SAFE_DIR (mode
-# 0700, removed on exit, original mtime preserved). Emitters read only the
-# shadow copy, never the original path -- a rejected/failed read just leaves
-# that shadow absent, so its emitter degrades silently and the turn still
-# renders.
 _SAFE_DIR=$(mktemp -d 2>/dev/null) || _SAFE_DIR=""
 [ -n "$_SAFE_DIR" ] && trap 'rm -rf "$_SAFE_DIR"' EXIT
 
@@ -149,10 +101,6 @@ def _sanitize_sid(value):
 
 
 def _read_regular(path, limit):
-    # O_NOFOLLOW rejects a symlinked final path component at open time; the
-    # post-open fstat S_ISREG re-check rejects any other non-regular type
-    # (fifo, device) that O_NOFOLLOW alone does not cover. O_NOFOLLOW
-    # unavailable on this platform -> fail closed on this one guard only.
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None or not path:
         return b"", 0
@@ -206,9 +154,6 @@ _LEDGER_LOCK_BUDGET_SEC = 0.5
 
 
 def _write_ledger(root, byte_count, channel, deadline):
-    # Best-effort telemetry: LOCK_NB retried to a wall-clock deadline, never
-    # a blocking LOCK_EX -- a contended/slow lock must skip this write, not
-    # block the turn.
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
         return
@@ -307,8 +252,6 @@ cs_data, cs_mtime = _read_regular(cs_path, 4096)
 _write_shadow(safe_dir, "cc.md", cc_data, cc_mtime)
 _write_shadow(safe_dir, "cs.json", cs_data, cs_mtime)
 
-# Best-effort accounting, mirrored against the same freshness/session check
-# bash applies to this shadow below.
 if fs_mtime > 0:
     now = int(time.time())
     fresh_sec = _int_env("IAI_MCP_FORESIGHT_FRESH_SEC", 2700)
@@ -337,7 +280,7 @@ if command -v python3 >/dev/null 2>&1; then
         IFS= read -r _SOCK_B64
         IFS= read -r SESS_IN
         STDIN_JSON=$(cat)
-    } < <(IAI_ROOT="$IAI_ROOT" SAFE_DIR="$_SAFE_DIR" python3 -c "$_STDIN_PREAMBLE" 2>/dev/null)
+    } < <(IAI_ROOT="$IAI_ROOT" SAFE_DIR="$_SAFE_DIR" python3 -I -X utf8 -c "$_STDIN_PREAMBLE" 2>/dev/null)
     SOCK_SELECTED=$(printf '%s' "$_SOCK_B64" | base64 -d 2>/dev/null)
 fi
 [ -n "$SOCK_SELECTED" ] || SOCK_SELECTED="${IAI_DAEMON_SOCKET_PATH:-$IAI_ROOT/.daemon.sock}"
@@ -366,8 +309,8 @@ file_age() {
 emit_foresight() {
     [ -f "$PACK" ] || return 0
     [ "$(file_age "$PACK")" -le "$PACK_FRESH_SEC" ] || return 0
-    # Session scope: a pack anticipated for one conversation must not leak
-    # into another running in parallel. Unknown on either side -> fail open.
+    # Session scope: a pack anticipated for one conversation must not leak into another
+    # running in parallel.
     session_scope_blocks "$PACK_STATE" "$SESS_IN" && return 0
     echo "<iai-mcp-foresight>"
     head -c 6144 "$PACK"
@@ -375,9 +318,6 @@ emit_foresight() {
 }
 
 emit_working_tier() {
-    # Session scope: the snapshot layout is per-session; the shadow was
-    # resolved from ONLY this session's cache (or the explicit env override),
-    # so another conversation's task can never be injected here.
     [ -f "$WT_SHADOW" ] || return 0
     [ "$(file_age "$WT_SHADOW")" -le "$FRESH_SEC" ] || return 0
     echo "<iai-mcp-working-tier>"
@@ -387,16 +327,7 @@ emit_working_tier() {
 }
 
 emit_live_state() {
-    # Suppressed once emit_working_tier already carried the same goal/
-    # next-action lines verbatim in this same turn's output.
     [ -z "$_WORKING_TIER_EMITTED" ] || return 0
-    # Same per-session shadow emit_working_tier reads, but temporal — no
-    # freshness/mtime gate, so this reflects the last-known live state
-    # regardless of cache age WHENEVER a real next_action has been folded.
-    # Silent when next_action is still the "(none)" placeholder — avoids a
-    # zero-information block on every turn nothing has been folded yet.
-    # Extraction is by line PREFIX (goal: / next action:), never fixed
-    # position, so an added snapshot section can never silently break it.
     [ -f "$WT_SHADOW" ] || return 0
     next_val=$(sed -n 's/^next action:[[:space:]]*//p' "$WT_SHADOW" | head -1)
     [ -n "$next_val" ] || return 0
@@ -409,12 +340,8 @@ emit_live_state() {
 }
 
 emit_agent_registry() {
-    # Session-agnostic: the eager continuity file carries the pending
-    # running-agent registry under a fixed name, no session id in the path,
-    # so a /clear that mints a new session id still reconstructs the
-    # pending agent on the very next turn. Whole-file mtime bound: older
-    # than RUNNING_AGENT_TTL_SEC emits nothing (an abandoned agent with no
-    # subsequent write must not surface forever).
+    # Whole-file mtime bound: older than RUNNING_AGENT_TTL_SEC emits nothing (an abandoned
+    # agent with no subsequent write must not surface forever).
     [ -f "$CONTINUITY_CACHE" ] || return 0
     [ "$(file_age "$CONTINUITY_CACHE")" -le "$RUNNING_AGENT_TTL_SEC" ] || return 0
     block=$(sed -n '/<iai-mcp-agent-registry>/,/<\/iai-mcp-agent-registry>/p' "$CONTINUITY_CACHE" | sed '1d;$d')
@@ -425,18 +352,9 @@ emit_agent_registry() {
 }
 
 emit_live_state_fallback() {
-    # A fresh /clear-continuation marker for the incoming sid overrides the
-    # double-fire gate too -- turn 2's thin scoped snapshot already set
-    # _WORKING_TIER_EMITTED, but its next_action is still "(none)", so the
-    # thin-snapshot check just below must stay reachable.
     if [ -n "$_WORKING_TIER_EMITTED" ]; then
         clear_continuation_marker_fresh || return 0
     fi
-    # Fires only when this session's own scoped snapshot has no real
-    # next_action yet (mirrors emit_live_state's "(none)" check) -- not
-    # merely absent, since a fresh /clear entry exists with next_action
-    # still "(none)". At most one <iai-mcp-live-state> block fires across
-    # emit_live_state and this fallback.
     if [ -f "$WT_SHADOW" ]; then
         scoped_next=$(sed -n 's/^next action:[[:space:]]*//p' "$WT_SHADOW" | head -1)
         [ -n "$scoped_next" ] && [ "$scoped_next" != "(none)" ] && return 0
@@ -444,13 +362,6 @@ emit_live_state_fallback() {
 
     [ -f "$CONTINUITY_CACHE" ] || return 0
     [ "$(file_age "$CONTINUITY_CACHE")" -le "$RUNNING_AGENT_TTL_SEC" ] || return 0
-    # Session scope: the shared eager file's live-state block was last
-    # written by whichever session folded most recently -- a different
-    # session reading it here must never surface that other session's goal.
-    # Unknown on either side -> fail open (old daemon, absent sidecar, fresh
-    # session with no prior writer). A fresh /clear-continuation marker for
-    # the incoming sid overrides a proven block -- the one external signal a
-    # concurrent second window can never produce for its own new session id.
     if session_scope_blocks "$CONTINUITY_STATE" "$SESS_IN"; then
         clear_continuation_marker_fresh || return 0
     fi
@@ -462,8 +373,6 @@ emit_live_state_fallback() {
 }
 
 emit_directives() {
-    # Global, no session gate, no freshness gate: unlike the emitters above,
-    # this must inject regardless of session id or cache age.
     [ "${IAI_MCP_DIRECTIVES_OFF:-}" != "1" ] || return 0
     cache="$IAI_ROOT/.directives.cached.md"
     [ -f "$cache" ] || return 0
@@ -477,13 +386,8 @@ emit_socket_recall() {
     sock="$SOCK_SELECTED"
     [ -S "$sock" ] || return 0
     command -v python3 >/dev/null 2>&1 || return 0
-    # _safe_socket_path re-verifies ownership at connect time -- the bash -S
-    # test above is advisory only, a stat race away from stale. One
-    # wall-clock deadline spans connect+send+recv. HOOK_DIR points the child
-    # at _recall_render.py, deployed next to this script in lockstep by the
-    # capture-hooks installer.
     HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
-    SOCK="$sock" HOOK_STDIN="$STDIN_JSON" HOOK_DIR="$HOOK_DIR" SOCK_TIMEOUT="${IAI_MCP_RECALL_SOCKET_TIMEOUT:-}" python3 - <<'PYEOF' 2>/dev/null || true
+    SOCK="$sock" HOOK_STDIN="$STDIN_JSON" HOOK_DIR="$HOOK_DIR" SOCK_TIMEOUT="${IAI_MCP_RECALL_SOCKET_TIMEOUT:-}" python3 -I -X utf8 - <<'PYEOF' 2>/dev/null || true
 import json, os, signal, socket, stat, sys, time
 
 
@@ -495,8 +399,6 @@ def _remaining(deadline):
 
 
 def _safe_socket_path(path):
-    # Reject a socket (or parent dir) owned by another account, or one
-    # either is group/other-writable -- planted by a sibling local uid.
     try:
         socket_stat = os.stat(path)
         parent_stat = os.stat(os.path.dirname(path) or ".")
@@ -538,8 +440,6 @@ def _recall_once(sock_path, cue, deadline):
 
 
 def _render_bounded(result, hook_dir):
-    # A slow/huge renderer cannot block the turn -- SIGALRM preempts it
-    # regardless of what it is doing (import, regex, string building).
     def _on_alarm(signum, frame):
         raise TimeoutError
 

@@ -44,12 +44,6 @@ class _UnionFind:
 def _cluster_by_shared_members(
     members_by_cid: "dict[str, set[str]]",
 ) -> "list[list[str]]":
-    """cids that share at least one member id are the SAME real topic under
-    two different UUID stamps -- the load-bearing bridge between the stored
-    and gate groupings. Without this, two cids that both derive "jazz" from
-    overlapping-but-not-identical membership are treated as an ordinary
-    collision and get pulled apart into different compound names, even
-    though they name the same underlying community."""
     uf = _UnionFind(list(members_by_cid.keys()))
     member_owner: "dict[str, str]" = {}
     for cid, members in members_by_cid.items():
@@ -78,12 +72,9 @@ def step_community_naming(
     try:
         from iai_mcp import core
 
-        # Defensive warm: this step normally runs right after
-        # RECALL_INDEX_REBUILD's own warm-up, but a standalone invocation
-        # must still see a warm index rather than an empty one.
         try:
             store.lexical_search("community naming warm-up", k=1)
-        except Exception as exc:  # noqa: BLE001 -- no index means no naming this cycle
+        except Exception as exc:  # noqa: BLE001
             logger.debug("community_naming lexical warm-up failed: %s", exc)
             return True, _empty_result()
 
@@ -95,10 +86,6 @@ def step_community_naming(
         corpus_df = {tok: len(bucket) for tok, bucket in postings}
         n_docs = int(getattr(idx, "_n_docs", 0) or 0)
 
-        # Both id namespaces feed ONE members map, merged by community id
-        # first (a cid string shared by both groupings is one entry) --
-        # the stored `record.community_id` and the live gate assignment are
-        # independently-stamped UUID spaces, not guaranteed disjoint.
         members_by_cid: "dict[str, set[str]]" = {}
 
         try:
@@ -112,7 +99,7 @@ def step_community_naming(
                 cid_raw = row.get("community_id")
                 if cid_raw:
                     members_by_cid.setdefault(str(cid_raw), set()).add(rid)
-        except Exception as exc:  # noqa: BLE001 -- degrade to gate-only naming
+        except Exception as exc:  # noqa: BLE001
             logger.debug("community_naming stored-grouping scan failed: %s", exc)
 
         try:
@@ -122,14 +109,12 @@ def step_community_naming(
             node_to_community = getattr(assignment, "node_to_community", None) or {}
             for node, comm in node_to_community.items():
                 members_by_cid.setdefault(str(comm), set()).add(str(node))
-        except Exception as exc:  # noqa: BLE001 -- degrade to stored-only naming
+        except Exception as exc:  # noqa: BLE001
             logger.debug("community_naming gate-grouping load failed: %s", exc)
 
         if not members_by_cid:
             return True, _empty_result()
 
-        # Decrypt every member's surface once, chunked and interrupt-aware,
-        # so a foreground recall never waits behind the whole corpus.
         all_member_ids: "set[str]" = set()
         for members in members_by_cid.values():
             all_member_ids.update(members)
@@ -154,9 +139,6 @@ def step_community_naming(
         prior_base = prior_blob.get("base_index") or {}
         prior_reverse = prior_blob.get("reverse_index") or {}
 
-        # cids that share a member are the SAME topic in two namespaces --
-        # one name is derived per CLUSTER, not per cid, so the namespace
-        # bridge is structural, never an accident of matching top tokens.
         clusters = _cluster_by_shared_members(members_by_cid)
 
         base_by_root: "dict[str, str]" = {}
@@ -191,7 +173,7 @@ def step_community_naming(
                 base_name = derive_community_name(
                     cluster_surfaces, corpus_df, n_docs, prior_name=prior_candidate,
                 )
-            except Exception as exc:  # noqa: BLE001 -- one bad cluster must not abort the night
+            except Exception as exc:  # noqa: BLE001
                 logger.debug(
                     "community_naming derivation failed for cluster %s: %s",
                     root, exc,
@@ -203,12 +185,6 @@ def step_community_naming(
                 second_by_root[root] = None
             else:
                 base_by_root[root] = base_name
-                # Sticky disambiguation term: only when the SAME cid kept
-                # the SAME base name across nights does its prior compound
-                # name (`music-jazz`) supply a candidate second term --
-                # anchored on the known base string, never a bare split,
-                # since neither the base nor the fallback `topic-<id8>`
-                # shape can contain the disambiguator's own hyphen rule.
                 prior_second_candidate: "str | None" = None
                 prefix = f"{base_name}-"
                 for cid in sorted(cluster_cids):
@@ -223,7 +199,7 @@ def step_community_naming(
                         cluster_surfaces, corpus_df, n_docs, exclude=base_name,
                         prior_name=prior_second_candidate,
                     )
-                except Exception:  # noqa: BLE001 -- de-dup input is best-effort
+                except Exception:  # noqa: BLE001
                     second_by_root[root] = None
 
             provenance_by_root[root] = {
@@ -257,7 +233,7 @@ def step_community_naming(
             "names_persisted": len(reverse_index) if persisted else 0,
         }
 
-    except Exception as exc:  # noqa: BLE001 -- step must not crash the pipeline
+    except Exception as exc:  # noqa: BLE001
         logger.warning(
             "community_naming step failed: %s", exc, exc_info=True,
         )

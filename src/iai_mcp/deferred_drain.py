@@ -1,46 +1,19 @@
-"""Offline byte-bounded recovery of the deferred-capture backlog.
-
-Enumerates every drain-eligible capture file — plain ``.jsonl``,
-``.crash-*.jsonl``, and the ``.quarantine/*.jsonl`` sink that no other path
-reads — groups them into byte-bounded batches, and spawns ONE spawn-context
-subprocess per batch. Each child constructs its own store, drains its files via
-``capture_turn`` (forwarding ``source_uuid``/``ts`` unchanged for idempotency),
-reports its counts and PID, and exits.
-
-Per-batch subprocesses are the whole point: in-process draining accumulates the
-peak resident set across the entire backlog, while a child that exits after its
-batch lets the OS reclaim that peak before the next batch begins.
-
-The parent's per-file event count (``_count_events`` — line 0 is the header, so
-the count is ``len(non_blank_lines) - 1``) is the single reconciliation
-authority. Children independently re-count their drained events and the two
-sums must agree.
-"""
-
 from __future__ import annotations
 
-import multiprocessing
 import time
 from pathlib import Path
 
+from iai_mcp._spawn import spawn_context
 from iai_mcp.capture import _LIVE_ACTIVE_RE, _PROCESSING_MARKER_RE
 
 _DEFAULT_BATCH_BYTES = 100 * 1024 * 1024
 
-# Per-batch wall-clock budget. Scaled by the batch's event count and capped so a
-# wedged child cannot block recovery forever.
 _BATCH_TIMEOUT_BASE_S = 120.0
 _BATCH_TIMEOUT_PER_EVENT_S = 0.2
 _BATCH_TIMEOUT_CAP_S = 3600.0
 
 
 def _count_events(path: Path) -> int:
-    """Return the number of event lines in a backlog file.
-
-    Line 0 is the JSON header (verified live keys ``{cwd, deferred_at,
-    session_id, version}``), so a header-only or empty file contributes 0. This
-    is the single reconciliation authority for the parent's denominator.
-    """
     try:
         with path.open("r", encoding="utf-8") as fh:
             lines = [ln for ln in fh if ln.strip()]
@@ -50,12 +23,6 @@ def _count_events(path: Path) -> int:
 
 
 def enumerate_backlog(deferred_dir: Path) -> list[Path]:
-    """Return the deterministically-sorted drain-eligible backlog files.
-
-    Includes top-level ``.jsonl`` (excluding ``.live``, ``.processing-<pid>``,
-    and ``.permanent-failed-*``), ``.crash-*.jsonl`` (its suffix is ``.jsonl``),
-    and ``.quarantine/*.jsonl``. Returns ``[]`` if the directory is absent.
-    """
     deferred_dir = Path(deferred_dir)
     if not deferred_dir.exists():
         return []
@@ -84,11 +51,6 @@ def enumerate_backlog(deferred_dir: Path) -> list[Path]:
 
 
 def plan_batches(files: list[Path], batch_bytes: int) -> list[list[Path]]:
-    """Greedily pack files into batches whose cumulative size <= ``batch_bytes``.
-
-    A single file larger than ``batch_bytes`` becomes its own over-budget batch.
-    Every file appears in exactly one batch.
-    """
     batches: list[list[Path]] = []
     current: list[Path] = []
     current_bytes = 0
@@ -122,19 +84,17 @@ def plan_batches(files: list[Path], batch_bytes: int) -> list[list[Path]]:
 
 
 def _worker_entry_dd(conn) -> None:  # noqa: ANN001
-    """Picklable spawn target for the deferred-drain worker."""
     from iai_mcp.deferred_drain_worker import _worker_entry
     _worker_entry(conn)
 
 
 def _run_one_batch(store_root: Path, batch: list[Path], event_count: int) -> dict:
-    """Drain one batch in a spawn-context child and return its done payload."""
     timeout_s = min(
         _BATCH_TIMEOUT_BASE_S + _BATCH_TIMEOUT_PER_EVENT_S * event_count,
         _BATCH_TIMEOUT_CAP_S,
     )
 
-    ctx = multiprocessing.get_context("spawn")
+    ctx = spawn_context()
     parent_conn, child_conn = ctx.Pipe(duplex=True)
     process = ctx.Process(
         target=_worker_entry_dd,
@@ -186,18 +146,9 @@ def run_deferred_drain(
     batch_bytes: int = _DEFAULT_BATCH_BYTES,
     dry_run: bool = False,
 ) -> dict:
-    """Recover the full deferred-capture backlog into the store, offline.
-
-    ``dry_run`` enumerates and reports without spawning or mutating anything.
-    A real run spawns one child per byte-bounded batch, accumulating counts,
-    child-reported event totals, and distinct child PIDs, then reconciles the
-    drained total against the parent's authoritative event count.
-    """
     deferred_dir = Path(deferred_dir)
     store_root = Path(store_root)
 
-    # Pre-flight: reclaim stale .processing-<dead-pid> markers. No live daemon by
-    # design (offline recovery), so unlock everything.
     from iai_mcp.migrate import migrate_unlock_dead_pid_processing_files
 
     migrate_unlock_dead_pid_processing_files(
@@ -234,11 +185,6 @@ def run_deferred_drain(
 
     from iai_mcp.store import MemoryStore
 
-    # Read the baseline count and ensure the store schema exists, then RELEASE
-    # the handle before spawning any writer child (single-writer invariant). A
-    # writable open is required here: a read-only open on a never-initialized
-    # root has no `records` table yet. The flock is dropped at close() below,
-    # well before the first child takes the exclusive writer lock.
     init = MemoryStore(path=store_root)
     try:
         count_before = init.active_records_count()

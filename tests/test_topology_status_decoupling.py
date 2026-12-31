@@ -1,14 +1,3 @@
-"""The status surface must never trigger the deep topology compute, and the
-deep compute must be cached + single-flight.
-
-A status poller once queued one full topology snapshot per probe: each deep
-compute walks the whole graph (clustering + APSL + sigma baselines + community
-detection), the client timed out long before the answer, and the abandoned
-dispatches stacked into an hours-long multi-core burn. These tests pin the
-three defenses: a zero-graph-work status RPC, a TTL snapshot cache, and a
-non-stacking single-flight guard around the deep compute.
-"""
-
 from __future__ import annotations
 
 import threading
@@ -116,8 +105,6 @@ def test_topology_computes_once_and_caches():
 
 
 def test_topology_concurrent_caller_does_not_stack():
-    """While one deep compute runs, a second caller gets a shape-stable
-    placeholder immediately instead of queueing another compute."""
     from iai_mcp import core
     from iai_mcp import sigma as sigma_mod
 
@@ -173,7 +160,7 @@ def test_iai_status_uses_status_light_not_topology():
     with patch.object(
         iai_cli, "_send_jsonrpc_request", create=True
     ):
-        pass  # module imports the symbol inside cmd_status; patch at source
+        pass
 
     with patch(
         "iai_mcp.cli._send_jsonrpc_request", side_effect=fake_rpc
@@ -229,8 +216,6 @@ def test_apsl_helper_routes_by_component_size():
     indptr_large = np.zeros(n_large + 1, dtype=np.int64)
     with patch.object(sigma_mod, "lilli_graph", fake):
         sigma_mod._average_shortest_path_length(indptr, indices, n_small, seed=1)
-        # Above the exact ceiling the sampled scipy path runs — the exact
-        # kernel must NOT be called again.
         sigma_mod._average_shortest_path_length(
             indptr_large, indices, n_large, seed=1
         )

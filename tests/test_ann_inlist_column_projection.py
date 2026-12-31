@@ -1,34 +1,3 @@
-"""Byte-identical rank-view differential for the ann_inlist column projection.
-
-``_ann_knn_fetch_core`` (``hippo/_table.py``) runs the shared ``vec_label
-IN(...)`` row fetch for every ANN output shape. It has no decode-mode signal
-of its own: the same fetch backs both ``query_similar(decode="rank")`` (the
-lazy ``RankCandidateView`` tier) and ``query_similar(decode="full")`` /
-``query_similar_temporal``'s vec+as_of branch (the eager ``MemoryRecord``
-tier), which decide their decode mode entirely in Python after the fetch
-returns. Narrowing the projection is therefore only safe when gated
-per-query-instance on the caller's actual decode mode -- never unconditional.
-
-This file pins:
-  - the gate exists (``HippoQuery.select_rank_view``) and is a no-op unless
-    invoked;
-  - narrowing drops exactly the two AES columns the rank-view decode never
-    reads (``profile_modulation_gain_json``, ``provenance_json``) and keeps
-    every other column, including ``vec_label``/``tombstoned_at``/
-    ``embedding_pending`` that query_similar's own post-filter reads
-    directly off the raw row;
-  - matched rows, the vec_label -> _distance mapping, and every decoded
-    ``RankCandidateView`` field are byte-identical narrowed vs unnarrowed,
-    on both storage drivers;
-  - ``query_similar`` invokes the gate exactly once for ``decode="rank"``
-    and never for ``decode="full"``;
-  - ``query_similar_temporal``'s vec+as_of branch (the one full-decode ANN
-    caller in the codebase) never invokes the gate and keeps every column
-    a full ``MemoryRecord`` decode needs;
-  - a non-vacuity control: removing a column the rank-view decode actually
-    reads changes the decoded output, proving the byte-identity comparison
-    above is a genuine field-level pin, not a "no exception raised" check.
-"""
 from __future__ import annotations
 
 import sys
@@ -51,10 +20,6 @@ _DRIVER_PARAMS = [
     pytest.param("lilli", id="lilli"),
 ]
 
-#: Fields RankCandidateView actually carries from the fetched row (excludes
-#: provenance/profile_modulation_gain -- _from_row_rank_view never populates
-#: them from the row; they stay at their dataclass defaults regardless of
-#: projection width, so comparing them would prove nothing about this lever).
 _RANK_VIEW_FIELDS = (
     "id", "embedding", "literal_surface", "aaak_index", "created_at",
     "stability", "tier", "tags", "language", "community_id",
@@ -63,9 +28,6 @@ _RANK_VIEW_FIELDS = (
 
 _EXCLUDED_COLUMNS = ("profile_modulation_gain_json", "provenance_json")
 
-#: Columns query_similar's own post-fetch filter reads straight off the raw
-#: row (tombstoned_at/embedding_pending) or that _from_row_rank_view requires
-#: unconditionally (id) -- must survive narrowing.
 _MUST_SURVIVE_COLUMNS = (
     "id", "vec_label", "tombstoned_at", "embedding_pending",
     "literal_surface", "structure_hv",
@@ -121,11 +83,6 @@ def _build_rank_corpus(
     return base, ids
 
 
-# ---------------------------------------------------------------------------
-# Mechanism + byte-identity differential
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
 def test_rank_view_projection_byte_identical_and_narrows_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str,
@@ -148,7 +105,7 @@ def test_rank_view_projection_byte_identical_and_narrows_columns(
 
         assert hasattr(HippoQuery, "select_rank_view"), (
             "HippoQuery.select_rank_view is the rank-tier projection gate "
-            "narrowing the ann_inlist fetch -- not yet implemented"
+            "narrowing the ann_inlist fetch"
         )
 
         narrow_rows = (
@@ -194,11 +151,6 @@ def test_rank_view_projection_byte_identical_and_narrows_columns(
                     )
     finally:
         store.close()
-
-
-# ---------------------------------------------------------------------------
-# Production wiring: decode-mode gating
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -266,18 +218,9 @@ def test_query_similar_temporal_full_decode_caller_unaffected(
         store.close()
 
 
-# ---------------------------------------------------------------------------
-# Non-vacuity control
-# ---------------------------------------------------------------------------
-
-
 def test_dropped_needed_column_control_changes_decoded_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A column the rank-view decode DOES need (literal_surface,
-    structure_hv) must change the decoded output when absent from the row --
-    proving the byte-identity assertions above are a real field-level pin,
-    not a vacuous "no exception raised" check."""
     _set_driver(monkeypatch, "stdlib")
     store = MemoryStore(path=tmp_path / "store")
     try:

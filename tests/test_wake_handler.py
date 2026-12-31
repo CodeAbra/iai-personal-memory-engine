@@ -62,24 +62,23 @@ def test_consume_atomic_no_race(wake_signal_path: Path) -> None:
     consumed_truthy_count = 0
     errors: list[BaseException] = []
 
-    stop_writers = threading.Event()
-
     def writer_loop(writer_id: int) -> None:
         suffix = f".tmp.w{writer_id}"
         try:
             for _ in range(200):
-                if stop_writers.is_set():
-                    return
                 _write_signal(wake_signal_path, tmp_suffix=suffix)
-        except BaseException as exc:  # pragma: no cover -- defensive
+        except BaseException as exc:  # pragma: no cover
             errors.append(exc)
 
     def consumer_loop() -> None:
         nonlocal consumed_truthy_count
         try:
-            for _ in range(200):
+            while True:
+                writers_done = not any(w.is_alive() for w in writers)
                 if handler.consume_wake_signal():
                     consumed_truthy_count += 1
+                if writers_done:
+                    break
         except BaseException as exc:
             errors.append(exc)
 
@@ -90,10 +89,11 @@ def test_consume_atomic_no_race(wake_signal_path: Path) -> None:
     for w in writers:
         w.start()
     consumer.start()
-    consumer.join(timeout=10.0)
-    stop_writers.set()
     for w in writers:
         w.join(timeout=10.0)
+    consumer.join(timeout=10.0)
 
+    assert not any(t.is_alive() for t in [*writers, consumer])
     assert errors == []
     assert consumed_truthy_count >= 1
+    assert not wake_signal_path.exists()

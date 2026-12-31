@@ -1,3 +1,8 @@
+"""Estimated token cost of a scripted ten-turn session.
+
+The tool descriptions, the inputs and the results are fixed texts of typical
+size, and so is the session-start payload: nothing runs against a store.
+"""
 from __future__ import annotations
 
 import argparse
@@ -54,7 +59,7 @@ _SCRIPT: list[dict] = [
     },
     {
         "kind": "recall",
-        "input": "alice said something about pressplay cross-validation",
+        "input": "alice said something about seedling cross-validation",
     },
     {
         "kind": "reinforce",
@@ -67,13 +72,13 @@ _SCRIPT: list[dict] = [
 ]
 
 
-_POST_TOK15_TOOL_DESCRIPTIONS = "\n".join([
+_TOOL_DESCRIPTIONS = "\n".join([
     "Recall verbatim memories matching cue. Returns hits + anti_hits.",
     "Structural recall over role->filler bindings. Returns hits.",
     "Boost Hebbian edges among co-retrieved record ids.",
     "Mark a record contradicted; new fact stored as new record.",
     "Trigger memory consolidation.",
-    "Read or write a profile knob (15 sealed). operation: get|set.",
+    "Read or write a profile knob (10 sealed). operation: get|set.",
     "List pending curiosity questions. Optional session_id filter.",
     "List induced schemas. Optional domain + confidence_min filters.",
     "Query user-visible events by kind, since, severity, limit.",
@@ -126,7 +131,7 @@ def _simulate_turn(
     counter: Callable[[str], int],
 ) -> int:
     parts: list[str] = [
-        _POST_TOK15_TOOL_DESCRIPTIONS,
+        _TOOL_DESCRIPTIONS,
         turn["input"],
         _RESULT_BODIES.get(turn["kind"], ""),
     ]
@@ -139,10 +144,6 @@ def run_total_session_cost(
     refs: "dict[str, int] | None" = None,
     count_tokens_fn: Callable[[str], int] | None = None,
 ) -> dict:
-    """Measure the fixed 10-turn script's token cost. ``refs`` maps
-    operator-supplied reference labels to token totals; the gate fails when
-    our total exceeds any reference. References are numbers the operator
-    brings — this bench never executes third-party tools."""
     counter, mode = _select_counter(count_tokens_fn)
 
     per_turn: list[int] = []
@@ -188,11 +189,7 @@ def _parse_ref(spec: str) -> tuple[str, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="bench.total_session_cost",
-        description=(
-            "Total session cost bench. Fixed 10-turn representative script; "
-            "measures token cost at wake_depth minimal|standard|deep and "
-            "optionally gates against operator-supplied reference totals."
-        ),
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--wake-depth",

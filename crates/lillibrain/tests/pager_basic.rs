@@ -1,5 +1,3 @@
-//! Black-box integration checks for the pager and freelist public surface.
-
 use lillibrain::consts::PAGE_SIZE;
 use lillibrain::freelist::{alloc_page, free_page, freelist_pages};
 use lillibrain::pager::Pager;
@@ -35,7 +33,6 @@ fn page_bytes_roundtrip_after_flush_and_reopen() {
     }
     let p = Pager::open(&path).unwrap();
     let got = p.read_page(pno).unwrap();
-    // The body before the checksum slot must round-trip byte-for-byte.
     assert_eq!(&got[..PAGE_SIZE - 4], &payload[..PAGE_SIZE - 4]);
 }
 
@@ -64,7 +61,6 @@ fn freelist_chain_walk_is_bounded() {
         let pno = alloc_page(&p).unwrap();
         free_page(&p, pno).unwrap();
     }
-    // A healthy chain walks without error and reports the freed pages.
     let listed = freelist_pages(&p).unwrap();
     assert_eq!(listed.len(), p.freelist_count().unwrap() as usize);
 }

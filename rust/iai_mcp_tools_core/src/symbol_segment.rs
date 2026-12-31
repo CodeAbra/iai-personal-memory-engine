@@ -1,23 +1,3 @@
-//! LSYMIDX1 symbol segment: sibling of segment.rs's LCODIDX1 whole-file
-//! format, mirrored by copy for the magic+CRC32+atomic-rename discipline
-//! only -- never imports segment.rs's format-specific types.
-//!
-//! v1 payload is frozen at first write: version byte, file table (path +
-//! content hash + mtime + size), path arena, a symbol-name postings CSR
-//! (feature_id keyed via `tokenize()` over each extracted symbol name,
-//! sub-tokens included), then an exact-name table of
-//! (feature_id-of-whole-lowercased-name, doc slot, kind) entries -- the
-//! kind byte stored inline per entry doubles as the per-symbol kind array.
-//! Every section ships now even though this tracer slice only queries the
-//! exact-name/kind tier, so a later plan can light up the sub-token BM25
-//! tier over the same bytes without a version bump.
-//!
-//! Fail-closed gate mirrors segment.rs's full shape: magic + CRC +
-//! version, a bounds-before-allocate `need()` check ahead of every
-//! `Vec`/`HashMap::with_capacity`, an offset-monotonicity check, and a
-//! range check on every decoded cross-reference (postings doc-slot,
-//! token_lookup compact_id, exact-entry doc-slot).
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
@@ -37,11 +17,6 @@ const VERSION: u8 = 1;
 #[cfg(test)]
 const SYMBOL_SEGMENT_FILE: &str = "symbol.lsidx";
 
-// Test-only counter on the segment-read path: incremented once per
-// `SymbolSegment::load` call, so a test can assert an incremental append
-// never opens a prior segment's file. Thread-local, not a shared global --
-// mirrors segment.rs's own counter, since `cargo test` runs test functions
-// concurrently on separate threads.
 #[cfg(test)]
 thread_local! {
     static SYMBOL_SEGMENT_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -67,7 +42,7 @@ pub enum SymbolSegmentError {
 
 pub(crate) struct SymbolFileMeta {
     pub(crate) path: String,
-    #[allow(dead_code)] // round-tripped for parity with the whole-file lane; unread by this slice's search
+    #[allow(dead_code)]
     pub(crate) content_hash: u64,
     #[allow(dead_code)]
     pub(crate) mtime: u64,
@@ -87,8 +62,6 @@ pub(crate) struct SymbolSegment {
     pub(crate) exact_entries: Vec<ExactEntry>,
 }
 
-/// FNV-1a 64-bit over raw file bytes -- copied from segment.rs's own
-/// content-identity check (never a cryptographic digest).
 fn content_hash64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -115,9 +88,6 @@ fn byte_to_kind(b: u8) -> Result<SymbolKind, SymbolSegmentError> {
     }
 }
 
-/// Dispatches the per-language def matcher by the file's path suffix. Any
-/// extension outside the three matched languages falls back to the Python
-/// matcher, matching this build's pre-dispatch behavior for those files.
 fn language_for_path(path: &Path) -> Language {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => Language::Rust,
@@ -129,15 +99,9 @@ fn language_for_path(path: &Path) -> Language {
 }
 
 impl SymbolSegment {
-    /// Reads each given path's bytes ONCE, scans it for symbol candidates,
-    /// and builds one in-memory segment. Pure -- performs no disk writes,
-    /// never opens a prior segment's file.
     pub(crate) fn build(paths: &[PathBuf]) -> Result<SymbolSegment, SymbolSegmentError> {
         let mut token_freqs: Vec<HashMap<u32, u32>> = Vec::with_capacity(paths.len());
         let mut files: Vec<SymbolFileMeta> = Vec::with_capacity(paths.len());
-        // Per-file (lowercased name -> strongest kind seen in that file);
-        // Def wins over Unknown when a name occurs both as a definition
-        // and a plain mention within the same file.
         let mut per_file_names: Vec<HashMap<String, SymbolKind>> = Vec::with_capacity(paths.len());
 
         for p in paths {
@@ -203,7 +167,6 @@ impl SymbolSegment {
                 });
             }
         }
-        // Deterministic order so save()/load() round-trip is byte-stable.
         exact_entries.sort_by_key(|e| (e.feature_id, e.doc_slot));
 
         Ok(SymbolSegment {
@@ -213,9 +176,6 @@ impl SymbolSegment {
         })
     }
 
-    /// Each file's (path, content_hash), in file-slot order -- lets an
-    /// append populate the manifest's path index from the segment it just
-    /// built in memory, without ever reopening the segment from disk.
     pub(crate) fn file_hashes(&self) -> Vec<(String, u64)> {
         self.files
             .iter()
@@ -223,12 +183,6 @@ impl SymbolSegment {
             .collect()
     }
 
-    /// Builds a new symbol segment from `paths`, skipping any path whose
-    /// content hash matches `prior_index` (unchanged -- the append-time
-    /// no-op) and returning the prior (segment_id, file_id) of any path
-    /// whose hash differs, for the caller to tombstone. Reads and scans
-    /// each path once, via the same read+scan `build` uses; never opens a
-    /// prior segment file.
     pub(crate) fn build_incremental(
         paths: &[PathBuf],
         prior_index: &HashMap<String, (u32, u32, u64)>,
@@ -312,7 +266,6 @@ impl SymbolSegment {
                 });
             }
         }
-        // Deterministic order so save()/load() round-trip is byte-stable.
         exact_entries.sort_by_key(|e| (e.feature_id, e.doc_slot));
 
         Ok((
@@ -437,7 +390,6 @@ impl SymbolSegment {
         need(off, 1)?;
         let version = payload[off];
         off += 1;
-        // Fail closed -- never forward-skip an unrecognized tail.
         if version != VERSION {
             return Err(SymbolSegmentError::Corrupt(format!(
                 "unsupported symbol segment version {version}"
@@ -573,13 +525,6 @@ impl SymbolSegment {
             ));
         }
 
-        // Referential integrity: every decoded cross-reference must stay
-        // in-bounds relative to the arrays it indexes into, checked here
-        // so a corrupt-but-CRC-valid file fails closed on load rather than
-        // panicking downstream in `symbol_index::search`/`symbol_compaction::compact`.
-        // Monotonicity alone bounds every `post_offsets` entry within
-        // `post_doc_slots`/`post_tfs`, since those are sized exactly from
-        // `post_offsets.last()` (`total_postings` above).
         if post_offsets.windows(2).any(|w| w[0] > w[1]) {
             return Err(SymbolSegmentError::Corrupt(
                 "non-monotonic post_offsets".into(),
@@ -603,11 +548,6 @@ impl SymbolSegment {
                 "exact_entries doc_slot out of range".into(),
             ));
         }
-        // `n_docs` is an independently-stored count consumed by
-        // `symbol_compaction::csr_to_doc_freqs` to size its working array;
-        // every other cross-reference above is bounds-checked against `n`,
-        // but a segment whose `n_docs` diverges from `n` would still load
-        // successfully and panic downstream instead of failing closed here.
         if n_docs as usize != n {
             return Err(SymbolSegmentError::Corrupt(
                 "n_docs does not match file table count".into(),
@@ -686,12 +626,6 @@ mod tests {
         std::fs::write(&f2, "result = zebracorn_finder()\n").unwrap();
 
         let mut segment = SymbolSegment::build(&[f1.clone(), f2.clone()]).unwrap();
-        // Forge a divergence between the independently-stored `n_docs` and
-        // the file-table count `n` -- `save()` recomputes the CRC over this
-        // already-forged payload, so the resulting file passes the CRC gate
-        // exactly like the corruption shape the byte-flip test above cannot
-        // reach (that one fails at the CRC check itself, before `load()`
-        // ever decodes this far).
         segment.postings.n_docs = segment.files.len() as u32 - 1;
 
         let path = dir.join(SYMBOL_SEGMENT_FILE);
@@ -798,7 +732,7 @@ mod tests {
         segment.save(&good).unwrap();
 
         let mut raw = std::fs::read(&good).unwrap();
-        raw[12] = 2; // payload's first byte, right after magic(8)+crc(4)
+        raw[12] = 2;
         let payload = raw[12..].to_vec();
         let new_crc = crc32fast::hash(&payload);
         raw[8..12].copy_from_slice(&new_crc.to_le_bytes());
@@ -826,8 +760,6 @@ mod tests {
         segment.save(&good).unwrap();
 
         let mut raw = std::fs::read(&good).unwrap();
-        // payload[0] is the version byte; payload[1..5] is the file_table
-        // count `n` -- payload itself starts at raw[12] (magic+crc).
         let n_off = 12 + 1;
         raw[n_off..n_off + 4].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
         let payload = raw[12..].to_vec();
@@ -835,9 +767,6 @@ mod tests {
         raw[8..12].copy_from_slice(&new_crc.to_le_bytes());
         std::fs::write(&good, &raw).unwrap();
 
-        // A declared count this large would try to reserve ~128GB via
-        // `Vec::with_capacity` pre-fix; the length check must reject it
-        // before that allocation is ever attempted.
         let result = SymbolSegment::load(&good);
         assert!(
             result.is_err(),
@@ -857,9 +786,6 @@ mod tests {
         std::fs::write(&f2, "alpha_marker()\n").unwrap();
         let mut segment = SymbolSegment::build(&[f1, f2]).unwrap();
 
-        // Corrupt a valid postings entry to reference a doc slot that does
-        // not exist -- `save` will still produce a CRC-valid file, since
-        // the CRC covers whatever the in-memory payload actually is.
         assert!(!segment.postings.post_doc_slots.is_empty());
         segment.postings.post_doc_slots[0] = 9999;
         let good = dir.join(SYMBOL_SEGMENT_FILE);

@@ -1,10 +1,3 @@
-"""Opt-in latency evidence for the epistemic classifier on the capture
-path. The classifier is pure capped regex running before store.insert()
--- driver-agnostic by construction, off the recall read path entirely.
-Gated on a loose wall-clock ceiling (opt-in `--perf` lane); reported for
-the record beyond pass/fail.
-"""
-
 from __future__ import annotations
 
 import statistics
@@ -29,7 +22,6 @@ def test_classify_epistemic_status_capture_path_latency_report():
     ) * 40
     assert len(text) > EPISTEMIC_TEXT_SCAN_CAP
 
-    # Warm call.
     classify_epistemic_status(text)
 
     samples_ms: list[float] = []

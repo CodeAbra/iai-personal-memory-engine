@@ -1,10 +1,3 @@
-"""Guard: the public tree must not reference external or private-workflow tooling.
-
-Contributor tooling, hooks, comments, and docstrings ship to end users. Names of
-third-party code-search tools or local developer hooks must never appear in the
-tracked tree. Forbidden tokens are assembled from fragments so this guard does
-not match itself; the guard file is also excluded from the scan by name.
-"""
 from __future__ import annotations
 
 import subprocess

@@ -1,24 +1,3 @@
-"""Byte-identity guards for the ge_incident row-handling micro-fixes on the
-graph-edges dispatch path (``core/__init__.py``):
-
-1. the hebbian/contradicts split over ``store.incident_edges``'s fetched
-   result collapses from two dict-comprehension re-scans into one inline
-   bucketed pass;
-2. the contradicts-destination ``get_batch`` uses ``decode="rank"``;
-3. ``_incident_edges_warm`` constructs ``UUID()`` only for the top_k
-   survivors instead of over the full adjacency.
-
-Part A pins the pre-fix ``_incident_edges_warm`` body as a reference
-implementation and diffs it against the shipped function directly (pure,
-in-memory, no store/driver needed). Part B exercises the two inline
-dispatch-level fixes end to end through ``core.dispatch`` on both storage
-drivers, using structural spies (call-count / kwarg capture) to prove the
-fixes landed and first-principles known-topology assertions (a hub of a
-known true degree) to prove the served set and the ranking degree term are
-unaffected -- a direct old-vs-new run is not possible for code inlined in a
-single dispatch function, so structural + ground-truth assertions are the
-falsifiable substitute (see the plan's Interfaces section).
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -35,12 +14,7 @@ from tests._helpers import stub_embedder_for_store
 
 _DIM = 16
 _FIXED_CREATED_AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
-_HEBB_TRAVERSAL_CAP = 50  # mirrors core/__init__.py's _HEBB_TRAVERSAL_CAP
-
-
-# ---------------------------------------------------------------------------
-# Shared fixtures
-# ---------------------------------------------------------------------------
+_HEBB_TRAVERSAL_CAP = 50
 
 
 @pytest.fixture(autouse=True)
@@ -76,10 +50,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _assert_driver_matches(store: MemoryStore, driver: str) -> None:
-    """Hard proof the ``driver`` parametrization actually selected the
-    requested engine — ``col_index_ready`` is a lilli-engine-only PyO3
-    binding absent from the stdlib connection wrapper entirely (no
-    ColIndex/reader-pool mechanism exists on that driver at all)."""
     has_lilli_binding = hasattr(store.db._conn, "col_index_ready")
     if driver == "lilli":
         assert has_lilli_binding, (
@@ -104,8 +74,6 @@ def _store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 class _StubEmbedder:
-    """Deterministic recall embedder double — a fixed vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -120,8 +88,6 @@ def _seeded_vec(seed: int) -> list[float]:
 
 
 def _unit_vector_with_cosine(cue_vec: list[float], target_cos: float, seed: int) -> list[float]:
-    """Unit vector at an exact known cosine to ``cue_vec`` — used to place a
-    record deterministically inside or outside the ANN K_CANDIDATES cutoff."""
     cue = np.asarray(cue_vec, dtype=np.float32)
     cue = cue / float(np.linalg.norm(cue))
     rng = np.random.default_rng(seed)
@@ -172,15 +138,7 @@ def _make_rec(
     )
 
 
-# ---------------------------------------------------------------------------
-# Part A: _incident_edges_warm — pinned reference vs shipped implementation
-# ---------------------------------------------------------------------------
-
-
 def _incident_edges_warm_reference(store, ids: list, top_k: "int | None" = 5) -> dict:
-    """Pinned copy of the pre-fix ``_incident_edges_warm`` body
-    (``core/__init__.py``, before the UUID-construction fix). Kept verbatim
-    as the byte-identity oracle for Part A."""
     memo = getattr(store, "_warm_graph_bundle", None)
     graph = memo[0][0] if memo is not None else None
     adj = getattr(graph, "_adj", None) if graph is not None else None
@@ -220,8 +178,6 @@ def _fake_store_with_adj(adj: dict):
 
 
 def test_incident_edges_warm_hub_binding_cap_byte_identical():
-    """Hub with degree 8 > top_k=5, distinct weights: the cap is binding and
-    the survivors + order must match the reference exactly."""
     from iai_mcp.core import _incident_edges_warm
 
     hub_id = UUID(int=1)
@@ -242,8 +198,6 @@ def test_incident_edges_warm_hub_binding_cap_byte_identical():
 
 
 def test_incident_edges_warm_weight_ties_tiebreak_byte_identical():
-    """All-tied weights force the tiebreak (label, then edge_type) to fire —
-    the raw-label sort must reproduce it exactly for canonical labels."""
     from iai_mcp.core import _incident_edges_warm
 
     hub_id = UUID(int=1)
@@ -260,15 +214,11 @@ def test_incident_edges_warm_weight_ties_tiebreak_byte_identical():
 
 
 def test_incident_edges_warm_non_canonical_length_label_dropped_control():
-    """Non-vacuity control (membership): a 32-hex no-hyphen label is
-    UUID()-parseable (old code accepts it) but fails the 36-char canonical
-    shape (new code's filter drops it). Proves the filter is not a no-op.
-    Canonical siblings in the SAME adjacency must still agree exactly."""
     from iai_mcp.core import _incident_edges_warm
 
     hub_id = UUID(int=1)
     canonical_lbl = _canonical_label(2)
-    malformed_lbl = "a" * 32  # UUID()-parseable, 32 chars — not the 36-char canonical shape
+    malformed_lbl = "a" * 32
     nbrs = {
         canonical_lbl: {"edge_type": "hebbian", "weight": 1.0},
         malformed_lbl: {"edge_type": "hebbian", "weight": 2.0},
@@ -290,20 +240,6 @@ def test_incident_edges_warm_non_canonical_length_label_dropped_control():
 
 
 def test_incident_edges_warm_uppercase_hex_label_documented_unreachable_divergence():
-    """Documents a real gap in the plan's byte-identity claim: an uppercase-
-    hex 36-char label PASSES the shipped filter (``_is_canonical_uuid_str``'s
-    hex set includes A-F) but sorts differently raw vs canonicalized, so the
-    reference and the new code CAN disagree on order for such a label.
-
-    This is provably unreachable in production: every ``_adj`` key is
-    ``str(UUID_obj)`` by construction (``graph.py`` ``add_node``/``add_edge``
-    at the ``str(node_id)`` call sites, fed by ``UUID(row[...])`` in
-    ``retrieve.py``'s node/edge streaming, itself sourced from columns
-    written through ``_uuid_literal``'s lowercase-only regex) — a mixed-case
-    label can never reach this function's adjacency in the live system. The
-    test asserts the divergence exists (so a future change to the filter
-    that silently "fixes" this is visible) rather than pretending it away.
-    """
     from iai_mcp.core import _incident_edges_warm
 
     hub_id = UUID(int=1)
@@ -318,18 +254,11 @@ def test_incident_edges_warm_uppercase_hex_label_documented_unreachable_divergen
     ref = _incident_edges_warm_reference(store, [hub_id], top_k=None)
     new = _incident_edges_warm(store, [hub_id], top_k=None)
 
-    # Every survivor is returned as a UUID object, so str(t[0]) is ALWAYS the
-    # lowercase canonical form regardless of the source label's case — order
-    # is what carries the divergence signal here, not the string content.
     lower_str = str(UUID(lower_lbl))
     upper_str = str(UUID(upper_lbl))
     ref_order = [str(t[0]) for t in ref[hub_id]]
     new_order = [str(t[0]) for t in new[hub_id]]
-    # Reference sorts on str(UUID(label)) — both normalize to lowercase, and
-    # "aaaa..." < "ffff..." alphabetically, so the lower-origin entry is first.
     assert ref_order == [lower_str, upper_str]
-    # New code sorts on the RAW label string — ASCII 'F' (0x46) < 'a' (0x61),
-    # so the raw-uppercase-origin entry sorts FIRST, the opposite order.
     assert new_order == [upper_str, lower_str]
     assert ref_order != new_order, (
         "this divergence is expected for a hypothetical uppercase label; "
@@ -355,28 +284,10 @@ def test_incident_edges_warm_top_k_none_returns_all_entries():
     assert len(new[hub_id]) == 4
 
 
-# ---------------------------------------------------------------------------
-# Part B: dispatch-level structural + degree/served-set fixtures
-# ---------------------------------------------------------------------------
-
-
 def _build_layer1_fixture(
     store: MemoryStore, cue_vec: list[float], *,
     hub_degree: int = 60, with_contradicts: bool = True, noise_count: int = 0,
 ):
-    """Hub record whose embedding equals ``cue_vec`` (guaranteed top ANN
-    candidate) plus ``hub_degree`` hebbian neighbours at weight 1.0 (true
-    degree exceeds ``_HEBB_TRAVERSAL_CAP`` on purpose). Optional low-weight
-    (0.01) contradicts neighbours: weight 0.01 loses every top-5 hop1/hop2
-    spread sort against the weight-1.0 hebbian edges, so the contradicts
-    targets are NEVER absorbed into the candidate set by spread.
-
-    ``noise_count`` inserts extra filler records at a cosine ABOVE the
-    contradicts targets' -0.9 (used only when ``with_contradicts`` needs the
-    targets kept out of ANN's own K_CANDIDATES=200 cutoff too — a tiny corpus
-    under 200 records makes ANN return everyone regardless of cosine, which
-    would defeat the "only reachable via the contradicts fetch" guarantee).
-    """
     hub_id = uuid4()
     store.insert(_make_rec(hub_id, seed=0, surface="hub schema record", embedding=cue_vec))
 
@@ -432,13 +343,6 @@ def _dispatch_recall(store: MemoryStore, cue_vec: list[float], session_id: str) 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_paired_edge_fetch_split_is_single_pass(driver, _store, monkeypatch):
-    """The hebbian/contradicts split must scan the fetched paired-edges dict
-    exactly ONCE (single inline bucketed pass), not twice (two dict
-    comprehensions each re-scanning the same result) -- AND both buckets it
-    produces must carry the right content: the hub's hebbian bucket must
-    still drive a degree of 60 (not 0, not double-counted), and its
-    contradicts bucket must still carry exactly the 2 known contradicts
-    destinations (not merged with the hebbian bucket, not dropped)."""
     store = _store(driver)
     cue_vec = _seeded_vec(1)
     hub_id, contr_ids, _ = _build_layer1_fixture(
@@ -481,16 +385,11 @@ def test_paired_edge_fetch_split_is_single_pass(driver, _store, monkeypatch):
         f"(single-pass bucketed split), got {len(items_calls)} passes"
     )
 
-    # Hebbian bucket content, from the SAME single pass: the hub's degree
-    # must still be the true unbounded count.
     assert captured.get("global_degree", {}).get(str(hub_id)) == 60, (
         f"single-pass hebbian bucket must still drive degree 60 for the hub, "
         f"got {captured.get('global_degree')}"
     )
 
-    # Contradicts bucket content, from the SAME single pass: tv_outgoing for
-    # the hub must carry exactly the 2 known contradicts destinations, not
-    # merged with hebbian neighbors and not dropped.
     tv_maps = captured.get("tv_maps")
     assert tv_maps is not None, "tv_maps must reach recall_for_response"
     tv_outgoing, _tv_ts = tv_maps
@@ -503,18 +402,9 @@ def test_paired_edge_fetch_split_is_single_pass(driver, _store, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_contradicts_get_batch_uses_rank_decode_with_field_integrity(driver, _store, monkeypatch):
-    """The contradicts-destination get_batch must use decode='rank', and the
-    rank-decoded records must carry the exact stored id + created_at (the
-    only two fields this call site consumes) — proving decode='rank' does
-    not silently corrupt the served set for this fetch."""
     monkeypatch.delenv("IAI_MCP_LAZY_DECODE_OFF", raising=False)
     store = _store(driver)
     cue_vec = _seeded_vec(2)
-    # noise_count pushes the corpus past ANN's K_CANDIDATES=200 so the
-    # contradicts targets (cosine -0.9) rank outside the ANN candidate set
-    # and are reachable ONLY through the layer1 contradicts-destination
-    # fetch this test targets — a tiny corpus would make ANN return
-    # everyone regardless of cosine and short-circuit the test.
     _hub_id, contr_ids, contr_created_at = _build_layer1_fixture(
         store, cue_vec, hub_degree=60, with_contradicts=True, noise_count=200,
     )
@@ -554,9 +444,6 @@ def test_contradicts_get_batch_uses_rank_decode_with_field_integrity(driver, _st
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_cold_path_degree_is_unbounded_true_count(driver, _store, monkeypatch):
-    """Cold path (no persisted per-node degree cache): the ranking degree
-    term MUST be len() of the unbounded hebbian traversal — the hub's true
-    degree (60), never the _HEBB_TRAVERSAL_CAP (50)."""
     store = _store(driver)
     cue_vec = _seeded_vec(3)
     hub_id, _, _ = _build_layer1_fixture(store, cue_vec, hub_degree=60, with_contradicts=False)
@@ -586,10 +473,6 @@ def test_cold_path_degree_is_unbounded_true_count(driver, _store, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_warm_path_degree_uses_cached_true_count_despite_traversal_cap(driver, _store, monkeypatch):
-    """Warm path (persisted per-node degree cache present): the ranking
-    degree term MUST still be the hub's cached TRUE degree (60), not the
-    bounded traversal count (capped at 50) — the cache is what lets the
-    warm-path latency bound coexist with correct ranking."""
     store = _store(driver)
     cue_vec = _seeded_vec(4)
     hub_id, _, _ = _build_layer1_fixture(store, cue_vec, hub_degree=60, with_contradicts=False)

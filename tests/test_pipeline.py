@@ -104,7 +104,7 @@ def test_cosine_basic_properties() -> None:
     assert _cosine([1.0, 0.0], [0.0, 1.0]) == 0.0
     assert _cosine([0.0, 0.0], [1.0, 0.0]) == 0.0
 
-def test_score_weight_constants_match_d13() -> None:
+def test_score_weight_constants() -> None:
     assert W_COSINE == 1.0
     assert W_AAAK == 0.3
     assert W_DEGREE == 0.1
@@ -364,7 +364,7 @@ def test_pipeline_empty_gate_falls_back_to_all_nodes(tmp_path) -> None:
 class _NoStore:
     embed_dim = EMBED_DIM
 
-    def get_batch(self, ids):
+    def get_batch(self, ids, **_kwargs):
         return {}
 
     def get(self, rid):
@@ -393,8 +393,6 @@ def _graph_with_payload(vec: "list[float]"):
 
 
 def test_record_view_aliases_the_graph_vector() -> None:
-    # A corpus-scale records_cache that copied instead of aliasing would hold a
-    # second full set of vectors for the whole graph.
     vec = [0.5] + [0.0] * (EMBED_DIM - 1)
     graph, rid = _graph_with_payload(vec)
 
@@ -414,7 +412,7 @@ def test_pool_build_mixes_graph_arrays_with_store_lists() -> None:
     fallback = _make([0.25] + [0.0] * (EMBED_DIM - 1))
 
     class _OneRowStore(_NoStore):
-        def get_batch(self, ids):
+        def get_batch(self, ids, **_kwargs):
             return {absent: fallback}
 
     pool_ids, pool_embs = _collect_graph_pool(graph, {}, _OneRowStore())

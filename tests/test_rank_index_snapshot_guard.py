@@ -1,16 +1,3 @@
-"""Two invariants for the columnar rank index's transitional bulk export:
-
-- Memo: a repeated `_RankIndexHandle.snapshot()` call at an unchanged
-  (generation, tokens) key returns the memoized export instead of
-  recomputing the matrix/degree/postings artifacts.
-- Guard: the ONLY production call sites under src/iai_mcp (tests excluded)
-  that invoke `.snapshot()` on the rank index are the adapter's own
-  internal `self._index.snapshot(...)` line and the live recall path's
-  `_rank_handle.snapshot(...)` call -- the first, and only sanctioned,
-  production consumer this adapter was built for. Any THIRD call site is
-  still a violation: this guard keeps the surface exactly as wide as the
-  live path requires, never wider.
-"""
 from __future__ import annotations
 
 import ast
@@ -29,26 +16,12 @@ SRC = Path(__file__).resolve().parent.parent / "src" / "iai_mcp"
 RANK_INDEX_FILE = SRC / "store" / "_rank_index.py"
 CORE_DISPATCH_FILE = SRC / "core" / "__init__.py"
 
-# Named, justified exemption: MetaAnalyst().snapshot(store, hours) inside
-# the DMN reflection sleep-step is the meta-analyst's OWN unrelated
-# snapshot -- it predates this guard by seven weeks and has nothing to do
-# with the rank index or the recall path. Widening this set is a guard
-# failure to review, not a rubber stamp: it must stay exactly one entry,
-# and the entry must resolve to a real file.
 _NON_RANK_INDEX_SNAPSHOT_MODULES = frozenset({
     SRC / "lilli" / "cycle" / "sleep_pipeline" / "_dmn.py",
 })
 
 
 class _SnapshotCallVisitor(ast.NodeVisitor):
-    """Flags every `.snapshot(` call site, whitelisting exactly two: the
-    `self._index.snapshot(` line inside `_RankIndexHandle.snapshot`'s own
-    body, and the live recall path's `_rank_handle.snapshot(` call inside
-    `core.dispatch` -- both by class/function/receiver context, never by
-    excluding a whole file. A third `.snapshot(` anywhere else in either
-    file, or any other production module, still registers as a
-    violation."""
-
     def __init__(self, file: Path) -> None:
         self.file = file
         self.violations: list[tuple[Path, int]] = []
@@ -100,24 +73,7 @@ class _SnapshotCallVisitor(ast.NodeVisitor):
         return isinstance(value, ast.Name) and value.id == "_rank_handle"
 
 
-# ---------------------------------------------------------------------------
-# No-production-snapshot-consumer guard (also the recall-path zero-delta
-# evidence)
-# ---------------------------------------------------------------------------
-
 def test_no_production_snapshot_consumer_guard():
-    """The only production call sites under src/iai_mcp (tests excluded)
-    that invoke `.snapshot()` on the rank index are the adapter's own
-    `self._index.snapshot(...)` call inside `_RankIndexHandle.snapshot`,
-    and the live recall path's `_rank_handle.snapshot(...)` call inside
-    `core.dispatch` -- the first, and only sanctioned, production consumer
-    this adapter was built for. DMN's unrelated `MetaAnalyst().snapshot()`
-    is a named module exemption (see `_NON_RANK_INDEX_SNAPSHOT_MODULES`),
-    applied at scan level, never inside the visitor.
-
-    A THIRD call site anywhere else is still a violation: this guard keeps
-    the recall-path surface exactly as wide as the live path requires.
-    """
     all_violations: list[tuple[Path, int]] = []
     total_candidates = 0
     whitelisted_hits = 0
@@ -155,17 +111,12 @@ def test_no_production_snapshot_consumer_guard():
 
 
 def test_snapshot_guard_scan_is_actually_populated():
-    """The guard above fails silent if the scan resolves to an empty file
-    list. Pin the scanned list non-empty and confirm the rank index's own
-    module is actually in it."""
     scanned = sorted(SRC.rglob("*.py"))
     assert scanned, "snapshot guard scan resolved to an empty file list"
     assert RANK_INDEX_FILE in scanned
 
 
 def test_snapshot_guard_visitor_flags_planted_violation_in_unrelated_file():
-    """Positive control: a `.snapshot()` call in an unrelated production
-    module must be flagged, not silently pass."""
     source = "def foo(idx):\n    return idx.snapshot(1, [])\n"
     tree = ast.parse(source, filename="<synthetic>")
     visitor = _SnapshotCallVisitor(Path("not_rank_index.py"))
@@ -175,9 +126,6 @@ def test_snapshot_guard_visitor_flags_planted_violation_in_unrelated_file():
 
 
 def test_snapshot_guard_visitor_flags_second_call_in_rank_index_file():
-    """Positive control: a second, non-whitelisted `.snapshot()` call
-    inside `_rank_index.py` must still fail -- the whitelist is scoped to
-    one call site inside one method, never the whole file."""
     source = (
         "class _RankIndexHandle:\n"
         "    def snapshot(self, graph, tokens=None):\n"
@@ -193,13 +141,6 @@ def test_snapshot_guard_visitor_flags_second_call_in_rank_index_file():
 
 
 def test_snapshot_guard_module_allowlist_does_not_leak_into_visitor():
-    """The module-level exemption for DMN's unrelated `.snapshot()` call
-    is applied by the scan (a module allow-list), never inside the
-    visitor: the same `self._index.snapshot(` snippet, scanned under a
-    filename other than `_rank_index.py`, must still register as a
-    violation at the visitor level -- proving the exemption is a
-    scan-time decision a real rank-index consumer could not hide behind
-    by simply living in an exempted module."""
     source = (
         "class _RankIndexHandle:\n"
         "    def snapshot(self, graph, tokens=None):\n"
@@ -214,10 +155,6 @@ def test_snapshot_guard_module_allowlist_does_not_leak_into_visitor():
         "not the visitor, is what exempts _dmn.py"
     )
 
-
-# ---------------------------------------------------------------------------
-# Per-generation memo for the transitional bulk snapshot export
-# ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
 def _isolated_keyring(monkeypatch: pytest.MonkeyPatch):
@@ -271,16 +208,12 @@ def _make_record(
 
 
 def test_export_memoized_once_per_generation_change(store: MemoryStore):
-    """A repeated `snapshot()` call at an unchanged generation must hit
-    the per-generation export memo, not recompute the bulk matrix/degree/
-    postings export; a generation change must invalidate the memo and
-    recompute exactly once."""
     rec = _make_record(store, "memo-once", 0.2)
     store.insert(rec)
     graph, _assignment, _rc = retrieve.build_runtime_graph(store)
 
     handle = rank_index_for(store)
-    handle._build()  # populate self._index; the export memo stays empty
+    handle._build()
 
     calls = {"n": 0}
     real_index = handle._index
@@ -316,9 +249,6 @@ def test_export_memoized_once_per_generation_change(store: MemoryStore):
 
 
 def test_export_memo_keyed_on_tokens_not_generation_alone(store: MemoryStore):
-    """A same-generation call with a DIFFERENT token set must not be
-    served from the other token set's cached postings -- the memo key is
-    (generation, tokens), not generation alone."""
     rec = _make_record(store, "hello searchable world", 0.3)
     store.insert(rec)
     graph, _assignment, _rc = retrieve.build_runtime_graph(store)

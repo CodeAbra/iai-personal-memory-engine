@@ -1,6 +1,3 @@
-"""Retiring a directive clears its flag but leaves it searchable (auditable,
-no longer injected)."""
-
 from __future__ import annotations
 
 from pathlib import Path

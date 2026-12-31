@@ -1,11 +1,3 @@
-//! One-shot session-event CLI. `capture` reads hook-event JSON from stdin,
-//! classifies it, and appends any resulting event to the session's own
-//! store; `search` prints matching events as JSONL lines. Reuses the same
-//! classify + append_event + query_events core as the pyo3 bindings -- no
-//! forked capture path. Builds pyo3-free (no libpython link), same posture
-//! as `iai_tools_run`. Scriptable entry point only -- not registered into
-//! any live hook.
-
 use std::io::Read;
 use std::process::ExitCode;
 
@@ -28,9 +20,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Malformed/truncated/unreadable stdin is treated the same as a `None`
-/// classification: a no-op, exit 0, never a panic that could disrupt the
-/// calling hook.
 fn run_capture() -> ExitCode {
     let mut payload = String::new();
     if std::io::stdin().read_to_string(&mut payload).is_err() {

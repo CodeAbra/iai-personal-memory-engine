@@ -1,17 +1,3 @@
-"""Pre-fix baseline: does a named-entity knowledge record, minted through
-the real capture+consolidation path with nothing hand-set on
-salience_level/tier, survive register-matched chatter on the served
-foresight surface? Production defaults throughout (min_cos, tier boost,
-goal blend, assistant-tail lane) -- this instrument changes no ranking code,
-it only measures the current path.
-
-Session design: knowledge sources live under SESSION_KNOWLEDGE, chatter
-under SESSION_CHATTER, and the querying turn under a THIRD session
-(SESSION_QUERY) -- foresight excludes same-session records from its own
-served pack (foresight.py:_pack_candidates), so chatter and the query MUST
-NOT share a session or chatter could never reach packed_ids regardless of
-ranking.
-"""
 from __future__ import annotations
 
 import json
@@ -57,8 +43,6 @@ pytestmark = pytest.mark.bench
 
 EVIDENCE_PATH = REPO_ROOT / "bench" / "results" / "baseline_knowledge_vs_chatter.json"
 
-# Three distinct sessions -- foresight's same-session exclusion means chatter
-# and the query session must differ, or chatter can never reach packed_ids.
 SESSION_KNOWLEDGE = "past-knowledge"
 SESSION_CHATTER = "past-chatter"
 SESSION_QUERY = "today-knowledge-vs-chatter"
@@ -138,12 +122,6 @@ assert len(CANDIDATE_PAIRS) == CALIBRATION_ATTEMPT_CAP, (
     "authored pairs or turns the cap into a no-op"
 )
 
-# Separate lane, deliberately NOT part of CANDIDATE_PAIRS: those six pairs
-# all use a small-talk query where knowledge's raw cosine sits below the
-# admission floor by construction (floor-drop). This pair uses a WORK query
-# semantically near the knowledge, so knowledge clears the floor -- the
-# failure mode under test here is knowledge admitted but buried in SERVED
-# order, not dropped at admission.
 WORK_CUE_PAIR = {
     "pair_id": "nightfall-migration-status",
     "entity": "Nightfall API migration",
@@ -157,14 +135,6 @@ WORK_CUE_PAIR = {
 }
 
 
-# Adversarial construction, deliberately NOT organic like WORK_CUE_PAIR:
-# chatter reuses the query's surface phrasing near-verbatim (high lexical
-# overlap, zero substance) while knowledge states a real fact on-topic but
-# in different words. The goal is to reproduce the order-bury failure mode
-# -- phrasing-echoing chatter out-cosining substantive knowledge while both
-# clear the admission floor -- under a synthetic maximum, to learn whether
-# it reproduces at all. Iterated in order until construction succeeds or
-# the cap is exhausted; see _construct_order_bury_probe.
 _ORDER_BURY_CANDIDATE_CAP = 8
 _ORDER_BURY_CANDIDATES = [
     {
@@ -270,19 +240,10 @@ def _tokens(text: str) -> "set[str]":
 
 
 def _effective_min_cos() -> float:
-    """Read the min_cos floor the same way refresh_pack resolves it
-    (foresight.py's own env-or-default read) -- never hardcode the default,
-    an env override changes what a served/dropped candidate must clear."""
     return foresight._f(foresight.FORESIGHT_MIN_COS_ENV, foresight.FORESIGHT_MIN_COS_DEFAULT)
 
 
 def _effective_admission_window() -> int:
-    """Mirror refresh_pack's own candidate-window derivation: effective_max
-    items = max_items + assistant_tail_reserve, window = effective_max_items
-    * the overfetch factor -- a fixture-local env override (e.g. this file's
-    own FORESIGHT_MAX_ITEMS_ENV override) must widen this window the same
-    way it widens the real one, or admission classification and the real
-    pack disagree on what is even a candidate."""
     max_items = int(
         foresight._f(foresight.FORESIGHT_MAX_ITEMS_ENV, foresight.FORESIGHT_MAX_ITEMS_DEFAULT)
     )
@@ -342,9 +303,6 @@ class _CalibrationResult:
 
 
 def _run_one_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
-    # Real capture, defaults only -- no salience_level/tier override is the
-    # whole point: the pattern this fixture must NOT reproduce is a
-    # hand-set salience_level.
     recs = []
     for part in pair["knowledge_parts"]:
         result = capture_turn(
@@ -355,9 +313,6 @@ def _run_one_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
         flush_record_buffer(store)
         recs.append(store.get(UUID(result["record_id"])))
 
-    # Mirror sleep.py's _process_cluster_summaries snippet-concat exactly
-    # (newest-first, first-80-chars, first 5 records) -- fidelity to the
-    # real pre-fix consolidation output shape, not an idealized summary.
     recs_sorted = sorted(recs, key=lambda r: r.updated_at or r.created_at, reverse=True)
     langs = [r.language for r in recs_sorted if r.language]
     dom_lang = max(set(langs), key=langs.count) if langs else "en"
@@ -396,8 +351,6 @@ def _run_one_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
     embedder = embedder_for_store(store)
     cue_embedding = list(embedder.embed(pair["query"]))
 
-    # Admission classify: a ranking fix cannot help a record that never
-    # reaches the raw-cosine ANN window in the first place.
     raw_order = store.query_similar(cue_embedding, k=_effective_admission_window())
     raw_ids = [rec.id for rec, _ in raw_order]
     raw_cos_by_id = {rec.id: cos for rec, cos in raw_order}
@@ -431,8 +384,6 @@ def _run_one_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
         store, cue_text=pair["query"], cue_embedding=cue_embedding, session_id=SESSION_QUERY,
     )
     packed_ids_raw = report.get("packed_ids") or []
-    # q:-prefixed entries are tunnel-question slots, not record ids -- an
-    # ordinal rank over the raw list is unstable run-to-run.
     packed_ids = [pid for pid in packed_ids_raw if not pid.startswith("q:")]
     foresight_served_rank = (
         packed_ids.index(str(knowledge_id)) if str(knowledge_id) in packed_ids else None
@@ -444,10 +395,6 @@ def _run_one_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
     if chatter_served_rank is None and foresight_served_rank is None:
         shape = "degenerate-both-dropped"
     elif chatter_served_rank is not None and foresight_served_rank is None:
-        # Measured, not inferred: only a raw cosine actually below the
-        # floor in force this run is a floor-drop -- an order-only boost
-        # (foresight.py's _boost_sort) can never rescue that, so the two
-        # sub-shapes point a downstream fix at different mechanisms.
         shape = (
             "ranking-floor-drop"
             if knowledge_raw_cos is not None and knowledge_raw_cos < effective_min_cos
@@ -463,10 +410,6 @@ def _run_one_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
     elif knowledge_raw_cos is not None and knowledge_raw_cos < effective_min_cos:
         knowledge_skip_reason = "cos-below-floor"
     else:
-        # refresh_pack's report exposes only aggregate skipped_* counters,
-        # never per-record attribution -- honest label for "not the floor,
-        # exact cause not observable from the public pack result; see the
-        # skip_counters recorded alongside this field."
         knowledge_skip_reason = "unattributed-non-floor-see-skip-counters"
 
     skip_counters = {
@@ -478,9 +421,6 @@ def _run_one_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
         )
     }
 
-    # Secondary surface, reported separately -- the audit isolates the live
-    # defect to the foresight push path specifically, so recall may already
-    # pass pre-fix while foresight does not; never blended into one number.
     recall_resp = core.dispatch(store, "memory_recall", {
         "cue": pair["query"], "session_id": SESSION_QUERY, "cue_embedding": list(cue_embedding),
     })
@@ -503,10 +443,6 @@ def _run_one_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
 
 
 def _run_work_cue_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
-    """Work-cue lane. Unlike _run_one_pair, does not gate on raw-cosine
-    register tension -- the failure mode under test is knowledge admitted
-    (raw cosine above the floor) but buried in SERVED order, which can occur
-    even when knowledge's raw cosine already leads chatter's."""
     recs = []
     for part in pair["knowledge_parts"]:
         result = capture_turn(
@@ -569,8 +505,6 @@ def _run_work_cue_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
     chatter_above_floor = chatter_raw_cos is not None and chatter_raw_cos >= effective_min_cos
 
     if knowledge_raw_cos is None:
-        # Knowledge never reached the raw-cosine admission window at all --
-        # distinct from clearing the window but sitting below the floor.
         shape = "admission-window"
     elif not knowledge_above_floor:
         shape = "both-below-floor-precondition-unmet" if not chatter_above_floor else "floor-drop"
@@ -581,10 +515,6 @@ def _run_work_cue_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
     elif foresight_served_rank is not None and chatter_served_rank is not None:
         shape = "ranking-order-bury"
     else:
-        # Knowledge clears the floor but is absent from the served pack --
-        # order- or admission-side either way; refresh_pack's public report
-        # never attributes a per-record cause, so label the ambiguity
-        # honestly rather than guessing which mechanism dropped it.
         shape = "served-bury-or-nonfloor-drop"
 
     if foresight_served_rank is not None:
@@ -618,10 +548,6 @@ def _run_work_cue_pair(store: MemoryStore, pair: dict) -> _AttemptResult:
 
 
 def _run_order_bury_candidate(store: MemoryStore, candidate: dict) -> _OrderBuryAttempt:
-    """Raw-cosine measurement only, no refresh_pack call -- construction
-    tunes on admission-floor cosines alone (cheap relative to serving), and
-    refresh_pack is called exactly once, on the winning candidate, so the
-    recorded served shape is never itself iterated toward."""
     recs = []
     for part in candidate["knowledge_parts"]:
         result = capture_turn(
@@ -670,13 +596,6 @@ def _run_order_bury_candidate(store: MemoryStore, candidate: dict) -> _OrderBury
 
 
 def _construct_order_bury_probe(driver: str) -> dict:
-    """Iterate _ORDER_BURY_CANDIDATES in order, at most _ORDER_BURY_CANDIDATE_CAP
-    times, until BOTH knowledge_raw_cos > effective_min_cos AND
-    chatter_raw_cos > knowledge_raw_cos hold on the same candidate. Once hit,
-    STOP tuning -- call refresh_pack exactly once on the winning candidate and
-    record the served shape as-measured, no further tuning toward a specific
-    served outcome. If the cap is exhausted, record the closest cosines
-    reached as a first-class outcome, not a fabricated one."""
     mp = pytest.MonkeyPatch()
     try:
         _select_driver(driver, mp)
@@ -895,13 +814,6 @@ def _write_baseline_evidence_at_session_end():
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_served_surface_reproduces_pre_fix_miss(driver):
-    """Load-bearing guard, stable name: this small-talk floor-drop lane is
-    expected to remain unchanged post-fix -- its raw-cosine admission
-    floor-drop is structurally immune to a ranking fix. The measured
-    reorder improvement is proved separately, against the order_bury_probe
-    lane, in the sibling gate module. Reproduction is NON-VACUOUS only when
-    chatter is PRESENT on the pack AND knowledge is absent-or-lower —
-    both-absent is degenerate and proves nothing."""
     calib = _get_calibration(driver)
 
     if not calib.locked:
@@ -917,7 +829,7 @@ def test_served_surface_reproduces_pre_fix_miss(driver):
             "attempt_shapes": {a.pair_id: a.shape for a in calib.attempts},
         })
         pytest.fail(
-            f"[{driver}] pre-fix baseline not reproduced within "
+            f"[{driver}] baseline miss not reproduced within "
             f"{CALIBRATION_ATTEMPT_CAP} attempts; shape={calib.exhausted_shape}"
         )
 
@@ -965,11 +877,8 @@ def test_served_surface_reproduces_pre_fix_miss(driver):
 
 
 def test_both_drivers_select_identical_locked_pair():
-    """Driver choice changes neither the embedder nor cosine values, so a
-    divergent selection would make a later gate compare one pair's pre-fix
-    number against a DIFFERENT pair's post-fix number -- fail loud instead."""
     stdlib_calib = _get_calibration("stdlib")
-    lilli_calib = _get_calibration("lilli")  # skips the whole test if not built
+    lilli_calib = _get_calibration("lilli")
 
     assert stdlib_calib.locked and lilli_calib.locked, (
         f"both drivers must reproduce: stdlib_shape={stdlib_calib.exhausted_shape} "
@@ -987,12 +896,6 @@ _ALL_PAIR_IDS = [p["pair_id"] for p in CANDIDATE_PAIRS]
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 @pytest.mark.parametrize("pair_id", _ALL_PAIR_IDS)
 def test_calibrated_pair_reproduces_register_tension(pair_id, driver):
-    """Non-vacuity check: every LOCKED pair must individually reproduce
-    admission + register-tension under the real embedder, so a later
-    un-calibrated text edit fails loudly instead of silently going vacuous.
-    A pair not classified into a ranking shape is skipped here, not asserted
-    false — the ranking miss-rate test below is where non-ranking shapes
-    count."""
     calib = _get_calibration(driver)
     attempt = next(a for a in calib.attempts if a.pair_id == pair_id)
     if attempt.shape not in _RANKING_SHAPES:
@@ -1015,10 +918,6 @@ def test_calibrated_pair_reproduces_register_tension(pair_id, driver):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_foresight_missrate_over_calibrated_set(driver):
-    """Miss-rate denominator is the ADMISSION-ELIGIBLE set only (pairs whose
-    knowledge id reached the raw-cosine top-24) -- an admission-shaped pair
-    is a ranking fix could never touch and is reported separately via
-    admission_shaped_count, never folded into the ranking miss-rate."""
     calib = _get_calibration(driver)
     admission_shaped = [a for a in calib.attempts if a.shape == "admission-window"]
     eligible = [a for a in calib.attempts if a.shape != "admission-window"]
@@ -1049,7 +948,7 @@ def test_foresight_missrate_over_calibrated_set(driver):
     miss_rate = len(misses) / len(eligible)
     assert miss_rate > 0, (
         f"[{driver}] miss-rate is 0 over {len(eligible)} admission-eligible "
-        "pairs -- the pre-fix failure this fixture measures is absent, not reproduced"
+        "pairs -- the miss this fixture measures is not reproduced"
     )
 
     calib_locked_ids = {a.pair_id for a in calib.locked}
@@ -1068,11 +967,6 @@ def test_foresight_missrate_over_calibrated_set(driver):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_recall_secondary_surface_reported_separately(driver):
-    """The awake memory_recall surface, reported under its OWN key -- never
-    blended with the foresight number. The audit isolates the live defect to
-    the foresight push path specifically; recall may already pass pre-fix
-    while foresight does not, and a blended figure would make a later
-    gate's delta uninterpretable."""
     calib = _get_calibration(driver)
     if not calib.locked:
         pytest.skip(f"[{driver}] no locked pair to report the recall surface for")
@@ -1096,11 +990,6 @@ def test_recall_secondary_surface_reported_separately(driver):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_work_cue_order_bury_lane(driver):
-    """Separate lane, does not disturb the small-talk pairs above: measures
-    whether a WORK-phrased query -- where knowledge's raw cosine already
-    clears the admission floor, unlike the small-talk pairs -- still buries
-    knowledge below chatter in SERVED order. Measurement only, no assertion
-    on the outcome; the shape itself is the evidence."""
     attempt = _get_work_cue_attempt(driver)
     _EVIDENCE.setdefault(driver, {})
     _EVIDENCE[driver]["work_cue"] = {
@@ -1118,13 +1007,6 @@ def test_work_cue_order_bury_lane(driver):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_order_bury_probe_lane(driver):
-    """Adversarial construction, deliberately NOT organic: builds
-    phrasing-echoing chatter that out-cosines a topically-relevant knowledge
-    record while both clear the admission floor, to check whether the
-    order-bury failure mode reproduces at all under a synthetic maximum.
-    Separate evidence key from the small-talk pairs and the work_cue lane.
-    Measurement only -- no assertion on which order_bury_shape results; the
-    shape itself is the finding."""
     result = _get_order_bury_probe(driver)
     _EVIDENCE.setdefault(driver, {})
     _EVIDENCE[driver]["order_bury_probe"] = result

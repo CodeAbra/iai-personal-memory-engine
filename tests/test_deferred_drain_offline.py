@@ -1,21 +1,3 @@
-"""Offline deferred-capture backlog recovery — behavior contract.
-
-These tests pin every observable behavior of the offline ``iai-mcp
-deferred-drain`` operator command: enumeration of all three backlog file types
-(plain ``.jsonl``, ``.crash-*.jsonl``, and the stranded ``.quarantine/*.jsonl``
-sink), byte-bounded batching, dry-run inertness, zero-loss reconciliation,
-idempotent re-run via the ``source_uuid`` idem-tag, quarantine consumption,
-per-batch process isolation (one spawned child per batch), two-writer refusal
-when a live daemon is detected, reconciliation-authority agreement between the
-parent and the children, the AES-key process-boundary fence, and dead-PID
-pre-flight reclaim.
-
-All fixtures are hermetic: a tmp store under ``tmp_path / "hippo"`` and a
-synthetic backlog under ``tmp_path / "deferred-captures"``. The real home store
-is never touched. The synthetic backlog is small and reproduces the verified
-live capture-file schema exactly (header line 0 with four keys, event lines
-with six keys including ``source_uuid`` and ``ts`` on every event).
-"""
 from __future__ import annotations
 
 import ast
@@ -34,22 +16,7 @@ from iai_mcp.deferred_drain import (
 )
 
 
-# ---- synthetic-backlog helpers --------------------------------------------
-
-
 def _write_backlog_file(path: Path, session_id: str, texts: list[str]) -> int:
-    """Write one capture-backlog file reproducing the verified live schema.
-
-    Line 0 is the header with the four production keys
-    ``{cwd, deferred_at, session_id, version}`` (NO ``ts``, NO ``source_uuid``).
-    Lines 1..N are events with the six production keys
-    ``{cue, role, source_uuid, text, tier, ts}``. The ``source_uuid`` is
-    deterministic per ``(session_id, index)`` so re-synthesizing the same texts
-    reproduces identical ``source_uuid`` values — this is what makes a re-drain
-    reinforce rather than double-insert, mirroring production.
-
-    Returns the number of event lines written.
-    """
     path.parent.mkdir(parents=True, exist_ok=True)
     header = {
         "cwd": "/tmp/work",
@@ -73,12 +40,6 @@ def _write_backlog_file(path: Path, session_id: str, texts: list[str]) -> int:
 
 
 def _make_three_type_backlog(deferred_dir: Path) -> int:
-    """Create one plain, one crash, and one quarantine backlog file.
-
-    Each file carries a distinct ``session_id`` and unique-content texts, so
-    every ``source_uuid`` is globally unique across the corpus. Returns the
-    total event count written across all three files.
-    """
     deferred_dir.mkdir(parents=True, exist_ok=True)
     total = 0
     total += _write_backlog_file(
@@ -110,7 +71,6 @@ def _make_three_type_backlog(deferred_dir: Path) -> int:
 
 
 def _all_files(deferred_dir: Path) -> set[Path]:
-    """Snapshot every file under the backlog dir, recursively."""
     return {p for p in deferred_dir.rglob("*") if p.is_file()}
 
 
@@ -123,20 +83,15 @@ def _surfaces(tmp_path: Path) -> list[str]:
 
 
 def _spawn_dead_pid() -> int:
-    """Spawn a Python child that exits immediately; return its (now-dead) pid."""
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
     return proc.pid
-
-
-# ---- enumeration + dry-run -------------------------------------------------
 
 
 def test_enumerate_includes_all_three_types(tmp_path):
     deferred_dir = tmp_path / "deferred-captures"
     _make_three_type_backlog(deferred_dir)
 
-    # Decoys that must NOT be enumerated.
     _write_backlog_file(
         deferred_dir / "live.live.jsonl", "sess-live", ["live decoy line should be skipped"]
     )
@@ -158,7 +113,6 @@ def test_enumerate_includes_all_three_types(tmp_path):
     assert "live.live.jsonl" not in names
     assert "plain.processing-99999.jsonl" not in names
 
-    # Deterministic ordering.
     assert enumerate_backlog(deferred_dir) == files
 
 
@@ -183,9 +137,6 @@ def test_dry_run_mutates_nothing_and_reports_counts(tmp_path, monkeypatch):
     assert result["batches"], "batch plan must be present in dry-run"
     assert result["total_bytes"] > 0
     assert make_tmp_store(tmp_path).active_records_count() == 0
-
-
-# ---- real-run zero-loss, idempotency, byte-bound, AES-fence ----------------
 
 
 def test_real_run_drains_all_three_types_zero_loss(tmp_path, monkeypatch):
@@ -217,8 +168,6 @@ def test_reconciliation_authority_agrees(tmp_path, monkeypatch):
     deferred_dir = tmp_path / "deferred-captures"
     _make_three_type_backlog(deferred_dir)
 
-    # A header-only file and an empty file contribute exactly 0 events to both
-    # the parent's denominator and the children's re-count.
     _write_backlog_file(deferred_dir / "headeronly.jsonl", "sess-empty", [])
     (deferred_dir / "blank.jsonl").write_text("")
 
@@ -236,7 +185,6 @@ def test_reconciliation_authority_agrees(tmp_path, monkeypatch):
 
 
 def test_quarantine_files_are_consumed(tmp_path, monkeypatch):
-    """Regression guard: the stranded ``.quarantine/`` sink must be drained."""
     deferred_dir = tmp_path / "deferred-captures"
     quarantine_dir = deferred_dir / ".quarantine"
     events = _write_backlog_file(
@@ -263,10 +211,6 @@ def test_quarantine_files_are_consumed(tmp_path, monkeypatch):
 
 
 def test_rerun_is_idempotent(tmp_path, monkeypatch):
-    # Idempotency rests on source_uuid: real events always carry it (20/20 live),
-    # so _idem_tag keys on session_id|role|source_uuid. On a re-drain the
-    # pre-embed idem check catches every already-present event and skips it
-    # before embedding, so a re-run neither double-inserts nor re-reinforces.
     deferred_dir = tmp_path / "deferred-captures"
     total_events = _make_three_type_backlog(deferred_dir)
 
@@ -281,8 +225,6 @@ def test_rerun_is_idempotent(tmp_path, monkeypatch):
     assert first["inserted"] == total_events
     count_after_first = make_tmp_store(tmp_path).active_records_count()
 
-    # Re-synthesize the identical backlog: same session_id + same deterministic
-    # source_uuid per (session_id, index).
     _make_three_type_backlog(deferred_dir)
 
     second = run_deferred_drain(
@@ -302,7 +244,6 @@ def test_batches_are_byte_bounded(tmp_path):
     deferred_dir = tmp_path / "deferred-captures"
     deferred_dir.mkdir(parents=True, exist_ok=True)
 
-    # Ten small files of a few KB each.
     sizes = []
     for n in range(10):
         text = f"bytebound token {n} " + ("padding word " * 200)
@@ -310,7 +251,6 @@ def test_batches_are_byte_bounded(tmp_path):
         _write_backlog_file(path, f"sess-bb-{n}", [text])
         sizes.append(path.stat().st_size)
 
-    # One file deliberately larger than batch_bytes (its own over-budget batch).
     big_text = "bytebound big " + ("padding word " * 4000)
     big = deferred_dir / "big.jsonl"
     _write_backlog_file(big, "sess-bb-big", [big_text])
@@ -326,16 +266,11 @@ def test_batches_are_byte_bounded(tmp_path):
         if len(batch) > 1:
             assert sum(p.stat().st_size for p in batch) <= batch_bytes
 
-    # The over-budget file is allowed as its own single-file batch.
     assert any(len(b) == 1 and b[0] == big for b in batches)
 
-    # Every enumerated file appears in exactly one batch.
     flat = [p for b in batches for p in b]
     assert sorted(flat, key=str) == sorted(files, key=str)
     assert len(flat) == len(set(flat))
-
-
-# ---- process isolation, two-writer refusal, AES-fence, dead-PID ------------
 
 
 def test_large_corpus_spawns_distinct_child_processes(tmp_path, monkeypatch):
@@ -352,7 +287,6 @@ def test_large_corpus_spawns_distinct_child_processes(tmp_path, monkeypatch):
     set_tmp_env(monkeypatch, tmp_path)
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path / "hippo"))
 
-    # Tiny batch_bytes => the plan cuts the corpus into several batches.
     batch_bytes = max(sizes) * 2
     result = run_deferred_drain(
         deferred_dir=deferred_dir,
@@ -377,7 +311,6 @@ def test_live_daemon_forces_refusal_without_force(tmp_path, monkeypatch):
     import iai_mcp.deferred_drain as dd
     from iai_mcp.cli._maintenance import cmd_deferred_drain
 
-    # A live daemon is detected.
     monkeypatch.setattr(dpu, "_read_live_daemon_pid", lambda: 12345)
 
     called = {"spawned": False}
@@ -400,7 +333,6 @@ def test_live_daemon_forces_refusal_without_force(tmp_path, monkeypatch):
     assert rc != 0
     assert called["spawned"] is False, "no child must spawn under live-daemon refusal"
 
-    # --force bypasses the refusal and relies on the store flock.
     def _stub_ok(**kwargs):
         return {
             "dry_run": False,
@@ -425,7 +357,6 @@ def test_live_daemon_forces_refusal_without_force(tmp_path, monkeypatch):
 
 
 def test_child_constructs_own_store_key_not_passed_as_value():
-    """Structural guard: the AES key never crosses the spawn pipe."""
     import iai_mcp.deferred_drain_worker as w
 
     src = inspect.getsource(w)
@@ -436,10 +367,6 @@ def test_child_constructs_own_store_key_not_passed_as_value():
     for forbidden in ("crypto_key", "aes_key", ".crypto.key", "key_bytes"):
         assert forbidden not in src, f"key material must not appear in the worker: {forbidden}"
 
-    # The heavy imports live inside the worker body; the only module-level
-    # import is `from __future__ import annotations`. Parse with AST so prose in
-    # the module docstring (which mentions the word "import") is not mistaken for
-    # a real import statement.
     tree = ast.parse(src)
     module_imports = [
         node for node in tree.body
@@ -478,19 +405,7 @@ def test_stale_processing_marker_unlocked_preflight(tmp_path, monkeypatch):
     assert "strandedzzz" in " ".join(_surfaces(tmp_path))
 
 
-# ---- pre-embed idem skip for already-present records -----------------------
-
-
 def test_pre_embed_skip_does_not_embed_duplicate(tmp_path, monkeypatch):
-    """An already-present event is skipped before embedding; only the new one embeds.
-
-    Crash-rotation backlogs are >99% duplicates of records already in the store.
-    The per-event loop must catch those by idem-tag and skip them BEFORE the
-    expensive embed, both to save the work and to avoid re-reinforcing each
-    duplicate. This drains a backlog holding one already-stored event plus one
-    genuinely-new event and asserts the embedder is invoked for the new text but
-    never for the duplicate's text.
-    """
     import iai_mcp.embed as embed_mod
     from iai_mcp.deferred_drain_worker import _drain_files
 
@@ -503,8 +418,6 @@ def test_pre_embed_skip_does_not_embed_duplicate(tmp_path, monkeypatch):
     ts = "2026-01-01T00:00:00+00:00"
     dup_uuid = f"{session_id}-0"
 
-    # Seed the store with the duplicate via the same path the worker uses, so its
-    # idem-tag is exactly the tag the pre-check will recompute.
     from iai_mcp.capture import capture_turn
 
     seed = capture_turn(
@@ -519,8 +432,6 @@ def test_pre_embed_skip_does_not_embed_duplicate(tmp_path, monkeypatch):
     )
     assert seed["status"] == "inserted"
 
-    # Wrap the real embedder so every embedded surface is recorded and embedding
-    # the duplicate's text is an outright failure.
     real_factory = embed_mod.embedder_for_store
     embedded: list[str] = []
 
@@ -562,6 +473,5 @@ def test_pre_embed_skip_does_not_embed_duplicate(tmp_path, monkeypatch):
         == tally["events_seen"]
     )
 
-    # The new text was embedded exactly once; the duplicate's text never was.
     assert any(new_text in t for t in embedded)
     assert not any(dup_text in t for t in embedded)

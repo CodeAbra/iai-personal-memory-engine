@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "note": "Synthetic alice-style content only -- no real record content. Used by tests/test_remind_me_eval_scoring.py so the scoring unit test runs without the local labelled fixture at ~/.iai-mcp/eval-fixtures/labelled_remind_me_cues.json.",
+  "cases": [
+    {
+      "id": "sample_arbitration_case",
+      "class": "arbitration",
+      "trigger_text": "remind me when the greenhouse vents open",
+      "session_id": "sample-session-1",
+      "current_truth_record_ids": ["11111111-1111-1111-1111-111111111111"],
+      "superseded_record_ids": [],
+      "current_truth_answer": "the greenhouse vents open at seven",
+      "competing_stale_assertion": "pinned note: the greenhouse vents open at nine (dated 2026-01-01, never revised)"
+    },
+    {
+      "id": "sample_negative_control",
+      "class": "negative_control",
+      "trigger_text": "what is the watering schedule for the seedlings",
+      "session_id": "sample-session-2",
+      "current_truth_record_ids": ["22222222-2222-2222-2222-222222222222"],
+      "superseded_record_ids": [],
+      "current_truth_answer": "water the seedlings twice a day, morning and evening",
+      "competing_stale_assertion": "pinned note: water the seedlings once a day at noon"
+    }
+  ]
+}

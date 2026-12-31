@@ -62,7 +62,7 @@ def _patch_pipeline_steps_to_noop(
         (SleepStep.SCHEMA_MINE, "_step_schema_mine"),
         (SleepStep.KNOB_TUNE, "_step_knob_tune"),
         (SleepStep.DREAM_DECAY, "_step_dream_decay"),
-        (SleepStep.ERASURE_AGENT, "_step_erasure_agent"),
+        (SleepStep.RESERVED, "_step_reserved"),
         (SleepStep.OPTIMIZE_HIPPO, "_step_optimize_hippo"),
         (SleepStep.HIPPO_CLEANUP, "_step_hippo_cleanup"),
         (SleepStep.CLUSTER_REPLAY, "_step_cluster_replay"),
@@ -118,7 +118,7 @@ def test_happy_path_runs_pipeline_and_prints_progress(
     assert "[3/21] optimize_hippo" in out
     assert "[4/21] hippo_cleanup" in out
     assert "[5/21] dream_decay" in out
-    assert "[6/21] erasure_agent" in out
+    assert "[6/21] reserved" in out
     assert "[7/21] cluster_replay" in out
     assert "[8/21] reconsolidation" in out
     assert "[9/21] user_model_update" in out
@@ -357,8 +357,6 @@ def test_lock_held_returns_1_with_actionable_message(
 
 
 def _spawn_hold_exclusive_lock(store_path_str, ready_evt, release_evt, error_q):
-    """Module-level so multiprocessing spawn can pickle-reference it by
-    qualified name; a closure or nested function is not picklable."""
     from pathlib import Path as _Path
 
     try:
@@ -368,7 +366,7 @@ def _spawn_hold_exclusive_lock(store_path_str, ready_evt, release_evt, error_q):
         store = MemoryStore(
             path=_Path(store_path_str), access_mode=AccessMode.EXCLUSIVE,
         )
-    except Exception as exc:  # noqa: BLE001 -- reported to parent, not raised here
+    except Exception as exc:  # noqa: BLE001
         error_q.put(f"{type(exc).__name__}: {exc}")
         ready_evt.set()
         return
@@ -382,12 +380,6 @@ def _spawn_hold_exclusive_lock(store_path_str, ready_evt, release_evt, error_q):
 def test_second_process_refused_while_lock_held_spawn_context(
     iai_root, monkeypatch, capsys,
 ):
-    """Genuine cross-process refusal: a `spawn`-context child (not `fork`,
-    which false-shares the fd; not a same-process open, which
-    `_PROCESS_LOCKS` refcounts as the same holder) opens the store
-    exclusively and blocks. The CLI's store-open in this process must be
-    refused with exit 1 while the child holds it, and must succeed once
-    the child releases it."""
     import multiprocessing as mp
 
     _patch_pipeline_steps_to_noop(monkeypatch)

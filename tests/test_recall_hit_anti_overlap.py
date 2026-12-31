@@ -1,7 +1,3 @@
-"""A record must never be BOTH a hit and an anti-hit: with fewer than
-k_hits+k_anti survivors the head/tail windows of the same candidate list
-overlap, and a top memory would be served as a low-similarity anti-hit —
-anti_hits carry the same contractual weight as hits."""
 from __future__ import annotations
 
 from datetime import datetime, timezone

@@ -1,17 +1,3 @@
-"""Semantic minting must work from the real connective graph.
-
-Guards the three failure modes that froze the semantic tier:
-
-1. Starvation — clustering over cross-record hebbian edges alone yields zero
-   clusters on a store whose hebbian edges are canonical self-loops only; the
-   builder must cluster over every connective edge kind (pattern-separation
-   seeds included).
-2. Re-mint loops — an unchanged cluster must NOT be re-summarized every cycle;
-   a cluster is re-minted only after it regrows past the coverage ratio.
-3. Silent wake path — co-recalled records must gain pairwise hebbian edges
-   (bounded), otherwise the connective graph never reflects co-activation.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -86,8 +72,6 @@ def _semantic_summaries(store) -> list[MemoryRecord]:
 
 
 def test_psep_only_graph_mints_summaries(tmp_path):
-    """A store with ZERO cross-record hebbian edges (self-loops only, the live
-    failure mode) must still mint one summary per seed-linked cluster."""
     from iai_mcp.sleep import _process_cluster_summaries
     from iai_mcp.store import MemoryStore
 
@@ -228,8 +212,6 @@ def test_coactivation_kill_switch_and_bounds(tmp_path, monkeypatch):
 
 
 def test_tombstoned_summary_does_not_block_reminting(tmp_path):
-    """A summary that was later tombstoned must stop counting as coverage —
-    otherwise its cluster is never re-minted after the summary dies."""
     from datetime import datetime, timezone
 
     from iai_mcp.sleep import _process_cluster_summaries
@@ -252,8 +234,6 @@ def test_tombstoned_summary_does_not_block_reminting(tmp_path):
 
 
 def test_coactivation_defers_through_reinforce_queue(tmp_path):
-    """With the queue live, the recall path must not write edges inline —
-    the pairs land only when the background worker drains."""
     from iai_mcp.retrieve import potentiate_coactivation
     from iai_mcp.store import EDGES_TABLE, MemoryStore
     from iai_mcp.store._buffers import flush_edge_buffer
@@ -276,8 +256,6 @@ def test_coactivation_defers_through_reinforce_queue(tmp_path):
 
 
 def test_oversize_cluster_stamped_but_not_summarized(tmp_path, monkeypatch):
-    """A cluster past the summary-size cap keeps its community identity but
-    must not become a mega-summary."""
     import iai_mcp.sleep as sleep_mod
     from iai_mcp.sleep import _process_cluster_summaries
     from iai_mcp.store import MemoryStore

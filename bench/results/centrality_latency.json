@@ -1,0 +1,21 @@
+{
+  "benchmark": "centrality_latency",
+  "iai_mcp_version": "3.3.1",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "generated_at_utc": "2026-12-30T22:49:02.747849+00:00",
+  "iterations": 30,
+  "results": [
+    {
+      "n_nodes": 5000,
+      "n_edges": 10000,
+      "p50_ms": 507.38,
+      "p95_ms": 551.1
+    },
+    {
+      "n_nodes": 10000,
+      "n_edges": 20000,
+      "p50_ms": 1721.96,
+      "p95_ms": 2231.19
+    }
+  ]
+}

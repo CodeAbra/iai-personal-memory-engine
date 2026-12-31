@@ -1,5 +1,3 @@
-//! Typed errors that map to Python exceptions via PyO3.
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]

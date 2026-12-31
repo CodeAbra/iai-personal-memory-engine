@@ -1,9 +1,3 @@
-"""Regression coverage for the capture-transcript flush guarantee.
-
-`cmd_capture_transcript`'s default path must flush/close the store on every
-return path (success and exception unwind) so every reported insert is
-actually durable, not just buffered in the process that reported it.
-"""
 from __future__ import annotations
 
 import argparse
@@ -41,11 +35,6 @@ def iai_home(tmp_path, monkeypatch):
 
 
 def _make_transcript(path: Path, n_turns: int = _N_TURNS) -> Path:
-    """Write a JSONL transcript with n_turns alternating user/assistant turns.
-
-    Each turn gets a distinct UUID and distinct text so every turn inserts,
-    with no pattern-separation dedup between turns.
-    """
     transcript_path = path / "transcript.jsonl"
     lines = []
     base_ts = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -68,7 +57,6 @@ def _make_transcript(path: Path, n_turns: int = _N_TURNS) -> Path:
 
 
 def _count_episodic_records(store) -> int:
-    """Return the number of active episodic records in the store."""
     with store.db._conn_lock:
         row = store.db._conn.execute(
             "SELECT COUNT(*) FROM records"
@@ -88,7 +76,6 @@ def _make_args(transcript_path: Path) -> argparse.Namespace:
 
 
 def test_capture_transcript_persists_all_reported_inserts(iai_home, tmp_path):
-    """Every insert cmd_capture_transcript reports must survive process return."""
     from iai_mcp.cli._capture import cmd_capture_transcript
     from iai_mcp.store import MemoryStore
 
@@ -116,7 +103,6 @@ def test_capture_transcript_persists_all_reported_inserts(iai_home, tmp_path):
 
 
 def test_capture_transcript_flushes_on_exception(iai_home, tmp_path, monkeypatch):
-    """Already-buffered turns must survive an in-flight failure after insert."""
     from iai_mcp.cli import _capture as _capture_mod
     from iai_mcp.store import MemoryStore
 

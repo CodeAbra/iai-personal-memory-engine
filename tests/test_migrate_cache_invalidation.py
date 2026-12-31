@@ -1,20 +1,3 @@
-"""Regression: migrate-time stale runtime_graph_cache invalidation.
-
-migrate_sqlite_to_lilli must delete a destination-root runtime_graph_cache.json
-whose corpus fingerprint (payload_record_count) drifts too far from the
-migrated store's ACTIVE record count -- fingerprint-checked, up front, never
-lazy. A cache within drift tolerance is left byte-untouched. A corrupt/
-unreadable cache is deleted defensively. A store with no cache at all still
-recalls correctly via the ANN-only community-gate degrade (no false
-negatives from the deletion).
-
-Hermetic: tmp HOME + tmp store + a synthetic passphrase, single process, no
-xdist. Both storage-driver env settings are exercised (the migrate target is
-lilli by nature; the module itself must import and run cleanly under either
-driver env setting since a caller could have LILLI_STORAGE_DRIVER set from a
-prior step).
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -29,11 +12,6 @@ import numpy as np
 import pytest
 
 from iai_mcp.migrate import MigrateReport, migrate_sqlite_to_lilli
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 def _make_record(i: int, vec: list[float], *, created_at: datetime):
@@ -68,7 +46,6 @@ def _build_source_store(
     monkeypatch: pytest.MonkeyPatch,
     n_records: int,
 ) -> tuple[str, list[float]]:
-    """Build a synthetic stdlib source store; return (brain.sqlite3 path, record-0 vec)."""
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
     monkeypatch.setenv("IAI_MCP_STORE", str(root))
 
@@ -93,14 +70,6 @@ def _build_source_store(
 
 
 def _write_raw_cache(dst_root: Path, *, payload_record_count) -> None:
-    """Write a minimal encrypted runtime_graph_cache.json at dst_root.
-
-    Bypasses the full ``_cache_key`` gate (which requires an exact windowed
-    edges/pending/embed_dim match) -- the invalidation helper under test only
-    ever reads the compact ``payload_record_count`` field via
-    ``_load_and_decrypt_cache``, exactly like this fixture does, so this is
-    the correct minimal shape to exercise the fingerprint check in isolation.
-    """
     from iai_mcp import runtime_graph_cache
     from iai_mcp.crypto import CryptoKey, encrypt_field
 
@@ -129,8 +98,6 @@ def _write_corrupt_cache(dst_root: Path) -> None:
     from iai_mcp import runtime_graph_cache
 
     cache_path = dst_root / runtime_graph_cache.CACHE_FILENAME
-    # Not encrypted (no iai:enc:v1: prefix) -- is_encrypted() returns False,
-    # so _load_and_decrypt_cache returns None: unreadable-by-construction.
     cache_path.write_text("not a valid cache payload", encoding="utf-8")
 
 
@@ -161,13 +128,7 @@ def _migrate(
     return dst_root, src_root, report, first_vec
 
 
-# ---------------------------------------------------------------------------
-# Group 1: mismatch branch -- deleted, reason=drift
-# ---------------------------------------------------------------------------
-
-
 def test_mismatch_cache_deleted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """A cache whose fingerprint is wildly off vs. the migrated corpus is deleted."""
     from iai_mcp import runtime_graph_cache
 
     dst_root, _src_root, report, _first_vec = _migrate(
@@ -178,17 +139,11 @@ def test_mismatch_cache_deleted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     )
 
     cache_path = dst_root / runtime_graph_cache.CACHE_FILENAME
-    # The pre-warm step (which runs after invalidation) writes its OWN fresh
-    # cache, so the file may exist again by the time migrate returns -- what
-    # matters is that the invalidation step itself reported a drift-deletion,
-    # not merely "file absent at the very end".
     assert report.cache_deleted is True, (
         f"expected the stale (38631 vs ~30) cache to be deleted; "
         f"got cache_deleted={report.cache_deleted}, reason={report.cache_invalidation_reason}"
     )
     assert report.cache_invalidation_reason == "drift"
-    # Regardless of the later pre-warm, a cache now on disk (if any) must
-    # reflect the migrated corpus, never the stale 38631 fingerprint.
     if cache_path.exists():
         results = _read_raw_payload_count(dst_root)
         assert results != 38631
@@ -206,13 +161,7 @@ def _read_raw_payload_count(dst_root: Path):
     return data.get("payload_record_count")
 
 
-# ---------------------------------------------------------------------------
-# Group 2: match branch -- untouched, sha256 pre == post
-# ---------------------------------------------------------------------------
-
-
 def test_matching_cache_left_untouched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """A cache whose fingerprint matches the migrated corpus is left byte-identical."""
     n_records = 30
     captured_hash: dict[str, str] = {}
 
@@ -232,21 +181,9 @@ def test_matching_cache_left_untouched(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert report.cache_invalidation_reason == "within_tolerance"
 
-    # NOTE: the pre-warm step that runs AFTER invalidation overwrites the
-    # cache file unconditionally with its own fresh build -- so this test
-    # asserts on the INVALIDATION STEP'S reported outcome (verified above),
-    # not on the final on-disk bytes, which the pre-warm legitimately changes
-    # as an independent, later step. The invalidation step itself is proven
-    # not to have touched the file by checking cache_deleted is False.
-
-
 def test_matching_cache_untouched_when_prewarm_disabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """With no records to embed (degenerate corpus skip) the pre-warm bails out
-    before writing, isolating the invalidation step's byte-untouched guarantee
-    all the way to the final on-disk file.
-    """
     from iai_mcp.migrate import _to_lilli as to_lilli_mod
 
     n_records = 30
@@ -256,8 +193,6 @@ def test_matching_cache_untouched_when_prewarm_disabled(
         _write_raw_cache(root, payload_record_count=n_records)
         captured_hash["sha256"] = _sha256(root / "runtime_graph_cache.json")
 
-    # Force the pre-warm step to no-op (simulate its degenerate-corpus skip)
-    # so only the invalidation step under test can touch the cache file.
     monkeypatch.setattr(
         to_lilli_mod,
         "_prewarm_graph_cache",
@@ -281,15 +216,9 @@ def test_matching_cache_untouched_when_prewarm_disabled(
     )
 
 
-# ---------------------------------------------------------------------------
-# Group 3: corrupt branch -- deleted, migrate still succeeds
-# ---------------------------------------------------------------------------
-
-
 def test_corrupt_cache_deleted_migrate_succeeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """An unreadable/corrupt cache is deleted defensively; migrate still succeeds."""
     dst_root, _src_root, report, _first_vec = _migrate(
         tmp_path,
         monkeypatch,
@@ -299,35 +228,19 @@ def test_corrupt_cache_deleted_migrate_succeeds(
 
     assert report.cache_deleted is True
     assert report.cache_invalidation_reason == "unreadable"
-    # Migrate itself completed and copied rows -- corruption of the sidecar
-    # cache file must never abort the row copy.
     assert report.rows_copied.get("records", 0) == 25
-
-
-# ---------------------------------------------------------------------------
-# Group 4: no-cache recall smoke -- ANN-only degrade, hits > 0
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver_env", [None, "lilli"])
 def test_no_cache_recall_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver_env
 ):
-    """A migrated store with NO runtime_graph_cache.json still recalls with hits > 0.
-
-    Proves deletion cannot cause false negatives: the community gate degrades
-    gracefully to ANN-only when the cache is absent (semantic_recall.py's
-    ANN-only fallback / runtime_graph_cache.py's cold_degrade path).
-    """
     from iai_mcp import runtime_graph_cache
     from iai_mcp.store import MemoryStore
 
     dst_root, _src_root, _report, first_vec = _migrate(tmp_path, monkeypatch, n_records=20)
 
     cache_path = dst_root / runtime_graph_cache.CACHE_FILENAME
-    # Force the no-cache condition regardless of whether pre-warm wrote one --
-    # this test isolates SC-2 (recall correctness with an absent cache), not
-    # the invalidation step itself.
     cache_path.unlink(missing_ok=True)
     assert not cache_path.exists()
 
@@ -339,10 +252,6 @@ def test_no_cache_recall_smoke(
 
     store = MemoryStore(dst_root)
     try:
-        # Query with the EXACT vector used for record 0 at insert time -- a
-        # deterministic ANN self-match, independent of any embedder model, so
-        # this test isolates the recall-path/cache-absence behavior (SC-2)
-        # rather than embedding-quality.
         hits = store.query_similar(first_vec, k=5)
         assert len(hits) > 0, (
             "expected hits > 0 from the ANN-only degrade path with no "
@@ -352,21 +261,13 @@ def test_no_cache_recall_smoke(
         store.db.close()
 
 
-# ---------------------------------------------------------------------------
-# Group 5: boundary -- exact edge behavior matches _within_drift_tolerance
-# ---------------------------------------------------------------------------
-
-
 def test_boundary_within_tolerance_minus_one_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """cached_count exactly at the tolerance boundary is within tolerance (kept)."""
     from iai_mcp.retrieve import _drift_tolerance, _within_drift_tolerance
 
     n_records = 30
     tolerance = _drift_tolerance(n_records)
-    # cached_count chosen so |records_count - cached_count| == tolerance (edge
-    # is inclusive per _within_drift_tolerance's <=).
     boundary_cached_count = n_records + tolerance
     assert _within_drift_tolerance(boundary_cached_count, n_records) is True
 
@@ -387,7 +288,6 @@ def test_boundary_within_tolerance_minus_one_kept(
 def test_boundary_tolerance_plus_one_deleted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """cached_count one past the tolerance boundary is over tolerance (deleted)."""
     from iai_mcp.retrieve import _drift_tolerance, _within_drift_tolerance
 
     n_records = 30

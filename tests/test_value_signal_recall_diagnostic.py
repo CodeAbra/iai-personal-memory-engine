@@ -1,24 +1,3 @@
-"""Diagnostic: attempts to construct a genuine pre-fix loss for knowledge
-against register-matched chatter on the `memory_recall` / served-order
-surface, under real embeddings, with salience left at whatever the real
-capture path actually produces -- never hand-set.
-
-Two legs, both measurement-first (no fabricated tie, no forced assertion on
-an outcome that was not observed):
-
-  (a) per-pair reporting -- iterates every calibrated pair from the shipped
-      knowledge-vs-chatter harness and reports each pair's served-recall
-      state individually, not just the single locked pair the shipped
-      fixture reports.
-  (b) constructed probe -- attempts to find a near-tied-cosine knowledge/
-      chatter pair (real embeddings, real capture path) and records the
-      served-order outcome, or records honestly that no near-tie could be
-      constructed within the candidate budget.
-
-A run that collects zero pairs or constructs nothing is INCONCLUSIVE, not a
-refutation -- this repo's rule is to suspect the fixture before declaring a
-symptom absent.
-"""
 from __future__ import annotations
 
 import tempfile
@@ -45,19 +24,11 @@ pytestmark = pytest.mark.bench
 _DIAGNOSTIC_EVIDENCE: "dict[str, dict]" = {}
 
 
-# --- Leg (a): per-pair reporting over the shipped calibration -------------
-
 _NOT_MEASURED_SHAPES = ("admission-window", "no-register-tension")
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_per_pair_recall_surface_state_before_any_change(driver, capsys):
-    """Reports EVERY calibrated pair's served-recall outcome, not just the
-    single locked[0] pair the shipped fixture reports -- a full per-pair
-    picture of the current recall/served-order surface. A pair whose shape
-    is admission-window or no-register-tension never reached the recall
-    dispatch call in the shared harness, so its recall state is reported as
-    "not measured", never conflated with a genuine miss."""
     calib = _get_calibration(driver)
     assert calib.attempts, (
         f"[{driver}] diagnostic collected zero pairs -- this is INCONCLUSIVE, "
@@ -95,21 +66,12 @@ def test_per_pair_recall_surface_state_before_any_change(driver, capsys):
             )
 
 
-# --- Leg (b): constructed near-tied-cosine probe, real capture path -------
-
-# A near tie, not an exact one -- an exact cosine tie is not constructible
-# under real embeddings without monkeypatching the vectors, which this
-# diagnostic must never do.
 _NEAR_TIE_EPSILON = 0.02
 
 _SESSION_KNOWLEDGE = "value-signal-diagnostic-knowledge"
 _SESSION_CHATTER = "value-signal-diagnostic-chatter"
 _SESSION_QUERY = "value-signal-diagnostic-query"
 
-# Register-matched, entity-repeating chatter (unlike the shipped harness's
-# small-talk chatter, which never mentions the entity) -- deliberately
-# topically closer to the knowledge text, to raise the odds of a near-tied
-# cosine rather than the floor-drop shape the shipped small-talk pairs hit.
 _NEAR_TIE_CANDIDATES = [
     {
         "pair_id": "value-diag-01-crestline-batch",
@@ -239,7 +201,7 @@ def _run_near_tie_candidate(store: MemoryStore, candidate: dict) -> _NearTieAtte
     chatter_rec = store.get(chatter_id)
     assert knowledge_rec.salience_level == "unflagged", (
         f"[{candidate['pair_id']}] knowledge must start unflagged (real capture "
-        "path, nothing hand-set) for this to be a genuine pre-backfill probe"
+        "path, nothing hand-set) for this to be a real pre-backfill probe"
     )
     assert chatter_rec.salience_level == "unflagged", (
         f"[{candidate['pair_id']}] chatter must start unflagged"
@@ -260,12 +222,6 @@ def _run_near_tie_candidate(store: MemoryStore, candidate: dict) -> _NearTieAtte
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_constructed_near_tie_probe_records_pre_backfill_outcome(driver, capsys):
-    """Attempts to construct a near-tied-cosine knowledge/chatter pair under
-    real embeddings, salience left at its real (unflagged) pre-backfill
-    state -- never hand-set. Measurement only: records whether knowledge
-    loses to chatter in served recall order when a near-tie is found; if no
-    near-tie constructs within the candidate budget, records that outcome
-    honestly rather than asserting a result never observed."""
     mp = pytest.MonkeyPatch()
     try:
         _select_driver(driver, mp)

@@ -1,9 +1,3 @@
-"""End-to-end session-event capture producer tests: the shipped hook
-script -> `iai-tools capture` -> `capture_event` -> `query_events` chain,
-plus the hook's fail-safe contract (missing/failing/timed-out CLI,
-malformed stdin, missing lifecycle argument never blocks a host turn).
-"""
-
 from __future__ import annotations
 
 import json
@@ -24,10 +18,6 @@ pytestmark_skip_win = pytest.mark.skipif(sys.platform.startswith("win"), reason=
 
 
 def _real_iai_tools_cli() -> str:
-    """Resolves the editable-install `iai-tools` console script next to the
-    current interpreter -- the same convention the installer's own
-    `_resolve_iai_tools_cli_path` uses.
-    """
     candidate = Path(sys.executable).parent / "iai-tools"
     if not candidate.is_file():
         pytest.skip(f"iai-tools console script not found at {candidate}; run: pip install -e .")
@@ -154,11 +144,6 @@ def test_bash_git_status_is_not_misbucketed_as_error(tmp_path, monkeypatch):
         "tool_name": "Bash",
         "tool_input": {"command": "git status", "description": "check working tree state"},
         "tool_response": {
-            # Deliberately includes an "error"-shaped substring in an
-            # otherwise clean, successful command's own output (e.g. an
-            # untracked file literally named this) -- proves the
-            # translation never forwards raw command output into the
-            # classifier's error-substring check.
             "stdout": "On branch main\n?? error.log\nnothing to commit, working tree clean",
             "stderr": "",
             "interrupted": False,
@@ -232,9 +217,6 @@ def test_hook_exits_zero_on_timeout(tmp_path):
 
 @pytestmark_skip_win
 def test_hook_never_writes_the_cli_path_cache(tmp_path):
-    """The cache under `~/.iai-mcp/.tools-cli-path` is populated only by the
-    installer -- this hook must resolve via PATH/candidates without ever
-    writing to it (writes belong only under the tools session root)."""
     home = tmp_path / "home"
     home.mkdir()
     (home / ".iai-mcp").mkdir()
@@ -276,12 +258,6 @@ def test_hook_exits_zero_on_missing_lifecycle_argument(tmp_path):
     assert proc.stdout == ""
 
 
-# --- Full category coverage across both lifecycles ----------------------
-
-# Every classifier category not already exercised above, driven through
-# the same `iai-tools capture` entry point the shipped hook shells to.
-# `error` is reached via the host's structural `interrupted` flag, not a
-# substring match on ordinary command output -- see `_translate_hook_payload`.
 _REMAINING_CATEGORY_PAYLOADS = [
     (
         "PostToolUse",
@@ -295,7 +271,7 @@ _REMAINING_CATEGORY_PAYLOADS = [
     ),
     (
         "PostToolUse",
-        {"tool_name": "Skill", "tool_input": {"skill": "i-have-adhd"}},
+        {"tool_name": "Skill", "tool_input": {"skill": "release-notes"}},
         "skill",
     ),
     (
@@ -375,9 +351,6 @@ def test_malformed_stdin_via_cli_is_a_no_op(tmp_path):
     assert not (store_root / "sessions").exists()
 
 
-# --- Conservative cross-session query (explicit id list only) ----------
-
-
 def test_query_events_multi_returns_union_and_excludes_unnamed_session(tmp_path):
     from iai_mcp.tools import session as session_mod
 
@@ -440,7 +413,6 @@ def test_session_search_cli_also_session_returns_union(tmp_path):
     found_sessions = {json.loads(line)["session_id"] for line in lines}
     assert found_sessions == {session_a, session_b}
 
-    # single-id path is unchanged: still one line, same session.
     proc_single = subprocess.run(
         [sys.executable, "-m", "iai_mcp.tools_cli", "session-search", session_a],
         cwd=str(REPO),
@@ -456,14 +428,6 @@ def test_session_search_cli_also_session_returns_union(tmp_path):
 
 
 def test_public_clean_guard_no_forbidden_tokens_in_producer_surface(tmp_path):
-    """Scans every file this plan touches for shipped-surface tokens that
-    must never appear in public-repo-clean source: the disabled
-    third-party search tool's name, developer home paths, the
-    maintainer's proper name, and planning/requirement code patterns.
-    """
-    # Built from parts rather than written as literals, so this guard's own
-    # source never itself trips the repo-wide public-clean commit scan it
-    # is written to enforce.
     forbidden_literal_tokens = ("context" + "-mode",)
     forbidden_code_pattern = re.compile(
         r"\b(?:SCAP-\d+|Phase \d+\.\d+|Plan \d+-\d+|D-\d+|Wave \d+)\b"

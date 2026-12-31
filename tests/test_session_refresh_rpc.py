@@ -91,9 +91,6 @@ def test_not_stale_returns_empty(iai_home):
     assert result["rendered"] == ""
 
 def _seed_dense_fixture(store) -> None:
-    """Populate a corpus dense enough that the full session-start brief
-    clears DELTA_MAX_TOKENS, so the token-ceiling assertions measure the
-    real per-turn payload rather than an emptily-passing brief."""
     from datetime import datetime, timezone
     from uuid import uuid4
     from iai_mcp.core import _seed_l0_identity
@@ -253,28 +250,28 @@ def test_emit_free(iai_home):
         "expected 0 (emit-free path required)"
     )
 
-def test_sc4_drain_before_read(iai_home):
+def test_drain_before_read(iai_home):
     from iai_mcp.session import max_record_created_at
     from iai_mcp.core import dispatch
 
     store = _open_store()
     old_watermark = max_record_created_at(store) or "2000-01-01T00:00:00+00:00"
 
-    unique_text = "alice SC4 deferred unique content for drain-before-read assertion test"
-    _write_drainable_deferred(iai_home, "sc4-test-session", unique_text)
+    unique_text = "alice deferred unique content for drain-before-read assertion test"
+    _write_drainable_deferred(iai_home, "drain-test-session", unique_text)
 
     assert not any(
-        "SC4 deferred unique content" in (r.literal_surface or "")
+        "alice deferred unique content" in (r.literal_surface or "")
         for r in store.all_records()
     ), "Entry must be absent from store before drain runs"
 
     result = dispatch(store, "session_refresh_if_stale", {
         "watermark": old_watermark,
-        "session_id": "sc4-test-session",
+        "session_id": "drain-test-session",
     })
 
     assert any(
-        "SC4 deferred unique content" in (r.literal_surface or "")
+        "alice deferred unique content" in (r.literal_surface or "")
         for r in store.all_records()
     ), "Entry must be present in store after drain-before-read RPC"
 
@@ -285,7 +282,7 @@ def test_sc4_drain_before_read(iai_home):
     )
     assert result["new_max_ts"] == post_max
 
-def test_sc5_global_store_cross_cwd(iai_home):
+def test_global_store_cross_cwd(iai_home):
     import os
 
     dir_a = iai_home / "project_a"
@@ -299,7 +296,7 @@ def test_sc5_global_store_cross_cwd(iai_home):
         store_a = _open_store()
         result = _insert_record(
             store_a,
-            "alice project-b work: unique cross-cwd test record for SC5 global store assertion"
+            "alice project-b work: unique cross-cwd test record for global store assertion"
         )
         assert result.get("status") in ("inserted", "reinforced"), (
             f"Insert failed: {result}"
@@ -310,11 +307,11 @@ def test_sc5_global_store_cross_cwd(iai_home):
         all_records = store_b.all_records()
         texts = [r.literal_surface for r in all_records]
         found = any(
-            "SC5 global store" in t or "cross-cwd test record" in t
+            "global store assertion" in t or "cross-cwd test record" in t
             for t in texts
         )
         assert found, (
-            "SC5 FAIL: record inserted under dir_a not found under dir_b. "
+            "record inserted under dir_a not found under dir_b. "
             f"Store root must be HOME-based, not cwd-based. "
             f"Records found: {[t[:60] for t in texts]}"
         )
@@ -445,8 +442,6 @@ def test_caught_up_is_false_while_another_drain_holds_the_spool(iai_home):
         "alice HELDLOCK distinct turn still waiting in a rotated spool file",
     )
 
-    # A concurrent promoter (the wake sweep) owns the deferred drain: the RPC
-    # skips its own pass, so nothing may tell the caller it is caught up.
     assert capture_mod._DRAIN_SINGLE_FLIGHT_LOCK.acquire(blocking=False)
     try:
         held = dispatch(store, "session_refresh_if_stale", {

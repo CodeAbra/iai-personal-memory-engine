@@ -1,17 +1,3 @@
-"""Every field a tool's outputSchema declares must actually be served.
-
-A field that lives in the schema but never in the response is a silent
-contract breach no host can detect. This suite parses the outputSchema
-of every hot tool out of tools.ts and dispatches a real call for each,
-asserting both directions:
-
-  * every declared top-level property is present in the response;
-  * every served top-level key is either declared or an underscore-
-    prefixed private field.
-
-Scope: top-level property NAMES on the happy path — value types and
-nested shapes are not checked here.
-"""
 from __future__ import annotations
 
 import re
@@ -56,7 +42,6 @@ def _balance_braces(text: str, start_idx: int) -> int:
 
 
 def _top_level_keys(obj_text: str) -> set[str]:
-    """Keys at depth 1 of a TS object literal `{...}`."""
     keys: set[str] = set()
     depth = 0
     in_str: str | None = None
@@ -98,7 +83,6 @@ def declared_output_fields() -> dict[str, set[str]]:
         schema = schema[:_balance_braces(schema, 0)]
         props_at = schema.find("properties: {")
         if props_at < 0:
-            # An open object declares no field contract to hold the wire to.
             continue
         props = schema[props_at + len("properties: "):]
         props = props[:_balance_braces(props, 0)]
@@ -107,12 +91,6 @@ def declared_output_fields() -> dict[str, set[str]]:
 
 
 def _independent_property_bearing_outputschema_count(text: str) -> int:
-    """Count tool entries whose outputSchema declares a properties block.
-
-    Trivially independent of declared_output_fields(): a plain indentation
-    window scan, no brace balancing, no regex. Exists to catch a silently
-    broken sophisticated parser that returns a near-empty result.
-    """
     count = 0
     lines = text.splitlines()
     i = 0
@@ -190,7 +168,7 @@ def _params_for(tool: str, store: MemoryStore, recs: list[MemoryRecord]) -> dict
             "cue_embedding": cue_vec,
         },
         "memory_capture": {
-            "text": "a fresh parity capture about hosting rates",
+            "text": "a fresh parity capture about tide tables",
             "session_id": "parity",
         },
         "memory_consolidate": {"session_id": "parity"},

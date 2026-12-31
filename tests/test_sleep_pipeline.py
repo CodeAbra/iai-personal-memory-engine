@@ -69,8 +69,8 @@ def _patch_steps_to_noop(
         pipeline, "_step_dream_decay", _make_step(SleepStep.DREAM_DECAY),
     )
     monkeypatch.setattr(
-        pipeline, "_step_erasure_agent",
-        _make_step(SleepStep.ERASURE_AGENT),
+        pipeline, "_step_reserved",
+        _make_step(SleepStep.RESERVED),
     )
     monkeypatch.setattr(
         pipeline, "_step_optimize_hippo", _make_step(SleepStep.OPTIMIZE_HIPPO),
@@ -154,7 +154,7 @@ def test_pipeline_runs_9_steps_in_order(
         SleepStep.OPTIMIZE_HIPPO,
         SleepStep.HIPPO_CLEANUP,
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -203,7 +203,7 @@ def test_pipeline_emits_started_and_completed_events(
         s.name for s in (
             SleepStep.SCHEMA_MINE, SleepStep.KNOB_TUNE,
             SleepStep.OPTIMIZE_HIPPO, SleepStep.HIPPO_CLEANUP,
-            SleepStep.DREAM_DECAY, SleepStep.ERASURE_AGENT,
+            SleepStep.DREAM_DECAY, SleepStep.RESERVED,
             SleepStep.CLUSTER_REPLAY,
             SleepStep.RECONSOLIDATION,
             SleepStep.USER_MODEL_UPDATE,
@@ -245,7 +245,7 @@ def test_pipeline_resume_from_step_N(
         SleepStep.OPTIMIZE_HIPPO,
         SleepStep.HIPPO_CLEANUP,
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -286,7 +286,7 @@ def test_pipeline_resume_after_cycle_complete_treated_as_fresh(
         SleepStep.OPTIMIZE_HIPPO,
         SleepStep.HIPPO_CLEANUP,
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -316,7 +316,7 @@ def _patch_step_to_raise(
         SleepStep.SCHEMA_MINE: "_step_schema_mine",
         SleepStep.KNOB_TUNE: "_step_knob_tune",
         SleepStep.DREAM_DECAY: "_step_dream_decay",
-        SleepStep.ERASURE_AGENT: "_step_erasure_agent",
+        SleepStep.RESERVED: "_step_reserved",
         SleepStep.OPTIMIZE_HIPPO: "_step_optimize_hippo",
         SleepStep.HIPPO_CLEANUP: "_step_hippo_cleanup",
         SleepStep.CLUSTER_REPLAY: "_step_cluster_replay",
@@ -448,7 +448,7 @@ def test_pipeline_quarantine_auto_recovery_after_ttl(
     assert calls == [
         SleepStep.SCHEMA_MINE, SleepStep.KNOB_TUNE,
         SleepStep.OPTIMIZE_HIPPO, SleepStep.HIPPO_CLEANUP,
-        SleepStep.DREAM_DECAY, SleepStep.ERASURE_AGENT,
+        SleepStep.DREAM_DECAY, SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -571,10 +571,6 @@ def test_check_interrupt_captures_active_exception(
     state_path: Path,
     caplog: pytest.LogCaptureFixture,
 ):
-    """When _check_interrupt fires while an exception is live in its caller's
-    frame, the persisted `last_error` must include `caused_by=ExcType: repr`
-    so future triage has actionable context. The bare string-only format
-    (the bug Issue #17-A surfaces) makes every deferred report opaque."""
     import logging
     caplog.set_level(logging.WARNING, logger="iai_mcp.lilli.cycle.sleep_pipeline")
     try:
@@ -605,8 +601,6 @@ def test_check_interrupt_no_exception_still_records_deferred(
     pipeline: SleepPipeline,
     state_path: Path,
 ):
-    """Symmetric case: when no exception is active, the persisted last_error
-    keeps the bare `deferred:step=X:chunk_idx=Y` shape (backwards compatible)."""
     result = pipeline._check_interrupt(
         SleepStep.SCHEMA_MINE, chunk_idx=0, interrupt_check=lambda: True,
     )
@@ -633,7 +627,7 @@ def test_pipeline_resumes_after_deferral(
     pipeline.run()
     assert calls == [
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -746,20 +740,18 @@ def test_pipeline_resume_after_cycle_complete_wraps_to_schema_mine(
 
     assert calls[0] == SleepStep.SCHEMA_MINE
 
-def test_pipeline_failed_erasure_agent_resumes_at_erasure_agent(
+def test_pipeline_failed_cluster_replay_resumes_at_cluster_replay(
     pipeline: SleepPipeline,
     monkeypatch: pytest.MonkeyPatch,
     state_path: Path,
 ):
-    _patch_step_to_raise(pipeline, monkeypatch, SleepStep.ERASURE_AGENT)
+    _patch_step_to_raise(pipeline, monkeypatch, SleepStep.CLUSTER_REPLAY)
     pipeline.run()
 
     record = load_state(state_path)
     progress = record["sleep_cycle_progress"]
     assert progress is not None
-    assert progress["last_completed_index"] == SleepPipeline._STEP_ORDER.index(
-        SleepStep.DREAM_DECAY,
-    )
+    assert progress["last_completed_index"] == 5
 
     pipeline.run()
     record_after = load_state(state_path)
@@ -767,21 +759,21 @@ def test_pipeline_failed_erasure_agent_resumes_at_erasure_agent(
     assert progress_after is not None
     assert progress_after["attempt"] == 2
 
-def test_pipeline_three_strike_quarantine_on_erasure_agent(
+def test_pipeline_three_strike_quarantine_on_cluster_replay(
     pipeline: SleepPipeline,
     monkeypatch: pytest.MonkeyPatch,
     state_path: Path,
 ):
-    _patch_step_to_raise(pipeline, monkeypatch, SleepStep.ERASURE_AGENT)
+    _patch_step_to_raise(pipeline, monkeypatch, SleepStep.CLUSTER_REPLAY)
     pipeline.run()
     pipeline.run()
     result = pipeline.run()
 
     assert result["quarantine_triggered"] is True
-    assert result["failed_step"] == SleepStep.ERASURE_AGENT
+    assert result["failed_step"] == SleepStep.CLUSTER_REPLAY
     record = load_state(state_path)
     assert record["quarantine"] is not None
-    assert "ERASURE_AGENT" in record["quarantine"]["reason"]
+    assert "CLUSTER_REPLAY" in record["quarantine"]["reason"]
 
 def test_pipeline_legacy_last_completed_step_field_migrated(
     pipeline: SleepPipeline,
@@ -803,7 +795,7 @@ def test_pipeline_legacy_last_completed_step_field_migrated(
     assert calls == [
         SleepStep.HIPPO_CLEANUP,
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -830,7 +822,7 @@ def test_pipeline_legacy_last_completed_step_field_migrated(
         SleepStep.OPTIMIZE_HIPPO,
         SleepStep.HIPPO_CLEANUP,
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -871,7 +863,7 @@ def test_pipeline_legacy_last_completed_step_zero_starts_fresh(
         SleepStep.OPTIMIZE_HIPPO,
         SleepStep.HIPPO_CLEANUP,
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -920,9 +912,6 @@ def test_proc_mine_legacy_int_value_resumes(
     monkeypatch: pytest.MonkeyPatch,
     state_path: Path,
 ):
-    # The WAL resume shim keys on the persisted int VALUE, not the enum
-    # member name — a state minted by an older binary must still land on
-    # PROC_MINE and continue through every step appended after it.
     record = default_state()
     record["sleep_cycle_progress"] = {
         "last_completed_step": SleepStep.RECONSOLIDATION_VALENCE.value,

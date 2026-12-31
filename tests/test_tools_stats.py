@@ -1,5 +1,3 @@
-"""Unit coverage for the on-disk stats aggregation glue (`gather_stats`)."""
-
 from __future__ import annotations
 
 import json
@@ -49,9 +47,6 @@ def test_stray_non_segment_file_in_a_lane_root_is_never_counted_as_a_segment(
 
     store_root = tmp_path / "tools"
     index_paths([str(target)], store_root=store_root)
-    # A filesystem marker file (e.g. a stray `.DS_Store`) sitting next to the
-    # real segment file must not inflate the count -- the allowlist is by
-    # segment-file suffix, not by excluding the manifest name.
     (store_root / ".DS_Store").write_text("not a segment")
 
     stats = gather_stats(
@@ -115,7 +110,6 @@ def test_executor_reports_run_count_from_artifact_subdirectories(tmp_path: Path)
     artifacts_root = tmp_path / "artifacts"
     (artifacts_root / "aaaa-1111-01").mkdir(parents=True)
     (artifacts_root / "bbbb-2222-02").mkdir(parents=True)
-    # A stray file sitting alongside the run directories must not count as a run.
     (artifacts_root / "not-a-run.txt").write_text("stray")
 
     stats = gather_stats(

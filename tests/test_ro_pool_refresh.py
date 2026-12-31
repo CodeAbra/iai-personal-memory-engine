@@ -1,15 +1,3 @@
-"""In-place snapshot refresh of pooled RO readers.
-
-A stale pooled reader used to pay a whole-connection teardown + reopen (and
-the reopened connection's lazy index rebuilds) after EVERY committed write —
-including the reinforcement write recall itself issues, so each recall made
-the next one cold. The borrow path now re-arms the connection in place via
-the engine's read-only snapshot refresh; the close+reopen survives only as
-the fallback for adapters without a refresh (stdlib driver) or a refresh
-that errors.
-
-Every store here lives under ``tmp_path`` — never a real or prod store.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -68,8 +56,6 @@ def _count_records(conn) -> int:
 
 
 def _prefill(pool) -> None:
-    # Converge the pool to capacity so later borrows never trigger the
-    # one-slot-per-borrow lazy growth that would look like a reopen.
     for _ in range(int(getattr(pool, "_size", 4)) + 1):
         with pool.borrow():
             pass

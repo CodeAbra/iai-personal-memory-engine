@@ -13,42 +13,25 @@ logger = logging.getLogger(__name__)
 
 SOCKET_PATH: Path = Path.home() / ".iai-mcp" / ".daemon.sock"
 
-# ---------------------------------------------------------------------------
-# Foreground-activity beacon
-# ---------------------------------------------------------------------------
-# A foreground read (a live recall serving a user) and background ingestion
-# (the deferred-capture drain, other maintenance loops) contend for the same
-# shared writer connection and the GIL. The beacon gives background loops a
-# cheap way to yield: the recall path stamps it at dispatch, and a polite
-# background loop pauses between work items while the stamp is fresh. Purely
-# advisory — a loop that never checks it is merely impolite, never wrong —
-# and every waiter bounds its total pause so background work always completes
-# even under a continuous stream of foreground reads (fail-open).
 
 _foreground_last_touch: float = 0.0
 _foreground_inflight: int = 0
 _foreground_touch_lock = threading.Lock()
 
-#: How long after the last foreground stamp the beacon still reads "active"
-#: when no in-flight marker is held (a stamp-only caller).
 FOREGROUND_RECENT_WINDOW_S = 0.75
 
-#: Ceiling on how long a stuck in-flight marker can hold the beacon active: a
-#: read that failed to clear its marker (a crashed thread) must not silence
-#: background work forever. Past this age since the last stamp, the beacon
-#: reads quiet regardless of the in-flight count.
+# Ceiling on how long a stuck in-flight marker can hold the beacon active: a read that failed to
+# clear its marker (a crashed thread) must not silence background work forever.
 FOREGROUND_INFLIGHT_CEILING_S = 30.0
 
 
 def foreground_touch() -> None:
-    """Stamp the beacon: a foreground read is being served right now."""
     global _foreground_last_touch  # noqa: PLW0603
     with _foreground_touch_lock:
         _foreground_last_touch = time.monotonic()
 
 
 def foreground_begin() -> None:
-    """Mark a foreground read in flight (paired with `foreground_end`)."""
     global _foreground_inflight, _foreground_last_touch  # noqa: PLW0603
     with _foreground_touch_lock:
         _foreground_inflight += 1
@@ -56,7 +39,6 @@ def foreground_begin() -> None:
 
 
 def foreground_end() -> None:
-    """Clear one in-flight foreground marker. Never goes below zero."""
     global _foreground_inflight  # noqa: PLW0603
     with _foreground_touch_lock:
         if _foreground_inflight > 0:
@@ -64,8 +46,6 @@ def foreground_end() -> None:
 
 
 def foreground_recent(window_s: float = FOREGROUND_RECENT_WINDOW_S) -> bool:
-    """True while a foreground read is in flight (bounded by the stuck-marker
-    ceiling) or one was stamped within the last `window_s`."""
     with _foreground_touch_lock:
         last = _foreground_last_touch
         inflight = _foreground_inflight
@@ -78,12 +58,6 @@ def foreground_recent(window_s: float = FOREGROUND_RECENT_WINDOW_S) -> bool:
 
 
 def foreground_backoff(max_wait_s: float = 2.0, step_s: float = 0.05) -> None:
-    """Pause while the beacon is fresh, up to `max_wait_s` total.
-
-    For background loops between work items: yields the GIL and the shared
-    connection to in-flight foreground reads. Returns as soon as the beacon
-    goes quiet or the bound is reached — never an indefinite stall.
-    """
     waited = 0.0
     while waited < max_wait_s and foreground_recent():
         time.sleep(step_s)
@@ -91,8 +65,6 @@ def foreground_backoff(max_wait_s: float = 2.0, step_s: float = 0.05) -> None:
 
 
 def cleanup_stale_socket(path: Path | None = None) -> None:
-    # Resolved at call time -- see directive_cache.write_directives_cache for
-    # why a bound default would ignore a monkeypatched SOCKET_PATH.
     if path is None:
         path = SOCKET_PATH
     try:
@@ -153,14 +125,6 @@ def _validate_socket_message(req: dict) -> tuple[bool, str | None]:
 
 
 def _status_embed_identity(store: Any) -> "dict | None":
-    """runtime-vs-stored vector identity, computed ONCE at daemon boot.
-
-    The status handler serves this from the daemon's state dict — never
-    inline: the status path is the liveness watchdog's signal, and this
-    computation takes _conn_lock, which a consolidating writer can hold
-    for seconds. `match` is True on an unstamped store — protection
-    begins at the first stamp.
-    """
     try:
         from iai_mcp.embed import (
             EMBED_IDENTITY_META_KEY,
@@ -185,13 +149,10 @@ def _status_embed_identity(store: Any) -> "dict | None":
             "stored": stored_id,
             "match": stored_id is None or stored_id == runtime_id,
         }
-    except Exception as exc:  # noqa: BLE001 -- status must never fail on this
+    except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)[:160]}
 
 
-#: Per-process cache of cue embeddings on the recall path. A hit returns the
-#: exact vector a fresh embed produced (byte-identical); bounded and reset on
-#: process restart, never persisted.
 _CUE_EMBED_VEC_CAP: int = 256
 _cue_embed_vecs: "dict[str, list[float]]" = {}
 
@@ -223,10 +184,6 @@ async def _dispatch_socket_request(
     from iai_mcp import __version__ as pkg_version
     from iai_mcp.daemon_state import update_state
 
-    # Handlers mutate the daemon's shared in-memory `state` for coherent
-    # same-process reads, but persistence goes through update_state with a
-    # targeted mutator: a whole-dict save of the long-held shared dict
-    # erases every key another writer persisted since daemon boot.
     def _persist(*keys: str) -> None:
         def _apply(d: dict) -> None:
             for k in keys:
@@ -276,10 +233,6 @@ async def _dispatch_socket_request(
                 if isinstance(state.get("wake_spool_sweep"), dict)
                 else None
             ),
-            # Coerced to None unless it is a plain dict: a wrong-typed value
-            # (a stray coroutine from a broken boot wire) would make
-            # json.dumps fail OUTSIDE the dispatcher's guard and take every
-            # status reply down with it.
             "embed_identity": (
                 state.get("embed_identity")
                 if isinstance(state.get("embed_identity"), dict)
@@ -306,7 +259,7 @@ async def _dispatch_socket_request(
         }
         try:
             await asyncio.to_thread(_persist, "user_sleep_request")
-        except Exception as exc:  # noqa: BLE001 -- socket must never crash daemon
+        except Exception as exc:  # noqa: BLE001
             return {"ok": False, "reason": "state_write_failed", "error": str(exc)[:200]}
         return {"ok": True, "state": "TRANSITIONING"}
 
@@ -363,8 +316,6 @@ async def _dispatch_socket_request(
         def _persist_session_open(d: dict) -> None:
             d["last_session_open"] = state["last_session_open"]
             d["hippea_cascade_request"] = state["hippea_cascade_request"]
-            # Merge only this session's entry: the on-disk map may hold
-            # prunes/consumes this process has not observed.
             fresh_ft = d.get("first_turn_pending")
             if not isinstance(fresh_ft, dict):
                 fresh_ft = {}
@@ -384,9 +335,6 @@ async def _dispatch_socket_request(
             _cue_embed_vecs.clear()
         try:
             from iai_mcp.embed import embed_query as _embed_query, embedder_for_store
-            # embedder_for_store runs the store-embedder identity guard on
-            # every call, cache hit or miss — a cached vector must never
-            # bypass it.
             embedder = embedder_for_store(store)
             if cache_on:
                 cached = _cue_embed_vecs.get(cue)
@@ -406,7 +354,7 @@ async def _dispatch_socket_request(
                     _cue_embed_vecs.clear()
                 _cue_embed_vecs[cue] = list(vec)
             return {"ok": True, "embedding": list(vec)}
-        except Exception as exc:  # noqa: BLE001 -- embedder not ready / cold
+        except Exception as exc:  # noqa: BLE001
             return {"ok": False, "reason": "daemon_not_ready", "error": str(exc)[:200]}
 
     return {
@@ -424,8 +372,6 @@ async def serve_control_socket(
     dispatcher: Callable[[dict], Awaitable[dict]] | None = None,
     socket_path: Path | None = None,
 ) -> None:
-    # Resolved at call time -- see directive_cache.write_directives_cache for
-    # why a bound default would ignore a monkeypatched SOCKET_PATH.
     if socket_path is None:
         socket_path = SOCKET_PATH
     cleanup_stale_socket(socket_path)
@@ -458,7 +404,7 @@ async def serve_control_socket(
                     resp = await dispatcher(req)
                 else:
                     resp = await _dispatch_socket_request(req, store, state)
-            except Exception as exc:  # noqa: BLE001 -- socket must never crash daemon
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("socket_dispatch_error", extra={"err": str(exc)[:200]})
                 resp = {"error": str(exc)}
             writer.write((json.dumps(resp) + "\n").encode("utf-8"))
@@ -467,7 +413,7 @@ async def serve_control_socket(
             try:
                 writer.close()
                 await writer.wait_closed()
-            except (OSError, ConnectionError):  # noqa: BLE001 -- cleanup is best-effort
+            except (OSError, ConnectionError):  # noqa: BLE001
                 pass
 
     from iai_mcp._ipc import IS_WINDOWS, start_ipc_server

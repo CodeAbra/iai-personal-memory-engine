@@ -35,8 +35,6 @@ function fakeSpawnCapturingNoCall(capturedArgv: string[][]): typeof SpawnFn {
   return fn as unknown as typeof SpawnFn;
 }
 
-// Simulates the shared body's non-zero-exit rejection (the same shape a
-// real unqualified git-log/git-blame/git-diff CLI call produces on stderr).
 function fakeSpawnRejecting(capturedArgv: string[][], stderrMessage: string, exitCode = 1): typeof SpawnFn {
   const fn = (_cmd: string, argv: readonly string[]) => {
     capturedArgv.push([...argv]);

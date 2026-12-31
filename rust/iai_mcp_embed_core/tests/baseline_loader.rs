@@ -1,19 +1,7 @@
-//! Minimal NPY format reader for float32 little-endian C-order arrays.
-//!
-//! Test-only helper module. Used by `numeric_parity.rs` to load the frozen
-//! baseline `vectors.npy` without requiring a runtime `numpy` Python dep.
-//!
-//! Supports NPY v1.0 and v2.0 headers (header_len = u16 / u32 little-endian).
-//! Asserts `dtype == '<f4'` and `fortran_order == False`.
-
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Load a float32 little-endian, C-order .npy file into a flat `Vec<f32>`.
-///
-/// Returns `(data, shape)` where `data.len() == shape.iter().product()`.
-/// Errors on header parse failure or dtype mismatch.
 pub fn load_npy_f32<P: AsRef<Path>>(path: P) -> io::Result<(Vec<f32>, Vec<usize>)> {
     // nosemgrep
     let bytes = fs::read(path.as_ref())?;
@@ -56,7 +44,6 @@ pub fn load_npy_f32<P: AsRef<Path>>(path: P) -> io::Result<(Vec<f32>, Vec<usize>
     let header = std::str::from_utf8(&bytes[header_start..header_start + header_len])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    // dtype must be little-endian float32 (numpy descr '<f4')
     if !(header.contains("'<f4'") || header.contains("'descr': '<f4'")) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -70,7 +57,6 @@ pub fn load_npy_f32<P: AsRef<Path>>(path: P) -> io::Result<(Vec<f32>, Vec<usize>
         ));
     }
 
-    // Parse 'shape': (N, M, ...)
     let shape_start = header
         .find("'shape':")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no shape key in header"))?;

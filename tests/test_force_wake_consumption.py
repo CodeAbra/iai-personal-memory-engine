@@ -57,9 +57,6 @@ def test_no_pending_request_is_a_noop(state_file):
 
 
 def test_s2_blocked_wake_stays_pending(state_file):
-    """When the S2 oscillation guard refuses the wake, the request must NOT
-    be marked honored — reporting success for a refused wake is the control
-    lying; the next tick retries after the min-interval clears."""
     from iai_mcp.daemon import _consume_force_wake
     from iai_mcp.s2_coordinator import S2OscillationBlocked
 

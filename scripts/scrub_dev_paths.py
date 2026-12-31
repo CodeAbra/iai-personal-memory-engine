@@ -1,23 +1,3 @@
-"""Lint: reject developer home paths in production source.
-
-Production source under `src/iai_mcp/` and `mcp-wrapper/src/` must not
-contain a literal user home path — `/Users/<name>/` (macOS) or
-`/home/<name>/` (Linux). A hardcoded home path leaks a maintainer or
-contributor identity into the shipped surface and always indicates a
-config value that should come from `Path.home()` or the environment.
-
-Out of scope by construction (not under SCAN_ROOTS): tests/, docs/,
-bench/, .planning/, mcp-wrapper/test/, repo-root files. Fixtures and
-harnesses may legitimately carry example paths.
-
-Modes:
-    default         Walk SCAN_ROOTS; report all hits.
-    --check-staged  Scan only files in `git diff --cached --name-only`
-                    (pre-commit hook mode).
-
-Output: `path:line: <pattern>: <line_content>` to stderr.
-Exit: 0 clean, 1 on any violation. Stdlib only.
-"""
 from __future__ import annotations
 
 import argparse
@@ -29,22 +9,14 @@ from pathlib import Path
 SCAN_ROOTS: tuple[str, ...] = ("src/iai_mcp", "mcp-wrapper/src")
 SCAN_SUFFIXES: tuple[str, ...] = (".py", ".ts")
 
-# A home-path segment: /Users/<name>/ or /home/<name>/ where <name> is a
-# plausible account name (no separators, no whitespace, no quotes). The
-# trailing slash keeps bare protocol mentions ("the /Users API") clean.
 _HOME_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/")
 
 
 def find_home_paths(line: str) -> list[str]:
-    """Return home-path matches in `line` (empty = clean)."""
     return _HOME_PATH_RE.findall(line)
 
 
 def scan_file(path: Path) -> list[tuple[int, str, str]]:
-    """Walk `path` line-by-line; return [(line_no, match, line), ...].
-
-    File-read errors (binary file, broken UTF-8) skip the file silently.
-    """
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):

@@ -1,12 +1,3 @@
-"""Claude Cowork (desktop local-agent mode) integration commands.
-
-Code sessions run against the shared ~/.claude configuration home, served
-by the capture-hooks command. Cowork and other local sessions are served by
-a background sweep of the conversation transcripts the app already writes
-to disk: `cowork install` sets up a scheduled process that reads new
-content on an interval and hands it to the memory system.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -32,9 +23,6 @@ _UUIDISH = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
 )
 
-# Same restricted set the hook scripts enforce on session ids before using
-# them in a filesystem path (iai-mcp-turn-capture.sh); every id crossing the
-# Desktop-record / receipt-log boundary is re-validated against it here.
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
@@ -57,21 +45,11 @@ def _cowork_session_roots() -> list[Path]:
     return [p / "local-agent-mode-sessions" for p in _claude_app_support_roots()]
 
 
-# ============================================================================
-# The background sweeper: a scheduled process, not a task inside the memory
-# daemon. Its only job is to invoke the transcript-sweep producer on an
-# interval -- the interval itself lives nowhere but the rendered unit below,
-# so there is exactly one authority for the cadence.
-# ============================================================================
-
 SWEEPER_LAUNCHD_LABEL = "com.iai-mcp.transcript-sweep"
 SWEEPER_SYSTEMD_SERVICE_NAME = "iai-mcp-transcript-sweep.service"
 SWEEPER_SYSTEMD_TIMER_NAME = "iai-mcp-transcript-sweep.timer"
 SWEEPER_ENABLED_FLAG_NAME = ".cowork-sweep-enabled"
 
-# Seconds between sweeps. Lives only in the rendered unit text below -- no
-# environment variable governs it, so a running unit's own file is always
-# the single source of truth for how often it fires.
 _SWEEPER_INTERVAL_SEC = 120
 
 
@@ -80,10 +58,6 @@ def _sweeper_enabled_flag_path(home: Path) -> Path:
 
 
 def _sweeper_unit_paths(home: Path) -> dict:
-    """Platform-correct unit file location(s) and identifying label(s) for
-    the background sweeper. ``kind`` is ``None`` on a platform with no
-    supported scheduler -- callers must decline cleanly rather than write
-    anything."""
     if sys.platform == "darwin":
         return {
             "kind": "launchd",
@@ -102,8 +76,6 @@ def _sweeper_unit_paths(home: Path) -> dict:
     return {"kind": None}
 
 
-# Shared with cmd_cowork_status so a no-scheduler platform never gets
-# routed into a command that declines for the same reason.
 _NO_SCHEDULER_MESSAGE = (
     "no supported background scheduler on this platform "
     "(need launchd on macOS or a systemd user session on Linux) -- "
@@ -113,8 +85,6 @@ _NO_SCHEDULER_MESSAGE = (
 
 
 def _sweeper_unit_targets(paths: dict) -> dict:
-    """Every on-disk file `paths` describes, keyed by role -- the set
-    install writes and uninstall removes, so the two can never drift."""
     if paths.get("kind") == "launchd":
         return {"unit": paths["unit"]}
     if paths.get("kind") == "systemd":
@@ -192,9 +162,6 @@ def _render_sweeper_systemd_timer() -> str:
 
 
 def _render_sweeper_unit(home: Path) -> dict:
-    """The unit's text, keyed the same way `_sweeper_unit_targets` keys its
-    file paths -- a launchd plist on macOS, a systemd service plus timer on
-    Linux, empty on an unsupported platform."""
     paths = _sweeper_unit_paths(home)
     if paths["kind"] == "launchd":
         return {"unit": _render_sweeper_launchd_plist(home)}
@@ -207,8 +174,6 @@ def _render_sweeper_unit(home: Path) -> dict:
 
 
 def _write_sweeper_unit(home: Path, paths: dict) -> bool:
-    """Write the rendered unit file(s) atomically. Returns True when every
-    target already existed before this call -- an idempotent re-install."""
     targets = _sweeper_unit_targets(paths)
     rendered = _render_sweeper_unit(home)
     already_present = bool(targets) and all(t.exists() for t in targets.values())
@@ -226,12 +191,6 @@ def _write_sweeper_unit(home: Path, paths: dict) -> bool:
 
 
 def _issue_sweeper_load(paths: dict) -> None:
-    """Load the just-written sweeper unit through the platform scheduler.
-
-    A thin process boundary -- tests monkeypatch this whole function rather
-    than mocking individual subprocess calls, keeping the unit-render tests
-    free of scheduler plumbing.
-    """
     if paths.get("kind") == "launchd":
         uid = os.getuid()
         target = paths["unit"]
@@ -258,9 +217,7 @@ def _issue_sweeper_load(paths: dict) -> None:
 
 
 def _issue_sweeper_unload(paths: dict) -> None:
-    """Unload the sweeper unit through the platform scheduler. Every
-    failure mode -- the unit already gone, the scheduler binary absent --
-    is swallowed here; uninstall must never abort on this step."""
+    """Every failure mode -- the unit already gone, the scheduler binary absent -- is swallowed here; uninstall must never abort on this step."""
     if paths.get("kind") == "launchd":
         uid = os.getuid()
         target = paths.get("unit")
@@ -339,7 +296,7 @@ def _parse_iso_datetime(value: object) -> datetime | None:
 @dataclass(frozen=True)
 class DesktopSession:
     id: str
-    kind: str  # "code" or "agent"
+    kind: str
     cwd: str | None
     last_activity: datetime | None
 
@@ -372,11 +329,6 @@ def _iter_local_json_files(user_dir: Path) -> list[Path]:
 
 def _session_from_record(data: dict) -> DesktopSession | None:
     kind = "agent" if "sessionType" in data else "code"
-    # The id a transcript-sweep receipt carries is the CLI-facing session id
-    # (the ".jsonl" filename stem). Desktop's own "sessionId" field can carry
-    # a "local_" prefix that never matches that stem, on both session shapes
-    # -- "cliSessionId" is the field that agrees with it whenever Desktop
-    # records one, so it is preferred regardless of kind.
     cli_id = data.get("cliSessionId")
     if isinstance(cli_id, str) and _SAFE_ID.match(cli_id):
         raw_id = cli_id
@@ -395,12 +347,6 @@ def _session_from_record(data: dict) -> DesktopSession | None:
 
 
 def _read_desktop_sessions(roots) -> list[DesktopSession]:
-    """Read-only cross-reference to Desktop's own session records.
-
-    Returns an empty list rather than raising for a missing root, an
-    unreadable or malformed record, or a directory where a file was
-    expected; every id is validated before it is returned.
-    """
     sessions: list[DesktopSession] = []
     for base in roots:
         for session_root in (base / "claude-code-sessions", base / "local-agent-mode-sessions"):
@@ -434,11 +380,6 @@ class HookReceipt:
 
 
 def _read_hook_receipts(iai_home: Path, *, days: int) -> list[HookReceipt]:
-    """Read-only scan of the daily hook-receipt logs under the iai home.
-
-    Returns an empty list rather than raising for a missing log directory;
-    an unparseable or truncated line is skipped, never raised on.
-    """
     logs_dir = iai_home / "logs"
     if not logs_dir.is_dir():
         return []
@@ -505,19 +446,8 @@ TIER_ACTIVE = "ACTIVE"
 TIER_STAGED = "STAGED"
 TIER_NOT_INSTALLED = "NOT_INSTALLED"
 
-# Absorbs clock skew between a hook's log line and Desktop's own
-# lastActivityAt; not env-overridable -- a widenable tolerance is a
-# tolerance that can be widened until any receipt matches any session. A
-# receipt written by the nightly sleep-pipeline backstop, rather than the
-# awake courier, lands hours after lastActivityAt and will not fall inside
-# this window -- a backstop-only capture reports STAGED, not ACTIVE, until
-# the awake courier or another session refreshes the receipt. This
-# understates capture rather than overstating it.
 _ACTIVITY_WINDOW_TOLERANCE = timedelta(minutes=10)
 
-# The channel a transcript-sweep receipt line's own channel= field carries
-# (iai_mcp.transcript_sweep._RECEIPT_CHANNEL) -- the settled capture
-# mechanism for local Cowork and other local-agent sessions.
 _AGENT_RECEIPT_CHANNEL = "transcript-sweep"
 _AGENT_CHANNEL_LABEL = "transcript-sweep"
 
@@ -537,14 +467,6 @@ def _agent_channel_state(
     receipts: list[HookReceipt],
     sessions: list[DesktopSession],
 ) -> AgentChannelState:
-    """Pure function from already-gathered evidence to a verdict.
-
-    No filesystem, clock, or environment access -- every branch here is
-    unit-testable with hand-built evidence. The transcript-sweep channel
-    reads transcript files present on every Desktop build, so no build
-    gates it here; a detected build is carried through only as
-    informational output on the returned state.
-    """
     sessions_by_id = {s.id: s for s in sessions}
     matched: HookReceipt | None = None
     for receipt in receipts:
@@ -572,10 +494,6 @@ def _agent_channel_state(
 
 
 def _strip_marketplace_and_plugin(data: dict, *, marketplace_name: str) -> bool:
-    """Remove one marketplace's registration and every enabled-plugin key
-    that names it, in place. Returns whether anything changed. Every key
-    it does not own -- a foreign marketplace, a foreign plugin -- survives
-    untouched."""
     changed = False
     markets = data.get("extraKnownMarketplaces")
     if isinstance(markets, dict) and marketplace_name in markets:
@@ -590,9 +508,6 @@ def _strip_marketplace_and_plugin(data: dict, *, marketplace_name: str) -> bool:
 
 
 def _patch_cowork_settings(home: Path) -> str:
-    """Strip the legacy directory-marketplace registration an older version
-    wrote into a Cowork home's cowork_settings.json. Removes only keys this
-    tool owns; every foreign key survives byte-identically."""
     settings_path = home / "cowork_settings.json"
     if not settings_path.exists():
         return f"{home}: no cowork_settings.json -- skipped"
@@ -605,9 +520,6 @@ def _patch_cowork_settings(home: Path) -> str:
 
 
 def _seed_cli_path_cache() -> None:
-    # The hook scripts resolve the CLI through this cache before falling back
-    # to a PATH scan; seeding it here makes them work in harnesses that strip
-    # the login PATH (Cowork sessions do).
     try:
         cache = Path.home() / ".iai-mcp" / ".cli-path"
         if cache.exists():
@@ -659,18 +571,11 @@ def cmd_cowork_install(args: argparse.Namespace) -> int:
     return 0
 
 
-# Fixed paths a retired reachability check staged; uninstall still removes
-# and detects them. Nothing in this module writes under these names.
 _RETIRED_CHECK_PLUGIN_NAME = "iai-mcp-cowork-probe"
 _RETIRED_CHECK_LOCAL_MARKETPLACE = "local-desktop-app-uploads"
 
 
 def _remove_retired_channel_artifacts(home: Path) -> list[str]:
-    """Removes every artifact the retired reachability check may have
-    staged under a Cowork home. Fixed-path removal only -- the exact-
-    content restoration machinery that check used retired along with it,
-    so a settings.json entry is stripped by key, never restored from a
-    backup sidecar."""
     messages: list[str] = []
 
     marketplace_dir = (
@@ -706,12 +611,6 @@ def _remove_retired_channel_artifacts(home: Path) -> list[str]:
 
 
 def _detect_retired_channel_hook_mutation(home: Path) -> list[str]:
-    """Warns about, but cannot reverse, the retired reachability check's
-    agent-settings candidate: an in-place ``hooks.SessionStart`` mutation
-    in an agent config's own settings.json. Reversing an unknown hook
-    entry safely would require the exact-content backup/restore machinery
-    that check used, which retired along with it -- so this only detects
-    and reports the condition."""
     agent_dir = home / "agent"
     if not agent_dir.is_dir():
         return []
@@ -750,17 +649,9 @@ def _detect_retired_channel_hook_mutation(home: Path) -> list[str]:
 
 
 def cmd_cowork_uninstall(args: argparse.Namespace) -> int:
-    """Reverses everything any version of this tool ever wrote: the loaded
-    sweeper unit, its unit file, the enablement flag, the legacy directory-
-    marketplace and enabled-plugins entries an older version wrote, and the
-    retired reachability check's own artifacts. One known exception is not
-    reversed but is reported: the retired check's in-place settings.json
-    hook mutation. Every failure is reported, never raised -- this command
-    always reaches its last line."""
     messages: list[str] = []
     home = Path.home()
 
-    # 1) the loaded sweeper unit
     paths = _sweeper_unit_paths(home)
     targets = _sweeper_unit_targets(paths)
     if targets:
@@ -771,7 +662,6 @@ def cmd_cowork_uninstall(args: argparse.Namespace) -> int:
     else:
         messages.append("(unsupported platform) no sweeper unit to unload")
 
-    # 2) the unit file(s) on disk
     for target in targets.values():
         if target.exists():
             try:
@@ -782,7 +672,6 @@ def cmd_cowork_uninstall(args: argparse.Namespace) -> int:
         else:
             messages.append(f"(not present) {target}")
 
-    # 3) the enablement flag
     flag = _sweeper_enabled_flag_path(home)
     if flag.exists():
         try:
@@ -793,16 +682,11 @@ def cmd_cowork_uninstall(args: argparse.Namespace) -> int:
     else:
         messages.append(f"(not present) {flag}")
 
-    # 4) the legacy directory-marketplace and enabled-plugins entries an
-    #    older version wrote, and the retired reachability check's own
-    #    per-home artifacts
     for cowork_home in _discover_cowork_homes():
         messages.append(_patch_cowork_settings(cowork_home))
         messages.extend(_remove_retired_channel_artifacts(cowork_home))
         messages.extend(_detect_retired_channel_hook_mutation(cowork_home))
 
-    # 5) any plugin marketplace tree and the retired reachability check's
-    #    host-side script tree, each removed if still present
     root = _plugin_marketplace_root()
     if root.exists():
         shutil.rmtree(root, ignore_errors=True)
@@ -819,8 +703,6 @@ def cmd_cowork_uninstall(args: argparse.Namespace) -> int:
 
     for m in messages:
         print(m)
-    # The claude_desktop_config.json MCP entry also serves Claude Desktop chat
-    # and Claude Code; removing it belongs to `capture-hooks uninstall`.
     return 0
 
 

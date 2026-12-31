@@ -5,6 +5,83 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.1] - 2026-12-30
+
+### Security
+- Hooks run their Python helpers isolated (`python3 -I -X utf8`). In 3.3.0 and
+  earlier a file such as `json.py` in the project directory was imported and
+  run by the hooks on every message. The Claude Code plugin's hooks carry the
+  same fix. If you installed the hooks with `iai-mcp capture-hooks install`,
+  run it again after updating: the installed copies are not replaced until you
+  do. `PYTHON*` environment variables no longer reach the helpers.
+- The other Python processes the program starts no longer import a module that
+  lies in the project directory: the commands behind the `iai-tools` MCP server,
+  the daemon and repairs that the MCP server starts through `iai-mcp doctor
+  --auto` when no daemon answers, `iai-mcp self-update`, the dependency lookup,
+  and the worker processes for graph building, compaction, draining, store
+  migration and embedding. The dependency lookup does not see packages installed
+  with `pip install --user` or reachable only through `PYTHONPATH`.
+- The session capture, session recall and code index hooks, both MCP servers and
+  the Claude Code plugin's launcher drop empty and relative `PYTHONPATH`
+  entries, which stand for the project directory. Commands run through the
+  `execute` and `batch_execute` tools do not see those entries either: use
+  absolute paths. A command you type yourself still follows your own
+  `PYTHONPATH`.
+- A `.numba_config.yaml` in the project directory can no longer choose where
+  compiled code is loaded from. Set `NUMBA_CACHE_DIR` to move that cache.
+- `iai ask` and the nightly REM step run `claude` in the home directory. Before,
+  `iai ask` typed in a project directory could run the command that directory's
+  `.claude/settings.json` names as `apiKeyHelper`. Relative `PATH` entries are
+  skipped when looking for `claude`.
+
+### Fixed
+- Sleep no longer hides or deletes memories. Before this release the nightly
+  cycle hid memories older than 30 days that had not been recalled for 30 days
+  and had few links, and deleted them 7 days later. The ones it had hidden but
+  not yet deleted come back after the next full sleep cycle, except duplicate
+  copies, ones that cannot be read and ones you marked "let it fade". Update
+  with `iai-mcp self-update`, or run `iai-mcp daemon restart` after
+  `pip install -U iai-pme`: a daemon still running the old version keeps
+  deleting.
+- `iai-mcp daemon configure disable-claude` now also stops the nightly REM
+  insight call. Thanks to @giacomorebecchi (#182, #183).
+- The guides were wrong about the encryption key. `iai-mcp crypto init` writes a
+  random key, never one derived from `IAI_MCP_CRYPTO_PASSPHRASE`, and the
+  passphrase is used only while there is no key file. If you ran it with a
+  passphrase set, back up `~/.iai-mcp/.crypto.key`: the passphrase cannot
+  restore it. The plugin README names the files next to the store that are not
+  encrypted.
+- The source archive on PyPI builds again: files the build needs were missing
+  from it, so `pip install` failed on platforms without a prebuilt wheel.
+- The benchmarks no longer write to your memory. `python -m bench.verbatim`
+  stored its test records there, and some others did the same when
+  `IAI_MCP_STORE` was set. `bench.neural_map` no longer hangs after the first
+  store size.
+- The guides said the nightly call stays within 1% of your daily quota. It is
+  one short call a night with a fixed budget of 10,000 tokens a day.
+
+### Changed
+- Benchmark results are measured again on this release, with flat cosine as the
+  baseline for the retrieval tests ([`BENCHMARKS.md`](BENCHMARKS.md)). The
+  comparison with `all-MiniLM-L6-v2` is gone: that model is not part of the
+  product.
+- The PyPI page describes the product: what it does, how to install it and what
+  leaves your machine.
+- The dashboard's "let it fade" button is now "hide": the memory leaves recall,
+  search, session start and the live state of open chats at once, and "bring
+  back" returns it. Memories you marked "let it fade" that sleep had not hidden
+  yet stay in recall; click "hide" on them. A cluster summary made before the
+  hide can still quote the first 80 characters of the memory, and
+  `iai-mcp bank-recall` all of it. While the reply in its chat is still being
+  written, `iai last` can print the memory, and a daemon restart puts it back
+  into the live state of that chat.
+- Text of replaced or deleted documents (`iai teach`, `iai watch`) stays stored
+  and searchable; sleep no longer removes it.
+
+### Removed
+- The `IAI_MCP_ERASURE_*` and `IAI_MCP_TOMBSTONE_DROP_BATCH_SIZE` settings; they
+  are ignored if still set.
+
 ## [3.3.0] - 2026-10-21
 
 ### Added
@@ -91,7 +168,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command instead of a substring, so a stale or hand-edited entry no longer
   suppresses a correct install.
 - `iai-mcp cowork status` on a platform with no supported scheduler prints the
-  same honest message as the installer instead of suggesting a command that
+  same message as the installer instead of suggesting a command that
   will decline (#119).
 - The runtime graph cache no longer builds a full-corpus embedding copy before
   deciding it exceeds its size cap, and daemon boot routes community detection
@@ -225,7 +302,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file/turn counts and writes nothing.
 - `iai directive list` and `iai directive remove <id>` are new commands: `list`
   shows each live standing directive with a short stable id; `remove` retires
-  one by id (flips the flag, stays searchable, never deleted). A genuine chat
+  one by id (flips the flag, stays searchable, never deleted). A chat
   turn `remove directive: <id>` typed by the user retires a directive the same
   way. `/iai-directive` now covers `list` and `remove`.
 - Session-start now emits an availability marker: `HEALTHY` on a rendered pack,
@@ -517,7 +594,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2x. Every returned candidate is still ranked exactly, the tombstone/
   pending liveness filter is unchanged, and a corpus's own tombstone
   fraction gives comfortable headroom against underfill. On the deepest
-  measured real-corpus cues, the widen previously surfaced load-bearing
+  measured real-corpus cues, the widen previously surfaced relevant
   candidates at ranks up to 1615 of 2000 — inside the new 1800 ceiling —
   but a sufficiently unusual cue could in principle need a candidate ranked
   deeper than 1800 that the pre-bound widen would have surfaced. Set
@@ -583,7 +660,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself. A pattern match with nothing surfaced to correct within the last
   10 minutes queues nothing (recency-bounded), and at most 2 unresolved
   questions are pending per session at once (mirrors the existing curiosity
-  miner's per-session cap), so a chatty phrase cannot crowd out genuine
+  miner's per-session cap), so a chatty phrase cannot crowd out real
   curiosity questions.
 - `memory_capture` and `memory_contradict` accept an
   optional `epistemic_status` argument (`fact` / `estimate` / `hypothesis` /
@@ -1015,7 +1092,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   flush the whole profile. A pinned knob is recorded in the durable blob at
   set time and survives a process restart even if no other write happens
   first.
-- The task-support knob now auto-tunes from genuine
+- The task-support knob now auto-tunes from real
   same-session follow-through: if adjacent suggestions go consistently
   unused it switches to blank recall, and if that later stops fitting, a
   bounded nightly probe (at most once every two weeks) briefly re-shows
@@ -1024,7 +1101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The monotropism-depth knob now auto-tunes per
   topic, keyed by the topic's own human-readable name, from how
   concentrated recall cues are on one topic versus a spread of topics
-  night over night; a genuinely dominant topic's rank gain grows
+  night over night; a dominant topic's rank gain grows
   (bounded, capped well below the level a manual override would need to
   reach), and a topic that stops recurring fades back out. The knob's
   proactive same-topic duplicate check now resolves the same way, so a
@@ -1140,7 +1217,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table (bypassing the normal upsert path) silently appended a second row
   instead of being rejected, on the primary storage engine only — the
   fallback engine already refused it. Both engines now refuse a duplicate
-  identifier the same way, and a routine batch write that hits a genuine
+  identifier the same way, and a routine batch write that hits a real
   duplicate no longer keeps retrying the same batch forever; the offending
   entry is dropped once its content is confirmed already stored, and
   anything else is surfaced loudly rather than assumed safe. Encryption key
@@ -1630,11 +1707,9 @@ hooks and the engine drift apart.
 
 ### Removed
 
-- Nineteen duplicate test modules that shipped under two names at once. Each pair
-  was the same file — one named after the plan that produced it, one named after
-  what it tests — so the suite ran every assertion twice and an update to one copy
-  left the other stale. A new guard fails the suite if a tracked source file name
-  carries a planning code again.
+- Nineteen duplicate test modules. Each pair was the same file under two names, so
+  the suite ran every assertion twice and an update to one copy left the other
+  stale.
 
 ## [2.7.2] — 2026-07-28
 
@@ -1787,7 +1862,7 @@ hooks and the engine drift apart.
   preference. A default install still keeps raw originals on top.
 - **A query worded differently from the stored text can surface its target.**
   The in-tree BM25 lexical index now fuses into recall: when the cue carries a
-  genuinely rare token (IDF-gated, `IAI_MCP_LEX_MIN_IDF`), warm BM25 hits join
+  rare token (IDF-gated, `IAI_MCP_LEX_MIN_IDF`), warm BM25 hits join
   the seed set and earn a bounded rank bonus. `IAI_MCP_LEX_FUSION_OFF=true`
   kills the lane. The recall path never pays the index rebuild — the index is
   built by scoped search or the nightly warm-up and kept current by a cheap
@@ -1933,7 +2008,7 @@ All three were found and verified against a live Windows install by
   was near-identical to the record it contradicts, the duplicate check merged the
   two and wired the record to contradict itself. This is now refused with a
   message asking for a clearer rephrase.
-- **`doctor` distinguishes repaired history from damage** and reports honest
+- **`doctor` distinguishes repaired history from damage** and reports correct
   counts for what consolidation created versus merged.
 - **A rare storage error now records its own evidence.** Deleting links can
   intermittently fail on one uncommon page layout — loudly, without data loss,
@@ -1976,7 +2051,7 @@ All three were found and verified against a live Windows install by
   afterward stored a null internal label and the daemon crash-looped on the next
   restart with memory reported unreachable. The migration now preserves the
   table's canonical constraints; a null label left by an affected earlier run is
-  repaired automatically on startup; and a genuinely null label now fails with a
+  repaired automatically on startup; and a null label now fails with a
   clear, actionable error instead of an opaque one. If you hit this on 2.4.0 or
   2.3.1, upgrading and restarting is enough — no manual repair needed.
 - **`doctor` no longer reports a false failure while the daemon is winding down.**

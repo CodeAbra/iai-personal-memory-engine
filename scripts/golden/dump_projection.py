@@ -1,14 +1,3 @@
-"""Dump the frozen projection matrix P[384, 10000] as a raw little-endian golden.
-
-Run under the project virtualenv:
-
-    source .venv/bin/activate
-    python scripts/golden/dump_projection.py
-
-P is regenerated deterministically at import; this dumper re-asserts its locked
-sha256 before writing so a drift fails loudly instead of overwriting the golden.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -17,8 +6,6 @@ from pathlib import Path
 
 import numpy as np
 
-# Make both the source tree and the local script dir importable before any
-# project import, so the dumper runs from a checkout without an installed package.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 sys.path.insert(0, str(_REPO_ROOT / "scripts" / "golden"))
@@ -30,7 +17,7 @@ SOURCE = "src/iai_mcp/lilli/core/projection.py"
 GENERATED_BY = "scripts/golden/dump_projection.py"
 OUT_STEM = _REPO_ROOT / "fixtures" / "golden" / "hdc" / "projection"
 
-EXPECTED_LEN = 384 * 10000 * 4  # 15,360,000
+EXPECTED_LEN = 384 * 10000 * 4
 
 
 def main() -> None:
@@ -38,7 +25,6 @@ def main() -> None:
     assert P.dtype == np.float32, f"P dtype mismatch: {P.dtype}"
     assert P.flags["C_CONTIGUOUS"], "P must be C-contiguous"
 
-    # Force little-endian, C-contiguous f32 bytes.
     buf = np.ascontiguousarray(P).astype("<f4", copy=False).tobytes()
 
     assert len(buf) == EXPECTED_LEN, f"byte length mismatch: {len(buf)} != {EXPECTED_LEN}"

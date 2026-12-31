@@ -1,12 +1,3 @@
-"""The native exact index must match a numpy brute-force reference exactly.
-
-The adapter presents the ANN-shaped surface the storage layer calls; these
-tests pin the contract pieces recall relies on: exact top-k against a
-reference sweep, cosine-distance values, update-in-place on label re-add,
-the mark/unmark raise semantics the refill path branches on, save/load
-round-trip, and the [1, k] result shapes.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -72,16 +63,16 @@ def test_mark_unmark_raise_semantics():
 
     idx.mark_deleted(1)
     with pytest.raises(RuntimeError):
-        idx.mark_deleted(1)  # already deleted
+        idx.mark_deleted(1)
     with pytest.raises(RuntimeError):
-        idx.mark_deleted(999)  # unknown label
+        idx.mark_deleted(999)
 
     got, _ = idx.knn_query(np.eye(4, dtype=np.float32)[0], k=2)
     assert 1 not in got[0].tolist()
 
     idx.unmark_deleted(1)
     with pytest.raises(RuntimeError):
-        idx.unmark_deleted(1)  # not deleted
+        idx.unmark_deleted(1)
     got, _ = idx.knn_query(np.eye(4, dtype=np.float32)[0], k=1)
     assert got[0][0] == 1
 
@@ -131,7 +122,7 @@ def test_query_speed_at_corpus_scale():
     idx = _make_index(vecs, labels)
 
     q = rng.standard_normal(384).astype(np.float32)
-    idx.knn_query(q, k=30)  # warm
+    idx.knn_query(q, k=30)
     t0 = time.perf_counter()
     for _ in range(10):
         idx.knn_query(q, k=30)

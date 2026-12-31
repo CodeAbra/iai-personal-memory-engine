@@ -159,12 +159,6 @@ def _memory_record_from_raw_row_multikey(
 
 
 def _duplicate_id_count(df) -> tuple[int, int]:
-    """`(total_rows, distinct_ids)` for a loaded `records` DataFrame.
-
-    A standalone function (rather than inlined) so a test can inject a
-    mismatch without depending on a driver-specific way to seed a genuine
-    duplicate id in the backing table.
-    """
     return len(df), int(df["id"].nunique())
 
 
@@ -178,8 +172,6 @@ def migrate_crypto_recover_prior_key(
 
     from iai_mcp.crypto import KEY_BYTES
 
-    # One key or several retained generations (a `.crypto.key.pre-rotate`
-    # sidecar concatenates KEY_BYTES blocks) — every generation is tried.
     if isinstance(prior_key, (list, tuple)):
         prior_generations = list(prior_key)
     else:
@@ -268,15 +260,6 @@ def migrate_crypto_recover_prior_key(
             "profile_state": profile_state_recovery,
         }
 
-    # Pre-flight distinct-id source guard: a duplicate id in `records` means the
-    # per-row re-fetch below (keyed by vec_label, not id) would still stage two
-    # rows that decrypt to the same logical identity — recovery refuses rather
-    # than amplifying a source that is already inconsistent. Reads the SAME
-    # in-memory `df` snapshot the staging loop below iterates (not a second
-    # query against the live table), so the check can never race a concurrent
-    # write; the row-count guard after the loop is blind to distinctness, this
-    # one is not. `COUNT(DISTINCT ...)` is not valid SQL on the native engine
-    # driver, hence the pandas dedup rather than a second aggregate query.
     total_rows, distinct_ids = _duplicate_id_count(df)
     if total_rows != distinct_ids:
         raise RuntimeError(
@@ -294,11 +277,6 @@ def migrate_crypto_recover_prior_key(
     for _, r in df.iterrows():
         row_dict = r.to_dict()
         rec = _memory_record_from_raw_row_multikey(store, row_dict, key_chain)
-        # Key the re-fetch by this row's OWN vec_label (the AUTOINCREMENT PK,
-        # always distinct), never by id: two source rows sharing an id would
-        # both resolve `WHERE id = ?` to the SAME physical row, collapsing one
-        # row's non-confidential columns (tier, structure_hv, vec_label, ...)
-        # onto the other's staged output. vec_label never collides.
         vec_label = row_dict.get("vec_label")
         with store.db.ro_conn() as conn:
             source_row = conn.execute(
@@ -310,10 +288,6 @@ def migrate_crypto_recover_prior_key(
                 f"vec_label={vec_label} id={rec.id}"
             )
         staged_row = dict(source_row)
-        # The staging table name is not "records", so add()'s _encrypt_rows gate
-        # is skipped entirely — the three confidential columns still hold prior-key
-        # ciphertext and MUST be re-keyed under the current key here, or the
-        # swapped-in store will not decrypt.
         staged_row["literal_surface"] = store._encrypt_for_record(
             rec.id, rec.literal_surface
         )
@@ -370,9 +344,6 @@ def migrate_crypto_recover_prior_key(
 
 
 def _retained_generations(store: MemoryStore) -> list[bytes]:
-    """Key generations retained by a partial rotation. Redaction is a
-    terminal verb: a row one of these still opens must be RE-KEYED, never
-    destroyed while its key sits on disk."""
     from iai_mcp.crypto import KEY_BYTES
 
     import os
@@ -386,8 +357,6 @@ def _retained_generations(store: MemoryStore) -> list[bytes]:
         if os.name != "nt":
             st = os.stat(sidecar)
             if st.st_mode & 0o077 != 0:
-                # Fail LOUD: silently ignoring the sidecar would route
-                # recoverable rows into redaction.
                 raise RuntimeError(
                     f"retained key file at {sidecar} has insecure mode "
                     f"0o{st.st_mode & 0o777:03o}; run: chmod 600 {sidecar}"
@@ -433,7 +402,7 @@ def migrate_redact_undecryptable_records(store: MemoryStore) -> dict:
             healed = None
             try:
                 healed = _decrypt_field_try_keys(lit, rid, retained)
-            except Exception:  # noqa: BLE001 -- opens under no retained generation either
+            except Exception:  # noqa: BLE001
                 healed = None
             if healed is not None:
                 try:
@@ -441,14 +410,14 @@ def migrate_redact_undecryptable_records(store: MemoryStore) -> dict:
                         _decrypt_field_try_keys(prov_raw, rid, key_chain)
                         if is_encrypted(prov_raw) else prov_raw
                     )
-                except Exception:  # noqa: BLE001 -- companion column beyond every generation
+                except Exception:  # noqa: BLE001
                     prov_plain = "[]"
                 try:
                     gain_plain = (
                         _decrypt_field_try_keys(gain_raw, rid, key_chain)
                         if is_encrypted(gain_raw) else gain_raw
                     )
-                except Exception:  # noqa: BLE001 -- companion column beyond every generation
+                except Exception:  # noqa: BLE001
                     gain_plain = "{}"
                 tbl.update(
                     where=f"id = '{_uuid_literal(rid)}'",
@@ -467,19 +436,17 @@ def migrate_redact_undecryptable_records(store: MemoryStore) -> dict:
                 )
                 records_rekeyed += 1
                 continue
-        # Companion columns get the same courtesy as the literal: every
-        # available generation is tried before content is dropped.
         if is_encrypted(prov_raw):
             try:
                 prov_plain = _decrypt_field_try_keys(prov_raw, rid, key_chain)
-            except Exception:  # noqa: BLE001 -- opens under no available generation
+            except Exception:  # noqa: BLE001
                 prov_plain = "[]"
         else:
             prov_plain = prov_raw
         if is_encrypted(gain_raw):
             try:
                 gain_plain = _decrypt_field_try_keys(gain_raw, rid, key_chain)
-            except Exception:  # noqa: BLE001 -- opens under no available generation
+            except Exception:  # noqa: BLE001
                 gain_plain = "{}"
         else:
             gain_plain = gain_raw
@@ -515,11 +482,6 @@ def migrate_redact_undecryptable_records(store: MemoryStore) -> dict:
 
 
 def migrate_redact_undecryptable_events(store: MemoryStore) -> dict:
-    """Terminal escape for event rows that decrypt under no available key
-    generation — current OR retained. A row a retained generation still
-    opens is re-keyed to the current key, never redacted; only then is the
-    payload replaced with a marker so the next `crypto rotate` can report
-    clean instead of staying `partial` forever."""
     from iai_mcp.crypto import decrypt_field
 
     tbl = store.db.open_table(EVENTS_TABLE)
@@ -541,14 +503,14 @@ def migrate_redact_undecryptable_events(store: MemoryStore) -> dict:
             decrypt_field(raw, cur_key, associated_data=ad)
             events_ok += 1
             continue
-        except Exception:  # noqa: BLE001 -- undecryptable under the current key
+        except Exception:  # noqa: BLE001
             pass
         healed = None
         for k in retained:
             try:
                 healed = decrypt_field(raw, k, associated_data=ad)
                 break
-            except Exception:  # noqa: BLE001 -- try the next retained generation
+            except Exception:  # noqa: BLE001
                 continue
         if healed is not None:
             new_ct = encrypt_field(healed, cur_key, associated_data=ad)

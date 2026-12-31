@@ -18,8 +18,6 @@ from typing import Any
 
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 
-import sys
-from pathlib import Path
 _SRC_PATH = str(Path(__file__).resolve().parent.parent / "src")
 _ROOT_PATH = str(Path(__file__).resolve().parent.parent)
 if _SRC_PATH not in sys.path:
@@ -27,12 +25,19 @@ if _SRC_PATH not in sys.path:
 if _ROOT_PATH not in sys.path:
     sys.path.insert(0, _ROOT_PATH)
 
-from iai_mcp.embed import Embedder, embedder_for_store
+from iai_mcp import __version__
+from iai_mcp.embed import (
+    DEFAULT_MODEL_KEY,
+    MODEL_REGISTRY,
+    Embedder,
+    embedder_for_store,
+)
 from iai_mcp.pipeline import recall_for_benchmark
 from iai_mcp.retrieve import build_runtime_graph, recall as retrieve_recall
 from iai_mcp.store import MemoryStore
 from iai_mcp.types import MemoryRecord
 
+from bench.adapters.throwaway_store import throwaway_store
 from bench.adapters.longmemeval import (
     DATASET_ID,
     PINNED_REVISION,
@@ -179,11 +184,27 @@ def _run_one_row(
     warm_lexical: bool = False,
     embed_date: bool = False,
 ) -> dict[str, Any]:
-    t0 = time.time()
+    with throwaway_store(tmp_root / f"row-{row_id}") as store:
+        return _score_row(
+            store, row_id, question, question_type, answer_session_ids, sessions,
+            granularity, embedder_key, run_hybrid, warm_lexical, embed_date,
+        )
 
-    store_dir = tmp_root / f"row-{row_id}"
-    store_dir.mkdir(parents=True, exist_ok=True)
-    store = MemoryStore(path=store_dir / "lancedb")
+
+def _score_row(
+    store: MemoryStore,
+    row_id: str,
+    question: str,
+    question_type: str,
+    answer_session_ids: set[str],
+    sessions: list[LMESession],
+    granularity: str,
+    embedder_key: str,
+    run_hybrid: bool,
+    warm_lexical: bool,
+    embed_date: bool,
+) -> dict[str, Any]:
+    t0 = time.time()
 
     asyncio.run(store.enable_async_writes(coalesce_ms=50, max_batch=128))
 
@@ -205,8 +226,6 @@ def _run_one_row(
             if not user_turns:
                 continue
             doc_text = "\n".join(user_turns)
-            # Date goes into the embedded text only; stored content stays
-            # verbatim — mirrors the capture-path change under evaluation.
             embed_input = (
                 f"On {sess.date}: {doc_text}"
                 if embed_date and sess.date else doc_text
@@ -252,7 +271,7 @@ def _run_one_row(
     rich_club = None
     try:
         graph, assignment, rich_club = build_runtime_graph(store)
-    except Exception as exc:  # pragma: no cover — cache helpers should be robust
+    except Exception as exc:  # pragma: no cover
         print(
             f"[LME] row={row_id} build_runtime_graph failed: "
             f"{type(exc).__name__}: {exc}",
@@ -336,7 +355,7 @@ def _run_one_row(
             dense_raw = store.query_similar(cue_embedding, k=n_docs)
             if len(dense_raw) != n_docs:
                 raise RuntimeError(
-                    f"GUARD1 violation: query_similar returned {len(dense_raw)} "
+                    f"query_similar returned {len(dense_raw)} "
                     f"items but n_docs={n_docs}. Dense side is partial."
                 )
             dense_pairs: list[tuple[str, float]] = []
@@ -360,7 +379,7 @@ def _run_one_row(
         except Exception as exc:
             hybrid_error = f"{type(exc).__name__}: {str(exc)[:300]}"
             print(
-                f"[LME] row={row_id} hybrid prong Z failed: {hybrid_error}",
+                f"[LME] row={row_id} hybrid scoring failed: {hybrid_error}",
                 file=sys.stderr,
             )
     t_after_z = time.time()
@@ -409,25 +428,22 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help=(
-            "practical-cap on rows evaluated. LongMemEval-S = 500 rows; "
-            "at ~500 turns/row and 11ms/embed on a 16GB M1 laptop, the "
-            "full 500-row run is multi-hour. --limit lets the blind pilot "
-            "finish; the SUMMARY discloses the cap honestly."
+            "maximum number of questions to run (LongMemEval-S has 500); "
+            "the report records the limit"
         ),
     )
     parser.add_argument(
         "--out",
-        default="/tmp/p11_lme_full.json",
+        default="bench/results/longmemeval_s.json",
         help="output JSON path",
     )
     parser.add_argument(
         "--checkpoint",
         default=None,
         help=(
-            "JSONL checkpoint path for crash-resume; default = <out>.jsonl. "
-            "Each completed (or errored) row is appended with fsync as one "
-            "JSON line. On restart, rows whose question_id already appears "
-            "in the checkpoint are skipped."
+            "JSONL checkpoint path (default: <out>.jsonl). Each finished row "
+            "is appended as one JSON line; a restart skips the rows already "
+            "in the checkpoint."
         ),
     )
     parser.add_argument(
@@ -435,11 +451,8 @@ def main(argv: list[str] | None = None) -> int:
         choices=["session", "turn"],
         default="session",
         help=(
-            "corpus-construction granularity. "
-            "'session' (default): one record per session, "
-            "content = '\\n'.join(user-only turns) — the common external "
-            "baseline convention. 'turn': one record per turn (v1/v2 baseline; "
-            "use with --dataset raw to reproduce v2's 0.956)."
+            "what one stored record holds. 'session' (default): the user "
+            "turns of one session. 'turn': a single turn."
         ),
     )
     parser.add_argument(
@@ -448,19 +461,16 @@ def main(argv: list[str] | None = None) -> int:
         default="cleaned",
         help=(
             "dataset variant. 'cleaned' (default): "
-            "xiaowu0162/longmemeval-cleaned, SHA pinned via repo_info(). "
-            "'raw' (v1/v2 baseline): xiaowu0162/longmemeval rev "
-            "2ec2a557f339... — use with --granularity turn to reproduce "
-            "v2's 0.956."
+            "xiaowu0162/longmemeval-cleaned. 'raw': xiaowu0162/longmemeval. "
+            "Both are read at a pinned revision."
         ),
     )
     parser.add_argument(
         "--qid-include",
         default=None,
         help=(
-            "comma-separated list of question_ids; if set, only these "
-            "rows run (used by smoke tests for per-qid baseline "
-            "verification). Applied after --limit."
+            "comma-separated question ids; only these rows run. Applied "
+            "after --limit."
         ),
     )
     parser.add_argument(
@@ -468,10 +478,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=False,
         help=(
-            "build the per-store lexical index after ingest so the "
-            "pipeline prong queries with the BM25 fusion lane live "
-            "(matches a long-lived daemon after its nightly warm-up; "
-            "cold stores keep the lane silent)"
+            "build the lexical index after ingest, so the pipeline run "
+            "includes the BM25 lane, as in a daemon that has been running "
+            "for a while"
         ),
     )
     parser.add_argument(
@@ -479,31 +488,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=False,
         help=(
-            "prefix the session date into the embedded text only; stored "
-            "content stays verbatim (evaluates the capture-path change)"
+            "prefix the session date to the embedded text only; the stored "
+            "content stays verbatim"
         ),
     )
     parser.add_argument(
         "--embedder",
-        choices=["bge-small-en-v1.5", "all-MiniLM-L6-v2"],
-        default="bge-small-en-v1.5",
-        help=(
-            "embedder model_key. 'bge-small-en-v1.5' (default "
-            "baseline) routes via the production English-only embedder. "
-            "'all-MiniLM-L6-v2' (ablation) is a common external-baseline "
-            "default — bench-only swap, production unchanged."
-        ),
+        choices=sorted(MODEL_REGISTRY),
+        default=DEFAULT_MODEL_KEY,
+        help=f"embedding model (default: {DEFAULT_MODEL_KEY})",
     )
     parser.add_argument(
         "--hybrid",
         action="store_true",
         default=False,
         help=(
-            "Enable prong Z: dense+BM25 RRF hybrid (bench-only variant, "
-            "NOT the product default). Uses in-bench BM25 (k1=1.5, b=0.75) "
-            "fused with FULL dense ranking via RRF (k=60, parameter-free). "
-            "Reports r_at_5_hybrid / r_at_10_hybrid alongside raw prong X. "
-            "Only meaningful with --granularity session."
+            "also score a dense + BM25 hybrid (reciprocal rank fusion, "
+            "k=60), which is not what the product does. Adds r_at_5_hybrid "
+            "and r_at_10_hybrid. Only meaningful with --granularity session."
         ),
     )
 
@@ -512,20 +514,15 @@ def main(argv: list[str] | None = None) -> int:
         "--resume",
         action="store_true",
         help=(
-            "Keep the existing checkpoint as-is even if it contains rows "
-            "classified as ERROR. Without this flag, a checkpoint containing "
-            "prior errors is auto-cleaned (the default; errors are usually a "
-            "fail-fast crypto / env miss and the right action is to fix the "
-            "environment and rerun from scratch). Mutually exclusive with "
-            "--fresh."
+            "keep the existing checkpoint even if it contains failed rows; "
+            "by default such a checkpoint is cleared and the run starts over"
         ),
     )
     resume_group.add_argument(
         "--fresh",
         action="store_true",
         help=(
-            "Force-clean the checkpoint even if it contains no errors. "
-            "Mutually exclusive with --resume."
+            "clear the checkpoint and start over"
         ),
     )
     args = parser.parse_args(argv)
@@ -884,13 +881,12 @@ def main(argv: list[str] | None = None) -> int:
             "discordant_pairs": b + c,
             "mcnemar_p_value": mcnemar_p,
             "significance_verdict": significance_verdict,
-            "label": (
-                "HYBRID VARIANT (bench-only, RRF parameter-free). "
-                "NOT the product default. Raw prong X is the production number."
-            ),
+            "label": "dense + BM25 hybrid; not what the product does",
         }
 
     out = {
+        "benchmark": "longmemeval_s" if args.split == "S" else f"longmemeval_{args.split.lower()}",
+        "iai_mcp_version": __version__,
         "split": args.split,
         "dataset_id": dataset_id_emit,
         "revision": revision_emit,

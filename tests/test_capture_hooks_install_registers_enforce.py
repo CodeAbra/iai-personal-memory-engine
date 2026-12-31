@@ -127,12 +127,6 @@ def test_reinstall_heals_missing_timeout_on_stale_registration(fake_home):
 def test_uninstall_removes_enforce_entry_and_file_preserves_two_foreign_entries(fake_home):
     from iai_mcp import cli as cli_mod
 
-    # This is the installer's FIRST PreToolUse hook -- the real array on a
-    # live machine already holds foreign entries (rtk, gsd guards, a
-    # personal search-blocking hook). Seed TWO distinct foreign PreToolUse
-    # entries before install and assert BOTH survive uninstall by positive
-    # match -- a wrong filter here is the highest-risk destructive path in
-    # this phase.
     settings = _settings_path(fake_home)
     foreign_cmd_a = "rtk hook claude"
     foreign_cmd_b = "bash /Users/alice/.claude/hooks/some-other-guard.sh"
@@ -159,7 +153,6 @@ def test_uninstall_removes_enforce_entry_and_file_preserves_two_foreign_entries(
     pre_entries = data.get("hooks", {}).get("PreToolUse", [])
     assert not _enforce_entries(data), pre_entries
 
-    # Both foreign, non-owned entries survive by positive match.
     assert any(
         foreign_cmd_a in (h.get("command") or "")
         for e in pre_entries for h in (e.get("hooks") or [])
@@ -187,9 +180,6 @@ def test_status_rc_reflects_broken_enforce_deploy(fake_home):
     rc_install = cli_mod.cmd_capture_hooks_install(argparse.Namespace(with_tools=True))
     assert rc_install == 0
 
-    # Simulate a broken deploy: the packaged template exists (this build
-    # ships it) but the installed copy is gone -- the overall verdict must
-    # surface this instead of reporting ACTIVE.
     dst = fake_home / ".claude" / "hooks" / "iai-tools-enforce.sh"
     dst.unlink()
 
@@ -203,9 +193,6 @@ def test_status_stays_active_when_enforce_template_unshipped(fake_home, monkeypa
 
     cli_mod.cmd_capture_hooks_install(argparse.Namespace(with_tools=True))
 
-    # Soft, coexisting rollout: a machine whose packaged template is absent
-    # (not yet shipped this build) must not flip to INACTIVE just because
-    # the enforce hook was never installed there.
     dst = fake_home / ".claude" / "hooks" / "iai-tools-enforce.sh"
     dst.unlink()
 
@@ -231,15 +218,11 @@ def test_install_prints_project_scope_manual_reapply_note(fake_home, capsys):
     assert "re-applied manually" in out, out
 
 
-# --- Hook-behavior smoke: proves the deployed hook actually denies/allows ---
-
 pytestmark_skip_win = pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX shell hook")
 
 
 def _run_enforce_hook(payload: dict, *, timeout: float = 10.0):
     env = os.environ.copy()
-    # jq must be findable at /usr/bin/jq -- without it on PATH the deny row
-    # fails open to empty stdout + exit 0 and reads as a false "allow".
     env["PATH"] = "/usr/bin:/bin"
     return subprocess.run(
         ["bash", str(HOOK_PATH)],

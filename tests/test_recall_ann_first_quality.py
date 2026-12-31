@@ -181,7 +181,7 @@ def _bounded_recall(store: MemoryStore, cue: str, budget: int = 2000) -> dict:
     }
     return core.dispatch(store, "memory_recall", params)
 
-def _run_gate_b_parity(
+def _run_parity(
     store: MemoryStore,
     graph,
     assignment,
@@ -221,7 +221,7 @@ def _run_gate_b_parity(
 
         if dropped:
             failures.append(
-                f"  [FAIL CC-C] {cue_label} {n_label}: "
+                f"  [FAIL] {cue_label} {n_label}: "
                 f"bounded dropped gold keys that full-graph kept: {dropped}. "
                 f"full_gold={full_gold}, bounded_gold={bounded_gold}"
             )
@@ -259,14 +259,14 @@ def _run_gate_b_parity(
                 "authority, is an improvement, not a regression)"
             )
 
-    print(f"\n  --- Gate B {n_label} Results ---")
+    print(f"\n  --- parity results {n_label} ---")
     for msg in telemetry:
         print(msg)
 
     if failures:
-        raise AssertionError(f"Gate B {n_label} failures:\n" + "\n".join(failures))
+        raise AssertionError(f"{n_label} parity failures:\n" + "\n".join(failures))
 
-def test_gate_b_anti_hit_uncapped_contradicts(tmp_path, monkeypatch):
+def test_anti_hit_uncapped_contradicts(tmp_path, monkeypatch):
     _monkeypatch_env(monkeypatch, tmp_path)
 
     store_path = tmp_path / "anti-hit-store"
@@ -318,12 +318,12 @@ def test_gate_b_anti_hit_uncapped_contradicts(tmp_path, monkeypatch):
     )
     assert str(target_id) in anti_hit_ids, (
         f"ANTI-HIT: contradicts target {target_id} not in anti_hits; "
-        f"anti_hits={anti_hit_ids}. The 62-04 UNCAPPED contradicts path "
+        f"anti_hits={anti_hit_ids}. The UNCAPPED contradicts path "
         "(incident_edges top_k=None) must surface this record."
     )
     assert resp.get("ann_path_used", False), "ann_path_used must be True"
 
-def test_gate_b_n1k(tmp_path, monkeypatch):
+def test_parity_n1k(tmp_path, monkeypatch):
     _monkeypatch_env(monkeypatch, tmp_path)
 
     assert FIXTURE_PATH.exists(), f"Gate-B fixture not found: {FIXTURE_PATH}"
@@ -338,10 +338,10 @@ def test_gate_b_n1k(tmp_path, monkeypatch):
 
     graph, assignment, rc = _prime_cache(store)
 
-    _run_gate_b_parity(store, graph, assignment, rc, "N=1k", monkeypatch)
+    _run_parity(store, graph, assignment, rc, "N=1k", monkeypatch)
 
 @pytest.mark.slow
-def test_gate_b_n10k(tmp_path, monkeypatch):
+def test_parity_n10k(tmp_path, monkeypatch):
     _monkeypatch_env(monkeypatch, tmp_path)
 
     assert FIXTURE_PATH.exists(), f"Gate-B fixture not found: {FIXTURE_PATH}"
@@ -356,4 +356,4 @@ def test_gate_b_n10k(tmp_path, monkeypatch):
 
     graph, assignment, rc = _prime_cache(store)
 
-    _run_gate_b_parity(store, graph, assignment, rc, "N=10k", monkeypatch)
+    _run_parity(store, graph, assignment, rc, "N=10k", monkeypatch)

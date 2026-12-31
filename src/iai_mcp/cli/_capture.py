@@ -1,5 +1,3 @@
-"""Session, capture, and hook commands for the iai-mcp operator CLI."""
-
 from __future__ import annotations
 
 import argparse
@@ -21,8 +19,6 @@ _LOCK_POLL_TRIES = 50
 _LOCK_POLL_INTERVAL = 0.2
 
 _IS_WIN = platform.system() == "Windows"
-# Resolved+quoted only on Windows -- POSIX keeps the bare "bash " literal
-# unconditionally.
 _BASH = f"{quote_posix(resolve_bash())} " if _IS_WIN else "bash "
 
 
@@ -65,11 +61,6 @@ def _is_custom_store() -> bool:
 
 
 _AVAILABILITY_MARKER_UNAVAILABLE = "[iai-mcp memory: UNAVAILABLE]"
-# Kept as its own literal, not imported from iai_mcp.session, because that
-# module pulls in the numba/numpy-heavy community-detection chain at import
-# time -- unacceptable module-level cost for every CLI command that loads
-# this file. test_marker_vocabulary_matches_session_reserve_source guards
-# against drift instead.
 _AVAILABILITY_MARKER_HEALTHY = "[iai-mcp memory: HEALTHY]"
 
 
@@ -215,10 +206,6 @@ _PRECACHE_WATERMARK_RE = re.compile(r"^<!-- iai-mcp:source_watermark=(.*) -->$")
 
 
 def _read_precache_source_watermark() -> str | None:
-    # Path literal MUST mirror daemon.SESSION_START_CACHE_PATH -- duplicated
-    # here (not imported) to keep this per-turn hot path daemon-independent;
-    # a rename of that constant without updating this literal silently
-    # desyncs the two.
     p = Path.home() / ".iai-mcp" / ".session-start-payload.cached.md"
     try:
         if not p.exists():
@@ -246,10 +233,6 @@ def cmd_session_refresh_if_stale(args: argparse.Namespace) -> int:
         live_size = get_other_sessions_live_size(session_id)
 
         if wm is None:
-            # Seed from what was actually SERVED at session start, not the
-            # live store max at this later first-turn call -- otherwise a
-            # gap opened between precache-write and this call is silently
-            # absorbed into the baseline and can never surface as a delta.
             seed = _read_precache_source_watermark() or current
             write_watermark(session_id, seed)
             write_live_fingerprint(session_id, live_size)
@@ -278,9 +261,6 @@ def cmd_session_refresh_if_stale(args: argparse.Namespace) -> int:
         result = resp.get("result") or {}
         rendered: str = result.get("rendered") or ""
         new_max_ts: str = result.get("new_max_ts") or ""
-        # Mirror of the inline hook: sidecars advance only on an explicit
-        # caught_up reply; a missing flag, a debounced reply or a partial
-        # drain keeps them.
         caught_up = result.get("caught_up") is True
 
         if rendered:
@@ -349,10 +329,6 @@ def cmd_capture_transcript(args: argparse.Namespace) -> int:
 
 
 def _stamp_capture_batch_liveness(counts: dict) -> None:
-    # A "reason" key means capture_transcript never opened a transcript at
-    # all (e.g. the path was missing) -- there were no genuine candidates,
-    # not a batch that ran and produced zero. Skip rather than fabricate a
-    # liveness row from an on-open failure.
     if counts.get("reason"):
         return
     try:
@@ -374,10 +350,6 @@ def _stamp_capture_batch_liveness(counts: dict) -> None:
 
 
 def _trajectory_last_recorded(store, session_id: str, metric: str) -> float | None:
-    # session_id-scoped at the SQL level -- an unrelated writer flooding
-    # trajectory_metric under other sessions must never evict this
-    # session's own dedup key from a fixed-size global window (the same
-    # horizon-eviction failure mode this phase's detector fix addresses).
     from iai_mcp.events import query_events
 
     for e in query_events(
@@ -418,9 +390,6 @@ def _drive_trajectory_metrics(session_id: str, state_dir: Path) -> None:
         if to_record:
             record_session_metrics(store, session_id=session_id, metrics=to_record)
 
-        # Globals are store-wide, not session-scoped -- computed at most once per
-        # session so the per-turn cost stays a single cheap per-session write,
-        # not a repeated 10k-row scan (m6) plus buffer flush (m2) every turn.
         globals_marker = state_dir / f"{session_id}.trajectory-globals-done"
         if globals_marker.exists():
             return
@@ -459,7 +428,6 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
         if not transcript.exists():
             return 0
 
-        # Session id is host-controlled text that lands in file paths.
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", str(args.session_id)):
             logger.warning("capture-turn-deferred: invalid session_id, skipping")
             return 0
@@ -467,13 +435,6 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
         state_dir = Path.home() / ".iai-mcp" / ".capture-state"
         state_dir.mkdir(parents=True, exist_ok=True)
         offset_path = state_dir / f"{args.session_id}.offset"
-        # Offset and pending tool names live in ONE snapshot file published
-        # by a single atomic rename: any crash or carrier race can only ever
-        # surface an older coherent pair. Its replay is deterministic, and
-        # lines carrying native identity (uuid or timestamp) land on the
-        # same idem keys; the cosine dedup gate absorbs the rest. Two
-        # separate files can pair a fresh offset with stale pending and
-        # fabricate a trailer.
         turnstate_path = state_dir / f"{args.session_id}.turnstate.json"
 
         from iai_mcp import _flock as _fcntl
@@ -482,12 +443,6 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
             str(state_dir / f"{args.session_id}.capture.lock"),
             os.O_WRONLY | os.O_CREAT, 0o600,
         )
-        # Bounded wait, not skip-on-contention: the Stop hook rotates the
-        # live spool unconditionally after this call, so skipping would
-        # orphan the transcript tail. Bounded, because the holder may be
-        # walking a large transcript and non-Claude hosts give this process
-        # no external wall-clock cap. Only contention retries — any other
-        # lock failure must surface, not burn the budget silently.
         acquired = False
         for _ in range(_LOCK_POLL_TRIES):
             try:
@@ -508,9 +463,7 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
         snap_offset = -1
         prev_pending: list = []
         snap_fp = ""
-        # Co-fire carry-forward: additive next to `pending`, read back the
-        # same way. Never mutated by anything other than the co-fire block
-        # below.
+        # Never mutated by anything other than the co-fire block below.
         prev_pending_recall: dict | None = None
         if turnstate_path.exists():
             try:
@@ -544,9 +497,6 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
         if snap_offset >= legacy_offset:
             prev_offset = max(snap_offset, 0)
         else:
-            # A writer that knows only the legacy offset advanced past the
-            # snapshot: adopt its position and drop pending — trailer loss,
-            # never fabrication.
             prev_offset = legacy_offset
             prev_pending = []
             prev_pending_recall = None
@@ -557,19 +507,11 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
 
         import hashlib as _hashlib
 
-        # Fingerprint the RAW first-line bytes: the fp is shared between
-        # carriers through the snapshot, and hashing a decoded string would
-        # couple it to each carrier's decode settings.
         with transcript.open("rb") as fh_raw:
             first_raw = fh_raw.readline()
         stream_fp = (
             _hashlib.sha256(first_raw).hexdigest()[:16] if first_raw else ""
         )
-        # A changed first line means a different stream at the same path:
-        # the stored offset and pending belong to a dead transcript, even
-        # when the new one has already regrown past the old length — the
-        # length fence below stays as the backstop for fingerprint-less
-        # legacy snapshots and same-stream truncation.
         if (snap_fp and stream_fp and snap_fp != stream_fp) or prev_offset > total:
             prev_offset = 0
             prev_pending = []
@@ -607,13 +549,8 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
             )
             emitted += 1
 
-        # Ambient co-firing: additive, best-effort, kill-switch-guarded. The
-        # SAME raw_objs walk above feeds it -- no second file read. A failure
-        # here must never sink the write_deferred_event calls above or the
+        # A failure here must never sink the write_deferred_event calls above or the
         # offset/pending publish below; it never touches offset/pending/fp.
-        # Extraction and per-pair spooling are separate try scopes: once
-        # extraction succeeds, new_pending_recall is never reverted by a
-        # later pair's spool-write failure.
         new_pending_recall = prev_pending_recall
         if os.environ.get("IAI_MCP_COFIRE_OFF") != "1":
             try:
@@ -626,7 +563,7 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
                 cofire_pairs, new_pending_recall = extract_recall_pairs_carrying(
                     raw_objs, prev_pending_recall
                 )
-            except Exception as exc:  # noqa: BLE001 -- co-fire trigger is best-effort, never sinks capture
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("capture-turn-deferred cofire trigger failed: %s", exc)
                 new_pending_recall = prev_pending_recall
             else:
@@ -636,12 +573,10 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
                             pair["hit_ids"], pair["hit_surfaces"], pair["assistant_text"]
                         )
                         write_cofire_spool(args.session_id, pair["hit_ids"], used_ids)
-                    except Exception as exc:  # noqa: BLE001 -- per-pair spool write is best-effort
+                    except Exception as exc:  # noqa: BLE001
                         logger.debug("capture-turn-deferred cofire spool write failed: %s", exc)
 
         new_offset = prev_offset + consumed
-        # Snapshot first, legacy offset second: a crash between them leaves
-        # the legacy offset older, and the snapshot (>=) stays authoritative.
         snap_tmp = turnstate_path.parent / (
             f"{turnstate_path.name}.tmp{os.getpid()}"
         )
@@ -656,10 +591,6 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
         _write_state_file(snap_tmp, snap_body)
         os.replace(snap_tmp, turnstate_path)
 
-        # A pre-snapshot reader pairs the mirrored offset with the split
-        # pending file and can fabricate a trailer from it — remove it
-        # BEFORE the offset publish, so a reader that sees the fresh offset
-        # can never find it.
         try:
             (state_dir / f"{args.session_id}.pending-tools").unlink()
         except OSError:
@@ -668,7 +599,6 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
         tmp_path = offset_path.parent / (f"{offset_path.name}.tmp{os.getpid()}")
         _write_state_file(tmp_path, str(new_offset))
         os.replace(tmp_path, offset_path)
-        # Rename durability needs the directory entry flushed too.
         dfd = os.open(str(state_dir), os.O_RDONLY)
         try:
             os.fsync(dfd)
@@ -677,11 +607,11 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
 
         try:
             _drive_trajectory_metrics(args.session_id, state_dir)
-        except Exception as exc:  # noqa: BLE001 -- best-effort, never blocks the turn capture
+        except Exception as exc:  # noqa: BLE001
             logger.debug("capture-turn-deferred trajectory driver failed: %s", exc)
 
-        # Cheap expected==captured leg: no store access, single transcript
-        # pass, must fit the Stop hook's budget and must never sink capture.
+        # Cheap expected==captured leg: no store access, single transcript pass, must
+        # fit the Stop hook's budget and must never sink capture.
         try:
             from iai_mcp.capture import reconcile_session_capture
 
@@ -695,7 +625,7 @@ def cmd_capture_turn_deferred(args: argparse.Namespace) -> int:
                     args.session_id, recon["expected_turns"], recon["captured_turns"],
                     recon["missing_turns"], recon["parse_failed"],
                 )
-        except Exception as exc:  # noqa: BLE001 -- reconciliation must never break capture
+        except Exception as exc:  # noqa: BLE001
             logger.debug("capture-turn-deferred reconciliation failed: %s", exc)
 
         return 0
@@ -966,18 +896,10 @@ _TOOLS_SESSION_CAPTURE_HOOK_MARKER = "iai-tools-session-capture.sh"
 _ENFORCE_HOOK_MARKER = "iai-tools-enforce.sh"
 _SESSION_HIERARCHY_HOOK_MARKER = "iai-tools-session-hierarchy.sh"
 _AGENT_INJECT_HOOK_MARKER = "iai-tools-agent-inject.sh"
-# Exactly the tool names the session-event classifier handles -- a broader
-# matcher spawns a subprocess per Read/Grep call for no captured event.
 _TOOLS_SESSION_CAPTURE_TOOL_MATCHER = "Edit|Write|MultiEdit|TodoWrite|Task|Skill|Bash"
 
 
 def _heal_or_register_hook(entries: list, marker: str, expected_cmd: str) -> str:
-    """Return "healed" | "already" | "absent" for the marker in entries.
-
-    A marker match whose stored command differs from expected_cmd is
-    rewritten in place -- an install must heal a stale (e.g. unquoted)
-    command rather than skip it as already-installed.
-    """
     for entry in entries:
         for h in (entry.get("hooks") or []):
             if marker in (h.get("command") or ""):
@@ -1035,14 +957,6 @@ def _tools_cli_cache_path() -> Path:
 
 
 def _resolve_iai_tools_cli_path() -> "Path | None":
-    # The `iai-tools` console script ships as a sibling entry point to the
-    # `iai-mcp` binary running this install, installed into the same bin/
-    # directory as the interpreter (pip/pipx/venv convention) -- mirrors
-    # the sys.executable-based resolution already used for IAI_MCP_PYTHON.
-    # sys.executable can be '' or None on an anomalous interpreter (embedded/
-    # frozen); a falsy or relative value must never seed a CWD-relative
-    # lookup, or the install-side resolution reopens the project-tree-derived
-    # executable class this ladder exists to keep closed.
     import shutil
     import sys as _sys
 
@@ -1060,10 +974,6 @@ def _resolve_iai_tools_cli_path() -> "Path | None":
 
 
 def _write_tools_cli_path_cache() -> None:
-    # Trusted source for the SessionStart index hook's CLI-resolution
-    # ladder -- the hook itself never derives this path from the project
-    # tree it is indexing. Best-effort end to end: neither a resolution
-    # failure/exception nor a write failure may abort install.
     import sys as _sys
 
     cache_path = _tools_cli_cache_path()
@@ -1080,11 +990,6 @@ def _write_tools_cli_path_cache() -> None:
         else:
             print(f"WARN: iai-tools console script not found near {_sys.executable} "
                   f"or on PATH — {cache_path} not written")
-        # Self-heal only the stale case: a pre-existing cache entry whose
-        # target no longer exists/is no longer executable is removed so a
-        # reinstall with no fresh resolution doesn't leave the hook trusting
-        # a dead or poisoned path. A still-valid executable entry is left
-        # untouched.
         if cache_path.exists():
             try:
                 cached_str = cache_path.read_text(encoding="utf-8").strip()
@@ -1110,12 +1015,6 @@ def _write_tools_cli_path_cache() -> None:
 
 
 def _iai_tools_preflight() -> "list[str]":
-    """Return what `--with-tools` still needs on this machine; empty when ready.
-
-    The enforce hook denies Grep/Glob and shell search in favor of the
-    iai-tools MCP server and executor, so neither may be missing when it is
-    wired.
-    """
     from iai_mcp.cli._codex_mcp import _resolve_tools_wrapper_path
     from iai_mcp.tools_exec_client import _resolve_execd_bin
 
@@ -1307,10 +1206,6 @@ def _per_turn_recall_hook_paths() -> tuple:
 
 
 def _recall_render_helper_paths() -> tuple:
-    # Deployed next to the per-turn hook in lockstep -- the hook imports it
-    # by sys.path-inserting its own directory (HOOK_DIR), so a stale or
-    # missing copy here silently drops the dated-staleness render, not the
-    # whole accelerator.
     src = _res.files("iai_mcp") / "_deploy" / "hooks" / "_recall_render.py"
     dst = Path.home() / ".claude" / "hooks" / "_recall_render.py"
     return src, dst
@@ -1354,9 +1249,6 @@ def cmd_capture_hooks_install(args: argparse.Namespace) -> int:
             print("Nothing was changed. Run without --with-tools to install the memory hooks only.",
                   file=_cli.sys.stderr)
             return 1
-    # Under "all", a host whose config dir is absent is skipped — installing
-    # would fabricate ~/.cursor / ~/.gemini/config / ~/.hermes / ~/.openclaw
-    # on machines that never had the host. Explicit targets install anyway.
     host_rcs: list[int] = []
     if target in ("codex", "all"):
         from iai_mcp.cli._codex_hooks import install_codex_hooks
@@ -1387,10 +1279,6 @@ def cmd_capture_hooks_install(args: argparse.Namespace) -> int:
         if target == "antigravity":
             return install_antigravity_hooks()
         if _antigravity_config_dir().exists():
-            # A SID-resolution RuntimeError must not abort the remaining
-            # hosts in this loop (hermes, openclaw, the core Claude-Code
-            # hook block) -- isolate it here and let the aggregate rc
-            # below carry the failure instead.
             try:
                 host_rcs.append(install_antigravity_hooks())
             except RuntimeError as exc:
@@ -1469,9 +1357,6 @@ def cmd_capture_hooks_install(args: argparse.Namespace) -> int:
         pt_dst.chmod(pt_dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
         print(f"installed: {pt_dst}")
 
-        # Deploy the render helper in lockstep with the hook that imports
-        # it -- an old hook next to a missing/stale _recall_render.py would
-        # silently lose the dated-staleness signal.
         render_src, render_dst = _recall_render_helper_paths()
         if render_src.exists():
             render_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1788,8 +1673,6 @@ def cmd_capture_hooks_status(args: argparse.Namespace) -> int:
     import json as _json
 
     target = getattr(args, "target", "claude")
-    # Under "all", a host whose config dir is absent is skipped — an
-    # uninstalled host is not a failure of this machine's wiring.
     if target in ("codex", "all"):
         from iai_mcp.cli._codex_hooks import status_codex_hooks
         from iai_mcp.cli._codex_mcp import codex_mcp_registered, status_codex_mcp
@@ -1862,8 +1745,6 @@ def cmd_capture_hooks_status(args: argparse.Namespace) -> int:
     src_agent_inject, dst_agent_inject, _ = _agent_inject_hook_paths()
 
     def _installed_state(template, installed) -> str:
-        # PRESENT alone hides a stale install: an old hook body silently
-        # lacks the features the daemon expects until reinstall.
         if not installed.exists():
             return "MISSING"
         if not template.exists():
@@ -1999,9 +1880,7 @@ def cmd_capture_hooks_status(args: argparse.Namespace) -> int:
     if tools_enabled:
         print(tools_line)
 
-    # Soft, coexisting rollout: a machine whose packaged template is absent
-    # (not yet shipped this build) must not flip to INACTIVE. Only a
-    # template that IS present but failed to deploy/wire counts against ok.
+    # A machine whose packaged template is absent must not flip to INACTIVE.
     tools_index_ok = (
         not src_tools_index.exists()
         or (dst_tools_index.exists() and tools_index_wired)

@@ -17,7 +17,7 @@ def test_threshold_constant_is_documented() -> None:
     src_str = str(REPO_ROOT)
     if src_str not in sys.path:
         sys.path.insert(0, src_str)
-    from bench import memory_footprint  # noqa: PLC0415  -- intentional late import
+    from bench import memory_footprint  # noqa: PLC0415
 
     assert hasattr(memory_footprint, "THRESHOLD_MB"), (
         "bench.memory_footprint must declare THRESHOLD_MB"

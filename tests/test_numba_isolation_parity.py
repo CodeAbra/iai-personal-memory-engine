@@ -1,20 +1,3 @@
-"""Parity + parent-region isolation for the community-detection child worker.
-
-Two guarantees are pinned here:
-
-  1. The community partition (which nodes share a community) returned by the
-     spawn-context child equals the in-process `detect_communities` partition for
-     the same graph, for both the seeded mode (topology snapshot) and the cold
-     mode (crisis reclustering). Equality is frozenset-of-frozensets, NOT raw
-     community-UUID equality: the flat fallback mints a fresh uuid4 per
-     community, so two runs over the same graph yield the SAME grouping under
-     DIFFERENT community UUIDs.
-
-  2. Running the child helper repeatedly leaves the parent process's address
-     space flat — the numba/llvmlite JIT arenas now live in the ephemeral child
-     and the OS reclaims them on exit. Measured on macOS via the parent's
-     VM_ALLOCATE region count; skipped on other platforms.
-"""
 from __future__ import annotations
 
 import platform
@@ -57,11 +40,6 @@ def store(tmp_path: Path) -> MemoryStore:
 
 
 def _partition(node_to_community: dict) -> frozenset:
-    """Frozenset-of-frozensets grouping of node ids by their community.
-
-    Invariant under community-UUID relabeling — this is the equality the
-    migration must preserve, not raw UUID identity.
-    """
     groups: dict = {}
     for node_id, community_id in node_to_community.items():
         groups.setdefault(community_id, set()).add(str(node_id))
@@ -76,14 +54,6 @@ def _seed_planted_partition(
     n_inter: int,
     seed: int,
 ) -> list[UUID]:
-    """Active-only fixture with a clear planted-partition structure.
-
-    K dense blocks of `n_total // K` records each, with `n_intra_per_block`
-    intra-block edges per block plus `n_inter` inter-block edges. The
-    modularity is high enough that the mosaic Leiden path runs (the backend is
-    `leiden-custom`, not the flat fallback), so the parity guard exercises the
-    real community-detection path rather than the degenerate one.
-    """
     rng = np.random.default_rng(seed)
     db = store.db
     ids: list[UUID] = []
@@ -138,12 +108,6 @@ def _seed_planted_partition(
 
 
 def _build_graph_from_store(store: MemoryStore) -> MemoryGraph:
-    """Build the in-parent MemoryGraph the cold callers would build.
-
-    Mirrors the unfiltered node loop + full-edges loop used by the crisis and
-    topology paths so the in-process reference and the child both start from the
-    identical graph.
-    """
     g = MemoryGraph()
     for rec in store.all_records():
         g.add_node(rec.id, None, list(rec.embedding))
@@ -201,7 +165,6 @@ def test_child_partition_matches_in_process_cold(store: MemoryStore) -> None:
 
 
 def test_topology_consumed_community_count_matches(store: MemoryStore) -> None:
-    """The topology snapshot consumes len(community_centroids); it must be stable."""
     from iai_mcp.runtime_graph_cache import compute_assignment_in_child
 
     _seed_planted_partition(
@@ -216,8 +179,6 @@ def test_topology_consumed_community_count_matches(store: MemoryStore) -> None:
 
 
 def test_crisis_relabel_partition_matches(store: MemoryStore) -> None:
-    """The crisis relabel loop maps nodes to int classes; the partition it would
-    build from the child assignment must match the in-process one."""
     from iai_mcp.runtime_graph_cache import compute_assignment_in_child
 
     _seed_planted_partition(
@@ -234,12 +195,6 @@ def test_crisis_relabel_partition_matches(store: MemoryStore) -> None:
 def test_synchronous_topology_snapshot_stays_in_process(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The request-synchronous topology snapshot must not spawn a child.
-
-    `compute_topology_snapshot(graph)` serves the interactive health surface
-    (`iai status` + the topology tool); it computes community detection
-    in-process so the operator command stays near-instant.
-    """
     import iai_mcp.runtime_graph_cache as rgc
     import iai_mcp.sigma as sigma
 
@@ -269,12 +224,6 @@ def test_synchronous_topology_snapshot_stays_in_process(
 def test_background_topology_routes_to_child(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The background topology pass must route community detection to the child.
-
-    `compute_and_emit` runs off the interactive path (hourly audit + offline
-    sleep step); it computes community detection in a short-lived child so the
-    daemon does not accumulate JIT arenas.
-    """
     import iai_mcp.runtime_graph_cache as rgc
     import iai_mcp.sigma as sigma
 
@@ -318,11 +267,6 @@ def _count_vm_allocate_regions(pid: int) -> int:
 def test_parent_region_count_flat_across_repeated_child_calls(
     store: MemoryStore,
 ) -> None:
-    """Repeated child calls must not grow the parent's VM_ALLOCATE region set.
-
-    The numba JIT arenas live in the ephemeral child and are reclaimed on exit,
-    so the parent (this pytest process) stays flat.
-    """
     import os
 
     from iai_mcp.runtime_graph_cache import compute_assignment_in_child
@@ -332,7 +276,6 @@ def test_parent_region_count_flat_across_repeated_child_calls(
     )
     graph = _build_graph_from_store(store)
 
-    # Warm the first spawn (cold-start) before measuring steady state.
     compute_assignment_in_child(graph, prior_mode="seeded")
 
     before = _count_vm_allocate_regions(os.getpid())
@@ -348,18 +291,7 @@ def test_parent_region_count_flat_across_repeated_child_calls(
     )
 
 
-# ---------------------------------------------------------------------------
-# WR-01: modularity parity — child must stream the real CPM modularity, not 0.0
-# ---------------------------------------------------------------------------
-
 def test_child_modularity_matches_in_process(store: MemoryStore) -> None:
-    """The spawn path must return the real CPM modularity, not a hard-coded 0.0.
-
-    Before the fix `compute_assignment_in_child` always returned modularity=0.0;
-    the crisis-recluster telemetry therefore always emitted 0.0 regardless of
-    graph structure. The child now streams the modularity it computed; this test
-    pins that the round-tripped value matches the in-process reference.
-    """
     from iai_mcp.runtime_graph_cache import compute_assignment_in_child
 
     _seed_planted_partition(
@@ -390,23 +322,9 @@ def test_child_modularity_matches_in_process(store: MemoryStore) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# WR-02: sigma degrades to in-process on child crash (EOFError path)
-# ---------------------------------------------------------------------------
-
 def test_sigma_compute_and_emit_degrades_on_child_crash(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """sigma.compute_and_emit must complete (degrade) when the child crashes.
-
-    Before the fix an EOFError from a dead child escaped compute_assignment_in_child
-    and was NOT caught by sigma's except tuple, so the entire topology pass was
-    abandoned. The fix converts EOFError/BrokenPipeError/ConnectionError into
-    WorkerCrashedError inside the helper; sigma's RuntimeError catch then
-    degrades to assignment=None and compute_topology_snapshot runs in-process.
-    This test injects a crash by making compute_assignment_in_child raise
-    EOFError and asserts that compute_and_emit still returns a valid snapshot.
-    """
     import iai_mcp.runtime_graph_cache as rgc
     import iai_mcp.sigma as sigma
 
@@ -419,7 +337,6 @@ def test_sigma_compute_and_emit_degrades_on_child_crash(
 
     monkeypatch.setattr(rgc, "compute_assignment_in_child", _crash)
 
-    # Must not raise — must degrade and return a valid snapshot.
     snap = sigma.compute_and_emit(store)
 
     assert snap is not None, "compute_and_emit returned None on child crash"
@@ -429,19 +346,7 @@ def test_sigma_compute_and_emit_degrades_on_child_crash(
     assert snap.get("community_count", 0) >= 0
 
 
-# ---------------------------------------------------------------------------
-# WR-03: with_centrality parity — child centrality matches in-process reference
-# ---------------------------------------------------------------------------
-
 def test_child_with_centrality_matches_in_process(store: MemoryStore) -> None:
-    """The with_centrality spawn path must return a centrality map matching the
-    in-process centrality_for_runtime reference.
-
-    The child computes centrality via centrality_for_runtime on the same graph
-    it built for community detection. This test locks that the round-tripped map
-    matches an in-process call to the same function within a tight tolerance —
-    pinning the 'same result' claim that previously rested only on a docstring.
-    """
     from iai_mcp.centrality_approx import centrality_for_runtime
     from iai_mcp.runtime_graph_cache import compute_assignment_in_child
 
@@ -450,7 +355,6 @@ def test_child_with_centrality_matches_in_process(store: MemoryStore) -> None:
     )
     graph = _build_graph_from_store(store)
 
-    # In-process reference — same function the child calls.
     ref_centrality = centrality_for_runtime(graph)
     assert ref_centrality, "fixture produced an empty centrality map"
 

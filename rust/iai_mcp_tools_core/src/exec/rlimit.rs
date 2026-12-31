@@ -1,36 +1,13 @@
-//! setrlimit caps applied to the child in an async-signal-safe `pre_exec`
-//! closure: every value is computed in the PARENT (getrlimit + clamp)
-//! before the closure runs, so the closure itself only calls `setrlimit` --
-//! no allocation, no lock, safe between fork and exec.
-//!
-//! Pitfall: a `rlim_max` requested above the inherited hard limit fails
-//! `setrlimit` with EPERM, and a failing `pre_exec` closure fails the whole
-//! spawn -- every cap here is clamped DOWN to the inherited hard limit,
-//! never raised past it. RLIMIT_AS is intentionally not set: unenforced on
-//! macOS, and left unset on Linux too so the wall-clock timeout stays the
-//! one cross-platform backstop.
-
 #[cfg(unix)]
 use std::io;
 
-/// `getrlimit`/`setrlimit`'s resource-id type is `c_int` on macOS/BSD and on
-/// musl, but `__rlimit_resource_t` (u32) on glibc -- RLIMIT_* constants match
-/// whichever the target defines. Both arms are POSIX-only.
 #[cfg(all(unix, target_os = "linux", target_env = "gnu"))]
 type RlimitResource = libc::__rlimit_resource_t;
 #[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
 type RlimitResource = libc::c_int;
 
-/// Coarse CPU-seconds backstop; the wall-clock timeout is the real lever,
-/// so this is generous enough to never kill a legitimate multi-minute
-/// build or test run.
 pub const CPU_SECS_CAP: u64 = 3600;
-/// Open-fd ceiling, well above a parallel build's needs; bounds fd
-/// exhaustion.
 pub const FD_CAP: u64 = 4096;
-/// Bytes. Bounds any single file the child writes, including its own
-/// stdout.log; exceeding it delivers SIGXFSZ to the child. Well above any
-/// legitimate log.
 pub const FSIZE_CAP: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -40,8 +17,6 @@ pub struct EffectiveLimits {
     pub fsize: u64,
 }
 
-/// Pure clamp arithmetic, factored out of the `getrlimit` syscall so it is
-/// unit-testable without mutating process-wide rlimit state.
 #[cfg(unix)]
 fn clamp(cap: u64, hard: libc::rlim_t) -> u64 {
     if hard == libc::RLIM_INFINITY {
@@ -50,8 +25,6 @@ fn clamp(cap: u64, hard: libc::rlim_t) -> u64 {
     cap.min(hard as u64)
 }
 
-/// `getrlimit`s the CURRENT process's hard limit for `resource` and
-/// returns `min(cap, hard)`.
 #[cfg(unix)]
 fn clamp_to_hard(resource: RlimitResource, cap: u64) -> u64 {
     let mut limit = libc::rlimit {
@@ -67,8 +40,6 @@ fn clamp_to_hard(resource: RlimitResource, cap: u64) -> u64 {
     clamp(cap, limit.rlim_max)
 }
 
-/// Computes the effective caps in the PARENT, before fork -- the pre_exec
-/// closure receives only these already-clamped values.
 pub fn effective_limits() -> EffectiveLimits {
     effective_limits_with_caps(CPU_SECS_CAP, FD_CAP, FSIZE_CAP)
 }
@@ -82,7 +53,6 @@ fn effective_limits_with_caps(cpu_cap: u64, fd_cap: u64, fsize_cap: u64) -> Effe
     }
 }
 
-/// No `setrlimit` here; caps pass through unclamped and unenforced.
 #[cfg(not(unix))]
 fn effective_limits_with_caps(cpu_cap: u64, fd_cap: u64, fsize_cap: u64) -> EffectiveLimits {
     EffectiveLimits {
@@ -92,15 +62,11 @@ fn effective_limits_with_caps(cpu_cap: u64, fd_cap: u64, fsize_cap: u64) -> Effe
     }
 }
 
-/// Test-only override for `FSIZE_CAP` -- lets a test trip the guard with a
-/// tiny cap instead of a multi-GiB write.
 #[cfg(test)]
 pub fn effective_limits_for_test(fsize_cap: u64) -> EffectiveLimits {
     effective_limits_with_caps(CPU_SECS_CAP, FD_CAP, fsize_cap)
 }
 
-/// Applies `limits` to the CURRENT process via `setrlimit`.
-///
 /// # Safety
 /// Must only be called from a `pre_exec` closure running in the forked
 /// child before `exec`, per `CommandExt::pre_exec`'s own safety contract:
@@ -159,9 +125,6 @@ mod tests {
         assert_eq!(clamp(FD_CAP, libc::RLIM_INFINITY), FD_CAP);
     }
 
-    /// `ulimit -f`'s block unit is shell/platform dependent -- discovered
-    /// empirically below from a known cap rather than hardcoded, since it
-    /// varies across `sh` implementations.
     fn ulimit_f_blocks(dir: &Path, limits: &EffectiveLimits, tag: &str) -> u64 {
         let (stdout_file, stdout_path) =
             open_tmp_file(dir, &format!("ulimit-f-{tag}-stdout.log"));
@@ -181,9 +144,6 @@ mod tests {
     fn ulimit_probe_reports_clamped_effective_caps() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // 1 MiB is an exact multiple of every plausible ulimit block unit
-        // (512 or 1024 bytes); reporting it back tells us this host's
-        // conversion factor without assuming either one.
         let probe_cap = 1024 * 1024;
         let probe_limits = effective_limits_for_test(probe_cap);
         let probe_blocks = ulimit_f_blocks(tmp.path(), &probe_limits, "probe");
@@ -222,8 +182,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (stdout_file, _stdout_path) = open_tmp_file(tmp.path(), "stdout.log");
         let (stderr_file, _p) = open_tmp_file(tmp.path(), "stderr.log");
-        // Tiny override: `yes` fills this in well under a millisecond of
-        // real time, so the test stays fast and deterministic.
         let limits = effective_limits_for_test(4096);
 
         let mut spawned =

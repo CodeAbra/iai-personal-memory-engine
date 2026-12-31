@@ -1,10 +1,3 @@
-"""`capture-hooks install` wires iai-tools only behind `--with-tools`.
-
-A default install leaves no iai-tools hook, script, or MCP registration
-behind and reports ACTIVE; `--with-tools` refuses to touch anything when the
-tools server or executor is missing, and a plain `uninstall` still removes an
-opted-in install.
-"""
 from __future__ import annotations
 
 import argparse

@@ -1,10 +1,3 @@
-"""literal_surface stays byte-identical across a directive flag set/clear.
-
-Compares the raw stored column, not only the decrypted string -- AES-GCM
-re-encryption of identical plaintext yields different ciphertext bytes, so
-only the raw comparison actually proves the field was never rewritten.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone

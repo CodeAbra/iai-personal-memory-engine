@@ -1,21 +1,3 @@
-"""Bounded retention + deterministic rotation for the command-output store.
-
-Hermetic isolation, binding for every test here: every index call threads
-an EXPLICIT `store_root = tmp_path / "tools-output"` -- the dir name
-`tools-output` is what makes the structural secret-gate predicate fire
-(see `iai_mcp.tools.is_command_output_store_root`), so without it the gate
-never engages and a rotation-reapplies-the-gate assertion would prove
-nothing. `default_command_output_store_root()` is never called in-process
--- it is bound to `Path.home()` at import time.
-
-Run directories here are hand-built (mkdir + meta.json/stdout.log/
-stderr.log matching the real daemon-written shape) rather than run through
-the executor daemon -- this file tests the retention/rotation MECHANISM
-over already-persisted artifact files, not the daemon's own write path
-(covered by tests/test_command_output_insight.py and
-tests/test_command_output_index.py).
-"""
-
 from __future__ import annotations
 
 import json
@@ -82,9 +64,6 @@ def test_rotation_leaves_no_stale_postings(tmp_path: Path) -> None:
     output_store = tmp_path / "tools-output"
     cap = 3
 
-    # Fully distinct per-run markers (no shared word stems) -- a partial
-    # BM25 match on a shared substring would otherwise make a dropped
-    # run's query hit a retained run's file that merely shares a stem.
     markers = [uuid.uuid4().hex for _ in range(6)]
     run_dirs = [
         _make_run(artifacts_root, f"run-{i}", started_at=2000 + i, stdout_text=markers[i])
@@ -94,12 +73,10 @@ def test_rotation_leaves_no_stale_postings(tmp_path: Path) -> None:
     for run_dir in run_dirs:
         index_command_output(run_dir, store_root=output_store, retention_max_runs=cap)
 
-    # Dropped runs (0, 1, 2) must have no postings left in the rebuilt store.
     for i in (0, 1, 2):
         hits = search(markers[i], store_root=output_store)
         assert hits == [], f"rotated-out run-{i} must leave no stale posting"
 
-    # Retained runs (3, 4, 5) must still be searchable.
     for i in (3, 4, 5):
         hits = search(markers[i], store_root=output_store)
         assert hits, f"retained run-{i} must still be searchable after rotation"
@@ -111,9 +88,6 @@ def test_rotation_reapplies_secret_gate(tmp_path: Path) -> None:
     cap = 3
     secret_value = "api_key=sk-alice-fixture-rotation-0000000000"
 
-    # A secret-shaped run whose started_at is the newest of the whole
-    # corpus, so it stays in the newest-N retained set through every
-    # rotation below.
     secret_run = _make_run(
         artifacts_root, "secret-run", started_at=9000, stdout_text=secret_value
     )
@@ -122,8 +96,6 @@ def test_rotation_reapplies_secret_gate(tmp_path: Path) -> None:
     hits = search("alice-fixture-rotation", store_root=output_store)
     assert hits == [], "secret-shaped output must never be indexed in the first place"
 
-    # Push the manifest past the cap with older, clean runs -- secret_run
-    # (started_at=9000) stays in the newest-N set throughout.
     for i in range(5):
         run_dir = _make_run(
             artifacts_root, f"clean-run-{i}", started_at=1000 + i, stdout_text=f"clean-{i}"
@@ -146,7 +118,7 @@ def test_rotation_reapplies_secret_gate(tmp_path: Path) -> None:
 def test_retention_is_opt_in_consistent(tmp_path: Path) -> None:
     artifacts_root = tmp_path / "artifacts"
     output_store = tmp_path / "tools-output"
-    source_store = tmp_path / "tools"  # NOT named "tools-output" -- the code store
+    source_store = tmp_path / "tools"
 
     run_a = _make_run(artifacts_root, "run-a", started_at=100, stdout_text="alpha-content")
     index_command_output(run_a, store_root=output_store)
@@ -156,9 +128,8 @@ def test_retention_is_opt_in_consistent(tmp_path: Path) -> None:
     bytes_before = {p.name: p.read_bytes() for p in segment_files_before}
 
     run_b = _make_run(artifacts_root, "run-b", started_at=200, stdout_text="beta-content")
-    index_command_output(run_b, store_root=output_store)  # well below the default cap
+    index_command_output(run_b, store_root=output_store)
 
-    # No rotation fired: every pre-existing segment file is untouched, byte-identical.
     for name, content in bytes_before.items():
         assert (output_store / name).read_bytes() == content, (
             "a below-cap index must never rewrite a pre-existing segment"
@@ -169,7 +140,6 @@ def test_retention_is_opt_in_consistent(tmp_path: Path) -> None:
         "a below-cap index still publishes its own new segment"
     )
 
-    # Retention never touches any store other than the one it was called on.
     assert not source_store.exists(), "retention must never create/touch the source-code store"
 
 
@@ -209,13 +179,6 @@ def test_fully_refused_run_does_not_consume_retention_slot(tmp_path: Path) -> No
 def test_concurrent_index_calls_do_not_lose_manifest_entries(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Widens the read-modify-write race window by sleeping right
-    after the manifest is loaded, inside the locked section. Without the
-    fix's `_retention_lock`, this reliably reproduces a lost update: two
-    threads both read the same starting manifest, then both append and
-    overwrite, and one entry vanishes. With the lock, the sleep merely
-    serializes callers and every entry survives.
-    """
     artifacts_root = tmp_path / "artifacts"
     output_store = tmp_path / "tools-output"
     run_count = 8
@@ -275,7 +238,6 @@ def test_retention_manifest_roundtrips(tmp_path: Path) -> None:
 
     index_command_output(run_b, store_root=output_store)
 
-    # A fresh read (simulating a re-open) must see both entries, in order.
     manifest_after_second = load_retention_manifest(output_store)
     assert [e["run_id"] for e in manifest_after_second] == ["run-a", "run-b"]
     assert [e["started_at"] for e in manifest_after_second] == [300, 400]

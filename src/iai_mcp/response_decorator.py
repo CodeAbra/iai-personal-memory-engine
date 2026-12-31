@@ -20,12 +20,6 @@ HELPER_TO_KNOB_ID: dict[str, str] = {
 
 
 def suggestions_visible(profile: dict, probe_active: bool) -> bool:
-    """Single source of truth for whether adjacent suggestions surface.
-
-    Called by both the decorator strip below and the pipeline's recorded
-    ``retrieval_used`` flag, so the nightly join can never see a strip
-    decision the recorded flag disagrees with.
-    """
     mode = profile.get("task_support", "cued_recognition")
     return mode != "blank_recall" or probe_active
 

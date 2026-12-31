@@ -90,8 +90,6 @@ def test_get_embedding_returns_stored_vector() -> None:
     emb = [1.0] + [0.0] * 383
     g.add_node(nid, community_id=None, embedding=emb)
     stored = g.get_embedding(nid)
-    # Compact float32 buffer, not a boxed list: a corpus-scale graph in the
-    # boxed form is what drove the consolidation memory kill.
     assert isinstance(stored, np.ndarray)
     assert stored.dtype == np.float32
     assert list(stored) == emb
@@ -107,13 +105,11 @@ def test_embeddings_are_stored_compactly() -> None:
     stored = g.get_embedding(nid)
     assert stored.nbytes == 384 * 4, stored.nbytes
 
-    # The payload door normalizes too — no writer can reintroduce boxing.
     g.set_node_payload(nid, {"embedding": [0.25] * 384})
     again = g.get_embedding(nid)
     assert isinstance(again, np.ndarray) and again.dtype == np.float32
     assert again.nbytes == 384 * 4
 
-    # An empty or absent embedding stays a single "no embedding" condition.
     other = uuid4()
     g.add_node(other, community_id=None, embedding=[])
     assert g.get_embedding(other) is None
@@ -180,14 +176,11 @@ def test_self_loop_preserved_in_storage() -> None:
     assert len(indices) == 0
 
 
-# --- clear_and_rebuild parity / anti-stale -------------------------------
-
 def _uid(n: int) -> UUID:
     return UUID(int=n)
 
 
 def _topology_one() -> tuple[list, list]:
-    # A hub (id 1) connected to four leaves (2..5).
     nodes = [
         (_uid(i), None, [float(i)] + [0.0] * 383, {"surface": f"n{i}", "tier": "episodic"})
         for i in range(1, 6)
@@ -197,7 +190,6 @@ def _topology_one() -> tuple[list, list]:
 
 
 def _topology_two() -> tuple[list, list]:
-    # A different shape: two triangles (10,11,12) and (13,14,15) with no bridge.
     ids = list(range(10, 16))
     nodes = [
         (_uid(i), None, [float(i)] + [0.0] * 383, {"surface": f"m{i}", "tier": "episodic"})
@@ -225,8 +217,6 @@ def _fresh(nodes: list, edges: list) -> MemoryGraph:
 
 
 def _partition(node_to_community: dict) -> frozenset:
-    # detect_communities mints a fresh community UUID per call, so the raw
-    # node_to_community values are not stable across builds; the GROUPING is.
     groups: dict = {}
     for node_id, community_id in node_to_community.items():
         groups.setdefault(community_id, set()).add(str(node_id))
@@ -249,7 +239,6 @@ def test_clear_and_rebuild_byte_identical_to_fresh() -> None:
     fresh = _fresh(nodes, edges)
 
     reused = MemoryGraph()
-    # Seed reused with an unrelated topology first, then rebuild.
     other_nodes, other_edges = _topology_two()
     reused.clear_and_rebuild(other_nodes, other_edges)
     reused.clear_and_rebuild(nodes, edges)
@@ -280,16 +269,14 @@ def test_clear_and_rebuild_anti_stale_recomputes_derived(monkeypatch) -> None:
     g = MemoryGraph()
     g.clear_and_rebuild(nodes1, edges1)
     topo1_centrality = g.centrality()
-    assert g._centrality_cache is not None  # first build populated the cache
+    assert g._centrality_cache is not None
 
     g.clear_and_rebuild(nodes2, edges2)
-    # del ran: the lazily-built CSR label order must be gone before recompute.
     assert not hasattr(g, "_node_ids_csr_order")
 
     topo2_centrality = g.centrality()
     fresh2 = _fresh(nodes2, edges2)
     assert topo2_centrality == fresh2.centrality()
-    # The reused graph did NOT serve topology-1's cached centrality.
     assert set(topo2_centrality.keys()) != set(topo1_centrality.keys())
 
     reused_comm = detect_communities(g, prior_mode="cold").node_to_community

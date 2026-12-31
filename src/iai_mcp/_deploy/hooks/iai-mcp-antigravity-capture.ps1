@@ -19,8 +19,6 @@ if ($transcriptPath -and $transcriptPath.EndsWith("transcript.jsonl")) {
 if (-not $transcriptPath -or -not (Test-Path $transcriptPath)) {
     exit 0
 }
-# Host-controlled text lands on a joined command line below; a value
-# carrying a double-quote could splice extra arguments. Refuse it.
 if ($sessionId -match '"' -or $transcriptPath -match '"') {
     exit 0
 }
@@ -34,9 +32,6 @@ if (-not $cli) {
 }
 if (-not $cli) { exit 0 }
 
-# Bounded like the .sh path's `timeout 30`: a hung CLI must not hang the
-# host's Stop hook. Start-Process joins -ArgumentList WITHOUT quoting, so
-# any value that may contain spaces must carry its own quotes.
 $proc = Start-Process -FilePath $cli -ArgumentList @(
     "capture-turn-deferred",
     "--session-id", "`"$sessionId`"",

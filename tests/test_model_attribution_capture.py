@@ -621,12 +621,8 @@ def test_working_tier_repairs_oversized_skew_before_duplicate_detection():
 def test_event_model_falls_back_past_an_explicit_null_to_a_real_model():
     from iai_mcp.capture import _event_model
 
-    # A container that carries the key with a null/falsy value must not veto a
-    # later container that has a usable model string.
     assert _event_model({"model": None}, {"model": "claude-sonnet-4-5"}) == "claude-sonnet-4-5"
     assert _event_model({"model": ""}, {"model": "gpt-5.6"}) == "gpt-5.6"
-    # A truthy first container still wins over a later one (precedence order).
     assert _event_model({"model": "first"}, {"model": "second"}) == "first"
-    # All-absent / all-falsy yields None.
     assert _event_model({"model": None}, {"other": 1}) is None
     assert _event_model({}, {}) is None

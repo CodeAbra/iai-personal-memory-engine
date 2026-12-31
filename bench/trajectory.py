@@ -1,3 +1,4 @@
+"""Records the metrics of a scripted series of sessions and checks their trend."""
 from __future__ import annotations
 
 import argparse
@@ -5,12 +6,9 @@ import json
 import os
 import random
 import sys
-import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-import sys
-from pathlib import Path
 _SRC_PATH = str(Path(__file__).resolve().parent.parent / "src")
 _ROOT_PATH = str(Path(__file__).resolve().parent.parent)
 if _SRC_PATH not in sys.path:
@@ -23,8 +21,8 @@ if not os.environ.get("IAI_MCP_CRYPTO_PASSPHRASE"):
         "iai-mcp-bench-falsifiability-deterministic-2026"
     )
 
+from bench.adapters.throwaway_store import throwaway_store
 from iai_mcp.events import write_event
-from iai_mcp.store import MemoryStore
 
 
 DEFAULT_SEED = 42
@@ -117,16 +115,7 @@ def run_trajectory_bench(
 ) -> dict:
     from iai_mcp.trajectory import record_session_metrics
 
-    cleanup: tempfile.TemporaryDirectory | None = None
-    if store_path is None:
-        cleanup = tempfile.TemporaryDirectory(prefix="iai-bench-traj-")
-        path = Path(cleanup.name)
-    else:
-        path = Path(store_path)
-
-    try:
-        store = MemoryStore(path=path)
-
+    with throwaway_store(store_path) as store:
         m1t: list[float] = []
         m2t: list[float] = []
         m3t: list[float] = []
@@ -178,32 +167,23 @@ def run_trajectory_bench(
             "m6_trend": m6t,
             "passed": passed,
         }
-    finally:
-        if cleanup is not None:
-            cleanup.cleanup()
 
 
 def main(
     n_sessions: int = 30,
     seed: int = DEFAULT_SEED,
-    real_logs_path: str | None = None,
     store_path: Path | str | None = None,
 ) -> int:
-    if real_logs_path and Path(real_logs_path).exists():
-        corpus = generate_synthetic_corpus(n_sessions=n_sessions, seed=seed)
-    else:
-        corpus = generate_synthetic_corpus(n_sessions=n_sessions, seed=seed)
-
+    corpus = generate_synthetic_corpus(n_sessions=n_sessions, seed=seed)
     out = run_trajectory_bench(corpus, store_path=store_path)
     print(json.dumps(out))
     return 0 if out["passed"] else 1
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="bench.trajectory")
+    parser = argparse.ArgumentParser(prog="bench.trajectory", description=__doc__)
     parser.add_argument("--n-sessions", type=int, default=30)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--real-logs", dest="real_logs", default=None)
     return parser.parse_args(argv)
 
 
@@ -212,5 +192,4 @@ if __name__ == "__main__":
     sys.exit(main(
         n_sessions=args.n_sessions,
         seed=args.seed,
-        real_logs_path=args.real_logs,
     ))

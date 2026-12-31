@@ -1,12 +1,3 @@
-"""Consolidation-edge backfill.
-
-A summary's consolidated_from edges are its coverage ledger; historical
-edge loss left old summaries anchored to a fraction of their cluster. The
-backfill expands structurally only — an anchored summary claims the rest
-of its community's live episodic members; edgeless summaries are counted,
-never guessed at.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -46,8 +37,6 @@ def _rec(text: str, i: int, *, tier: str = "episodic", community: str | None = N
 
 
 def _seed_world(store: MemoryStore):
-    """4-member community with a one-edge summary, a stray community, and an
-    edgeless summary."""
     comm_one, comm_two = str(uuid4()), str(uuid4())
     members = [_rec(f"community one member {i}", i, community=comm_one) for i in range(4)]
     strays = [_rec(f"stray community member {i}", 10 + i, community=comm_two) for i in range(2)]

@@ -1,23 +1,3 @@
-"""Child-isolated betweenness centrality for the runtime graph build.
-
-Three guarantees are pinned here:
-
-  1. Centrality parity: the betweenness map computed in the spawn-context child
-     equals the in-parent `graph.centrality()` map within float tolerance for
-     every node. Betweenness is deterministic given the CSR, so values must
-     match, not just rank.
-
-  2. Communities + centrality from ONE child: when the detection child is asked
-     for centrality it returns both the community partition and the centrality
-     map from a single graph build — no second spawn for the same graph.
-
-  3. Bounded degrade: when the centrality child fails, the graph build NEVER
-     recomputes exact betweenness in this long-lived process. It serves the
-     last-good cached centrality when one survives on disk, else a neutral (zero)
-     centrality for this cycle. Recall stays correct under either — the seed
-     blend collapses to cosine-led ranking with a neutral centrality term — and
-     the next warm cycle retries.
-"""
 from __future__ import annotations
 
 import json
@@ -102,12 +82,6 @@ def _make_rec(seed: int, store: MemoryStore) -> MemoryRecord:
 
 
 def _flush_store(store: MemoryStore) -> None:
-    """Drain the record + edge write buffers so the table reflects every insert.
-
-    Inserts buffer up to a size/time threshold before they land in the table;
-    these tests build the runtime graph immediately after seeding, so they flush
-    explicitly to make the corpus visible to the streaming build deterministically.
-    """
     from iai_mcp.store._buffers import flush_edge_buffer, flush_record_buffer
 
     flush_record_buffer(store)
@@ -127,14 +101,6 @@ def _seed_store(store: MemoryStore, n: int, seed_base: int = 0) -> list[UUID]:
 def _seed_store_connected(
     store: MemoryStore, n: int, seed_base: int = 0
 ) -> list[UUID]:
-    """Seed records AND a connected edge backbone so betweenness is non-trivial.
-
-    A freshly-inserted store has no edges, so the runtime graph it builds is
-    edgeless and every node's betweenness is legitimately zero. To exercise the
-    last-good-centrality reuse the cache must hold a non-zero centrality, which
-    requires real structure: a backbone path linking every consecutive record
-    plus a few seeded long-range chords that create high-betweenness bridges.
-    """
     ids = _seed_store(store, n, seed_base=seed_base)
     backbone = [(ids[i], ids[i + 1]) for i in range(len(ids) - 1)]
     store.boost_edges(backbone, delta=1.0, edge_type="hebbian")
@@ -151,23 +117,14 @@ def _seed_store_connected(
 
 
 def _connected_graph(n: int, seed: int) -> MemoryGraph:
-    """A connected topology with genuine betweenness variation.
-
-    A backbone path threaded through every node guarantees connectivity (so
-    betweenness has real structure), plus a sprinkle of chords from a seeded RNG
-    to create high-betweenness bridge nodes. Embeddings are present so the child
-    graph build is byte-identical to the parent's.
-    """
     rng = np.random.default_rng(seed)
     ids = [uuid4() for _ in range(n)]
     g = MemoryGraph()
     for i, uid in enumerate(ids):
         vec = rng.random(8).astype(np.float32).tolist()
         g.add_node(uid, community_id=None, embedding=vec)
-    # Backbone path — every consecutive pair.
     for i in range(n - 1):
         g.add_edge(ids[i], ids[i + 1], weight=1.0, edge_type="hebbian")
-    # Chords — random long-range links to vary betweenness.
     n_chords = max(1, n // 10)
     for _ in range(n_chords):
         a, b = int(rng.integers(0, n)), int(rng.integers(0, n))
@@ -177,8 +134,6 @@ def _connected_graph(n: int, seed: int) -> MemoryGraph:
 
 
 def test_child_centrality_matches_in_parent_exactly():
-    """The child-computed betweenness map equals the in-parent map within float
-    tolerance for every node. Values must match, not merely rank."""
     g = _connected_graph(n=600, seed=4242)
 
     in_parent = g.centrality()
@@ -188,8 +143,6 @@ def test_child_centrality_matches_in_parent_exactly():
         "child centrality covers a different node set than the in-parent map"
     )
     assert in_parent, "in-parent centrality unexpectedly empty"
-    # At least one node must carry non-trivial betweenness or the test topology
-    # is degenerate and the parity check would be vacuous.
     assert any(v > 0.0 for v in in_parent.values()), (
         "test topology produced all-zero betweenness — no real variation"
     )
@@ -202,8 +155,6 @@ def test_child_centrality_matches_in_parent_exactly():
 
 
 def test_detection_child_returns_communities_and_centrality_together():
-    """One child build returns BOTH the community partition and the centrality
-    map — no second spawn for the same graph."""
     g = _connected_graph(n=500, seed=909)
 
     in_parent_centrality = g.centrality()
@@ -212,28 +163,17 @@ def test_detection_child_returns_communities_and_centrality_together():
         g, prior_mode="seeded", with_centrality=True
     )
 
-    # Communities cover every node.
     assert set(assignment.node_to_community) == set(g.iter_nodes())
-    # Centrality covers every node and matches the in-parent values.
     assert set(centrality_map) == set(in_parent_centrality)
     for node_uuid, ref_val in in_parent_centrality.items():
         assert abs(centrality_map[node_uuid] - ref_val) <= 1e-6
 
 
 def test_build_runtime_graph_writes_child_centrality(store: MemoryStore):
-    """A full build over a real store populates node-payload centrality from the
-    child, matching the centrality the same graph would yield in-parent.
-
-    A real store with random embeddings may form a sparse (mostly disconnected)
-    graph whose betweenness is legitimately zero; the parity assertion holds
-    regardless — every node's stored centrality must equal the in-parent value.
-    The genuine non-trivial-betweenness parity is pinned by the connected-graph
-    tests above."""
     _seed_store(store, n=120, seed_base=700)
 
     graph, _assignment, _rc = retrieve.build_runtime_graph(store)
 
-    # Independent in-parent reference over the identical graph structure.
     ref = graph.centrality()
     assert set(ref) == set(graph.iter_nodes())
     for nid in graph.iter_nodes():
@@ -248,12 +188,6 @@ def test_build_runtime_graph_writes_child_centrality(store: MemoryStore):
 
 
 def _in_process_detect_factory():
-    """Detection that runs in-process and signals 'compute centrality elsewhere'.
-
-    Returns an `_detect_communities_isolated` stand-in whose `child_centrality`
-    is None, so the build reaches the dedicated centrality-child branch where the
-    bounded degrade lives.
-    """
     import iai_mcp.community as _cm
 
     def _in_process_detect(store, graph, *, with_centrality=False):
@@ -266,14 +200,6 @@ def _in_process_detect_factory():
 
 
 def _install_in_parent_spy(monkeypatch: pytest.MonkeyPatch) -> dict:
-    """Trip-wire the in-parent exact betweenness so the test FAILS if it runs.
-
-    The whole point of the bounded degrade is that the warm path must NEVER call
-    the exact `MemoryGraph.centrality()` (which delegates to the native
-    `betweenness_centrality` Brandes pass) on a child failure. This spy fails the
-    test the instant that path is taken, and is revert-proof: the old in-parent
-    fallback called `graph.centrality()` directly and would trip it.
-    """
     state = {"in_parent_called": False}
     real_centrality = MemoryGraph.centrality
 
@@ -293,13 +219,6 @@ def _install_in_parent_spy(monkeypatch: pytest.MonkeyPatch) -> dict:
 def test_centrality_child_failure_serves_neutral_no_in_parent(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """Child centrality failure with NO cached centrality serves a neutral
-    (all-zero) centrality and NEVER recomputes exact betweenness in-parent.
-
-    Recall stays correct: with centrality neutral the seed blend collapses to
-    0.6*cos, so seeds rank by cosine alone. The build must still return a graph,
-    an assignment, and a centrality value on every node.
-    """
     _seed_store(store, n=80, seed_base=800)
 
     def _boom(graph, **kw):
@@ -330,7 +249,6 @@ def test_centrality_child_failure_serves_neutral_no_in_parent(
             "neutral degrade must serve zero centrality when no cache exists"
         )
 
-    # Recall still produces cosine-led seeds with neutral centrality.
     from iai_mcp.pipeline import _pick_seeds
 
     candidate_indices = np.arange(len(nodes))
@@ -339,8 +257,6 @@ def test_centrality_child_failure_serves_neutral_no_in_parent(
     centrality_arr = np.zeros(len(nodes), dtype=np.float32)
     seeds = _pick_seeds(candidate_indices, shared_cos, centrality_arr, n=3)
     assert seeds.size > 0, "neutral-centrality seed selection returned no seeds"
-    # With centrality neutral the blend is 0.6*cos, so the top seed is the
-    # highest-cosine candidate — the ranking degrades to pure cosine, not garbage.
     assert int(seeds[0]) == int(np.argmax(shared_cos)), (
         "neutral-centrality seeds did not rank by cosine"
     )
@@ -349,16 +265,8 @@ def test_centrality_child_failure_serves_neutral_no_in_parent(
 def test_centrality_child_failure_serves_last_good_cache(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """Child centrality failure with a usable cache on disk reuses the last-good
-    cached centrality and NEVER recomputes exact betweenness in-parent.
-
-    A first clean build writes the cache (real child centrality). A second build
-    is forced down the degrade path (centrality child crashes); it must serve the
-    centrality persisted by the first build rather than recompute in-parent.
-    """
     _seed_store_connected(store, n=80, seed_base=820)
 
-    # First build: real child path, writes the cache with real centrality.
     graph0, _a0, _r0 = retrieve.build_runtime_graph(store)
     good_centrality = {
         str(nid): float(graph0._node_payload.get(str(nid), {}).get("centrality") or 0.0)
@@ -368,22 +276,12 @@ def test_centrality_child_failure_serves_last_good_cache(
         "seeded corpus produced an all-zero centrality — degenerate fixture"
     )
 
-    # Confirm the cache loader can see the last-good centrality independently.
     last_good = runtime_graph_cache.load_last_good_centrality(store)
     assert last_good, "cache did not retain a last-good centrality map"
 
-    # Second build: force the degrade path. The fresh-key cache result is made to
-    # look absent (so the rebuild fires instead of the light warm path), the
-    # centrality child is made to time out, but the parity-only last-good loader
-    # still sees the real on-disk map — the exact production degrade scenario.
     def _boom(graph, **kw):
         raise runtime_graph_cache.WorkerTimeoutError("simulated centrality timeout")
 
-    # Simulate the production large-corpus state: the size-cap shed the large
-    # node_payload AND the fresh-key centrality result, so the warm path must
-    # rebuild and recompute centrality — but the parity-only last-good map still
-    # survives on disk. Drop both fresh-key signals from the loaders the build
-    # consults, while leaving `load_last_good_centrality` reading the real file.
     real_try_load = runtime_graph_cache.try_load
 
     def _try_load_shed(store):
@@ -410,9 +308,6 @@ def test_centrality_child_failure_serves_last_good_cache(
     assert spy["in_parent_called"] is False, (
         "the warm fallback recomputed exact betweenness in-parent"
     )
-    # The last-good map is keyed by UUID; every node it covers carries that exact
-    # cached centrality after the degrade — and at least one is non-zero, proving
-    # the real cached signal was served rather than a neutral fallback.
     served_nonzero = False
     served_any = False
     for nid in graph1.iter_nodes():
@@ -432,9 +327,6 @@ def test_centrality_child_failure_serves_last_good_cache(
 
 
 def test_centrality_only_worker_skips_community_detection():
-    """The `centrality_only` worker streams only centrality and never runs
-    community detection — verified by driving the worker directly and asserting
-    the stream carries no community/assign envelopes."""
     import multiprocessing as mp
     import threading
 
@@ -502,13 +394,6 @@ def test_centrality_only_worker_skips_community_detection():
         assert abs(child_map[node_uuid] - ref_val) <= 1e-6
 
 
-# Worker run by each arm of the parent-RSS isolation proof in its OWN fresh
-# process.  Seeds a store, builds the runtime graph either with the centrality
-# child isolated (the real path) or forced in-parent (detection + exact
-# betweenness resident), then prints the child's own peak RSS taken from
-# getrusage(RUSAGE_SELF).  Each arm in a clean process means the measurement is
-# the resident high-water of that build alone, free of the in-process
-# accumulation and arm-ordering that made an in-parent before/after delta flake.
 _RSS_ARM_WORKER = textwrap.dedent(
     """
     import json, resource, sys
@@ -599,18 +484,6 @@ def _run_rss_arm(seed_base: int, in_parent: bool, root: Path, n_records: int) ->
     reason="settled-RSS isolation proof calibrated on this host's allocator",
 )
 def test_parent_rss_lower_with_centrality_child(store: MemoryStore):
-    """Building the runtime graph with the centrality child keeps the parent RSS
-    materially below the in-parent-centrality baseline, proving the betweenness
-    intermediate no longer resides in the parent.
-
-    Each arm runs in its OWN fresh process and reports its own peak RSS
-    (getrusage RUSAGE_SELF). The in-parent arm forces detection AND exact
-    betweenness to run in-process (both resident); the isolated arm uses the
-    real spawn-context children. Comparing two independent clean processes is
-    robust to ambient load and to arm ordering — an in-process before/after
-    delta on a shared runner flaked because the allocator never returned the
-    first arm's pages, inflating the second arm's baseline.
-    """
     n_records = 3000
 
     in_parent_peak = _run_rss_arm(
@@ -634,15 +507,6 @@ def test_parent_rss_lower_with_centrality_child(store: MemoryStore):
 def test_centrality_child_never_opens_store_or_holds_lock(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """The build-time centrality child path must never construct a MemoryStore or
-    acquire the store exclusive lock in-parent. Only (uuid, embedding) nodes and
-    (src, dst, weight) edges cross the Pipe; the encryption key never does. This
-    pins the AES fence so a future refactor cannot reintroduce a second store open
-    that trips the exclusive lock and silently zeros centrality on a real corpus.
-
-    The parity check re-affirms the child centrality matches the in-parent map, so
-    the no-open hardening cannot regress correctness.
-    """
     from iai_mcp.hippo._db import HippoDB
     from iai_mcp.store import MemoryStore as _MemoryStore
 
@@ -690,20 +554,11 @@ def test_centrality_child_never_opens_store_or_holds_lock(
 
 
 def test_centrality_only_worker_accepts_topology_only_nodes_stream():
-    """Centrality computed from a topology-only node stream equals the
-    embedding-carrying result for the same graph.
-
-    The centrality worker receives node ids WITHOUT embedding blobs when the
-    sender emits a topology-only stream; betweenness depends only on graph
-    structure (node ids + edges), so the result must be numerically identical to
-    the embedding-carrying path.
-    """
     import multiprocessing as mp
     import threading
 
     from iai_mcp import runtime_graph_cache_worker
 
-    # Reference: build graph WITH embeddings, compute centrality in-parent.
     g = _connected_graph(n=150, seed=7171)
     in_parent = g.centrality()
     assert any(v > 0.0 for v in in_parent.values()), (
@@ -739,7 +594,6 @@ def test_centrality_only_worker_accepts_topology_only_nodes_stream():
 
     parent_conn.send(("config", {"centrality_only": True}))
 
-    # Send a TOPOLOGY-ONLY node stream (ids only, no embedding blobs).
     node_ids = [str(uid) for uid in sorted(g.iter_nodes(), key=lambda u: u.bytes)]
     parent_conn.send(("nodes_topology", node_ids))
     parent_conn.send(("nodes_end", None))
@@ -780,34 +634,21 @@ def test_centrality_only_worker_accepts_topology_only_nodes_stream():
 
 
 def test_compute_centrality_in_child_propagates_child_error_reason():
-    """A child crash propagates an explicit reason into WorkerCrashedError.
-
-    When the child worker sends an ("error", {...}) envelope before exiting,
-    the parent must raise WorkerCrashedError carrying the child-reported reason
-    or detail, not an opaque BrokenPipeError / generic pipe message.
-    """
     import multiprocessing as mp
     import threading
 
     from iai_mcp import runtime_graph_cache, runtime_graph_cache_worker
 
-    # A graph large enough that the child starts recv-looping before crashing.
     g = _connected_graph(n=50, seed=8888)
 
     parent_conn, child_conn = mp.Pipe(duplex=True)
 
-    # Intercept: after the child receives the config + some nodes, inject a known
-    # error envelope and then close. We do this by writing a custom "crasher" that
-    # sends a structured error before dying.
     def _crasher(conn):
-        """Worker that reads the config, then immediately reports a known error."""
         try:
             import sys
             from iai_mcp import runtime_graph_cache_worker as _w
 
-            # Drain the config envelope.
-            _ = conn.recv()  # ("config", ...)
-            # Send back a structured error before exiting.
+            _ = conn.recv()
             conn.send(("error", {
                 "reason": "deliberate-test-crash",
                 "detail": "the worker was instructed to fail for this test",
@@ -824,15 +665,9 @@ def test_compute_centrality_in_child_propagates_child_error_reason():
     ctx = mp.get_context("spawn")
     parent_conn2, child_conn2 = ctx.Pipe(duplex=True)
 
-    # We cannot directly pass a closure to spawn, so we use the real
-    # compute_centrality_in_child but patch the worker module to send the error.
-    # Instead, drive the protocol directly via the community-only drain path.
     from iai_mcp.runtime_graph_cache import WorkerCrashedError, _drain_community_only_result
     import time
 
-    # Build a minimal pipe exchange that mimics what the parent drain sees
-    # when the child crashes with a structured error.
-    # duplex=False: Pipe() returns (reader, writer).
     receiver, sender = mp.Pipe(duplex=False)
 
     def _send_error():
@@ -847,9 +682,6 @@ def test_compute_centrality_in_child_propagates_child_error_reason():
     t.start()
     t.join(timeout=5.0)
 
-    # _drain_community_only_result raises RuntimeError on an ("error", ...) envelope.
-    # The parent must surface the child-reported reason — whether via RuntimeError
-    # or WorkerCrashedError — not just an opaque "BrokenPipe".
     try:
         _drain_community_only_result(receiver, timeout=5.0)
         raise AssertionError(

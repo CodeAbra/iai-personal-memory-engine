@@ -1,3 +1,8 @@
+"""Memory benchmark: peak resident memory of a process that holds N records.
+
+Stores N synthetic records, optionally builds the runtime graph, and reports the
+peak. The limit is 1,600 MB at 1,000 records and grows with log10(N).
+"""
 from __future__ import annotations
 
 import argparse
@@ -6,7 +11,6 @@ import json
 import os
 import resource
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,8 +18,6 @@ from uuid import uuid4
 
 import numpy as np
 
-import sys
-from pathlib import Path
 _SRC_PATH = str(Path(__file__).resolve().parent.parent / "src")
 _ROOT_PATH = str(Path(__file__).resolve().parent.parent)
 if _SRC_PATH not in sys.path:
@@ -28,6 +30,8 @@ if not os.environ.get("IAI_MCP_CRYPTO_PASSPHRASE"):
         "iai-mcp-bench-falsifiability-deterministic-2026"
     )
 
+from bench.adapters.throwaway_store import throwaway_store
+from iai_mcp import __version__
 from iai_mcp.store import MemoryStore
 from iai_mcp.types import EMBED_DIM, MemoryRecord
 
@@ -72,7 +76,7 @@ def _make_noise_record(i: int, rng: np.random.Generator, dim: int) -> MemoryReco
         provenance=[],
         created_at=now,
         updated_at=now,
-        tags=["bench", "ops-11"],
+        tags=["bench", "ram"],
         language="en",
     )
 
@@ -102,99 +106,91 @@ def run_memory_footprint(
     skip_graph: bool = False,
     async_writes: bool = False,
 ) -> dict:
-    cleanup: tempfile.TemporaryDirectory | None = None
-    if store_path is None:
-        cleanup = tempfile.TemporaryDirectory(prefix="iai-bench-ops11-")
-        path = Path(cleanup.name)
-    else:
-        path = Path(store_path)
-        path.mkdir(parents=True, exist_ok=True)
-
     prev_embed_dim = os.environ.get("IAI_MCP_EMBED_DIM")
     if dim != EMBED_DIM:
         os.environ["IAI_MCP_EMBED_DIM"] = str(dim)
 
     try:
-        store = MemoryStore(path=path)
-        eff_dim = store.embed_dim
-
-        if async_writes:
-            import asyncio as _asyncio
-
-            async def _enable():
-                await store.enable_async_writes()
-
-            _asyncio.run(_enable())
-
-        t0 = time.perf_counter()
-        seed_n = _seed_store(
-            store, n, dim=eff_dim, seed=seed, concurrent=async_writes,
-        )
-        seed_ms = (time.perf_counter() - t0) * 1000.0
-
-        if async_writes:
-            import asyncio as _asyncio
-
-            async def _disable():
-                await store.disable_async_writes()
-
-            _asyncio.run(_disable())
-
-        graph_built = False
-        graph_ms = 0.0
-        if not skip_graph:
-            from iai_mcp import retrieve
-
-            t1 = time.perf_counter()
-            try:
-                _graph, _assignment, _rc = retrieve.build_runtime_graph(store)
-                graph_built = True
-            except Exception:
-                graph_built = False
-            graph_ms = (time.perf_counter() - t1) * 1000.0
-
-        gc.collect()
-        rss_mb_peak = _rss_mb()
-
-        threshold_mb = _threshold_mb_for_n(n)
-        return {
-            "n": n,
-            "rss_mb_peak": round(rss_mb_peak, 2),
-            "threshold_mb": round(threshold_mb, 2),
-            "passed": rss_mb_peak <= threshold_mb,
-            "platform": sys.platform,
-            "stage_ms": {
-                "seed": round(seed_ms, 2),
-                "graph": round(graph_ms, 2),
-            },
-            "seed_n": seed_n,
-            "graph_built": graph_built,
-            "dim": eff_dim,
-            "async_writes": bool(async_writes),
-        }
+        with throwaway_store(store_path) as store:
+            return _measure_footprint(store, n, seed, skip_graph, async_writes)
     finally:
         if dim != EMBED_DIM:
             if prev_embed_dim is None:
                 os.environ.pop("IAI_MCP_EMBED_DIM", None)
             else:
                 os.environ["IAI_MCP_EMBED_DIM"] = prev_embed_dim
-        if cleanup is not None:
-            cleanup.cleanup()
+
+
+def _measure_footprint(
+    store: MemoryStore, n: int, seed: int, skip_graph: bool, async_writes: bool,
+) -> dict:
+    eff_dim = store.embed_dim
+
+    if async_writes:
+        import asyncio as _asyncio
+
+        async def _enable():
+            await store.enable_async_writes()
+
+        _asyncio.run(_enable())
+
+    t0 = time.perf_counter()
+    seed_n = _seed_store(
+        store, n, dim=eff_dim, seed=seed, concurrent=async_writes,
+    )
+    seed_ms = (time.perf_counter() - t0) * 1000.0
+
+    if async_writes:
+        import asyncio as _asyncio
+
+        async def _disable():
+            await store.disable_async_writes()
+
+        _asyncio.run(_disable())
+
+    graph_built = False
+    graph_ms = 0.0
+    if not skip_graph:
+        from iai_mcp import retrieve
+
+        t1 = time.perf_counter()
+        try:
+            _graph, _assignment, _rc = retrieve.build_runtime_graph(store)
+            graph_built = True
+        except Exception:
+            graph_built = False
+        graph_ms = (time.perf_counter() - t1) * 1000.0
+
+    gc.collect()
+    rss_mb_peak = _rss_mb()
+
+    threshold_mb = _threshold_mb_for_n(n)
+    return {
+        "n": n,
+        "rss_mb_peak": round(rss_mb_peak, 2),
+        "threshold_mb": round(threshold_mb, 2),
+        "passed": rss_mb_peak <= threshold_mb,
+        "iai_mcp_version": __version__,
+        "platform": sys.platform,
+        "stage_ms": {
+            "seed": round(seed_ms, 2),
+            "graph": round(graph_ms, 2),
+        },
+        "seed_n": seed_n,
+        "graph_built": graph_built,
+        "dim": eff_dim,
+        "async_writes": bool(async_writes),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="bench.memory_footprint",
-        description=(
-            "OPS-11 / M-03 RAM bench. Seeds N records, optionally builds "
-            "the runtime graph, reports peak RSS. Target (D26-01): "
-            "<=1600 MB at N=1000 on a 16+ GB host. The N=10k path is "
-            "deferred (DEF-25-F LanceDB native hang)."
-        ),
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--n", "--n-records", dest="n", type=int, default=1_000,
-        help="record count to seed (default 1000 per D26-01)",
+        help="record count to seed (default 1000)",
     )
     parser.add_argument(
         "--dim", type=int, default=EMBED_DIM,
@@ -211,8 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         "--async-writes", action="store_true",
         help=(
             "Enable MemoryStore.enable_async_writes() before the "
-            "seed loop so inserts go through the coalescing AsyncWriteQueue. "
-            "Target: amortise the ~0.3 MB/insert LanceDB buffer overhead by "
+            "seed loop so inserts go through the coalescing AsyncWriteQueue, "
             "batching 128 inserts per flush."
         ),
     )

@@ -1,25 +1,3 @@
-"""Regression: migrate persists the recall-index sidecar (records.colindex) at
-the VERY END of finalize, AFTER the runtime-graph-cache pre-warm.
-
-The engine already warm-LOADS a fingerprint-matching sidecar on every fresh
-``open`` / ``open_read_only`` (fully generation-gated). The only historical gap
-was that ``migrate_sqlite_to_lilli`` never persisted one, so every RO-pool slot
-cold-built by full O(N) scan on its first ``id = ?`` / ``vec_label IN`` read.
-
-The ORDERING is the load-bearing detail under test: ``_prewarm_graph_cache``
-opens the migrated store as a full ``MemoryStore``, which runs the
-stamp-gated boot migrations (``migrate_role_column``,
-``migrate_record_tags_backfill``). On a migrate SOURCE that lacks the
-``role_backfill_done`` stamp, ``migrate_role_column``'s bulk ``UPDATE`` fires
-during prewarm and advances the engine's column-generation counter. A persist
-placed BEFORE prewarm would be silently invalidated by the generation check at
-the next open -- this file's ordering-bug arm is the one that would catch that
-regression.
-
-Hermetic: tmp HOME + tmp store, single process, no xdist. Fixtures use
-``alice``.
-"""
-
 from __future__ import annotations
 
 import os
@@ -41,11 +19,6 @@ _lilli_only = pytest.mark.skipif(
     reason="records.colindex persistence is lilli-only; skipped under stdlib "
     "(test_stdlib_driver_no_persist_no_error runs unconditionally instead)",
 )
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 def _make_record(i: int, vec: list[float], *, created_at: datetime):
@@ -81,13 +54,6 @@ def _build_source_store(
     n_records: int,
     stamp_role_backfill: bool,
 ) -> str:
-    """Build a synthetic stdlib source store; return its db path.
-
-    When ``stamp_role_backfill`` is False the ``_hippo_meta`` completion stamp
-    is never written, so a fresh open of the migrated destination re-runs
-    ``migrate_role_column``'s bulk UPDATE during the migrator's own prewarm --
-    the exact ordering-bug repro condition.
-    """
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
     monkeypatch.setenv("IAI_MCP_STORE", str(root))
 
@@ -112,18 +78,6 @@ def _build_source_store(
             )
             store.db._conn.commit()
     else:
-        # MemoryStore's own construction runs _run_boot_migrations ->
-        # migrate_role_column, which (a) stamps role_backfill_done on ANY
-        # open and (b) already back-filled `role` from `tags_json` for every
-        # row inserted above (insert() derives role at write time too, so
-        # there is nothing left pending). To reproduce a genuine
-        # no-stamp-with-pending-work source (the pre-role-column /
-        # synthetic-store condition this arm targets -- the one that makes
-        # prewarm's migrate_role_column actually ISSUE a bulk UPDATE and
-        # thereby advance col_generation), null out `role` on every row
-        # while leaving `tags_json` intact, then delete the stamp. The next
-        # open (prewarm's MemoryStore, inside migrate finalize) finds
-        # `role IS NULL AND tags_json IS NOT NULL` rows and re-derives them.
         with store.db._conn_lock:
             store.db._conn.execute("UPDATE records SET role = NULL")
             store.db._conn.execute(
@@ -155,12 +109,6 @@ def _build_source_store(
 
 
 def _reopen_lilli(dst_root: Path, monkeypatch: pytest.MonkeyPatch):
-    """Fresh-open the migrated destination as an explicit lilli store.
-
-    The env is forced to lilli only for the duration of migrate_sqlite_to_lilli
-    itself (restored in its own finally), so every re-open of the destination
-    afterward must re-force it here.
-    """
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "lilli")
     monkeypatch.setenv("IAI_MCP_STORE", str(dst_root))
 
@@ -170,8 +118,6 @@ def _reopen_lilli(dst_root: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _lilli_conn(dst_root: Path, monkeypatch: pytest.MonkeyPatch):
-    """Open the migrated store read-only; return (store, conn) with conn
-    exposing the native persist/scan-count surface."""
     store = _reopen_lilli(dst_root, monkeypatch)
     conn = getattr(store.db, "_conn", None)
     if conn is None or not hasattr(conn, "full_scan_count"):
@@ -202,11 +148,6 @@ def _known_ids_and_vec_labels(
 
 def _sidecar_path(dst_root: Path) -> Path:
     return Path(dst_root) / "hippo" / "records.colindex"
-
-
-# ---------------------------------------------------------------------------
-# Base arm: source WITH the role_backfill_done stamp.
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -259,13 +200,6 @@ def test_sidecar_persisted_and_warm_loaded_base_arm(
         )
     finally:
         store.db.close()
-
-
-# ---------------------------------------------------------------------------
-# ORDERING-BUG arm: source WITHOUT the stamp -- prewarm's migrate_role_column
-# fires its bulk UPDATE and advances col_generation. This arm FAILS if the
-# persist is placed before prewarm.
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -324,26 +258,9 @@ def test_sidecar_survives_no_stamp_ordering_bug_arm(
         store.db.close()
 
 
-# ---------------------------------------------------------------------------
-# stdlib no-op arm.
-# ---------------------------------------------------------------------------
-
-
 def test_stdlib_driver_no_persist_no_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The persist helper is a no-op, no-error skip on a stdlib destination.
-
-    ``migrate_sqlite_to_lilli`` always forces ``LILLI_STORAGE_DRIVER=lilli``
-    for its FRESH destination (``_to_lilli.py``), so a stdlib DESTINATION is
-    never reachable through the full pipeline -- there is no such arm to
-    drive end-to-end. This test instead exercises ``_persist_col_index``
-    (the exact function the finalize block calls) directly against a raw
-    stdlib ``HippoDB``, proving the lilli-gated no-op contract at the unit
-    level: the persist call is skipped (the stdlib connection has no
-    ``persist_col_indexes`` attribute), no sidecar is written, and the report
-    fields stay at their False/empty defaults.
-    """
     monkeypatch.setenv("LILLI_STORAGE_DRIVER", "stdlib")
     dst_root = tmp_path / "dst_stdlib"
     dst_root.mkdir()
@@ -354,7 +271,7 @@ def test_stdlib_driver_no_persist_no_error(
     dst = HippoDB(dst_root)
     try:
         assert dst._storage_driver == "stdlib", (
-            "test setup invariant: this arm must open a genuine stdlib "
+            "test setup invariant: this arm must open a real stdlib "
             f"HippoDB, got driver={dst._storage_driver!r}"
         )
         report = MigrateReport()
@@ -370,11 +287,6 @@ def test_stdlib_driver_no_persist_no_error(
         )
     finally:
         dst.close()
-
-
-# ---------------------------------------------------------------------------
-# Persist-failure fail-safety arm.
-# ---------------------------------------------------------------------------
 
 
 @_lilli_only
@@ -408,8 +320,6 @@ def test_persist_failure_never_fails_migration(
         "must be non-empty"
     )
 
-    # The migrated store must still be usable (data intact, just a cold
-    # rebuild ahead on first indexed read).
     store = _reopen_lilli(dst_root, monkeypatch)
     try:
         with store.db._conn_lock:

@@ -1,11 +1,3 @@
-"""End-to-end coverage for noise exclusion at the memory_recall serving path.
-
-A record whose literal_surface carries a machine-traffic template-header
-signature must never leak into the served hits or the rendered per-turn
-recall block, even when ordinary ranking places it top-k -- unless the
-record is locked (never_merge/never_decay), in which case it is still
-served. The filter must never mutate stored text and must never raise.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -26,14 +18,10 @@ if str(_HOOKS_DIR) not in sys.path:
 
 from _recall_render import render_recall_block  # noqa: E402
 
-# Matches the query-generation eval harness's own prompt template header
-# already in the reused noise predicate.
 NOISE_PREFIX = "Below is one record from a developer's personal memory system."
 
 
 def _stable_seed(seed: str) -> int:
-    # builtin hash() is randomized per process (no PYTHONHASHSEED pinned);
-    # derive a fixed integer so vectors are reproducible across runs/seeds.
     return int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big")
 
 
@@ -200,14 +188,6 @@ def test_never_decay_noise_record_is_still_served(tmp_path):
 
 
 def _orthogonal_vector(seed: str, reference: list[float], dim: int = EMBED_DIM) -> list[float]:
-    """A unit vector with (near) zero cosine to `reference`, so it neither
-    ranks into the primary hit window by similarity nor gets confused with
-    it -- the only path back into the response is the contradicts edge.
-
-    Built via Gram-Schmidt (subtract the projection onto `reference`,
-    renormalize) so the result is analytic, not sampled -- if the seeded
-    draw were ever (near-)parallel to `reference`, fall back to a fixed
-    basis axis so the result can never be degenerate."""
     raw = _unit_vector(seed, dim)
     dot = sum(a * b for a, b in zip(raw, reference))
     ortho = [a - dot * b for a, b in zip(raw, reference)]
@@ -222,12 +202,6 @@ def _orthogonal_vector(seed: str, reference: list[float], dim: int = EMBED_DIM) 
 
 
 def _seed_anti_hit_pair(store, *, contradicting_literal_surface: str):
-    """Seed a primary hit plus a contradicts-edge neighbour that is kept OUT
-    of the primary hit window (orthogonal embedding + enough unrelated
-    filler records + a tight token budget), so the neighbour can only reach
-    the response through the anti_hits lane -- never by ranking as a hit
-    itself. Without this separation an anti_hits assertion is vacuously
-    true (the neighbour never surfaces anywhere, filtered or not)."""
     primary_vec = _unit_vector("anti-hit-primary-source")
     primary = _make_record(
         literal_surface="alice's release ships Tuesday",
@@ -266,9 +240,6 @@ def _dispatch_anti_hit_probe(store, primary_vec: list[float]) -> dict:
 
 
 def test_anti_hit_mechanism_surfaces_a_plain_contradicting_record(tmp_path):
-    """Sanity companion: proves the seeding recipe actually exercises the
-    anti_hits lane for a NON-noise record, so the noise-exclusion assertion
-    below cannot pass vacuously."""
     store = _fresh_store(tmp_path)
     primary, contradicting = _seed_anti_hit_pair(
         store, contradicting_literal_surface="alice's release actually slipped",
@@ -329,10 +300,6 @@ def test_get_batch_raising_keeps_the_noise_hit_and_does_not_propagate():
 
 
 def test_surviving_hit_and_stored_literal_surface_are_byte_identical(tmp_path):
-    """Byte-identity through the mutating-risk path: the record matches the
-    noise signature (so it flows through the string prefilter AND the
-    get_batch/is_excludable_noise resolve), is served only because it is
-    carve-out protected, and its literal_surface must round-trip untouched."""
     store = _fresh_store(tmp_path)
     vec = _unit_vector("write-once-legit-record")
     text = f"{NOISE_PREFIX} a pinned record that must stay byte-identical after serving."
@@ -423,9 +390,6 @@ def test_crisis_mode_excludes_noise_but_serves_pinned_noise_record(tmp_path, mon
 
 
 def test_crisis_mode_filter_failure_serves_candidate_not_empty(tmp_path, monkeypatch):
-    """Fail-toward-leak on the crisis-degrade path: a broken noise predicate
-    must serve the candidate, matching the normal path's guard, and must
-    never propagate to the tier's last-resort empty response."""
     import iai_mcp.core as _core
 
     class _FixedEmbedder:
@@ -473,9 +437,6 @@ def test_crisis_mode_filter_failure_serves_candidate_not_empty(tmp_path, monkeyp
 
 
 def test_all_noise_hits_report_arousal_failure_not_success(tmp_path):
-    """The arousal signal must reflect POST-filter hits: a cue whose only
-    matches are noise records reports a miss, not a false success from
-    pre-filter hit presence."""
     import iai_mcp.core as _core
 
     store = _fresh_store(tmp_path)
@@ -503,7 +464,4 @@ def test_all_noise_hits_report_arousal_failure_not_success(tmp_path):
 
     assert result["hits"] == []
     assert after[0] == before[0]
-    # >= rather than exact +1: a fallback path can also fire the unrelated
-    # "error" event, which shares the same counter -- the load-bearing
-    # assertion is that a miss registers at all, not the exact delta.
     assert after[1] >= before[1] + 1

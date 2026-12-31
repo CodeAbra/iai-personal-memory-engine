@@ -26,7 +26,7 @@ def step_transcript_sweep_backstop(
     try:
         summary = sweep_once()
         drain_counts = drain_capture_backlog(self._store)
-    except Exception as exc:  # noqa: BLE001 -- a backstop failure must never fail the cycle
+    except Exception as exc:  # noqa: BLE001
         logger.warning("transcript_sweep_backstop step degraded: %s", exc)
         return True, {"transcript_sweep_backstop_error": type(exc).__name__}
 

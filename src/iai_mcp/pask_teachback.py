@@ -10,19 +10,6 @@ if TYPE_CHECKING:
 def _pairs_from_contradicts_edges(
     contradicts_edges: dict, hit_ids_set: set[str],
 ) -> list[tuple[str, str]]:
-    """Derive contracts pairs from an already-fetched incident-edges
-    adjacency (candidate id -> [(neighbour_str, edge_type, weight), ...]).
-
-    The adjacency is direction-lossy for a given stored edge: a single
-    ``(src, dst)`` row surfaces as one entry on EACH side (once under
-    ``src``'s list, once under ``dst``'s), so the true stored row direction
-    cannot be recovered from it alone (unlike the raw ``SELECT`` this
-    replaces, which has no ``ORDER BY`` and is not a direction contract
-    across engines either). Each unordered pair is therefore deduped and
-    emitted exactly once, in the pair's own lexicographic order — a
-    deterministic, engine-independent convention rather than a re-derivation
-    of unspecified row-return order.
-    """
     seen: set[frozenset] = set()
     pairs: list[tuple[str, str]] = []
     for qid, edges in contradicts_edges.items():
@@ -46,11 +33,6 @@ def verify_hit_set(
     hit_record_ids: list[UUID],
     contradicts_edges: "dict | None" = None,
 ) -> dict:
-    """`contradiction_pairs` tuple order is a display convention, not a
-    stored-direction contract -- it differs between kill-switch states for
-    the identical stored edge (lexicographic when `contradicts_edges` is
-    reused, raw storage order on the own-query path).
-    """
     hit_count = len(hit_record_ids)
     if hit_count < 2:
         return {

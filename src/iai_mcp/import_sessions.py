@@ -1,11 +1,3 @@
-"""Cold-start bootstrap: seed an empty store from existing transcript files.
-
-Pure discovery-and-loop wrapper around the already-tested, already-
-idempotent O(N) `capture_transcript` spine (see `iai_mcp.capture`) -- this
-module never re-implements parsing or dedup. English-only-brain note: this
-wrapper adds no translation step; it inherits whatever `capture_transcript`
-already does for a given line (none).
-"""
 from __future__ import annotations
 
 import os
@@ -24,12 +16,6 @@ ProgressFn = Callable[[int, int, str, dict[str, int]], None]
 def discover_claude_files(
     root: Path | str, *, include_subagents: bool = False,
 ) -> list[Path]:
-    """Walk `root/**/*.jsonl`. Sub-agent transcripts (any path segment named
-    `subagents`) are excluded by default -- they dilute the "who is the
-    user" signal a cold-start bootstrap exists to capture. Codex-shaped
-    `rollout-*.jsonl` files are always excluded here (they belong to
-    `discover_codex_files`), so a shared parent directory partitions
-    cleanly between the two sources."""
     root = Path(root)
     if not root.is_dir():
         return []
@@ -41,9 +27,6 @@ def discover_claude_files(
 
 
 def discover_codex_files(root: Path | str) -> list[Path]:
-    """Walk `root/sessions/**/rollout-*.jsonl` -- the real on-disk layout of
-    Codex CLI rollout transcripts, already parsed by `capture_transcript`'s
-    `response_item` branch."""
     root = Path(root)
     if not root.is_dir():
         return []
@@ -51,11 +34,6 @@ def discover_codex_files(root: Path | str) -> list[Path]:
 
 
 def resolve_source(path: Path | str | None, explicit: str | None) -> str | None:
-    """An explicit `--source` always wins. Else infer from a supplied path
-    shape: a `rollout-*.jsonl` filename or any path under a `.codex`
-    segment -> codex; a path under `.claude/projects` -> claude. Returns
-    None when neither an explicit source nor a recognizable path shape is
-    available -- the caller then targets both default locations."""
     if explicit:
         return explicit
     if path is None:
@@ -71,9 +49,6 @@ def resolve_source(path: Path | str | None, explicit: str | None) -> str | None:
 
 
 def _count_turns_in_file(path: Path) -> int:
-    """Lightweight, write-free turn count for `--dry-run` reporting. Reuses
-    the same per-line parser `capture_transcript` calls (`_parse_transcript_obj`)
-    -- not a new parser, just a preview that never opens a store."""
     import json as _json
 
     from iai_mcp.capture import _parse_transcript_obj
@@ -94,9 +69,6 @@ def _count_turns_in_file(path: Path) -> int:
 
 
 def _resume_state_path(store: Any, source: str) -> Path:
-    """Per-source resume-state file under the OPEN store's own root, so it
-    always honors the hermetic `IAI_MCP_STORE` redirect a test or an
-    alternate-store operator has set -- never a hardcoded real-home path."""
     return Path(store.db._store_root) / "import-state" / f"{source}.json"
 
 
@@ -134,23 +106,6 @@ def import_transcripts(
     progress: ProgressFn | None = None,
     resume: bool = True,
 ) -> dict[str, int | str]:
-    """Loop `files` through `capture_transcript` (one call per file) and
-    aggregate a summary. `dry_run=True` never touches `store` (it may be
-    None) -- it only counts turns per file via the shared parser, writing
-    nothing. `empty_files` counts a file that yielded zero usable turns
-    (all-zero capture_transcript counts, or zero dry-run turns) -- kept
-    distinct from `skipped` (which means turns were attempted and rejected,
-    e.g. too short or a dedup hit) so a silent format-drift import doesn't
-    read as "nothing to skip".
-
-    When `resume=True` and not dry-run, a per-source JSON state file tracks
-    which files are already durably imported (keyed by absolute path,
-    matched by mtime). CRITICAL ordering: a file's state entry is written
-    ONLY after `flush_record_buffer(store)` makes that file's turns durable
-    -- a crash between capture and flush leaves the file absent from state,
-    so the next run re-imports it in full (the exact-key idem tag collapses
-    any partial overlap; never a duplicate).
-    """
     summary: dict[str, int | str] = {
         "source": source,
         "files": 0,
@@ -196,8 +151,6 @@ def import_transcripts(
                 continue
 
         session_id = f.stem
-        # capture_transcript is never called with directive_marker_allowed:
-        # bulk-imported history must never mint a standing directive.
         counts = capture_transcript(store, f, session_id=session_id)
         for key in ("inserted", "reinforced", "skipped", "errors"):
             summary[key] = int(summary[key]) + int(counts.get(key, 0))
@@ -212,8 +165,6 @@ def import_transcripts(
         if resume_path is not None:
             from iai_mcp.store import flush_record_buffer
 
-            # Durability precedes the watermark: flush BEFORE this file's
-            # entry lands in resume_path, never after.
             flush_record_buffer(store)
             try:
                 mtime = f.stat().st_mtime

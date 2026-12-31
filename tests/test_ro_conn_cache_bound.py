@@ -1,18 +1,3 @@
-"""Wiring + byte-safety check for the RO connection pager cache bound.
-
-Proves the ``PRAGMA cache_size`` setter added at the ``_OwnedEngineRawConn``
-choke point reaches the compiled engine binding on both the raw RO path and
-the pooled RO path without error, and that queries through a bounded RO
-connection return byte-identical rows to the same queries through the
-owning ``HippoDB`` writer connection (which shares the already-bounded main
-pager and is never wrapped in ``_OwnedEngineRawConn``).
-
-The native engine's ``PRAGMA cache_size`` has no getter form (the engine's
-PRAGMA handler only implements the ``=`` setter; a bare readback returns no
-row), so this module does not assert a readback value -- only that the
-setter does not raise and that rows read through the bounded connection are
-correct.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -104,8 +89,6 @@ def test_raw_ro_conn_opens_with_bound_and_matches_writer(tmp_path: Path, monkeyp
             )
             expected_records = _as_tuples(store.db._conn.execute(_RECORDS_SQL).fetchall())
 
-        # Opening the raw RO connection through the real production path must
-        # not raise -- the setter reaches the compiled engine binding.
         raw = get_lilli_raw_conn(store.db._db_path, read_only=True)
         assert raw is not None
         try:

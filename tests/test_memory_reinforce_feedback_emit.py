@@ -1,7 +1,3 @@
-"""memory_reinforce writes a durable, session-scoped retrieval_reinforced
-event the nightly tuner reads back, joined against retrieval_used by
-session_id.
-"""
 from __future__ import annotations
 
 from datetime import datetime

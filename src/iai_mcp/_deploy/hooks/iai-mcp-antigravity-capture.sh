@@ -1,15 +1,11 @@
 #!/usr/bin/env bash
-# Antigravity Stop adapter: translate the payload to the core capture
-# contract. The short transcript.jsonl truncates fields — when the _full
-# sibling exists it MUST be used or verbatim capture silently loses text.
-# Fail-safe: empty stdout + exit 0 on any error.
 set -u
 input=$(cat 2>/dev/null || true)
 here="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 [ -n "$here" ] || exit 0
 core="$here/iai-mcp-session-capture.sh"
 [ -f "$core" ] || exit 0
-translated=$(printf '%s' "$input" | python3 -c '
+translated=$(printf '%s' "$input" | python3 -I -X utf8 -c '
 import json, os, sys
 try:
     payload = json.loads(sys.stdin.read() or "{}")

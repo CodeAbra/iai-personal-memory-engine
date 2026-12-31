@@ -1,17 +1,3 @@
-"""End-to-end coverage for the reverse xref query surface ("what files
-import/call symbol X"): the `importers` code_search lane and its
-`iai-tools search-importers` CLI counterpart, both rendering off the
-SAME `importers_for_symbol` glue body.
-
-`code_search`/`iai-tools` resolve their default store under
-`Path.home()`, bound at IMPORT time -- an in-process `store_root=`
-override cannot reach that path. Every test here runs the real CLI (or
-the built MCP server) as a subprocess with `HOME` pointed at a fresh
-temp directory, mirroring tests/test_tools_literal_scan.py's hermetic
-pattern. The importers lane never embeds, so no Hugging Face cache
-passthrough is needed here.
-"""
-
 from __future__ import annotations
 
 import json
@@ -26,11 +12,6 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 WRAPPER = REPO / "mcp-wrapper"
-
-
-# --------------------------------------------------------------------------
-# CLI subprocess helpers (mirrors test_tools_literal_scan.py)
-# --------------------------------------------------------------------------
 
 
 def _cli_env(home_dir: Path) -> dict:
@@ -69,11 +50,6 @@ def _new_home_and_corpus(tmp_path: Path) -> "tuple[Path, Path]":
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     return home_dir, corpus
-
-
-# --------------------------------------------------------------------------
-# MCP server subprocess helpers (mirrors test_tools_literal_scan.py)
-# --------------------------------------------------------------------------
 
 
 def _wrapper_dist() -> Path:
@@ -180,11 +156,6 @@ def _terminate(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-# --------------------------------------------------------------------------
-# Present importer, end to end (CLI --json)
-# --------------------------------------------------------------------------
-
-
 def test_present_importer_is_found_end_to_end(tmp_path: Path) -> None:
     home_dir, corpus = _new_home_and_corpus(tmp_path)
     (corpus / "def_file.py").write_text("def helperzebracornreverse():\n    return 1\n")
@@ -231,11 +202,6 @@ def test_empty_symbol_is_rejected(tmp_path: Path) -> None:
     assert proc_json.returncode != 0
     assert "must not be empty" in proc_json.stderr
     assert proc_json.stdout == ""
-
-
-# --------------------------------------------------------------------------
-# SC1xSC2 interaction, envelope honesty, def_path, row-count bound
-# --------------------------------------------------------------------------
 
 
 def test_import_and_call_of_same_symbol_yield_two_hits_with_distinct_kind(tmp_path: Path) -> None:
@@ -339,7 +305,7 @@ def test_def_path_matches_an_equivalent_non_canonical_form(tmp_path: Path) -> No
 
     non_canonical_def_path = str(corpus) + "/./def_a.py"
     assert non_canonical_def_path != str(def_a.resolve()), (
-        "fixture must exercise a genuinely non-canonical spelling, not an already-resolved one"
+        "fixture must exercise a non-canonical spelling, not an already-resolved one"
     )
 
     payload = _run_cli_json(
@@ -349,14 +315,6 @@ def test_def_path_matches_an_equivalent_non_canonical_form(tmp_path: Path) -> No
     assert len(payload["hits"]) == 1
     assert payload["hits"][0]["path"].endswith("importer_a.py")
 
-
-# --------------------------------------------------------------------------
-# The importers lane's OWN response-shape guard -- a DISTINCT allowed/
-# required split from test_tools_absence_contract.py's shared {hits, unknown}
-# loop (def_path/unresolved/truncated are allowed but not required, since
-# each is omitted when absent/empty/false). Deliberately NOT folded into
-# that shared loop -- see the literal lane's identical precedent.
-# --------------------------------------------------------------------------
 
 _IMPORTERS_LANE_ALLOWED_KEYS = {
     "query",
@@ -404,11 +362,6 @@ def test_importers_lane_response_shape_guard(tmp_path: Path) -> None:
     _assert_importers_lane_response_shape(miss_payload)
     assert hit_payload["status"] == "hits"
     assert miss_payload["status"] == "no_importers"
-
-
-# --------------------------------------------------------------------------
-# MCP structuredContent
-# --------------------------------------------------------------------------
 
 
 def test_mcp_code_search_importers_lane_present_and_no_importers(
@@ -517,16 +470,6 @@ def test_mcp_code_search_def_path_rejected_outside_importers_lane(
         _terminate(proc)
 
 
-# --------------------------------------------------------------------------
-# Source hygiene: this plan's own touched source must carry no
-# planning-process identifier (phase/plan/task/wave/decision code, internal
-# doc ref, "Constitutional" framing) in any comment/string/name. Native
-# grep/rg/find are hard-blocked -- implemented with plain Python string/regex
-# matching instead. Filters out this guard's own defining lines rather than
-# gating a raw match count at zero, so the pattern's own definition never
-# self-trips the scan.
-# --------------------------------------------------------------------------
-
 _PLANNING_MARKER_RE = re.compile(
     r"\bIMAP-\d+\b"
     r"|\bPhase\s+\d+\b"
@@ -550,9 +493,6 @@ _TOUCHED_SOURCE_FILES = [
 
 
 def test_touched_source_carries_no_planning_process_identifiers() -> None:
-    # Scoped to the production surfaces this plan modified -- NOT this test
-    # module itself, whose own meta-commentary about the check necessarily
-    # names the very substrings the check looks for.
     offenders: list[str] = []
     for path in _TOUCHED_SOURCE_FILES:
         text = path.read_text()

@@ -1,15 +1,3 @@
-"""Storage parity: the native record store vs the in-tree Python reference.
-
-Drives identical operation sequences through the native `iai_mcp_native.store`
-surface and the Python `lillibrain` reference engine, asserting byte-and-order
-identical results for CRUD, ordered scans, the verbatim blob corpus, and
-crash-and-reopen recovery.
-
-The Python reference is the parity oracle and stays untouched. Runs hermetic in
-a temp dir with the fast fsync escape so the property loops do not block on
-per-commit drive flushes.
-"""
-
 from __future__ import annotations
 
 import os
@@ -35,17 +23,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-# --- reference oracle driver ------------------------------------------------
-#
-# The Python reference uses one tree per file rooted at a fixed page. Both
-# engines expose the same key->value record semantics; only the root page
-# number differs (a structural detail), so the differential compares the
-# (key, value) content, never the page geometry.
-
-
 class _Reference:
-    """A single-tree key->value store backed by the Python `lillibrain` engine."""
-
     def __init__(self, path: str) -> None:
         from iai_mcp.lillibrain.btree.cursor import BtreeCursor
         from iai_mcp.lillibrain.pager import Pager
@@ -93,8 +71,6 @@ class _Reference:
 
 
 class _Native:
-    """The same key->value store, backed by the native `iai_mcp_native.store`."""
-
     def __init__(self, path: str) -> None:
         from iai_mcp_native import store
 
@@ -132,8 +108,6 @@ class _Native:
         return list(self._store.check_integrity(self._root))
 
     def reopen(self) -> None:
-        # Drop the handle so its single-writer lock and file are released, then
-        # reopen against the same path. The root page number is stable.
         root = self._root
         del self._store
         self._open()
@@ -145,11 +119,7 @@ def _assert_state_equal(ref: _Reference, nat: _Native) -> None:
     assert ref.max_key() == nat.max_key()
 
 
-# --- tests ------------------------------------------------------------------
-
-
 def test_crud_parity(tmp_path: Path) -> None:
-    """Identical insert/get/delete/re-insert sequences agree on scans + max."""
     ref = _Reference(str(tmp_path / "ref.lilli"))
     nat = _Native(str(tmp_path / "nat.lilli"))
 
@@ -157,37 +127,31 @@ def test_crud_parity(tmp_path: Path) -> None:
     keys = list(range(1, 201))
     rng.shuffle(keys)
 
-    # Step 1: insert in shuffled key order.
     for k in keys:
         payload = f"value-for-{k}".encode()
         ref.insert(k, payload)
         nat.insert(k, payload)
     _assert_state_equal(ref, nat)
 
-    # Point lookups agree, present and absent.
     for k in [1, 50, 137, 200]:
         assert ref.get(k) == nat.get(k)
     for absent in [0, 201, 999]:
         assert ref.get(absent) == nat.get(absent) is None
 
-    # Range scans agree across several windows.
     for lo, hi in [(10, 20), (1, 200), (150, 160), (300, 400)]:
         assert ref.range_scan(lo, hi) == nat.range_scan(lo, hi)
 
-    # Step 2: delete a third of the keys.
     for k in keys[::3]:
         ref.delete(k)
         nat.delete(k)
     _assert_state_equal(ref, nat)
 
-    # Step 3: re-insert the deleted keys with new payloads (insert-or-replace).
     for k in keys[::3]:
         payload = f"reinserted-{k}".encode()
         ref.insert(k, payload)
         nat.insert(k, payload)
     _assert_state_equal(ref, nat)
 
-    # Replace-in-place an existing key; both engines see the new value.
     ref.insert(50, b"replaced")
     nat.insert(50, b"replaced")
     assert ref.get(50) == nat.get(50) == b"replaced"
@@ -197,18 +161,17 @@ def test_crud_parity(tmp_path: Path) -> None:
 
 
 def test_verbatim_corpus(tmp_path: Path) -> None:
-    """Adversarial blobs round-trip byte-identical through the native store."""
     corpus = [
-        b"",  # empty
-        b"\x00",  # lone NUL
-        b"a\x00b\x00c",  # embedded NULs
-        "emoji \U0001f9e0\U0001f600 mix".encode(),  # 4-byte emoji
-        "你好世界".encode(),  # CJK
-        "שלום عالم".encode(),  # RTL Hebrew/Arabic
-        b"trailing whitespace   \t\n   ",  # significant trailing whitespace
+        b"",
+        b"\x00",
+        b"a\x00b\x00c",
+        "emoji \U0001f9e0\U0001f600 mix".encode(),
+        "你好世界".encode(),
+        "שלום عالم".encode(),
+        b"trailing whitespace   \t\n   ",
         b"   leading whitespace",
-        bytes(range(256)),  # every byte value
-        b"\xff" * 100,  # high bytes
+        bytes(range(256)),
+        b"\xff" * 100,
         b"normal ascii payload",
     ]
 
@@ -232,7 +195,6 @@ def test_verbatim_corpus(tmp_path: Path) -> None:
 
 
 def test_crash_recovery_reopen(tmp_path: Path) -> None:
-    """Committed writes survive a reopen; integrity stays clean."""
     ref = _Reference(str(tmp_path / "ref.lilli"))
     nat = _Native(str(tmp_path / "nat.lilli"))
 
@@ -245,7 +207,6 @@ def test_crash_recovery_reopen(tmp_path: Path) -> None:
     before_nat = nat.full_scan()
     assert before_ref == before_nat
 
-    # Reopen both stores on the same path.
     ref.reopen()
     nat.reopen()
 
@@ -254,13 +215,11 @@ def test_crash_recovery_reopen(tmp_path: Path) -> None:
     assert ref.full_scan() == nat.full_scan()
     assert nat.integrity() == []
 
-    # The reopened native store keeps serving point lookups verbatim.
     for k, v in payloads.items():
         assert nat.get(k) == v
 
 
 def test_uncommitted_write_absent_on_reopen(tmp_path: Path) -> None:
-    """A write transaction left uncommitted does not survive a reopen."""
     from iai_mcp_native import store
 
     path = str(tmp_path / "nat.lilli")
@@ -271,7 +230,6 @@ def test_uncommitted_write_absent_on_reopen(tmp_path: Path) -> None:
     st.insert(root, 1, b"committed")
     st.commit()
 
-    # Open a transaction and write, but drop the handle without committing.
     st.begin_write()
     st.insert(root, 2, b"pending")
     del st

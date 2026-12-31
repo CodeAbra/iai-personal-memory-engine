@@ -1,21 +1,3 @@
-"""Reproduces the admission-window-narrow failure shape: a topically
-relevant but differently-worded record crowded entirely out of the primary
-raw-cosine ANN window by many near-duplicate, register-matched phrasings of
-a short/vague cue -- at the REAL, unwidened production admission window
-(never a test-harness-widened one).
-
-Extends the three-session served-foresight harness (session setup,
-real-embedder wiring, real capture-and-consolidate helpers) from
-tests/test_baseline_knowledge_vs_chatter.py, but deliberately does NOT reuse
-that harness's own calibration/order-bury helpers, which widen the
-admission window for a different (ranking-only) study. Admission is never
-mocked: every candidate set below comes from a real store.query_similar
-call over a real embedder.
-
-Construction-only, bounded attempts: a run that cannot construct a genuine
-admission-window-narrow pair within the attempt cap is INCONCLUSIVE and
-must be escalated, never a silently vacuous pass.
-"""
 from __future__ import annotations
 
 import json
@@ -39,17 +21,7 @@ from tests.test_baseline_knowledge_vs_chatter import (
     _select_driver,
 )
 
-# Deliberately no pytest.mark.bench here: unlike the harness this module
-# extends, this reproduction must run under the plan default-gate command
-# (no --bench flag) -- marking it bench-opt-in would silently skip every
-# test and turn a real construction attempt into a vacuous green.
 
-# A short, register-generic cue with no capitalized proper noun and no
-# distinctive >=4-letter word: the derived-cue reserve lane's entity lane
-# (capitalized tokens only) and rare-token lane (IDF-gated) must both find
-# nothing to probe with, so the primary admission window is the ONLY path
-# a candidate can reach the served pack through -- exactly the shape a
-# short/vague real-world turn produces.
 _QUERY_TEXT = "hey, is it done yet?"
 _GREETINGS = [
     "hey", "hi", "yo", "hey there", "so hey", "hiya",
@@ -63,11 +35,6 @@ _ASKS = [
     "did that wrap up yet",
 ]
 
-# Topically distant from the vague cue's own vocabulary on purpose: the
-# on-topic relevance is that it directly ANSWERS a completion-status
-# question, but it shares no distinctive token with the cue or the
-# distractor pool, so no reserve lane can rescue it by keyword overlap --
-# only the primary admission window could ever surface it.
 _KNOWLEDGE_TEXT = (
     "The greenhouse irrigation controller passed its final acceptance test "
     "and ships to the client site next week."
@@ -106,10 +73,6 @@ def _run_admission_window_attempt(
     store: MemoryStore, level: int, window_k: int,
     *, directive: bool = False, salience_level: "str | None" = None,
 ) -> _AdmissionWindowAttempt:
-    """directive/salience_level default to unflagged (this module's own
-    red-before shape); a later green-after fixture re-runs this exact
-    construction with one of them set, to measure whether a signalled
-    record survives where an identical unflagged one does not."""
     result = capture_turn(
         store, cue="", text=_KNOWLEDGE_TEXT,
         tier="episodic", session_id=SESSION_KNOWLEDGE, role="user",
@@ -135,10 +98,6 @@ def _run_admission_window_attempt(
 
     wide_cos = None
     if not in_window:
-        # The production window alone cannot say how far outside it the
-        # target sits -- a wide probe over the whole (small) corpus proves
-        # the target is a real, reachable embedding-space neighbor and not
-        # simply missing/malformed.
         wide = store.query_similar(cue_embedding, k=level + 1)
         wide_by_id = {rec.id: cos for rec, cos in wide}
         wide_cos = wide_by_id.get(knowledge_id)
@@ -153,18 +112,6 @@ def _run_admission_window_attempt(
 def _construct_admission_window_probe(
     driver: str, *, directive: bool = False, salience_level: "str | None" = None,
 ) -> dict:
-    """Iterate _ATTEMPT_LEVELS in order, at most len(_ATTEMPT_LEVELS) times,
-    until the on-topic knowledge record is excluded from the real, unwidened
-    production admission window. Once excluded, STOP tuning -- call
-    refresh_pack exactly once on the winning attempt and record the served
-    outcome as-measured. If the cap is exhausted without exclusion, record
-    the closest attempt as a first-class INCONCLUSIVE outcome, never a
-    fabricated one.
-
-    directive/salience_level default to unflagged, reproducing this
-    module's own red-before shape; a later fixture may pass one of them to
-    measure whether an identical, otherwise-unflagged record survives once
-    signalled."""
     mp = pytest.MonkeyPatch()
     try:
         _select_driver(driver, mp)
@@ -260,19 +207,12 @@ def _get_admission_window_probe(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_admission_window_excludes_far_register_record_at_production_defaults(driver):
-    """Non-vacuous reproduction: a short/vague cue crowded with many
-    near-duplicate register-matched phrasings excludes an on-topic but
-    differently-worded knowledge record from the real 24-candidate
-    production admission window entirely, and a register-matched
-    distractor is served in its place. A run that cannot construct this
-    within the bounded attempt cap is INCONCLUSIVE, recorded and failed
-    loudly -- never silently treated as "no bug"."""
     result = _get_admission_window_probe(driver)
     print(json.dumps({"driver": driver, **result}, indent=2, default=str))
 
     if result["outcome"] == "inconclusive":
         pytest.fail(
-            f"[{driver}] INCONCLUSIVE: could not construct a genuine "
+            f"[{driver}] INCONCLUSIVE: could not construct a real "
             f"admission-window-narrow reproduction within the bounded "
             f"attempt cap -- escalate, do not treat as a refutation: "
             f"{result}"

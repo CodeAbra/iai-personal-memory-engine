@@ -1,9 +1,3 @@
-"""A concurrent WAL checkpoint fences an open read-only snapshot mid-scan.
-
-The streaming drain must survive: reopen a fresh snapshot, re-execute, and
-serve every row exactly once (dedup by id). A scan without an id column that
-already served rows must fail loud rather than silently re-yield.
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -38,9 +32,6 @@ def _seed_records(store: MemoryStore, n: int) -> None:
 
 
 class _FencingConn:
-    """Snapshot-conn stand-in that dies with the fence error after serving
-    a fixed number of fetchmany batches (0 = dies at execute time)."""
-
     def __init__(self, real, die_after_batches: int):
         self._real = real
         self._die_after = die_after_batches
@@ -150,9 +141,6 @@ def test_sleep_backoff_blocks_and_force_rem_overrides():
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_backlog_drain_sweeps_marathon_live_spools(driver, tmp_path, monkeypatch):
-    """A session that never ends must not hoard its memory on disk: the
-    composed drain folds still-open live spools in incrementally (offset-
-    tracked), so a second pass re-inserts nothing."""
     import json as _json
     from pathlib import Path
 
@@ -192,9 +180,6 @@ def test_backlog_drain_sweeps_marathon_live_spools(driver, tmp_path, monkeypatch
 
 
 def test_drain_rss_threshold_is_growth_relative():
-    """A daemon whose standing footprint exceeds the absolute floor must
-    still be allowed to drain: the stop threshold is the HIGHER of the
-    configured floor and baseline + growth budget."""
     from iai_mcp.capture import (
         DRAIN_RSS_GROWTH_BUDGET_DEFAULT_BYTES,
         DRAIN_RSS_SOFT_CAP_DEFAULT_BYTES,
@@ -214,9 +199,6 @@ def test_drain_rss_threshold_is_growth_relative():
 
 
 def test_live_compaction_trims_even_when_daemon_holds_writer(tmp_path, monkeypatch):
-    """Write-side cap bounds a marathon .live.jsonl even while the daemon owns
-    the exclusive writer: the store-open fails (daemon alive) but the offset-
-    based trim still runs on the lines the daemon already promoted."""
     import json as _json
 
     import iai_mcp.capture as cap
@@ -239,8 +221,6 @@ def test_live_compaction_trims_even_when_daemon_holds_writer(tmp_path, monkeypat
 
     def boom(*a, **k):
         raise RuntimeError("store is locked: daemon owns the writer")
-    # the function does a local `from iai_mcp.store import MemoryStore`, so
-    # the patch must target the source symbol, not capture's namespace
     import iai_mcp.store as _store_mod
     monkeypatch.setattr(_store_mod, "MemoryStore", boom)
 
@@ -254,9 +234,6 @@ def test_live_compaction_trims_even_when_daemon_holds_writer(tmp_path, monkeypat
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_iter_record_columns_keyset_resumes_on_fence(driver, tmp_path, monkeypatch):
-    """The durable fix: a mid-scan checkpoint fence must not restart the scan
-    from row 1. Keyset pagination resumes from the last id, so every record is
-    yielded exactly once and the scan completes even under repeated fencing."""
     import sqlite3
 
     _select_driver(driver, monkeypatch)
@@ -264,7 +241,7 @@ def test_iter_record_columns_keyset_resumes_on_fence(driver, tmp_path, monkeypat
     _seed_records(store, 25)
 
     real_open = MemoryStore._open_keyset_snapshot
-    fence_budget = {"n": 3}  # fence the first 3 page queries
+    fence_budget = {"n": 3}
 
     class _FenceOnce:
         def __init__(self, real):
@@ -297,7 +274,6 @@ def test_iter_record_columns_keyset_resumes_on_fence(driver, tmp_path, monkeypat
     assert len(set(ids)) == 25, f"[{driver}] duplicates after fence resume"
     assert fence_budget["n"] == 0, "the fence path must have been exercised"
 
-    # a projection WITHOUT id must not leak the cursor column
     rows2 = list(store.iter_record_columns(["tags_json"], batch_size=5))
     assert len(rows2) == 25 and "id" not in rows2[0]
     store.close()

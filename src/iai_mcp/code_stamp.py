@@ -1,13 +1,8 @@
-"""Content stamp of the source roots a long-lived daemon pins at boot."""
-
 from __future__ import annotations
 
 import hashlib
 from pathlib import Path
 
-# Modules under these roots are imported once at daemon boot and their
-# functions bound onto long-lived objects; a file landing here afterwards
-# runs stale until the process restarts.
 PINNED_SOURCE_ROOTS: tuple[tuple[str, ...], ...] = (
     ("lilli", "cycle", "sleep_pipeline"),
 )
@@ -37,7 +32,6 @@ def compute_code_stamp() -> dict:
 
 
 def stamp_divergence(boot_stamp: object) -> str | None:
-    """None when the boot stamp still matches the source on disk."""
     if not isinstance(boot_stamp, dict) or not boot_stamp.get("digest"):
         return "missing"
     current = compute_code_stamp()

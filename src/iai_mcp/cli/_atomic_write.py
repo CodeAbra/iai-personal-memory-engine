@@ -1,8 +1,3 @@
-"""Shared atomic text-file write for the host config installers.
-
-Readers and a mid-write crash must only ever see the old content or the
-new content, never a partial write -- tmp file in the same dir + os.replace.
-"""
 from __future__ import annotations
 
 import os

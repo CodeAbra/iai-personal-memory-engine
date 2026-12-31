@@ -1,9 +1,3 @@
-"""PROC_MINE sleep step routes decay through the pipeline clock.
-
-step_proc_mine must call decay_proc_chunks(..., now=self._now()) like every
-other timestamp-sensitive sibling step, so a monkeypatched pipeline clock
-reaches decay's AND-gated age/staleness window.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -20,13 +14,9 @@ from iai_mcp.lilli.cycle.proc_mine import MIN_DISTINCT_SESSIONS, PAIR_COUNT_FLOO
 from iai_mcp.lilli.cycle.sleep_pipeline import SleepPipeline
 from iai_mcp.store import RECORDS_TABLE, MemoryStore
 
-# Timestamps track the real wall clock at test-run time, not a fixed
-# calendar date -- a hardcoded past mint date eventually drifts far enough
-# behind real time that decay's own datetime.now() fallback would retire the
-# chunk too, silently defeating the RED/GREEN differential.
 _REAL_NOW = datetime.now(timezone.utc)
-_MINT_TS = _REAL_NOW - timedelta(days=10)
-_FUTURE_NOW = _REAL_NOW + timedelta(days=250)  # clears both decay windows
+_MINT_TS = _REAL_NOW - timedelta(days=400)
+_FUTURE_NOW = _REAL_NOW + timedelta(days=3650)
 
 
 def _candidate(pair: tuple[str, str]) -> CofirePairCandidate:
@@ -62,7 +52,7 @@ def _is_tombstoned(row: dict) -> bool:
     return val is not None and not pd.isna(val)
 
 
-def _plant_stale_chunk(store: MemoryStore, pair: tuple[str, str]) -> UUID:
+def _plant_aged_chunk(store: MemoryStore, pair: tuple[str, str]) -> UUID:
     chunk_id = persist_proc_chunk(store, _candidate(pair))
     assert chunk_id is not None
     _backdate(store, chunk_id, created_at=_MINT_TS, last_reviewed=_MINT_TS)
@@ -79,49 +69,31 @@ def _run_step(store: MemoryStore, tmp_path: Path, label: str) -> dict:
     return payload
 
 
-def _tombstoned_row(store: MemoryStore, chunk_id: UUID) -> dict:
+def _assert_live(store: MemoryStore, chunk_id: UUID, leg: str) -> None:
     tbl = store.db.open_table(RECORDS_TABLE)
     row = _row_for(tbl.to_pandas(), chunk_id)
-    assert row is not None, "decay never deletes rows, only tombstones them"
-    return row
+    assert row is not None, f"{leg}: the chunk was deleted"
+    assert not _is_tombstoned(row), (
+        f"{leg}: the chunk was hidden, tombstoned_at={row['tombstoned_at']!r}"
+    )
+    assert row["live"] == 1, f"{leg}: the chunk is not live"
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
-def test_monkeypatched_pipeline_clock_reaches_decay(tmp_path, monkeypatch, driver):
-    """The pipeline's _now() must be the clock decay actually evaluates
-    against. Two legs on the same fixture pin the differential: under the
-    real (unpatched) clock the chunk is only 10 days old and must survive;
-    monkeypatching the pipeline clock 250 days forward must retire it --
-    without now=self._now() wired through, decay would fall back to real
-    wall-clock time and neither leg would move."""
+def test_aged_chunk_stays_live_whatever_the_clock_says(tmp_path, monkeypatch, driver):
     if driver == "lilli":
-        try:
-            import iai_mcp_native  # noqa: F401
-        except ImportError:
-            pytest.skip("iai_mcp_native not built -- lilli driver unavailable in this env")
-        monkeypatch.setenv("LILLI_STORAGE_DRIVER", "lilli")
-    else:
-        monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
-
+        pytest.importorskip("iai_mcp_native")
+    monkeypatch.setenv("LILLI_STORAGE_DRIVER", driver)
     store = MemoryStore(path=tmp_path / "operator-home" / ".iai-mcp")
+    assert store.db.storage_driver == driver
 
-    control_id = _plant_stale_chunk(store, ("alice", "bob"))
-    control_payload = _run_step(store, tmp_path, "control")
-    control_row = _tombstoned_row(store, control_id)
-    assert not _is_tombstoned(control_row), (
-        "control leg: a 10-day-old chunk must survive under the real clock"
-    )
-    assert bool(control_row["live"])
-    assert control_payload["chunks_persisted"] == 0
+    chunk_id = _plant_aged_chunk(store, ("alice", "bob"))
 
-    future_id = _plant_stale_chunk(store, ("carol", "dave"))
+    payload = _run_step(store, tmp_path, "real")
+    _assert_live(store, chunk_id, "real clock")
+    assert payload["chunks_persisted"] == 0
+
     monkeypatch.setattr(_sleep_pipeline_pkg, "_utc_now", lambda: _FUTURE_NOW)
-    future_payload = _run_step(store, tmp_path, "future")
-    future_row = _tombstoned_row(store, future_id)
-    assert _is_tombstoned(future_row), (
-        "the pipeline clock was monkeypatched past both decay windows, so "
-        "the backdated chunk must retire -- decay is reading real "
-        "wall-clock time instead of self._now()"
-    )
-    assert not bool(future_row["live"])
-    assert future_payload["chunks_persisted"] == 0
+    payload = _run_step(store, tmp_path, "future")
+    _assert_live(store, chunk_id, "future clock")
+    assert payload["chunks_persisted"] == 0

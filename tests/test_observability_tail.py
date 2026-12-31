@@ -1,12 +1,3 @@
-"""Observability tail: stop-verb orphan sweep, stderr log cap, embed-identity
-visibility in daemon status and doctor.
-
-The sweep tests never call psutil.process_iter — every sweep call passes an
-explicit proc_iter of decoy children this file spawned itself, scoped to a
-throwaway store path, and conftest additionally arms the
-IAI_MCP_DISABLE_ORPHAN_SWEEP kill-switch for the whole suite (tests that
-exercise the sweep delete it).
-"""
 from __future__ import annotations
 
 import os
@@ -22,35 +13,24 @@ def test_daemon_title_matcher_is_own_identity_only() -> None:
     title = daemon_process_title("/tmp/some-store")
     assert _matches_daemon_title([title], title)
     assert _matches_daemon_title([title + "  "], title)
-    # The live rewritten-argv shape: title in argv[0], padding tail.
     assert _matches_daemon_title([title, "", ""], title)
-    # Substring in EITHER direction must not match: a sibling store whose
-    # path extends this one, or a truncated spelling.
     assert not _matches_daemon_title([title + "-extended"], title)
     assert not _matches_daemon_title([title[:-5]], title)
-    # A multi-field command whose JOINED line equals the title must not
-    # match either — join matching is the argument-carrier hole.
     assert not _matches_daemon_title(title.split(" "), title)
-    # The title as an ARGUMENT of another command must NOT match — an
-    # any-field rule fells pgrep/pkill/grep carriers of the title.
     assert not _matches_daemon_title(["pgrep", "-f", title], title)
     assert not _matches_daemon_title(["pkill", "-f", title], title)
     assert not _matches_daemon_title(["python3", "-c", "sleep", title], title)
-    # Substring mentions of the module must NOT match.
     assert not _matches_daemon_title(["rg", "-m", "1", "iai_mcp.daemon"], title)
     assert not _matches_daemon_title(
         ["tail", "-f", "iai lilli (iai_mcp.daemon).log"], title
     )
     assert not _matches_daemon_title(["python3", "-m", "iai_mcp.daemon"], title)
     assert not _matches_daemon_title([], title)
-    # A daemon of a DIFFERENT store must not match this store's title.
     other = daemon_process_title("/tmp/other-store")
     assert not _matches_daemon_title([other], title)
 
 
 def test_daemon_sets_the_title_the_sweep_targets(tmp_path, monkeypatch) -> None:
-    """The setter and the matcher must share one title builder — drift
-    silently disables sweeping."""
     import types
 
     captured: dict = {}
@@ -69,10 +49,6 @@ def test_daemon_sets_the_title_the_sweep_targets(tmp_path, monkeypatch) -> None:
 
 
 def _spawn_decoy(title: str) -> subprocess.Popen:
-    # The title travels via env, never argv: an argv carrier would satisfy
-    # a substring readiness check BEFORE setproctitle ran, and the sweep
-    # would race a decoy that does not yet bear the title. Readiness uses
-    # the production matcher itself for the same reason.
     import psutil
 
     from iai_mcp.cli._daemon import _matches_daemon_title
@@ -128,8 +104,6 @@ def test_sweep_kills_own_store_decoy_only(tmp_path, monkeypatch) -> None:
 
 
 def test_sweep_excludes_self_by_pid(tmp_path, monkeypatch) -> None:
-    """Self-exclusion pinned via a surrogate: os.getpid is patched to the
-    second decoy's pid, so removing the exclusion kills it."""
     import psutil
 
     from iai_mcp.cli._daemon import _sweep_orphan_daemon_processes
@@ -181,13 +155,10 @@ def test_sweep_kill_switch_disables(tmp_path, monkeypatch) -> None:
 
 
 def test_suite_conftest_arms_the_kill_switch() -> None:
-    # The suite-wide guarantee the stop-verb unit tests rely on: their
-    # cmd_daemon_stop calls must never reach psutil against real daemons.
     assert os.environ.get("IAI_MCP_DISABLE_ORPHAN_SWEEP") == "1"
 
 
 def test_kill_switch_zero_means_enabled(tmp_path, monkeypatch) -> None:
-    """Only explicit truthy values disable — '0' must NOT read as off."""
     import psutil
 
     from iai_mcp.cli._daemon import _sweep_orphan_daemon_processes
@@ -209,8 +180,6 @@ def test_kill_switch_zero_means_enabled(tmp_path, monkeypatch) -> None:
 
 
 def test_stop_verb_wires_the_sweep(monkeypatch) -> None:
-    """The sweep must be CALLED by cmd_daemon_stop — the suite kill-switch
-    makes it inert in unit tests, so wiring needs its own pin."""
     import argparse
 
     import iai_mcp.cli._daemon as dmod
@@ -237,7 +206,6 @@ def test_stop_verb_wires_the_sweep(monkeypatch) -> None:
     assert rc == 0
     assert len(calls) == 1, "cmd_daemon_stop must invoke the orphan sweep"
 
-    # The Linux branch must wire it too.
     calls.clear()
     monkeypatch.setattr(cli_pkg, "_is_macos", lambda: False)
     monkeypatch.setattr(cli_pkg, "_is_linux", lambda: True)
@@ -247,9 +215,6 @@ def test_stop_verb_wires_the_sweep(monkeypatch) -> None:
 
 
 def test_daemon_boot_wires_identity_compute() -> None:
-    """The boot path must compute and cache embed_identity — the status
-    handler only serves the cache, so a dropped boot wire silently blanks
-    the doctor row for every daemon-up host."""
     import inspect
 
     from iai_mcp import daemon as daemon_mod
@@ -267,7 +232,6 @@ def test_stderr_rotation_caps_and_preserves_append_fd(tmp_path, monkeypatch) -> 
     log.write_bytes(b"x" * 4096)
     monkeypatch.setenv(STDERR_LOG_CAP_ENV, "0.001")
 
-    # The service manager holds an O_APPEND fd across the rotation.
     fd = os.open(log, os.O_WRONLY | os.O_APPEND)
     try:
         assert _rotate_launchd_stderr(log) is True
@@ -299,7 +263,6 @@ def test_stderr_rotation_pathological_caps_never_crash(tmp_path, monkeypatch) ->
     for raw in ("0", "-3", "inf", "nan", "1e308", "garbage", ""):
         monkeypatch.setenv(STDERR_LOG_CAP_ENV, raw)
         if raw in ("garbage", ""):
-            # Unparseable falls back to the 5 MB default: under cap, no-op.
             assert _rotate_launchd_stderr(log) is False
         else:
             assert _rotate_launchd_stderr(log) is False
@@ -314,8 +277,6 @@ def test_stderr_rotation_missing_file_is_noop(tmp_path, monkeypatch) -> None:
 
 
 def test_status_serves_boot_cached_identity_without_computing() -> None:
-    """The status handler must serve the state-cached block — recomputing
-    inline would put a _conn_lock read on the liveness watchdog's path."""
     import asyncio
 
     from iai_mcp.concurrency import _dispatch_socket_request
@@ -475,7 +436,6 @@ def test_doctor_embed_identity_daemon_up_uses_status(monkeypatch) -> None:
 
 
 def test_doctor_roster_contains_embed_identity_row(monkeypatch) -> None:
-    """The row must be wired into run_diagnosis, not merely defined."""
     import inspect
 
     from iai_mcp import doctor as doctor_pkg
@@ -487,8 +447,6 @@ def test_doctor_roster_contains_embed_identity_row(monkeypatch) -> None:
 def test_doctor_daemon_down_selects_embedder_by_store_dim(
     tmp_path, monkeypatch
 ) -> None:
-    """The store's embed_dim meta drives WHICH embedder the doctor compares
-    against — a dropped dim silently compares an e5 store to the default."""
     from types import SimpleNamespace
 
     import iai_mcp.embed as embed_mod
@@ -521,15 +479,13 @@ def test_doctor_daemon_down_selects_embedder_by_store_dim(
         f"doctor must pass the store's dim to embedder selection, "
         f"got {seen.get('embed_dim')!r}"
     )
-    _ = SimpleNamespace  # keep the import shape used by sibling tests
+    _ = SimpleNamespace
     _ = _orig_efs
 
 
 def test_doctor_daemon_down_absent_store_creates_nothing(
     tmp_path, monkeypatch
 ) -> None:
-    """The diagnostic read must not mint a store: an empty stdlib-driver
-    brain.sqlite3 left behind would misdirect the next daemon boot."""
     from iai_mcp import doctor as doctor_pkg
     from iai_mcp.doctor._storage_checks import check_ii_embed_identity
 
@@ -548,8 +504,6 @@ def test_doctor_daemon_down_absent_store_creates_nothing(
 def test_doctor_dim_selection_follows_meta_not_a_constant(
     tmp_path, monkeypatch
 ) -> None:
-    """A sentinel embed_dim in meta must reach embedder selection verbatim —
-    a hardcoded dimension passes the default-store test and nothing else."""
     import iai_mcp.embed as embed_mod
     from iai_mcp import doctor as doctor_pkg
     from iai_mcp.doctor._storage_checks import check_ii_embed_identity
@@ -588,8 +542,6 @@ def test_doctor_dim_selection_follows_meta_not_a_constant(
 
 
 def test_stderr_rotation_swallows_non_os_errors(tmp_path, monkeypatch) -> None:
-    """Fail-soft covers EVERY exception class, not just OSError — a
-    RuntimeError from home-dir resolution must not escape."""
     from pathlib import Path as _P
 
     from iai_mcp.daemon import STDERR_LOG_CAP_ENV, _rotate_launchd_stderr
@@ -605,13 +557,11 @@ def test_stderr_rotation_swallows_non_os_errors(tmp_path, monkeypatch) -> None:
 
 
 def test_status_coerces_non_dict_identity_to_none() -> None:
-    """A wrong-typed cache value must degrade to a missing row — never make
-    the whole status reply unserializable."""
     import asyncio
 
     from iai_mcp.concurrency import _dispatch_socket_request
 
-    async def _broken():  # pragma: no cover - never awaited
+    async def _broken():  # pragma: no cover
         return {}
 
     coro = _broken()
@@ -630,8 +580,6 @@ def test_status_coerces_non_dict_identity_to_none() -> None:
 
 
 def test_check_f_absent_store_creates_nothing(tmp_path, monkeypatch) -> None:
-    """check_f shares the never-create rule: a doctor run on a fresh host
-    must not mint a store file."""
     from iai_mcp.doctor import check_f_hippo_readable
 
     store_root = tmp_path / "fresh"
@@ -646,9 +594,6 @@ def test_check_f_absent_store_creates_nothing(tmp_path, monkeypatch) -> None:
 
 
 def test_doctor_never_mints_store_anywhere_in_roster(tmp_path, monkeypatch) -> None:
-    """The never-create rule covers the WHOLE diagnosis run and the heal
-    audit writer — one unguarded row invalidates the fresh-host report
-    within the same run."""
     from iai_mcp import doctor as doctor_pkg
     from iai_mcp.doctor import RepairAction, _execute_action, run_diagnosis
 
@@ -677,9 +622,6 @@ def test_doctor_never_mints_store_anywhere_in_roster(tmp_path, monkeypatch) -> N
 
 
 def test_doctor_identity_row_daemon_up_without_block(monkeypatch) -> None:
-    """A daemon that answers without an identity block is a pre-upgrade or
-    broken-wire condition — the row must say so and name the remedy, not
-    fall into a lock-blocked direct read."""
     from iai_mcp import doctor as doctor_pkg
     from iai_mcp.doctor._storage_checks import check_ii_embed_identity
 

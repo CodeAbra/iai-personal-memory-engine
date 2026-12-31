@@ -1,10 +1,3 @@
-"""Unit tests for the stdlib-only per-turn <iai-mcp-recall> render helper.
-
-The helper is the gate-wired proof for the arbitration fix: a superseded
-hit must never render as plainly as a current one, and when the recall
-result carries a corrector (anti_hits), the block must carry an explicit
-supersession line so a reader can outrank a competing unhedged stale claim.
-"""
 from __future__ import annotations
 
 import ast
@@ -67,8 +60,6 @@ def test_output_stays_within_budget():
     lines = [ln for ln in block.splitlines() if ln.startswith("- ")]
     assert len(lines) <= 3, "must stay within the existing 3-hit budget"
     for ln in lines:
-        # per-hit literal_surface stays truncated to 400 chars plus a short
-        # marker suffix -- never the full 2000-char raw text.
         assert len(ln) < 500
 
 

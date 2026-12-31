@@ -1,10 +1,3 @@
-//! Unix socket transport for the executor daemon: one JSON-RPC request per
-//! line in (envelope: `jsonrpc`, `id`, `method`, `params`), one response
-//! per line out, framing copied by shape from the brain daemon's socket
-//! server (never by import). Method dispatch (`tool_run`, `result_fetch`)
-//! is wired in separately -- this module owns only the envelope/framing
-//! contract and the accept loop.
-
 #[cfg(any(unix, windows))]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
@@ -27,11 +20,6 @@ pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
 pub const ERR_INVALID_PARAMS: i32 = -32602;
 pub const ERR_INTERNAL: i32 = -32001;
 
-/// Platform-neutral transport aliases so every public signature below names
-/// one type regardless of target. Unix: the real Unix-domain-socket types.
-/// Windows: real TCP-loopback types, gated behind the mandatory auth-token
-/// handshake in `handle_authed_connection`. Any other target: a placeholder
-/// this module's own functions refuse to serve from.
 #[cfg(unix)]
 pub type Listener = UnixListener;
 #[cfg(unix)]
@@ -54,9 +42,6 @@ impl Listener {
     }
 }
 
-/// Resolves to `IAI_TOOLS_SOCKET_PATH` when set, else
-/// `{IAI_TOOLS_ROOT}/.execd.sock` (`tools_root` itself already honors
-/// `IAI_TOOLS_ROOT`, falling back to `~/.iai-tools`).
 pub fn resolve_socket_path() -> Result<PathBuf, ExecError> {
     if let Ok(v) = std::env::var("IAI_TOOLS_SOCKET_PATH") {
         if !v.is_empty() {
@@ -66,25 +51,18 @@ pub fn resolve_socket_path() -> Result<PathBuf, ExecError> {
     Ok(artifact::tools_root()?.join(".execd.sock"))
 }
 
-/// `<base>.token` -- derived off `resolve_socket_path()`'s base path. This
-/// exact naming is the wire contract the Windows client (a later plan)
-/// matches.
 pub fn token_file_path(base: &Path) -> PathBuf {
     let mut s = base.as_os_str().to_owned();
     s.push(".token");
     PathBuf::from(s)
 }
 
-/// `<base>.port` -- see `token_file_path`.
 pub fn port_file_path(base: &Path) -> PathBuf {
     let mut s = base.as_os_str().to_owned();
     s.push(".port");
     PathBuf::from(s)
 }
 
-/// Constant-time byte comparison mirroring `secrets.compare_digest`: once
-/// lengths match, every byte pair is inspected regardless of an earlier
-/// mismatch, so comparison time never leaks which byte first differed.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -101,20 +79,11 @@ thread_local! {
     static FORCE_ACL_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Test-only hook: forces `tighten_token_file_acl` to fail on the CALLING
-/// THREAD only (mirrors `sandbox::force_misconfigured_for_test`), so the
-/// fail-closed contract in `start_tcp_transport` is testable on every
-/// platform, not only where `icacls` itself can fail.
 #[cfg(test)]
 pub(crate) fn force_acl_failure_on_this_thread(force: bool) {
     FORCE_ACL_FAILURE.with(|c| c.set(force));
 }
 
-/// Tightens `path`'s ACL to the current user only. No-op off Windows --
-/// POSIX callers rely on filesystem mode bits instead. Fails closed: an
-/// empty username, a non-zero `icacls` exit, or a spawn failure all return
-/// `Err` rather than leaving the file under its default inherited ACL --
-/// the caller must never write the token secret after an `Err` here.
 pub fn tighten_token_file_acl(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     {
@@ -166,15 +135,6 @@ pub fn tighten_token_file_acl(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Binds a TCP-loopback listener on an ephemeral port, stores the
-/// mandatory auth token (client-supplied via `IAI_TOOLS_TOKEN`) on
-/// `daemon`, and persists it to `<base>.token` (create-empty ->
-/// ACL-tighten -> write-secret, in that exact order) BEFORE writing
-/// `<base>.port` -- a client that observes the port file existing may
-/// assume the token file is already complete, removing the read race by
-/// construction. Platform-neutral so it is natively testable on every
-/// target; the `cfg(windows)` `bind_listener` below is production code's
-/// only call site.
 pub fn start_tcp_transport(daemon: &Daemon, base: &Path) -> std::io::Result<std::net::TcpListener> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
@@ -203,20 +163,11 @@ pub fn start_tcp_transport(daemon: &Daemon, base: &Path) -> std::io::Result<std:
     Ok(listener)
 }
 
-/// Removes `<base>.token` and `<base>.port`, idempotent when either is
-/// already absent. Windows idle-exit calls this before `process::exit` --
-/// TCP loopback has no filesystem-inode identity for
-/// `unlink_if_still_ours` to key off, so this is the Windows-specific
-/// equivalent cleanup path, mirroring `_ipc.py.shutdown_ipc`'s Windows
-/// branch.
 pub fn remove_transport_files(base: &Path) {
     let _ = std::fs::remove_file(token_file_path(base));
     let _ = std::fs::remove_file(port_file_path(base));
 }
 
-/// Binds `path`, clearing a stale socket file from a prior process that
-/// exited without cleanup first, and chmods the result to 0o600 -- the
-/// same posture as the brain daemon's socket permissioning.
 #[cfg(unix)]
 pub fn bind_listener(path: &Path) -> std::io::Result<Listener> {
     if let Some(parent) = path.parent() {
@@ -228,14 +179,11 @@ pub fn bind_listener(path: &Path) -> std::io::Result<Listener> {
     Ok(listener)
 }
 
-/// Real TCP-loopback bind for the Windows transport: delegates to
-/// `start_tcp_transport` for the bind plus the token/port file writes.
 #[cfg(windows)]
 pub fn bind_listener(daemon: &Daemon, path: &Path) -> std::io::Result<Listener> {
     start_tcp_transport(daemon, path)
 }
 
-/// No socket transport available on this platform.
 #[cfg(not(any(unix, windows)))]
 pub fn bind_listener(_path: &Path) -> std::io::Result<Listener> {
     Err(std::io::Error::new(
@@ -244,19 +192,11 @@ pub fn bind_listener(_path: &Path) -> std::io::Result<Listener> {
     ))
 }
 
-/// Directory-entry inode currently at `path`, or `None` if nothing is
-/// there. `lstat`-based, not `fstat` on a listener fd: for `AF_UNIX` the
-/// listening socket's own fd inode lives in the socket filesystem, not
-/// the directory entry at `path`, so identity must be compared at the
-/// path on both ends.
 #[cfg(unix)]
 pub fn socket_inode(path: &Path) -> Option<u64> {
     std::fs::symlink_metadata(path).ok().map(|m| m.ino())
 }
 
-/// TCP loopback has no filesystem-inode identity to compare -- Windows
-/// idle-exit uses `remove_transport_files` instead of inode-guarded
-/// unlink.
 #[cfg(windows)]
 pub fn socket_inode(_path: &Path) -> Option<u64> {
     None
@@ -277,21 +217,8 @@ struct Envelope {
     params: Value,
 }
 
-/// Runs the request/response loop for ONE connection: reads one JSON line
-/// per request, dispatches, writes one JSON line per response, until EOF
-/// or a write error. `connection_closed()` brackets `accept_loop`'s own
-/// synchronous `connection_opened()` call (see there) so the idle watcher
-/// never fires mid-connection. Any `background: true` run this connection
-/// started is transitioned to `Detached` (if still running) once the loop
-/// ends -- the run itself was already spawned on a daemon-owned worker
-/// thread, so this only updates the bookkeeping that nobody is watching it
-/// anymore.
-///
-/// Callers MUST have already called `daemon.connection_opened()` before
-/// invoking this (production: `accept_loop`, below). This function calls
-/// `connection_closed()` exactly once, unconditionally, on every return
-/// path -- a caller that skips the matching `connection_opened()` corrupts
-/// the open/close pairing.
+/// Callers MUST have already called `daemon.connection_opened()` before invoking this
+/// (production: `accept_loop`, below).
 #[cfg(unix)]
 pub fn handle_connection(daemon: &Arc<Daemon>, stream: Conn) {
     let mut writer = match stream.try_clone() {
@@ -329,16 +256,6 @@ pub fn handle_connection(daemon: &Arc<Daemon>, stream: Conn) {
     daemon.connection_closed();
 }
 
-/// Reads the mandatory first line and verifies it against `daemon`'s
-/// stored auth token; on mismatch (including no line at all, e.g. an
-/// immediate EOF) drops the connection with zero response bytes. On
-/// match, runs the same JSON-RPC line loop as the unix arm above. Calls
-/// `connection_closed()` exactly once on EVERY return path -- callers
-/// (production: `accept_loop`) must have already called
-/// `connection_opened()`, matching `handle_connection`'s contract on
-/// unix. Platform-neutral (not `#[cfg(windows)]`) so the native test
-/// drives it directly; the `cfg(windows)` `handle_connection` below
-/// delegates to it.
 #[cfg(any(unix, windows))]
 pub fn handle_authed_connection(daemon: &Arc<Daemon>, stream: std::net::TcpStream) {
     let mut writer = match stream.try_clone() {
@@ -384,38 +301,17 @@ pub fn handle_authed_connection(daemon: &Arc<Daemon>, stream: std::net::TcpStrea
     daemon.connection_closed();
 }
 
-/// Delegates to the platform-neutral authed handler above so the token
-/// gate and the `connection_closed()` pairing are the exact code the
-/// native test already exercises.
 #[cfg(windows)]
 pub fn handle_connection(daemon: &Arc<Daemon>, stream: Conn) {
     handle_authed_connection(daemon, stream);
 }
 
-/// No-op: must not call `connection_closed()` -- this fallback platform's
-/// accept loop opens no connection (an empty iterator), so decrementing
-/// here would underflow the active-connection counter.
+/// No-op: must not call `connection_closed()` -- this fallback platform's accept loop opens no
+/// connection (an empty iterator), so decrementing here would underflow the active-connection
+/// counter.
 #[cfg(not(any(unix, windows)))]
 pub fn handle_connection(_daemon: &Arc<Daemon>, _stream: Conn) {}
 
-/// Drives the accept loop over `incoming` (production: `listener.incoming()`,
-/// injectable in tests). Two invariants live here together because they are
-/// two sides of the same loop:
-///
-/// - `connection_opened()` is called synchronously, right here, for EVERY
-///   accepted stream -- BEFORE spawning the per-connection thread, not
-///   inside it. This closes the TOCTOU window where the idle watcher could
-///   observe zero active connections between `accept()` returning and a
-///   spawned thread reaching its own open-bookkeeping call. Call it here
-///   exactly once per accepted stream; do not also call it inside
-///   `handle_connection` (see that function's contract) -- doing both would
-///   double-count opens against a single close and leak `active_connections`
-///   upward, permanently disabling idle self-termination.
-/// - A transient per-connection `Err` from the iterator is logged and
-///   skipped via `continue`, never propagated -- one bad `accept()` must
-///   never end the whole loop and take the resident daemon down with it.
-///   Only the iterator itself ending (production: never, for a bound
-///   listener) ends this loop.
 pub fn accept_loop(daemon: &Arc<Daemon>, incoming: impl Iterator<Item = std::io::Result<Conn>>) {
     for stream in incoming {
         let stream = match stream {
@@ -453,11 +349,6 @@ fn handle_line(daemon: &Arc<Daemon>, line: &str, background_runs: &mut Vec<Strin
     }
 }
 
-/// Method table: `tool_run` spawns and captures a command (or, with
-/// `background: true`, hands it to a daemon-owned worker and returns
-/// immediately), `result_fetch` re-serves a prior run's bounded output
-/// window without re-running it, `tool_batch_run` runs a list of commands
-/// under one of two concurrency semantics.
 fn dispatch(
     daemon: &Arc<Daemon>,
     method: &str,
@@ -528,10 +419,6 @@ fn dispatch_tool_run(
     }))
 }
 
-/// Parses a wire `timeout` value (seconds) into a `Duration`. Rejects
-/// non-finite, negative, or zero values as `ERR_INVALID_PARAMS` rather than
-/// letting `Duration::from_secs_f64` panic on a NaN/negative/overflowing
-/// value straight off untrusted JSON.
 fn parse_timeout_secs(v: &Value) -> Result<std::time::Duration, (i32, String)> {
     let secs = v
         .as_f64()
@@ -547,9 +434,6 @@ fn parse_timeout_secs(v: &Value) -> Result<std::time::Duration, (i32, String)> {
         })
 }
 
-/// A caller-supplied `run_id` that fails `artifact::validate_run_id` (bad
-/// shape, traversal, absolute path) is a client mistake, not a server
-/// fault -- surfaced as `ERR_INVALID_PARAMS`, not `ERR_INTERNAL`.
 fn exec_error_to_rpc(err: ExecError) -> (i32, String) {
     if let ExecError::Io(io_err) = &err {
         if io_err.kind() == std::io::ErrorKind::InvalidInput {
@@ -750,8 +634,6 @@ mod tests {
             let accept_daemon = Arc::clone(&daemon);
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_authed_connection, not inside it.
                 accept_daemon.connection_opened();
                 handle_authed_connection(&accept_daemon, stream);
             });
@@ -765,9 +647,6 @@ mod tests {
             client.write_all((req.to_string() + "\n").as_bytes()).unwrap();
 
             let resp: Value = {
-                // Scoped so the cloned read fd is dropped BEFORE `client`
-                // below -- both dup'd fds share one connection, so the
-                // peer only sees EOF once every fd referencing it closes.
                 let mut reader = BufReader::new(client.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -883,7 +762,6 @@ mod tests {
             assert!(!token_file_path(&base).exists());
             assert!(!port_file_path(&base).exists());
 
-            // Second call, both already absent, must not panic.
             remove_transport_files(&base);
         });
     }
@@ -916,8 +794,6 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
@@ -942,8 +818,6 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
@@ -968,8 +842,6 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
@@ -977,9 +849,6 @@ mod tests {
             let mut client = UnixStream::connect(&sock_path).unwrap();
             client.write_all(b"{not json\n").unwrap();
             let resp: Value = {
-                // Scoped so the cloned read fd is dropped BEFORE `client`
-                // below -- both dup'd fds share one connection, so the
-                // peer only sees EOF once every fd referencing it closes.
                 let mut reader = BufReader::new(client.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -1001,15 +870,11 @@ mod tests {
             let daemon_bg = Arc::clone(&daemon);
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon_bg.connection_opened();
                 handle_connection(&daemon_bg, stream);
             });
 
             let client = UnixStream::connect(&sock_path).unwrap();
-            // A live connection with no traffic yet still counts as
-            // "connected" for the idle watcher's active_connections gate.
             std::thread::sleep(std::time::Duration::from_millis(20));
             assert!(!daemon.is_idle(0.0), "an open connection must not read as idle");
 
@@ -1027,8 +892,6 @@ mod tests {
             let daemon_bg = Arc::clone(&daemon);
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon_bg.connection_opened();
                 handle_connection(&daemon_bg, stream);
             });
@@ -1055,9 +918,6 @@ mod tests {
                     "params": {"run_id": run_id},
                 }),
             );
-            // The artifact was already fully served by tool_run's own
-            // initial fetch -- a re-serve returns no NEW bytes, proving
-            // result_fetch does not re-run the command.
             assert_eq!(
                 fetch_resp["result"]["bounded_tail"]["stdout"]
                     .as_str()
@@ -1078,8 +938,6 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
@@ -1104,8 +962,6 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
@@ -1148,8 +1004,6 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
@@ -1187,8 +1041,6 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
@@ -1216,17 +1068,11 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
 
             let mut client = UnixStream::connect(&sock_path).unwrap();
-            // A background run so the artifact keeps growing after the
-            // initial fetch -- a synchronous run's own initial fetch
-            // already drains everything before any explicit fetch could
-            // observe a bound's effect.
             let run_resp = request_response(
                 &mut client,
                 &serde_json::json!({
@@ -1288,8 +1134,6 @@ mod tests {
             let daemon = Daemon::new();
             let accept_handle = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Mirrors accept_loop's contract: connection_opened() before
-                // handle_connection, not inside it.
                 daemon.connection_opened();
                 handle_connection(&daemon, stream);
             });
@@ -1325,23 +1169,11 @@ mod tests {
             let listener = bind_listener(&sock_path).unwrap();
             let daemon = Daemon::new();
             let daemon_for_loop = Arc::clone(&daemon);
-            // Bounded to exactly one connection so the spawned thread
-            // returns once that connection has been accepted, rather than
-            // looping forever over a live listener.
             let accept_thread = std::thread::spawn(move || {
                 accept_loop(&daemon_for_loop, listener.incoming().take(1));
             });
 
             let client = UnixStream::connect(&sock_path).unwrap();
-            // `connection_opened()` runs synchronously inside accept_loop,
-            // BEFORE it spawns the per-connection worker thread -- so by
-            // the time this join() unblocks, the daemon MUST already count
-            // the connection. A sleep-then-check assertion could still pass
-            // under the old racy ordering (connection_opened() inside the
-            // spawned thread) if that thread happened to get scheduled in
-            // time; this join-based ordering cannot pass under the old
-            // ordering, because join() only returns after accept_loop's own
-            // synchronous call already ran.
             accept_thread.join().unwrap();
             assert!(
                 !daemon.is_idle(0.0),
@@ -1378,19 +1210,11 @@ mod tests {
 
         accept_loop(&daemon, incoming.into_iter());
 
-        // accept_loop only calls connection_opened() for the Ok item, and
-        // does so synchronously -- if the preceding induced Err had wrongly
-        // ended the whole loop (the pre-fix behavior propagated any single
-        // accept() error out of the loop via `?`), this would never observe
-        // a non-idle daemon.
         assert!(
             !daemon.is_idle(0.0),
             "accept_loop must still process the Ok stream after a preceding induced accept error"
         );
 
-        // Unblock handle_connection's reader loop (running on its own
-        // spawned thread) so the connection closes cleanly before the test
-        // ends.
         drop(fake_peer);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !daemon.is_idle(0.0) {

@@ -1,16 +1,3 @@
-//! LASTIDX1 AST-fact segment: own magic+CRC32+atomic-rename framing.
-//! Rust never parses Python source -- this module only shapes and
-//! persists facts `ast_facts.py` already extracted.
-//!
-//! A ref whose target never resolved is stored with `to_def_slot = None`
-//! rather than dropped, so the name and its referencing file stay
-//! round-trippable.
-//!
-//! Fail-closed: magic + CRC + version checked before decode, a
-//! bounds-before-allocate `need()` check ahead of every
-//! `Vec::with_capacity`, and a range check on every decoded
-//! cross-reference against its own table.
-
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -30,17 +17,8 @@ pub enum AstSegmentError {
     Corrupt(String),
 }
 
-/// Reserved sentinel meaning "no real content hash was ever computed"
-/// (the file was unreadable) -- `content_hash64` never returns this value
-/// for actual content, so a stored `0` is unambiguous. Copied by shape
-/// from xref_segment.rs's own `NO_HASH_SENTINEL`; this lane keeps its own
-/// copy rather than importing that one, matching the own-code-per-lane
-/// discipline every existing lane already follows.
 const NO_HASH_SENTINEL: u64 = 0;
 
-/// FNV-1a 64-bit over raw file bytes -- own copy, never a cryptographic
-/// digest, never imported from another lane's module. Guaranteed
-/// non-zero: a genuine all-zero output is remapped to `1`.
 pub(crate) fn content_hash64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -77,10 +55,6 @@ fn byte_to_def_kind(b: u8) -> Result<DefKind, AstSegmentError> {
     }
 }
 
-/// Parses the def-kind label `ast_facts.py` emits ("function"/"class")
-/// into the on-disk enum. Any other label is rejected rather than
-/// silently coerced to a default -- a future new label needs an explicit
-/// decision here, not a silent misclassification.
 pub(crate) fn def_kind_from_label(label: &str) -> Result<DefKind, AstSegmentError> {
     match label {
         "function" => Ok(DefKind::Function),
@@ -131,7 +105,7 @@ pub(crate) struct AstRef {
     pub(crate) file_slot: u32,
     pub(crate) name: String,
     pub(crate) line: u32,
-    #[allow(dead_code)] // round-tripped for future find-refs kind filtering; no current consumer reads it
+    #[allow(dead_code)]
     pub(crate) kind: RefKind,
     pub(crate) to_def_slot: Option<u32>,
 }
@@ -142,9 +116,6 @@ pub(crate) struct AstSegment {
     pub(crate) refs: Vec<AstRef>,
 }
 
-/// One file's already-extracted facts, deserialized from the JSON
-/// `ast_facts.py` hands across the PyO3 seam. Rust never runs `ast.parse`
-/// itself -- this struct only shapes what Python already walked.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct FileFacts {
     pub(crate) path: String,
@@ -181,14 +152,11 @@ pub(crate) struct RefFact {
 pub(crate) struct ImportFact {
     pub(crate) name: Option<String>,
     pub(crate) module: Option<String>,
-    #[allow(dead_code)] // round-tripped for parity with the other fact kinds' line field; no current consumer reads it
+    #[allow(dead_code)]
     pub(crate) line: u32,
     pub(crate) wildcard: bool,
 }
 
-/// Reads each fact's own file bytes once and pairs it with its content
-/// hash -- the shared first step `build` and `build_incremental` both
-/// need before any resolution runs.
 fn hash_each_file(files: Vec<FileFacts>) -> Vec<(FileFacts, u64)> {
     files
         .into_iter()
@@ -208,25 +176,10 @@ fn hash_each_file(files: Vec<FileFacts>) -> Vec<(FileFacts, u64)> {
         .collect()
 }
 
-/// The last dot-separated segment of a dotted module path, or the whole
-/// string when it has no dots -- the same coarse "compare against a bare
-/// module name" fallback xref_segment.rs's `stem_matches_module` uses for
-/// its own `NotRelative` case. No directory-anchored relative-import
-/// resolution (Python's `level`/leading-dot count) is attempted here.
 fn module_last_segment(module: &str) -> &str {
     module.rsplit('.').next().unwrap_or(module)
 }
 
-/// Resolves every file's own imports to a target file + confirmed def
-/// slot, SAME-BATCH only: an `ImportFact` with a concrete `module` and
-/// `name` (never a wildcard) matches a candidate file elsewhere in
-/// `entries` whose filename stem equals the module's last dotted
-/// segment, confirmed by that candidate's OWN def index containing
-/// `name`. A plain `import module` fact (no `module` field) is never
-/// used for resolution here -- an attribute-style access (`module.fn()`)
-/// stays out of scope, matching the locked decision. Case-sensitive
-/// throughout, matching Python's own identifier semantics. Returns, per
-/// file slot, a map of name -> the GLOBAL def slot it resolved to.
 fn resolve_import_targets(
     entries: &[FileFacts],
     def_index_by_file: &[std::collections::HashMap<String, u32>],
@@ -268,9 +221,6 @@ fn resolve_import_targets(
     import_targets
 }
 
-/// The shared resolution body: builds the file table, the own-file def
-/// index, the cross-file import-target map, then resolves every
-/// ref/call candidate against own-file first, import-target second.
 fn build_from_hashed(entries: Vec<(FileFacts, u64)>) -> Result<AstSegment, AstSegmentError> {
     use std::collections::HashMap;
 
@@ -286,11 +236,6 @@ fn build_from_hashed(entries: Vec<(FileFacts, u64)>) -> Result<AstSegment, AstSe
     }
 
     let mut defs: Vec<AstDef> = Vec::new();
-    // file_slot -> (name -> GLOBAL def slot), the own-file O(1)
-    // confirmation index every ref/call candidate consults first, and the
-    // same index `resolve_import_targets` confirms an imported name
-    // against. Case-sensitive: the first def for a given exact name wins,
-    // matching Python's own identifier semantics.
     let mut def_index_by_file: Vec<HashMap<String, u32>> =
         (0..facts.len()).map(|_| HashMap::new()).collect();
     for (file_slot, f) in facts.iter().enumerate() {
@@ -351,26 +296,11 @@ fn build_from_hashed(entries: Vec<(FileFacts, u64)>) -> Result<AstSegment, AstSe
 }
 
 impl AstSegment {
-    /// Resolution is two-pass and SAME-BATCH-only: own-file defs indexed
-    /// first, then each ref/call resolved against its own file's defs,
-    /// falling back to an import target within this same batch.
-    /// Unresolved stays `to_def_slot = None`, recorded at build time --
-    /// never re-resolved at query time.
     pub(crate) fn build(files: Vec<FileFacts>) -> Result<AstSegment, AstSegmentError> {
         let hashed = hash_each_file(files);
         build_from_hashed(hashed)
     }
 
-    /// Same resolution as `build`, but skips a file whose content hash is
-    /// unchanged since `prior_index`, and returns the prior
-    /// `(segment_id, file_id)` of every changed file for the caller to
-    /// tombstone. Resolution runs only against the surviving (kept)
-    /// subset for this call -- same-batch-only, same as `build`. An
-    /// unchanged file outside this call can never confirm another
-    /// file's import, so cross-file resolution can regress from
-    /// resolved to unresolved on every incremental re-index after the
-    /// first (inherited from `XrefSegment::build_incremental`'s own
-    /// same-batch scope, not specific to this lane).
     pub(crate) fn build_incremental(
         files: Vec<FileFacts>,
         prior_index: &std::collections::HashMap<String, (u32, u32, u64)>,
@@ -383,7 +313,7 @@ impl AstSegment {
                 prior_index.get(&f.path)
             {
                 if prior_hash == content_hash && content_hash != NO_HASH_SENTINEL {
-                    continue; // unchanged -- no slot, no tombstone
+                    continue;
                 }
                 tombstones.push((prior_segment_id, prior_file_id));
             }
@@ -536,7 +466,6 @@ impl AstSegment {
         need(off, 4)?;
         let n_files = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        // Fixed per-row size: path_offset(4) + path_len(2) + content_hash(8) + parse_ok(1) = 15.
         need(off, n_files.saturating_mul(15))?;
 
         struct RawFile {
@@ -586,7 +515,6 @@ impl AstSegment {
         need(off, 4)?;
         let n_defs = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        // file_slot(4) + name_offset(4) + name_len(2) + line(4) + kind(1) = 15.
         need(off, n_defs.saturating_mul(15))?;
 
         struct RawDef {
@@ -641,7 +569,6 @@ impl AstSegment {
         need(off, 4)?;
         let n_refs = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        // file_slot(4) + name_offset(4) + name_len(2) + line(4) + kind(1) + to_def_slot(4) = 19.
         need(off, n_refs.saturating_mul(19))?;
 
         struct RawRef {
@@ -708,10 +635,6 @@ impl AstSegment {
             ));
         }
 
-        // Referential integrity: every decoded cross-reference must stay
-        // in-bounds relative to the tables it indexes into, checked here
-        // so a corrupt-but-CRC-valid file fails closed on load rather
-        // than panicking downstream in query.
         if defs.iter().any(|d| d.file_slot as usize >= files.len()) {
             return Err(AstSegmentError::Corrupt(
                 "def file_slot out of range".into(),
@@ -850,13 +773,11 @@ mod tests {
         let mut prior_index = std::collections::HashMap::new();
         prior_index.insert(only.to_string_lossy().into_owned(), (1u32, 0u32, first.files[0].content_hash));
 
-        // Unchanged: build_incremental must skip it entirely.
         let (unchanged_segment, tombstones) =
             AstSegment::build_incremental(facts, &prior_index).unwrap();
         assert!(unchanged_segment.files.is_empty());
         assert!(tombstones.is_empty());
 
-        // Changed: build_incremental must tombstone the prior slot and re-include it.
         std::fs::write(&only, "def target_symbol():\n    return 2\n").unwrap();
         let changed_facts = vec![FileFacts {
             path: only.to_string_lossy().into_owned(),

@@ -1,9 +1,3 @@
-"""The per-turn hook's live-state emitter reads THIS session's own
-per-session snapshot gate-free (no freshness/mtime check, unlike the
-working-tier emitter), extracts the goal/next-action lines by prefix, and
-stays silent when no snapshot exists for the session.
-"""
-
 from __future__ import annotations
 
 import os
@@ -45,9 +39,6 @@ def _write_snapshot(root: Path, session_id: str, *, goal: str, next_action: str)
 
 
 def test_per_turn_working_tier_emission_reads_default_snapshot_path(tmp_path):
-    """A fresh snapshot at the default path surfaces via the working-tier
-    block; emit_live_state is suppressed since it would duplicate the same
-    goal/next-action lines (see the dedup regression test)."""
     _write_snapshot(
         tmp_path, "sess-live",
         goal="ship the live-state producer seam",
@@ -88,10 +79,6 @@ def _live_state_block(out: str) -> str:
 
 
 def test_per_turn_live_state_extraction_is_prefix_based_not_positional(tmp_path):
-    # Backdated past FRESH_SEC so emit_working_tier stays silent and
-    # emit_live_state fires alone -- otherwise the working-tier block would
-    # carry the same lines and this would test extraction from the wrong
-    # emitter's output (mirrors test_per_turn_live_state_ignores_freshness_gate).
     session_id = "sess-reorder"
     text = (
         "# Working tier — active task\n"
@@ -116,9 +103,6 @@ def test_per_turn_live_state_extraction_is_prefix_based_not_positional(tmp_path)
 
 
 def test_per_turn_live_state_suppressed_when_working_tier_already_carries_it(tmp_path):
-    """A fresh cache with a real next_action carries the goal/next-action
-    lines verbatim in the working-tier block -- emit_live_state must not
-    repeat them in a second block."""
     _write_snapshot(
         tmp_path, "sess-dedup",
         goal="ship the live-state producer seam",

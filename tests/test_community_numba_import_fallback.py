@@ -1,10 +1,3 @@
-"""A numba that cannot import degrades community detection, never breaks it.
-
-numba raises ImportError from its own package __init__ on a numpy it does not
-support. The numba-tainted imports (mosaic, mosaic_policy) therefore live
-inside detect_communities' degrade guard: when they raise, the caller gets a
-flat assignment instead of an exception on every cascade iteration.
-"""
 from __future__ import annotations
 
 import builtins
@@ -28,8 +21,6 @@ def _graph(n: int) -> MemoryGraph:
 
 
 def test_mosaic_import_error_degrades_to_flat(monkeypatch) -> None:
-    # The mosaic module must be re-imported inside the call for the failure
-    # to fire; drop any cached copy first.
     for mod in ("iai_mcp.mosaic", "iai_mcp.mosaic_policy"):
         monkeypatch.delitem(sys.modules, mod, raising=False)
 
@@ -47,8 +38,6 @@ def test_mosaic_import_error_degrades_to_flat(monkeypatch) -> None:
 
 
 def test_lineage_report_importable_without_mosaic(monkeypatch) -> None:
-    # The n==0 and small-n returns need LineageReport before the guard runs —
-    # its import must never route through the numba-tainted modules.
     for mod in ("iai_mcp.mosaic", "iai_mcp.mosaic_policy"):
         monkeypatch.delitem(sys.modules, mod, raising=False)
 

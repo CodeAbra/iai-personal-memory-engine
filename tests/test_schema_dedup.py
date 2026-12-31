@@ -282,8 +282,6 @@ def test_persist_schema_does_not_collapse_distinct_patterns(tmp_path):
     assert patterns == ["A", "B"]
 
 def test_cleanup_prunes_idem_noise_schemas(tmp_path):
-    """A persisted schema whose pattern embeds an idem hash is noise: cleanup
-    must soft-prune it while leaving legitimate patterns untouched."""
     from iai_mcp.migrate import cleanup_schema_duplicates
     from iai_mcp.schema import SchemaCandidate, persist_schema
 

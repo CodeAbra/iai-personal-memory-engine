@@ -42,7 +42,7 @@ class SleepStep(Enum):
     DREAM_DECAY = 3
     OPTIMIZE_HIPPO = 4
     HIPPO_CLEANUP = 5
-    ERASURE_AGENT = 6
+    RESERVED = 6
     CLUSTER_REPLAY = 7
     CRISIS_RECLUSTER = 8
     RECONSOLIDATION = 9
@@ -72,7 +72,7 @@ STEP_PHASE: dict[SleepStep, SleepPhase] = {
     SleepStep.OPTIMIZE_HIPPO: SleepPhase.NREM,
     SleepStep.HIPPO_CLEANUP: SleepPhase.NREM,
     SleepStep.DREAM_DECAY: SleepPhase.REM,
-    SleepStep.ERASURE_AGENT: SleepPhase.REM,
+    SleepStep.RESERVED: SleepPhase.REM,
     SleepStep.CLUSTER_REPLAY: SleepPhase.REM,
     SleepStep.RECONSOLIDATION: SleepPhase.REM,
     SleepStep.USER_MODEL_UPDATE: SleepPhase.REM,
@@ -91,17 +91,13 @@ STEP_PHASE: dict[SleepStep, SleepPhase] = {
 }
 
 
-#: step -> (candidate payload key, processed payload key), each None when the
-#: step's real return payload carries no independent count. Exhaustive over
-#: SleepStep (test-enforced); a lookup for an unmapped step must degrade to
-#: (None, None), never raise.
 _LIVENESS_SPEC: dict[SleepStep, tuple[str | None, str | None]] = {
     SleepStep.SCHEMA_MINE: ("schemas_induced", "schemas_persisted"),
     SleepStep.KNOB_TUNE: (None, None),
     SleepStep.DREAM_DECAY: (None, None),
     SleepStep.OPTIMIZE_HIPPO: (None, None),
     SleepStep.HIPPO_CLEANUP: ("edges_scanned", "orphan_edges_deleted"),
-    SleepStep.ERASURE_AGENT: (None, "count_quarantined"),
+    SleepStep.RESERVED: (None, None),
     SleepStep.CLUSTER_REPLAY: ("clusters_replayed", "sequential_pairs"),
     SleepStep.CRISIS_RECLUSTER: ("total_communities", "communities_dropped"),
     SleepStep.RECONSOLIDATION: ("records_scanned", "records_reconsolidated"),
@@ -169,8 +165,6 @@ class SleepPipeline:
         self._s2_coordinator = s2_coordinator
         self._loop = loop
 
-        # Holds the per-step resident-set snapshot taken at step start so the
-        # completion event can report the gross (pre-relief) delta.
         self._current_step_rss_before: dict[str, Any] | None = None
 
     def _get_state_path(self) -> Path:
@@ -299,11 +293,6 @@ class SleepPipeline:
                 else prior.get("started_at", _utc_now_iso())
             ),
         }
-        # Carries forward once pinned: an explicit value always wins, else the
-        # already-persisted value survives every subsequent save of the SAME
-        # cycle (never re-derived), else the in-flight value this call's
-        # cycle captured but has not saved yet (first save of a fresh cycle
-        # that self-interrupts on its very first step).
         resolved_watermark = (
             pre_cycle_watermark
             if pre_cycle_watermark is not None
@@ -321,16 +310,11 @@ class SleepPipeline:
     def _clear_progress(self, *, consolidated_watermark: str | None = None) -> None:
         record = self._load_state_record()
         record["sleep_cycle_progress"] = None
-        # Single load-then-save so the progress-null and the watermark-set
-        # land atomically together -- a separate save() for each would let
-        # the two observably diverge on a crash between them.
         if consolidated_watermark:
             record["consolidated_watermark"] = consolidated_watermark
         self._save_state_record(record)
 
     def _read_pre_cycle_watermark(self) -> str | None:
-        # t0, read before any step mutates the store -- the persisted value
-        # must mean "input to this completed cycle", never "as of cycle end".
         try:
             from iai_mcp import store_watermark
             if self._store is None:
@@ -339,7 +323,7 @@ class SleepPipeline:
                 self._store.db, "_hippo_dir", self._store.root / "hippo",
             )
             return store_watermark.read(sidecar_dir)
-        except Exception as exc:  # noqa: BLE001 -- watermark capture must never break a cycle
+        except Exception as exc:  # noqa: BLE001
             logger.debug("pre-cycle watermark read failed: %s", exc)
             return None
 
@@ -347,9 +331,9 @@ class SleepPipeline:
     def _emit_step_started(self, step: SleepStep) -> None:
         from iai_mcp.lilli.cycle.sleep_pipeline._rss_probe import capture_step_snapshot
 
-        # RSS + pool + NRT only (no vmmap subprocess) — the per-step path must
-        # stay microsecond-cheap; the region-count trend is sampled by the
-        # watchdog breadcrumb on its own cadence.
+        # RSS + pool + NRT only (no vmmap subprocess) — the per-step path must stay
+        # microsecond-cheap; the region-count trend is sampled by the watchdog
+        # breadcrumb on its own cadence.
         snap_before = capture_step_snapshot(include_vmmap=False)
         self._current_step_rss_before = snap_before
         try:
@@ -370,9 +354,6 @@ class SleepPipeline:
     ) -> None:
         from iai_mcp.lilli.cycle.sleep_pipeline._rss_probe import capture_step_snapshot
 
-        # The after-snapshot is the gross, pre-relief resident set: the
-        # page-reclaim postlude runs after this hook, and its net figure is
-        # carried by the separate memory_relief event (joinable on step).
         snap_after = capture_step_snapshot(include_vmmap=False)
         snap_before = getattr(self, "_current_step_rss_before", None) or {}
         rss_before = snap_before.get("rss_kib")
@@ -400,8 +381,6 @@ class SleepPipeline:
                 "vm_allocate_kib_after": snap_after.get("vm_allocate_kib"),
                 "numba_nrt_alloc_count_before": snap_before.get("numba_nrt_alloc_count"),
                 "numba_nrt_alloc_count_after": snap_after.get("numba_nrt_alloc_count"),
-                # liveness triple injected after **payload: a step payload key
-                # named liveness_* can never shadow the normalized pair.
                 **payload,
                 "liveness_candidates": cand,
                 "liveness_processed": proc,
@@ -422,14 +401,11 @@ class SleepPipeline:
             return False
         try:
             should = bool(interrupt_check())
-        except Exception as exc:  # noqa: BLE001 -- caller predicate may raise anything
+        except Exception as exc:  # noqa: BLE001
             logger.debug("interrupt_check predicate raised: %s", exc)
             should = False
         if not should:
             return False
-        # Capture exception context if an exception was active in this frame's
-        # caller — that's the real signal future triage needs. Without this,
-        # every report of this class arrives with "no traceback".
         import sys
         exc_str = ""
         exc_info = sys.exc_info()
@@ -454,7 +430,6 @@ class SleepPipeline:
         return True
 
     def _now(self) -> datetime:
-        # re-fetch the module helper per call so monkeypatches stay visible
         from iai_mcp.lilli.cycle import sleep_pipeline as _pkg
         return _pkg._utc_now()
 
@@ -472,7 +447,7 @@ class SleepPipeline:
             SleepStep.SCHEMA_MINE: self._step_schema_mine,
             SleepStep.KNOB_TUNE: self._step_knob_tune,
             SleepStep.DREAM_DECAY: self._step_dream_decay,
-            SleepStep.ERASURE_AGENT: self._step_erasure_agent,
+            SleepStep.RESERVED: self._step_reserved,
             SleepStep.OPTIMIZE_HIPPO: self._step_optimize_hippo,
             SleepStep.HIPPO_CLEANUP: self._step_hippo_cleanup,
             SleepStep.CLUSTER_REPLAY: self._step_cluster_replay,
@@ -499,7 +474,8 @@ class SleepPipeline:
         SleepStep.OPTIMIZE_HIPPO,
         SleepStep.HIPPO_CLEANUP,
         SleepStep.DREAM_DECAY,
-        SleepStep.ERASURE_AGENT,
+        # Saved cycles store step positions: this slot must stay occupied.
+        SleepStep.RESERVED,
         SleepStep.CLUSTER_REPLAY,
         SleepStep.RECONSOLIDATION,
         SleepStep.USER_MODEL_UPDATE,
@@ -507,40 +483,16 @@ class SleepPipeline:
         SleepStep.CRISIS_RECLUSTER,
         SleepStep.CLUSTER_SUMMARY,
         SleepStep.RECALL_INDEX_REBUILD,
-        # Appended at the TAIL: WAL recovery persists step POSITIONS, so
-        # every pre-existing step keeps its index and in-flight cycles from
-        # an older binary resume correctly. Entity edges land at cycle end;
-        # the next graph build reads them from the edges table.
         SleepStep.ENTITY_LINK,
         SleepStep.CURIOSITY_MINE,
         SleepStep.EMBEDDING_INTEGRITY,
-        # Runs after RECALL_INDEX_REBUILD so the warm lexical index is
-        # current for the keyphrase scoring.
         SleepStep.COMMUNITY_NAMING,
-        # Tail-appended (see the WAL-recovery note above): re-reads the
-        # RECONSOLIDATION step's own labile_until pool, read-only.
         SleepStep.RECONSOLIDATION_VALENCE,
-        # Tail-appended (see the WAL-recovery note above): mines/mints/decays
-        # procedural chunks from retrieval_cofired events, independent of
-        # every earlier step's output.
         SleepStep.PROC_MINE,
-        # Tail-appended (see the WAL-recovery note above): re-runs the same
-        # transcript-sweep producer a scheduled courier process also calls,
-        # as a sleep-time backstop for a session the courier missed. Gated
-        # on the courier's own enablement flag; a no-op when the flag is
-        # absent or a transcript was already swept by the courier.
         SleepStep.TRANSCRIPT_SWEEP_BACKSTOP,
-        # Tail-appended (see the WAL-recovery note above): one-time,
-        # marker-gated activation of the shipped salience backfill. Lands
-        # after RECALL_INDEX_REBUILD, so a promoted mark is served on the
-        # NEXT daemon boot (one-cycle lag), not the current cycle.
         SleepStep.SALIENCE_AUTO_MIGRATION,
     )
 
-    # Steps whose bodies materialize large transients (clustering / columnar
-    # to-pandas paths). After each, a memory-relief postlude hands idle
-    # allocator pages back to the OS. Not a step — a loop-tail call gated on
-    # this set, so the step order and the WAL recovery index stay frozen.
     HEAVY_RELIEF_STEPS: frozenset[SleepStep] = frozenset({
         SleepStep.CRISIS_RECLUSTER,
         SleepStep.RECONSOLIDATION,
@@ -574,9 +526,6 @@ class SleepPipeline:
         completed_steps: list[SleepStep] = []
 
         progress = self._load_progress()
-        # A resume (progress carries a pinned t0) MUST reuse the ORIGINAL
-        # cycle's watermark -- steps skipped below via resume_step_index only
-        # ever saw data up to that point, never a freshly re-read value.
         if progress is not None and progress.get("pre_cycle_watermark"):
             pre_cycle_watermark = progress["pre_cycle_watermark"]
         else:
@@ -595,12 +544,9 @@ class SleepPipeline:
 
         try:
             self._run_essential_variable_tracker_hook()
-        except Exception as exc:  # noqa: BLE001 -- tracker is best-effort observer
+        except Exception as exc:  # noqa: BLE001
             logger.warning("essential_variable_tracker hook failed: %s", exc, exc_info=True)
 
-        # Re-read: preserves the pre-existing behavior of computing the
-        # resume index from a POST-hook snapshot (the hook's own
-        # load/mutate-other-fields/save round-trips lifecycle_state.json).
         progress = self._load_progress()
         last_completed_index = (
             int(progress.get("last_completed_index", -1))
@@ -611,10 +557,6 @@ class SleepPipeline:
             last_completed_index = -1
         resume_step_index = last_completed_index + 1
         if resume_step_index == 0:
-            # Nothing is skipped -- a wrap-to-fresh cycle (the prior cycle
-            # completed every step but crashed before _clear_progress, e.g.
-            # between the final _save_progress and the cls-emit block) must
-            # not inherit the prior cycle's pinned t0.
             pre_cycle_watermark = self._read_pre_cycle_watermark()
             self._active_pre_cycle_watermark = pre_cycle_watermark
 
@@ -629,7 +571,7 @@ class SleepPipeline:
             method = self._step_methods[step]
             try:
                 done, payload = method(interrupt_check)
-            except Exception as exc:  # noqa: BLE001 -- 3-strike + quarantine flow
+            except Exception as exc:  # noqa: BLE001
                 logger.error("sleep step %s failed: %s", step.name, exc, exc_info=True)
                 err_str = str(exc)[:500]
                 prior = self._load_progress() or {}
@@ -706,7 +648,7 @@ class SleepPipeline:
                         "step_num": step.value,
                         **relief,
                     })
-                except Exception as exc:  # noqa: BLE001 -- relief never aborts a cycle
+                except Exception as exc:  # noqa: BLE001
                     logger.debug(
                         "best-effort memory relief after %s failed: %s",
                         step.name, exc,
@@ -730,7 +672,7 @@ class SleepPipeline:
                 schema_candidates=int(_schema_payload.get("schemas_induced", 0)),
                 schemas_induced=int(_schema_payload.get("schemas_persisted", 0)),
             )
-        except Exception as exc:  # noqa: BLE001 -- cls emit is best-effort introspection
+        except Exception as exc:  # noqa: BLE001
             logger.debug("pipeline-level cls_consolidation_run emit failed: %s", exc)
 
         self._clear_progress(consolidated_watermark=pre_cycle_watermark)
@@ -760,13 +702,8 @@ class SleepPipeline:
         return True
 
 
-# Per-step bodies live in sibling sub-modules as free functions taking self.
-# Imported after the class is defined so each sub-module's top-level import of
-# the spine names resolves against the already-populated package, then bound as
-# class attributes (the descriptor protocol turns them back into methods, so
-# method identity and instance/class patching are preserved).
 from iai_mcp.lilli.cycle.sleep_pipeline import (  # noqa: E402
-    _schema_mine, _knob_tune, _dream_decay, _erasure, _optimize, _compact,
+    _schema_mine, _knob_tune, _dream_decay, _reserved, _optimize, _compact,
     _cluster_replay, _reconsolidation, _user_model, _dmn, _crisis,
     _cluster_summary, _recall_index, _essential_variable, _entity_link,
     _curiosity_mine, _embed_integrity, _topic_naming, _reconsolidation_valence,
@@ -776,7 +713,7 @@ from iai_mcp.lilli.cycle.sleep_pipeline import (  # noqa: E402
 SleepPipeline._step_schema_mine = _schema_mine.step_schema_mine
 SleepPipeline._step_knob_tune = _knob_tune.step_knob_tune
 SleepPipeline._step_dream_decay = _dream_decay.step_dream_decay
-SleepPipeline._step_erasure_agent = _erasure.step_erasure_agent
+SleepPipeline._step_reserved = _reserved.step_reserved
 SleepPipeline._step_compact_hippo = _optimize.step_compact_hippo
 SleepPipeline._step_optimize_hippo = _optimize.step_optimize_hippo
 SleepPipeline._step_hippo_cleanup_noop = _compact.step_hippo_cleanup_noop

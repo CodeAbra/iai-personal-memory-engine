@@ -14,7 +14,7 @@ def tier_info(tier_name: str) -> dict:
         raise ValueError(
             f"Unknown tier {tier_name!r}; expected one of {sorted(_TIER_REGISTRY)}"
         )
-    return dict(_TIER_REGISTRY[tier_name])  # return a copy to prevent mutation
+    return dict(_TIER_REGISTRY[tier_name])
 
 
 def list_tiers() -> list[str]:

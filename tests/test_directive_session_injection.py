@@ -1,6 +1,3 @@
-"""Standing-orders block renders at session start with no cue/rank/
-similarity gate -- a direct metadata query, not a recall."""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -78,9 +75,6 @@ def test_no_directives_omits_block(tmp_path):
 
 
 def test_directive_unrelated_to_cue_or_community_still_renders(tmp_path):
-    """No embedding/cue/rank/similarity gate: a directive with content that
-    has no relation whatsoever to any community or rich-club member still
-    surfaces, because the scan is a direct WHERE directive=1 predicate."""
     store = MemoryStore(path=tmp_path)
     rec = _directive_record("keep every answer under five sentences")
     store.insert(rec)

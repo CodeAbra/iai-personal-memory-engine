@@ -105,12 +105,10 @@ def test_vector_blob_encoding_is_float32_not_float64(tmp_path: Path) -> None:
 
 
 def _count_open_fds() -> int:
-    """Return the number of open file descriptors for this process."""
     pid = os.getpid()
     proc_fd = Path(f"/proc/{pid}/fd")
     if proc_fd.is_dir():
         return len(list(proc_fd.iterdir()))
-    # Darwin / BSD: no /proc — fall back to lsof.
     try:
         out = subprocess.run(
             ["lsof", "-p", str(pid)],
@@ -120,29 +118,12 @@ def _count_open_fds() -> int:
         )
         return len(out.stdout.splitlines())
     except (OSError, subprocess.SubprocessError):
-        return -1  # unavailable — fd check is skipped
+        return -1
 
 
 def test_no_leak_on_repeated_open_close(tmp_path: Path) -> None:
-    """Repeated open/close must reclaim heap and file descriptors.
-
-    The signal here is reclamation, not a process high-water mark. An earlier
-    version asserted on ``resource.getrusage().ru_maxrss`` — a peak RSS mark
-    that monotonically rises and never falls. First-touch C arenas and lazy
-    imports ratchet that mark up once even when every cycle's memory is fully
-    reclaimed, so it crosses any fixed threshold on both storage backends and
-    is unrelated to a real leak. The honest signals are:
-
-    - the tracemalloc Python-heap delta after a settling ``gc.collect()`` — a
-      true per-cycle leak would scale with the cycle count (megabytes over 100
-      cycles); a clean teardown leaves it flat (sub-megabyte), and
-    - the open file-descriptor delta — a leaked connection / lock / mmap would
-      raise it; a clean teardown leaves it at zero.
-    """
     cycles = 100
 
-    # Warm one cycle so one-time imports and arena growth settle before the
-    # measured window (those are not per-cycle and must not count as leak).
     db = HippoDB(tmp_path)
     try:
         db.open_table("records").add([_make_row(seed=6999)])

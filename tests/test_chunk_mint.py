@@ -1,5 +1,3 @@
-"""Behavioral coverage for the procedural chunk minter and proc_transitions."""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -56,9 +54,6 @@ def _row_for(df: pd.DataFrame, rid) -> dict | None:
 def _is_tombstoned(row: dict) -> bool:
     val = row.get("tombstoned_at")
     return val is not None and not pd.isna(val)
-
-
-# --- proc_transitions composite-PK smoke ---
 
 
 def test_proc_transitions_merge_insert_twice_yields_one_row_advanced(tmp_path):
@@ -131,9 +126,6 @@ def test_proc_transitions_plain_add_on_existing_pk_raises_integrity_error(tmp_pa
         tbl.add([row])
 
 
-# --- gate + mint + directed transition row ---
-
-
 def test_under_floor_candidate_mints_nothing(tmp_path):
     from iai_mcp.lilli.cycle.chunk import persist_proc_chunk
 
@@ -156,7 +148,6 @@ def test_under_session_floor_candidate_mints_nothing(tmp_path):
     records_before = store.db.open_table(RECORDS_TABLE).count_rows()
     transitions_before = store.db.open_table("proc_transitions").count_rows()
 
-    # count clears its own floor -- only the session-spread clause is under.
     under = _candidate(
         ("alice", "bob"), count=PAIR_COUNT_FLOOR, session_count=MIN_DISTINCT_SESSIONS - 1
     )
@@ -224,9 +215,6 @@ def test_source_discriminator_yields_two_rows_for_same_pair(tmp_path):
     assert set(matching["source"]) == {"s1", "s2"}
 
 
-# --- reinforce on repeat sighting ---
-
-
 def test_repeat_candidate_reinforces_no_duplicate(tmp_path):
     from iai_mcp.lilli.cycle.chunk import persist_proc_chunk
 
@@ -236,8 +224,6 @@ def test_repeat_candidate_reinforces_no_duplicate(tmp_path):
     first_id = persist_proc_chunk(store, first)
     assert first_id is not None
 
-    # Backdate the chunk's decay clock generously so reinforcement's freshening
-    # is observably distinguishable from the mint-time value.
     tbl = store.db.open_table(RECORDS_TABLE)
     stale_ts = (_BASE_TS - timedelta(days=400)).isoformat()
     tbl.update(
@@ -272,18 +258,10 @@ def test_repeat_candidate_reinforces_no_duplicate(tmp_path):
     row = _row_for(tbl.to_pandas(), first_id)
     assert row is not None
     assert not _is_tombstoned(row)
-    # Same read path on both sides of the comparison -- type-agnostic
-    # regardless of what dtype the driver hands back for a TEXT timestamp.
     assert row["last_reviewed"] != backdated_last_reviewed
 
 
 def test_repeat_candidate_under_real_buffered_window_no_duplicate_mint(tmp_path, monkeypatch):
-    """The conftest autoflush fixture flushes after every store.insert() in
-    every other test, masking the production buffered-visibility window.
-    This test opts out via IAI_MCP_TEST_NO_AUTOFLUSH=1 (set BEFORE the first
-    insert) so the second sighting's dedup read genuinely races an unflushed
-    buffer -- the exact condition persist_proc_chunk's liveness check must
-    survive without minting a second chunk for the same (src,dst,source)."""
     from iai_mcp.lilli.cycle.chunk import persist_proc_chunk
 
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
@@ -304,10 +282,6 @@ def test_repeat_candidate_under_real_buffered_window_no_duplicate_mint(tmp_path,
 
     assert second_id == first_id
 
-    # Settle whatever is still buffered (production's own eventual flush,
-    # e.g. the 500-row threshold) so the on-disk state is assertable. The
-    # mint-vs-reinforce decision above already happened under the real
-    # buffered window -- this flush does not retroactively fix a wrong call.
     flush_record_buffer(store)
     live_procedural = store.db.open_table(RECORDS_TABLE).count_rows(
         filter="tier = 'procedural' AND tombstoned_at IS NULL"

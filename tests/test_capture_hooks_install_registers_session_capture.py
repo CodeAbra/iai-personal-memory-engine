@@ -70,7 +70,6 @@ def test_install_deploys_and_wires_both_lifecycles(fake_home):
     submit_cmd = submit_matching[0]["hooks"][0]["command"]
     assert re.search(r"bash .*iai-tools-session-capture\.sh UserPromptSubmit$", submit_cmd), submit_cmd
 
-    # the brain's own UserPromptSubmit hooks still coexist in the same array
     submit_entries = data.get("hooks", {}).get("UserPromptSubmit", [])
     assert any(
         "iai-mcp-turn-capture.sh" in (h.get("command") or "")
@@ -98,9 +97,6 @@ def test_reinstall_is_idempotent_single_entry_per_lifecycle(fake_home):
 def test_uninstall_removes_script_and_both_entries_preserves_foreign_entry(fake_home):
     from iai_mcp import cli as cli_mod
 
-    # Hand-seed a foreign PostToolUse entry BEFORE install -- this installer
-    # must never touch an entry it does not own. Neutral foreign command,
-    # unrelated to any hook this repo ships.
     settings = _settings_path(fake_home)
     foreign_cmd = "node /Users/alice/tools/some-other-hook.mjs"
     settings.write_text(json.dumps({

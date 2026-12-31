@@ -1,7 +1,3 @@
-"""Resurrection guard: the multi-strategy retrieval selector and its labels
-must stay out of src/, while the wired weight-tuner stays importable and
-callable.
-"""
 from __future__ import annotations
 
 import ast

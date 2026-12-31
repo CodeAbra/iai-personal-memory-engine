@@ -1,10 +1,3 @@
-"""Proves that a deep-verbatim planted target -- calibrated to the four real
-deep-hit ranks 260-MEASURE.md measured (1055/1243/1546/1615) -- is served by
-the full-pool recall path, with its rescue riding the T12 substring
-multiplier, and that every embedded graph node (including one whose
-embedding only resolves through the store fallback) reaches the scored
-frontier on the >200-record live-path-shaped fixture.
-"""
 from __future__ import annotations
 
 import sys
@@ -61,11 +54,6 @@ def _select_driver(driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("LILLI_STORAGE_DRIVER", raising=False)
 
 
-# ---------------------------------------------------------------------------
-# Planted deep-verbatim controls, calibrated to the real ranks
-# 260-MEASURE.md measured (1055/1243/1546/1615)
-# ---------------------------------------------------------------------------
-
 _DEEP_DIM = 16
 _DEEP_N_BELOW = 402
 _DEEP_ABOVE_COSINE_HIGH = 0.45
@@ -107,9 +95,6 @@ def _make_rec(vec: "list[float]", text: str, rec_id: "UUID | None" = None) -> Me
 def _build_deep_verbatim_store(
     driver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_rank: int,
 ) -> "tuple[MemoryStore, np.ndarray, UUID]":
-    """A corpus with a VERBATIM-match target (the cue text as a contiguous
-    substring of literal_surface) placed at an exact cosine rank --
-    calibrated to one of the real deep-hit ranks 260-MEASURE.md measured."""
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401
@@ -131,10 +116,6 @@ def _build_deep_verbatim_store(
 
     target_id = uuid4()
     target_vec = _vec_at_cosine(cue, orth, _DEEP_TARGET_COSINE)
-    # literal_surface CONTAINS the cue text verbatim (T12: `cue_lower in
-    # literal_surface.lower()`, pipeline.py:730) -- a short suffix keeps the
-    # trigram Jaccard against the cue high too (T11), so the multiplier
-    # this control exercises is the full x2.0*x3.0=x6.0 combined tier.
     target_text = f"{_DEEP_VERBATIM_PHRASE} is discussed in this note."
     store.insert(_make_rec(target_vec, target_text, rec_id=target_id))
 
@@ -146,12 +127,6 @@ def _build_deep_verbatim_store(
     flush_record_buffer(store)
     store._build_exact_index_sync()
     return store, cue, target_id
-
-
-# ---------------------------------------------------------------------------
-# Full-embedded-pool inclusion: the embedding_pending / _new_ids case is
-# covered by construction, and the full-pool path scores past K_CANDIDATES.
-# ---------------------------------------------------------------------------
 
 
 def _spy_t11_t12_flags(monkeypatch: pytest.MonkeyPatch, captured: dict) -> None:
@@ -166,12 +141,6 @@ def _spy_t11_t12_flags(monkeypatch: pytest.MonkeyPatch, captured: dict) -> None:
 
 
 def test_embedding_pending_node_is_scored_not_dropped(tmp_path, monkeypatch):
-    """A graph node that is embedding_pending at pool-build time -- present
-    on the graph, absent from both the graph-resident embedding and the
-    graph-resident "surface" payload key, but a real store-backed record
-    with a genuine embedding + surface -- must reach the scored pool BY
-    CONSTRUCTION: pool_ids (via _collect_graph_pool's store fallback),
-    records_cache (via the backfill), and the served hits."""
     from test_recall_core_unit import _FakeEmbedder, _build_store_and_graph, _flat_assignment, _make
 
     store, graph, recs = _build_store_and_graph(tmp_path, n=12)
@@ -180,8 +149,6 @@ def test_embedding_pending_node_is_scored_not_dropped(tmp_path, monkeypatch):
     pending_vec[0] = 1.0
     pending_rec = _make(pending_vec, text="the pending node target phrase")
     store.insert(pending_rec)
-    # Graph-resident but embedding_pending: no usable graph embedding, no
-    # "surface" payload key.
     graph.add_node(pending_rec.id, community_id=None, embedding=[])
 
     assignment = _flat_assignment(recs + [pending_rec])
@@ -216,9 +183,6 @@ def test_embedding_pending_node_is_scored_not_dropped(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_full_pool_scores_all_embedded_graph_nodes(tmp_path, monkeypatch, driver):
-    """On the >200-record live-path fixture, the default path's scored
-    frontier covers every pool position -- the [:K_CANDIDATES] truncation
-    is inert."""
     from iai_mcp.store._rank_index import _RankIndexHandle
 
     _select_driver(driver, monkeypatch)
@@ -250,11 +214,6 @@ def test_full_pool_scores_all_embedded_graph_nodes(tmp_path, monkeypatch, driver
 
     monkeypatch.setattr(_RankIndexHandle, "score", _spy_score)
 
-    # Independent witness for the pool-membership invariant itself: the full
-    # graph node count BEFORE _collect_graph_pool resolves embeddings, so
-    # `pool_ids` can be checked against it directly rather than only against
-    # its own derived cosine array (argsort output always spans its own
-    # input 1:1 -- that alone cannot detect a pool built too small).
     _orig_collect_pool = _pm._collect_graph_pool
 
     def _spy_collect_pool(graph, records_cache, store_arg):
@@ -295,9 +254,6 @@ def test_full_pool_scores_all_embedded_graph_nodes(tmp_path, monkeypatch, driver
 
 
 class _NullEmbedder:
-    """Never called: cue_embedding is supplied directly, so text->vector
-    embedding is bypassed entirely."""
-
     def embed(self, text: str) -> "list[float]":
         raise AssertionError("embedder.embed() called -- cue_embedding should have bypassed it")
 
@@ -316,12 +272,6 @@ def _flat_assignment(recs: "list[MemoryRecord]", dim: int) -> CommunityAssignmen
 @pytest.mark.parametrize("target_rank", REAL_DEEP_HIT_RANKS)
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_planted_target_rescue_depends_on_t12(driver, target_rank, tmp_path, monkeypatch):
-    """The target's rescue into the served top-k rides the T12 substring
-    multiplier (pipeline.py:1891-1895), not incidental cosine: with the
-    corpus wired as a whole-corpus graph (so the target is a scoreable node
-    the full-pool path always scores), forcing T11/T12 False leaves cosine
-    rank alone (deep, at target_rank out of ~2200) far below the served
-    top-k -- proven both directions."""
     store, cue, target_id = _build_deep_verbatim_store(driver, tmp_path, monkeypatch, target_rank)
 
     all_recs = list(store.all_records())
@@ -335,16 +285,9 @@ def test_planted_target_rescue_depends_on_t12(driver, target_rank, tmp_path, mon
         })
     assignment = _flat_assignment(all_recs, _DEEP_DIM)
 
-    # The cue text itself, verbatim -- must literally appear inside the
-    # target's literal_surface for T12 to fire (pipeline.py:730).
     cue_text = _DEEP_VERBATIM_PHRASE
 
     def _recall() -> object:
-        # use_rust_scorer=True: recall_for_response's own function-level
-        # default (when called directly, not via core.dispatch) is the
-        # Python reference path, which computes T11/T12 inline rather than
-        # through _t11_t12_flags -- the monkeypatch below only intercepts
-        # the Rust-scorer wiring's call site (pipeline.py:1814).
         _pm._last_recall_latency_ms = 0.0
         return recall_for_response(
             store=store, graph=graph, assignment=assignment, rich_club=[],
@@ -375,7 +318,7 @@ def test_planted_target_rescue_depends_on_t12(driver, target_rank, tmp_path, mon
     assert target_id not in off_ids, (
         f"target (rank {target_rank}, {driver}) still served with T11/T12 "
         "forced False -- its rescue does not actually depend on the T12 "
-        "substring multiplier, the control has no teeth"
+        "substring multiplier, so the control proves nothing"
     )
 
 

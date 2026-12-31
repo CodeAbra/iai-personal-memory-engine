@@ -1,17 +1,3 @@
-"""Contract for merge_authority_hits and its production wiring.
-
-merge_authority_hits is a pure function: exact-cosine authority hits form the
-head (given order, never re-ranked), the graph pipeline's associative hits
-follow as the tail (existing order preserved, including pending-recency
-markers), and the token budget-pack is re-applied over the union so no tail
-hit can ever consume budget before a head hit.
-
-The second half of this file wires the merge into iai_mcp.core.dispatch's
-recall branch: always-on authority, env kill-switch, fail-safe degrade to
-pipeline-only on any internal fault, and a live-id-set liveness filter so a
-stale matrix (or a missed invalidate seam) can never surface a tombstoned
-record through the authority path.
-"""
 from __future__ import annotations
 
 import json
@@ -30,11 +16,6 @@ from iai_mcp.pipeline import merge_authority_hits, _POST_RANK_MAX_HITS
 from iai_mcp.store import MemoryStore, flush_record_buffer
 from iai_mcp.types import EMBED_DIM, MemoryHit, MemoryRecord
 from tests._helpers import stub_embedder_for_store
-
-
-# ---------------------------------------------------------------------------
-# Part 1: merge_authority_hits — pure-function contract
-# ---------------------------------------------------------------------------
 
 
 def _hit(rid: str, score: float, reason: str = "cosine", surface: str = "") -> MemoryHit:
@@ -73,11 +54,6 @@ def test_dedup_keeps_authority_hit_object_at_head_position():
 
 
 def test_dedup_copies_displaced_tail_hits_adjacent_suggestions_onto_head():
-    """When a record appears in both head (authority) and tail (pipeline),
-    the surviving head hit must inherit the displaced tail hit's
-    ``adjacent_suggestions`` — a fresh authority hit is built with an empty
-    list, so this association data would otherwise be silently lost to the
-    authority promotion."""
     graph_derived_suggestions = [uuid4(), uuid4()]
     authority = [_hit("shared", 0.77, reason="exact-cosine", surface="AUTH SURFACE")]
     pipeline_shared = _hit("shared", 0.11, reason="graph-rank", surface="PIPELINE SURFACE")
@@ -88,16 +64,12 @@ def test_dedup_copies_displaced_tail_hits_adjacent_suggestions_onto_head():
 
     assert [h.record_id for h in hits] == ["shared", "other"]
     shared_hit = hits[0]
-    # Head identity (reason/surface/score) is preserved exactly as before —
-    # only adjacent_suggestions is backfilled.
     assert shared_hit.reason == "exact-cosine"
     assert shared_hit.literal_surface == "AUTH SURFACE"
     assert shared_hit.adjacent_suggestions == graph_derived_suggestions
 
 
 def test_dedup_does_not_overwrite_a_head_hit_that_already_has_suggestions():
-    """If an authority hit is ever built with its own adjacent_suggestions,
-    the displaced tail hit's suggestions must NOT clobber it."""
     own_suggestions = [uuid4()]
     authority_hit = _hit("shared", 0.77, reason="exact-cosine", surface="AUTH SURFACE")
     authority_hit.adjacent_suggestions = own_suggestions
@@ -126,7 +98,6 @@ def test_associative_tail_preserved_including_pending_recency_markers():
 
 
 def test_budget_pack_authority_consumes_budget_first():
-    # Each surface is 40 chars -> 10 tokens (len // 4).
     authority = [_hit("a1", 0.9, surface="A" * 40)]
     pipeline = [_hit("p1", 0.8, surface="B" * 40), _hit("p2", 0.7, surface="C" * 40)]
 
@@ -188,11 +159,6 @@ def test_determinism_same_inputs_same_output():
     assert budget1 == budget2
 
 
-# ---------------------------------------------------------------------------
-# Part 2: production wiring — core.dispatch recall branch
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture(autouse=True)
 def _crypto_passphrase(monkeypatch):
     monkeypatch.setenv("IAI_MCP_CRYPTO_PASSPHRASE", "test-passphrase-not-secret")
@@ -217,8 +183,6 @@ def _clear_authority_kill_switch(monkeypatch):
 
 
 class _StubEmbedder:
-    """Deterministic stand-in embedder — a fixed cue vector regardless of text."""
-
     def __init__(self, vec: list[float]) -> None:
         self._vec = vec
 
@@ -270,10 +234,6 @@ def _dispatch_recall(store: MemoryStore, cue_vec: list[float], budget: int = 200
     from iai_mcp import core as _core
     import iai_mcp.pipeline as _pm
 
-    # These tests exercise the authority MERGE wiring, which requires a WARM
-    # exact-cosine matrix: the recall dispatch never builds it synchronously
-    # (a cold matrix kicks a background build and the recall proceeds
-    # authority-degraded), so warm it deterministically here.
     store._build_exact_index_sync()
 
     _pm._last_recall_latency_ms = 0.0
@@ -297,8 +257,6 @@ def test_authority_hit_surfaces_at_head_when_ann_tier_misses_it(store, monkeypat
 
     _stub_embedder_for_store(monkeypatch, cue_vec)
 
-    # Simulate an ANN-tier miss: query_similar never returns the target, but
-    # exact_top_k (the authority) still finds it via the resident matrix.
     _orig_query_similar = store.query_similar
 
     def _query_similar_missing_target(vec, *args, **kwargs):
@@ -315,8 +273,6 @@ def test_authority_hit_surfaces_at_head_when_ann_tier_misses_it(store, monkeypat
     )
     reason = resp["hits"][0]["reason"]
     assert reason.startswith("exact-cosine")
-    # When the pipeline rank outscored the bare cosine, the served score is
-    # the pipeline's and the reason must carry that provenance.
     if " | score from pipeline rank: " not in reason:
         assert reason == "exact-cosine"
     assert resp.get("exact_authority_used") is True
@@ -353,16 +309,11 @@ def test_stale_matrix_tombstone_fence_id_never_surfaces(store, monkeypatch):
         store.insert(_make_rec(uuid4(), seed=200 + i, surface=f"filler {i}"))
     flush_record_buffer(store)
 
-    # Warm the matrix so it holds the victim's row.
     warm_pairs = store.exact_top_k(cue_vec, k=5)
     assert any(rid == victim_id for rid, _ in warm_pairs), (
         "test setup: victim must be present in the warmed matrix before tombstoning"
     )
 
-    # Tombstone via a direct SQL UPDATE, bypassing invalidate_exact_index() —
-    # this simulates a missed invalidate seam, leaving the resident matrix
-    # stale. exact_top_k on the stale matrix still returns the victim's id;
-    # only the live-id-set SQL filter can catch it from here.
     with store.db._conn_lock:
         store.db._conn.execute(
             "UPDATE records SET tombstoned_at = ? WHERE id = ?",
@@ -410,7 +361,7 @@ def test_kill_switch_restores_pipeline_only_behavior(store, monkeypatch):
 
     hit_ids = {h["record_id"] for h in resp["hits"]}
     assert str(target_id) not in hit_ids, (
-        "kill-switch must restore byte-identical pre-change behavior: the "
+        "with the kill switch set, the "
         "ANN-missed target must NOT be recovered by the authority"
     )
     assert not resp.get("exact_authority_used", False)
@@ -434,12 +385,6 @@ def test_fail_safe_exact_top_k_raises_degrades_to_pipeline_only(store, monkeypat
 
 
 def test_exact_authority_used_false_when_merge_resolves_no_hits(store, monkeypatch):
-    """exact_authority_used must reflect whether the merge actually folded in
-    an authority hit, not merely whether seeding found authority candidates.
-    Simulate the id-set liveness re-check racing a tombstone between seed
-    and merge time: exact_top_k still returns a pair (seeding succeeds), but
-    every authority id is unresolvable by the time the merge's get_batch
-    runs, so _auth_hits stays empty and the merge never fires."""
     cue_vec = _seeded_vec(8)
     target_id = uuid4()
     target = _make_rec(target_id, seed=8, surface="authority seed only", embedding=cue_vec)
@@ -455,9 +400,6 @@ def test_exact_authority_used_false_when_merge_resolves_no_hits(store, monkeypat
         seed_call_done["n"] += 1
         if seed_call_done["n"] == 1:
             return real_get_batch(ids)
-        # Second call is the merge-time re-fetch of live authority ids:
-        # simulate it resolving nothing (record vanished/unresolvable
-        # between seed and merge), so _auth_hits stays empty.
         return {}
 
     monkeypatch.setattr(store, "get_batch", _get_batch_empty_on_second_call)

@@ -1,10 +1,3 @@
-"""contradict × dedup gate: the contradicts edge must never dangle.
-
-When the corrective text of a contradiction is near-identical to an already
-stored record, the write-time dedup gate collapses the corrective insert.
-The contradicts edge must then target the surviving record — an edge to the
-gated-away id would point at a row that never existed.
-"""
 from __future__ import annotations
 
 from uuid import UUID
@@ -18,8 +11,6 @@ from iai_mcp.store import MemoryStore
 
 @pytest.fixture(autouse=True)
 def _live_dedup_gate(monkeypatch):
-    # The pattern-separation gate defaults to dry-run under pytest; the
-    # gated-corrective scenario needs the real SKIP behavior.
     monkeypatch.setenv("IAI_MCP_PATSEP_DRY_RUN", "false")
 
 
@@ -92,9 +83,6 @@ def test_contradict_with_fresh_corrective_still_inserts(driver, tmp_path, monkey
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_corrective_folding_into_original_is_rejected(driver, tmp_path, monkeypatch):
-    """A corrector near-identical to the CONTRADICTED record itself would wire
-    a self-contradiction loop after the dedup fold — it must be rejected with
-    a clear error instead."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     text = "The projection matrix rotates on every consolidation cycle."

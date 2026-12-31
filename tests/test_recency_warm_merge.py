@@ -1,13 +1,3 @@
-"""Regression for the cold-buffer lazy-warm wipe: a pushed-but-unflushed
-recency marker (``source_rowid == -1``) must survive a lazy warm instead of
-being dropped by a destructive ``replace_all``.
-
-Covers the ``RecencyBuffer.merge_warm`` unit contract directly, that
-``warm_recency_buffer`` routes through it, and the realistic-scale regression
-(seeded past ``maxlen`` so capacity eviction pressure is real). The async
-daemon write-queue path is explicitly out of scope and untouched — this file
-never calls ``enable_async_writes``.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -20,11 +10,6 @@ import pytest
 from iai_mcp.store import MemoryStore
 from iai_mcp.store._recency_buffer import RecencyBuffer, RecencyMarker
 from iai_mcp.types import EMBED_DIM, MemoryRecord
-
-
-# ---------------------------------------------------------------------------
-# Unit-level: RecencyBuffer.merge_warm contract, no store needed.
-# ---------------------------------------------------------------------------
 
 
 def _marker(
@@ -67,7 +52,6 @@ def test_merge_warm_preserves_unflushed_sentinel_not_in_sql_set():
 
 
 def test_merge_warm_sql_row_supersedes_matching_sentinel():
-    """A same-id SQL row is the flushed version and wins over its sentinel."""
     buf = RecencyBuffer(maxlen=5)
     now = datetime.now(timezone.utc)
     buf.push(_marker("dup", created_at=now, source_rowid=-1))
@@ -82,10 +66,8 @@ def test_merge_warm_sql_row_supersedes_matching_sentinel():
 
 
 def test_merge_warm_sentinel_exempt_from_eviction_even_with_oldest_created_at():
-    """A sentinel that would sort as the oldest entry must never be evicted."""
     buf = RecencyBuffer(maxlen=2)
     now = datetime.now(timezone.utc)
-    # Oldest possible created_at — _evict_oldest's natural first victim.
     buf.push(_marker("s1", created_at=now - timedelta(days=10), source_rowid=-1))
 
     sql_set = [
@@ -102,11 +84,6 @@ def test_merge_warm_sentinel_exempt_from_eviction_even_with_oldest_created_at():
 
 
 def test_merge_warm_null_created_at_sentinel_exempt_from_eviction():
-    """_evict_oldest treats a null created_at as datetime.min — the FIRST
-    victim under naive eviction. A sentinel with a null created_at (an
-    unresolved rowid feed that also failed to parse a timestamp) must still
-    survive: sentinels are exempt from eviction by construction, not by
-    timestamp luck."""
     buf = RecencyBuffer(maxlen=2)
     now = datetime.now(timezone.utc)
     buf.push(_marker("s1", created_at=None, source_rowid=-1))
@@ -122,18 +99,13 @@ def test_merge_warm_null_created_at_sentinel_exempt_from_eviction():
 
 
 def test_merge_warm_sentinel_survives_eviction_firing_on_the_sql_set_itself():
-    """The SQL-warmed set alone can exceed maxlen (a caller is not required to
-    pre-bound it to maxlen), which fires eviction on the SQL entries WHILE a
-    sentinel is present — the combination the exemption logic must get right:
-    eviction trims the SQL rows down to maxlen, and the sentinel (evaluated
-    separately, after the SQL set is built) is never a candidate."""
     buf = RecencyBuffer(maxlen=2)
     now = datetime.now(timezone.utc)
     buf.push(_marker("s1", created_at=now, source_rowid=-1))
 
     sql_set = [
         _marker(f"sql{i}", created_at=now - timedelta(minutes=i), source_rowid=i)
-        for i in range(3)  # exceeds maxlen=2 on its own
+        for i in range(3)
     ]
     buf.merge_warm(sql_set)
 
@@ -146,8 +118,6 @@ def test_merge_warm_sentinel_survives_eviction_firing_on_the_sql_set_itself():
 
 
 def test_merge_warm_matches_replace_all_when_no_sentinels_present():
-    """Safe drop-in: with no unflushed sentinels, merge_warm and replace_all
-    produce the same result."""
     now = datetime.now(timezone.utc)
     sql_set = [
         _marker(f"sql{i}", created_at=now - timedelta(minutes=i), source_rowid=i)
@@ -162,11 +132,6 @@ def test_merge_warm_matches_replace_all_when_no_sentinels_present():
 
     assert {e.id for e in buf_replace} == {e.id for e in buf_merge}
     assert buf_replace.is_warm and buf_merge.is_warm
-
-
-# ---------------------------------------------------------------------------
-# Store-level: warm_recency_buffer routes through merge_warm.
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
@@ -185,7 +150,7 @@ def _close_stores(monkeypatch):
         for store in created:
             try:
                 store.close()
-            except Exception:  # noqa: BLE001 -- teardown must never raise
+            except Exception:  # noqa: BLE001
                 pass
 
 
@@ -266,19 +231,7 @@ def test_warm_recency_buffer_routes_through_merge_warm(tmp_path, monkeypatch):
     )
 
 
-# ---------------------------------------------------------------------------
-# Regression: unflushed distinctive marker survives lazy warm at >maxlen
-# scale (eviction pressure is real, mirroring the reproduced cold-buffer wipe).
-# ---------------------------------------------------------------------------
-
-
 def _seed_flushed_corpus(store: MemoryStore, n: int, base_ts: datetime) -> None:
-    """Insert n flushed role:user episodic records via the normal sync path.
-
-    The autouse conftest autoflush fixture is active by default in this
-    function's caller (IAI_MCP_TEST_NO_AUTOFLUSH unset), so each insert lands
-    in SQL immediately.
-    """
     for i in range(n):
         rec = _make_role_user(
             f"seed corpus turn {i}", created_at=base_ts + timedelta(minutes=i), seed=1000 + i
@@ -294,17 +247,14 @@ def test_unflushed_marker_survives_lazy_warm_at_over_maxlen_scale(tmp_path, monk
 
     maxlen = store._recency_buffer._maxlen
     assert maxlen == 200, f"expected the default maxlen=200, got {maxlen}"
-    n_seed = maxlen + 60  # > maxlen, so the SQL warm set is FULL and eviction fires
+    n_seed = maxlen + 60
 
     base_ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
     _seed_flushed_corpus(store, n_seed, base_ts)
 
-    # Reset to the natural cold state at fresh open — SQL already holds the
-    # full corpus, but the in-RAM buffer has not been warmed from it yet.
     store._recency_buffer.clear()
     assert not store._recency_buffer.is_warm
 
-    # Push ONE distinctive marker that is NOT yet flushed to SQL.
     monkeypatch.setenv("IAI_MCP_TEST_NO_AUTOFLUSH", "1")
     distinctive_ts = base_ts + timedelta(minutes=n_seed + 5)
     distinctive = _make_role_user(
@@ -317,7 +267,6 @@ def test_unflushed_marker_survives_lazy_warm_at_over_maxlen_scale(tmp_path, monk
         "unflushed for this regression to mean anything"
     )
 
-    # Trigger the lazy warm on a cold buffer with a FULL (maxlen) SQL set.
     markers = store.recent_pending_markers(n=maxlen + 10)
     marker_ids = {str(m.id) for m in markers}
     assert str(distinctive.id) in marker_ids, (
@@ -325,22 +274,15 @@ def test_unflushed_marker_survives_lazy_warm_at_over_maxlen_scale(tmp_path, monk
         ">maxlen scale — the cold-buffer wipe regressed"
     )
 
-    # The async daemon write-queue path is out of scope and untouched by this
-    # fix; this test never calls enable_async_writes.
-
 
 def test_replace_all_path_drops_unflushed_marker_negative_control(
     tmp_path, monkeypatch
 ):
-    """Negative control: replaying the identical scenario with merge_warm
-    replaced by the destructive replace_all reproduces the drop — proving
-    the regression above is falsifiable, not vacuously green."""
     _monkeypatch_env(monkeypatch, tmp_path)
     store_path = tmp_path / "negative-control-store"
     store_path.mkdir(parents=True, exist_ok=True)
     store = MemoryStore(str(store_path))
 
-    # Substitute the destructive replace_all for merge_warm on this instance.
     monkeypatch.setattr(
         store._recency_buffer, "merge_warm", store._recency_buffer.replace_all
     )

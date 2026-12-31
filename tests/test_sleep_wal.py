@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 
-from iai_mcp.sleep_wal import SleepWAL, TOMBSTONE_TTL_DAYS
+from iai_mcp import sleep_wal
+from iai_mcp.sleep_wal import SleepWAL
 
 @pytest.fixture
 def wal(tmp_path):
@@ -66,18 +68,25 @@ class TestWALCrashRecovery:
         wal2 = SleepWAL(path=path)
         assert wal2.pending_entries() == []
 
-class TestWALDryRun:
-    def test_dry_run_flag(self, tmp_path, monkeypatch):
+class TestLeftoverErasureSetting:
+    def test_erasure_setting_is_not_read(self, tmp_path, monkeypatch):
         monkeypatch.setenv("IAI_MCP_ERASURE_DRY_RUN", "true")
         wal = SleepWAL(path=tmp_path / ".sleep-wal.jsonl")
-        assert wal._dry_run is True
+        assert not hasattr(wal, "_dry_run")
+        assert not hasattr(sleep_wal, "is_dry_run")
 
-    def test_dry_run_still_writes_wal(self, tmp_path, monkeypatch):
+    def test_entry_is_written_without_a_dry_run_line(
+        self, tmp_path, monkeypatch, caplog,
+    ):
         monkeypatch.setenv("IAI_MCP_ERASURE_DRY_RUN", "1")
+        caplog.set_level(logging.INFO)
         wal = SleepWAL(path=tmp_path / ".sleep-wal.jsonl")
-        entry = wal.begin("tombstone", ["dry-1"])
+        entry = wal.begin("edge_prune", ["alice"])
         assert entry.status == "pending"
-        assert wal.path.exists()
+        written = json.loads(wal.path.read_text().strip())
+        assert written["status"] == "pending"
+        assert written["target_ids"] == ["alice"]
+        assert "DRY-RUN" not in caplog.text
 
 class TestWALCleanup:
     def test_cleanup_removes_old_committed(self, tmp_path):
@@ -111,6 +120,5 @@ class TestWALCleanup:
         assert removed == 0
         assert len(wal.pending_entries()) == 1
 
-class TestTombstoneTTL:
-    def test_ttl_is_7_days(self):
-        assert TOMBSTONE_TTL_DAYS == 7
+def test_no_retention_limit_constant():
+    assert not hasattr(sleep_wal, "TOMBSTONE_TTL_DAYS")

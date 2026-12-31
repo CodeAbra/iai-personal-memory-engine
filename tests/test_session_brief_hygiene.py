@@ -106,7 +106,7 @@ def test_clean_surface_only_ansi_returns_empty():
     raw = "\x1b[0m\x1b[1m"
     assert _clean_surface(raw) == ""
 
-def test_sc1_rendered_brief_is_junk_free(tmp_path):
+def test_rendered_brief_is_junk_free(tmp_path):
     store = MemoryStore(path=tmp_path)
 
     junk = "<command-name>/model</command-name\n  <command-mes"
@@ -125,7 +125,7 @@ def test_sc1_rendered_brief_is_junk_free(tmp_path):
         f"literal_surface mutated; expected {junk!r}, got {stored.literal_surface!r}"
     )
 
-def test_sc1_ansi_in_rich_club_cleaned(tmp_path):
+def test_ansi_in_rich_club_cleaned(tmp_path):
     store = MemoryStore(path=tmp_path)
     ansi_text = "\x1b[33myellow note\x1b[0m"
     rec = _mk_record(store, ansi_text)
@@ -149,7 +149,7 @@ def test_skip_empty_cleans_no_blank_bullets(tmp_path):
             if line.startswith("- "):
                 assert line[2:].strip() != "", f"blank bullet found: {line!r}"
 
-def test_sc6_no_llmlingua_after_l2_render(tmp_path):
+def test_no_llmlingua_after_l2_render(tmp_path):
     for key in list(sys.modules):
         if key == "llmlingua" or key.startswith("llmlingua."):
             del sys.modules[key]
@@ -169,7 +169,7 @@ def test_sc6_no_llmlingua_after_l2_render(tmp_path):
         "llmlingua was imported during L2 render — compress call site was not removed"
     )
 
-def test_sc2_recent_thread_section_present(tmp_path):
+def test_recent_thread_section_present(tmp_path):
     from datetime import timedelta
     store = MemoryStore(path=tmp_path)
     now = datetime.now(timezone.utc)
@@ -186,7 +186,7 @@ def test_sc2_recent_thread_section_present(tmp_path):
     )
     assert "task C" in rendered, f"newest record not in rendered brief:\n{rendered}"
 
-def test_sc2_recent_thread_skips_junk(tmp_path):
+def test_recent_thread_skips_junk(tmp_path):
     from datetime import timedelta
     store = MemoryStore(path=tmp_path)
     now = datetime.now(timezone.utc)
@@ -200,7 +200,7 @@ def test_sc2_recent_thread_skips_junk(tmp_path):
         if line.startswith("- "):
             assert line[2:].strip() != "", f"blank bullet in recent_thread: {line!r}"
 
-def test_sc2_recent_thread_default_empty_on_minimal(tmp_path):
+def test_recent_thread_default_empty_on_minimal(tmp_path):
     store = MemoryStore(path=tmp_path)
     _mk_record(store, "some record")
 
@@ -242,7 +242,7 @@ def test_format_payload_dict_branch_carries_recent_thread():
     assert "plumbing" in rendered, f"recent_thread content missing from dict render:\n{rendered}"
     assert "relay" in rendered, f"recent_thread content missing from dict render:\n{rendered}"
 
-def test_sc6_populated_render_under_cap(tmp_path):
+def test_populated_render_under_cap(tmp_path):
     from datetime import timedelta
     store = MemoryStore(path=tmp_path)
     now = datetime.now(timezone.utc)

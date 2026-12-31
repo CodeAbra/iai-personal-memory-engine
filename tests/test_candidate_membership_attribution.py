@@ -1,15 +1,3 @@
-"""Discovery-stage candidate-membership capture and the four-way
-miss-cause classifier.
-
-The stubbed-source tests prove per-lane attribution and multi-source
-union on a store whose four discovery entry points are directly
-controlled. The integration test proves the capture's reported
-membership matches the REAL, unmodified production candidate pool on a
-seeded store, on both storage drivers, including a genuine cap-drop (a
-source returns a gold id that its own per-source cap then excludes
-before the pool is assembled) -- the load-bearing distinction the
-park-vs-scope-follow-up verdict hinges on.
-"""
 from __future__ import annotations
 
 import pytest
@@ -32,7 +20,7 @@ from tests.test_eval_copy_store_warm_baseline import (
     _dense_vec,
     _flush,
     _make_record,
-    _reset_graph_cache_generation_epoch,  # noqa: F401 -- autouse fixture
+    _reset_graph_cache_generation_epoch,  # noqa: F401
     _select_driver,
 )
 
@@ -48,9 +36,6 @@ def _stub_sources(
     hop_neighbors=None,
     rich_club_ids=None,
 ):
-    """Directly control all four discovery entry points for one dispatch
-    call -- every source not under test returns nothing, so a per-id
-    attribution assertion cannot pass by real-embedding coincidence."""
     monkeypatch.setattr(store, "query_similar", lambda *a, **k: list(ann_pairs or []))
     monkeypatch.setattr(store, "exact_top_k", lambda *a, **k: list(exact_pairs or []))
 
@@ -77,11 +62,6 @@ def _dispatch_params(cue_embedding) -> dict:
         "session_id": "membership-capture-gate",
         "budget_tokens": 5000,
     }
-
-
-# ---------------------------------------------------------------------------
-# Stubbed-source attribution (unit, no real cosine/graph dependency)
-# ---------------------------------------------------------------------------
 
 
 def test_capture_attributes_ann_only(tmp_path, monkeypatch) -> None:
@@ -202,19 +182,8 @@ def test_capture_reports_never_discovered_id(tmp_path, monkeypatch) -> None:
     store.close()
 
 
-# ---------------------------------------------------------------------------
-# Post-cap reconciliation integration proof (both drivers, real dispatch)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_capture_post_cap_membership_matches_real_pool(driver, tmp_path, monkeypatch) -> None:
-    """A rich-club id beyond the real production top-50 cap is genuinely
-    RETURNED by the source (observed via the capture) but does NOT survive
-    into the real, unmodified production candidate pool -- the exact
-    reconciliation the miss-cause classifier's discovery_excluded branch
-    depends on. A same-source id WITHIN the cap must survive, proving this
-    is a real cap boundary, not a broken discovery path."""
     _select_driver(driver, monkeypatch)
     from iai_mcp import runtime_graph_cache as rgc
     from iai_mcp.store import MemoryStore
@@ -231,8 +200,8 @@ def test_capture_post_cap_membership_matches_real_pool(driver, tmp_path, monkeyp
         store.insert(rec)
     _flush(store)
 
-    gold = rc_records[50]  # index 50 -> the 51st id -> dropped by the top-50 cap
-    survivor = rc_records[10]  # well within the cap -- must survive
+    gold = rc_records[50]
+    survivor = rc_records[10]
 
     monkeypatch.setenv("IAI_MCP_EXACT_AUTHORITY_OFF", "1")
     monkeypatch.setattr("iai_mcp.pipeline.K_CANDIDATES", 1)
@@ -262,7 +231,7 @@ def test_capture_post_cap_membership_matches_real_pool(driver, tmp_path, monkeyp
     )
     assert survivor.id in membership.post_cap_ids, (
         "a rich-club id WITHIN the cap must survive, or this is not a "
-        "genuine cap boundary proof"
+        "real cap boundary proof"
     )
 
     gm = membership.gold_membership(gold.id)
@@ -277,14 +246,6 @@ def test_capture_post_cap_membership_matches_real_pool(driver, tmp_path, monkeyp
 
 
 def test_capture_reused_store_leaves_no_instance_shadow(tmp_path, monkeypatch) -> None:
-    """A store dispatched against twice (the eval harness's own
-    one-store-per-run pattern), with NO test-level source stubs, must
-    never accumulate a permanent instance-level shadow of its own class
-    methods after capture, and the second call must still correctly
-    select the post-cap pool graph -- the branch where the store-resident
-    rank-builder graph already exists BEFORE this dispatch (unexercised
-    by every single-dispatch test above, which all hit the store's
-    first-ever dispatch)."""
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path / "store")
@@ -317,11 +278,6 @@ def test_capture_reused_store_leaves_no_instance_shadow(tmp_path, monkeypatch) -
     )
 
     store.close()
-
-
-# ---------------------------------------------------------------------------
-# Four-way miss-cause classifier (synthetic pools)
-# ---------------------------------------------------------------------------
 
 
 def test_classify_discovery_excluded_never_returned() -> None:
@@ -357,9 +313,6 @@ def test_classify_lexical_cold_or_idf_gated() -> None:
 
 
 def test_classify_lexical_rescue_that_contributed_is_not_lexical_gated() -> None:
-    """A lexical-only-rescue miss whose lexical lane DID contribute must
-    not be misclassified as gated -- it falls through to discovery
-    excluded (the lexical lane is not the failing mechanism here)."""
     gm = GoldMembership(gold_id="x", in_post_cap_pool=False)
     lexical_context = {"lexical_only_rescue": True, "lexical_contributed": True}
     assert classify_miss_cause(gm, {}, lexical_context) == CAUSE_DISCOVERY_EXCLUDED
@@ -372,9 +325,6 @@ def test_classify_raises_when_not_a_miss() -> None:
 
 
 def test_classify_capped_out_takes_priority_over_spread_signal() -> None:
-    """A capped-out id must classify as discovery_excluded even when a
-    (spurious) spread_edge_missing signal is also set -- the cap-drop
-    reconciliation is the load-bearing rule, not the edge signal."""
     gm = GoldMembership(
         gold_id="x", in_post_cap_pool=False,
         returned_by_sources=frozenset({SOURCE_TWO_HOP}),
@@ -411,9 +361,6 @@ def test_classify_all_four_categories_are_distinct_and_reachable() -> None:
 
 
 def test_classify_discriminates_on_flipped_input() -> None:
-    """Flipping a single membership field changes the classification --
-    proving the function actually discriminates rather than returning a
-    hard-coded category."""
     gm_excluded = GoldMembership(gold_id="x", in_post_cap_pool=False)
     assert classify_miss_cause(gm_excluded, {}, {}) == CAUSE_DISCOVERY_EXCLUDED
 

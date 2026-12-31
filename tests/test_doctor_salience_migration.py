@@ -13,11 +13,6 @@ from iai_mcp.migrate._salience_auto_migration import (
     _NATIVE_KEY,
 )
 
-# Fresh SQLite file seeded directly (not through HippoDB), same rationale as
-# test_doctor_hippo_rows.py: the on-disk header is always genuine SQLite, so
-# the check's own open_store_conn -> _resolve_effective_driver resolution is
-# exercised without a driver override.
-
 
 def _build_store(db_path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,9 +57,6 @@ def test_ll_db_absent_pass(tmp_path, monkeypatch):
 
 
 def test_ll_born_native_reports_not_needed(tmp_path, monkeypatch):
-    """A store stamped native at birth never needs the migration -- this
-    must be reported distinctly from 'pending', even though both start
-    with the done marker unset."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     db_path = tmp_path / "hippo" / "brain.sqlite3"
     _build_store(db_path)
@@ -94,7 +86,6 @@ def test_ll_pending_no_marker_reports_legacy_count(tmp_path, monkeypatch):
 
 
 def test_ll_pending_zero_legacy_is_pass(tmp_path, monkeypatch):
-    """No marker yet, but nothing left to promote — pending is benign."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     db_path = tmp_path / "hippo" / "brain.sqlite3"
     _build_store(db_path)
@@ -144,8 +135,6 @@ def test_ll_gave_up_state_points_at_manual_escape_hatch(tmp_path, monkeypatch):
 
 
 def test_ll_legacy_count_bounded_reports_cap(tmp_path, monkeypatch):
-    """A legacy backlog past the cap reports '≥cap', never the exact
-    count -- proves the count is LIMIT-bounded, not an unbounded COUNT(*)."""
     import iai_mcp.doctor._storage_checks as _checks
 
     monkeypatch.setattr(_checks, "_LEGACY_UNFLAGGED_COUNT_CAP", 5)
@@ -180,7 +169,6 @@ def test_ll_legacy_count_under_cap_reports_exact(tmp_path, monkeypatch):
 
 
 def test_ll_read_only_never_mutates_store(tmp_path, monkeypatch):
-    """The check must not write — the file's own content stays unchanged."""
     monkeypatch.setenv("IAI_MCP_STORE", str(tmp_path))
     db_path = tmp_path / "hippo" / "brain.sqlite3"
     _build_store(db_path)
@@ -210,18 +198,7 @@ def test_ll_full_diagnosis_run_succeeds(tmp_path, monkeypatch):
     assert "(ll) salience auto-migration status" in names
 
 
-# ---------------------------------------------------------------------------
-# Native/lilli-driver coverage: open_store_conn's driver resolution is a
-# driver-visible seam -- everything above exercises only the stdlib on-disk
-# format. These build a real store through MemoryStore/HippoDB so the
-# native engine read path is exercised too.
-# ---------------------------------------------------------------------------
-
-
 def _hash_store_tree(root) -> dict:
-    """sha256 per file under ``root``, keyed by relative path -- proves
-    byte-identity across a whole file set (db + any on-disk index
-    artifacts), not just one file."""
     return {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
         for p in sorted(root.rglob("*"))
@@ -238,9 +215,6 @@ def _require_lilli_driver(monkeypatch) -> None:
 
 
 def test_ll_native_driver_born_native_reports_not_needed(tmp_path, monkeypatch):
-    """A store born under a salience-aware binary is stamped native at
-    construction (zero live records) -- proven against the real production
-    stamping code path, not a synthetic marker row."""
     _require_lilli_driver(monkeypatch)
 
     from iai_mcp.store import MemoryStore
@@ -259,9 +233,6 @@ def test_ll_native_driver_born_native_reports_not_needed(tmp_path, monkeypatch):
 
 
 def test_ll_native_driver_pending_reports_legacy_count(tmp_path, monkeypatch):
-    """A real lilli-format store carrying legacy unflagged content (native
-    stamp stripped, as a genuine pre-producer store would be) reports
-    'pending' with the matching count via the native engine read path."""
     _require_lilli_driver(monkeypatch)
 
     from datetime import datetime, timezone
@@ -306,8 +277,6 @@ def test_ll_native_driver_pending_reports_legacy_count(tmp_path, monkeypatch):
         ))
     flush_record_buffer(store)
 
-    # Strip the birth-time native stamp -- a real legacy store never carries
-    # it (it predates the producer that writes it).
     with store.db._conn_lock:
         store.db._conn.execute("DELETE FROM _hippo_meta WHERE key = ?", (_NATIVE_KEY,))
         store.db._conn.commit()

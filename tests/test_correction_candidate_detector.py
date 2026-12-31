@@ -1,12 +1,3 @@
-"""Capture-side correction-candidate detector: queue, never write.
-
-A live user turn that reads as a correction of a recently-surfaced belief
-must QUEUE a confirmation candidate (a curiosity_question-shaped event) --
-it must never auto-write a contradiction. The fence is structural: this
-module asserts capture.py has no reachable import of contradict /
-add_contradicts_edge / memory_contradict, so a passing behavioral test can
-never mask a reachable write path.
-"""
 from __future__ import annotations
 
 import ast
@@ -64,8 +55,6 @@ def _record(text: str) -> MemoryRecord:
 
 
 def _mark_surfaced(store: MemoryStore, session_id: str, record_id, *, age_sec: float = 0.0) -> None:
-    """Simulate: this session's next-turn pack served ``record_id``
-    ``age_sec`` seconds ago (default: just now)."""
     from iai_mcp import foresight
 
     foresight._save_state(
@@ -101,7 +90,6 @@ def test_correction_turn_with_surfaced_belief_queues_one_candidate(
     assert len(qs) == 1
     assert str(surfaced.id) in [str(t) for t in qs[0].triggered_by_record_ids]
 
-    # Never a write: no contradicts edge touches the surfaced record.
     edges = store.incident_edges([surfaced.id], edge_types=["contradicts"], top_k=None)
     assert not any(edges.values())
 
@@ -110,15 +98,6 @@ def test_correction_turn_with_surfaced_belief_queues_one_candidate(
 def test_queued_candidate_cue_is_trigger_record_surface_not_raw_turn_text(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """The queued event's `cue` must be the TRIGGERING RECORD's own surface
-    -- NOT the raw per-turn text, and NOT a synthetic pattern label.
-    foresight's tunnel-question path embeds every pending question's `cue`
-    and injects the question into a session's next-turn pack when
-    cos(turn_cue, cue) >= 0.60; a synthetic label measured cos=0.71 against
-    an unrelated turn (well past the floor), which would have injected the
-    candidate into an unrelated session's pack. The record's own topical
-    text keeps that gate meaningful, and stays stable PER RECORD (not per
-    turn) for the tunnel-question embed cache."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-cue-topical-1"
@@ -170,8 +149,6 @@ def test_non_correction_turn_queues_nothing(tmp_path, monkeypatch, driver) -> No
 def test_correction_pattern_with_nothing_to_correct_queues_nothing(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """False-positive guard: a correction pattern fires, but this session's
-    pack served nothing -- no candidate, no write."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-no-surface-1"
@@ -192,9 +169,6 @@ def test_correction_pattern_with_nothing_to_correct_queues_nothing(
 def test_lexical_false_positive_casual_aside_queues_nothing(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """A casual aside that merely resembles a correction ('нет, не совсем')
-    must not match the detector at all -- queues nothing, writes nothing --
-    even when a belief was recently surfaced."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-casual-1"
@@ -220,10 +194,6 @@ def test_lexical_false_positive_casual_aside_queues_nothing(
 def test_stale_served_record_outside_recency_window_queues_nothing(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """A record served long ago (outside CORRECTION_CANDIDATE_RECENCY_WINDOW_SEC)
-    is not 'recently surfaced' -- the served-state dict accumulates for the
-    whole session, so an unbounded read would treat 'ever served' as
-    'just surfaced'."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-stale-1"
@@ -254,9 +224,6 @@ def test_stale_served_record_outside_recency_window_queues_nothing(
 def test_pending_cap_blocks_a_third_correction_candidate(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """CORRECTION_CANDIDATE_MAX_PENDING_PER_SESSION caps queueing so a
-    chatty correction-shaped phrase cannot crowd out genuine curiosity
-    questions on the fixed-size curiosity_pending surface."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-cap-1"
@@ -289,11 +256,6 @@ def test_pending_cap_blocks_a_third_correction_candidate(
 def test_queued_candidate_preserves_absent_prior_curiosity_turn_signal(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """When this session has no prior curiosity_question event,
-    _last_curiosity_turn must keep returning None after the candidate is
-    queued -- writing a fabricated turn (e.g. 0) would silently corrupt
-    curiosity.fire_curiosity's (turn - last) < COOLDOWN_TURNS cooldown gate
-    for every later real curiosity call in this session."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-turn-none-1"
@@ -321,10 +283,6 @@ def test_queued_candidate_preserves_absent_prior_curiosity_turn_signal(
 def test_queued_candidate_preserves_existing_prior_curiosity_turn_signal(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """When this session already has a real curiosity_question event at
-    turn=7, queuing a correction candidate must not shift what
-    _last_curiosity_turn reports -- the candidate's own `turn` value is
-    carried through unchanged from the pre-write read."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-turn-preserve-1"
@@ -371,17 +329,13 @@ def test_queued_candidate_preserves_existing_prior_curiosity_turn_signal(
 def test_vanished_trigger_record_queues_nothing(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """The served-state entry references a record id, but the record no
-    longer exists in the store (e.g. purged between serving and this turn)
-    -- nothing safe to reference or to build a topical cue from, so nothing
-    queues."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-vanished-1"
 
     from uuid import uuid4 as _uuid4
 
-    ghost_id = _uuid4()  # never inserted
+    ghost_id = _uuid4()
     _mark_surfaced(store, session, ghost_id)
 
     from iai_mcp.capture import capture_turn
@@ -397,11 +351,6 @@ def test_vanished_trigger_record_queues_nothing(
 
 
 def test_capture_module_has_no_contradict_import_or_call() -> None:
-    """Structural fence: capture.py must have no reachable import of
-    contradict / memory_contradict, and never reference the
-    add_contradicts_edge store method -- an import-graph assertion, not a
-    behavioral one, so a passing behavioral test can never mask a reachable
-    write path."""
     tree = ast.parse(_CAPTURE_PY.read_text(encoding="utf-8"), filename=str(_CAPTURE_PY))
 
     bad_imports: list[str] = []
@@ -435,10 +384,6 @@ def test_capture_module_has_no_contradict_import_or_call() -> None:
 def test_queued_candidate_surfaced_by_get_pending_questions_and_resolves(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """Confirm-surface proof (Task 2): the queued candidate is readable via
-    get_pending_questions -- the reader behind the curiosity_pending MCP
-    tool -- with no reader or tool change, and drops out once a
-    curiosity_resolved event marks it."""
     _select_driver(driver, monkeypatch)
     store = MemoryStore(path=tmp_path)
     session = "sess-confirm-1"
@@ -461,8 +406,6 @@ def test_queued_candidate_surfaced_by_get_pending_questions_and_resolves(
     assert len(before) == 1
     assert before[0]["text"]
 
-    # Resolve it (the existing resolve path -- a human/model confirm action,
-    # entirely outside the detector's own code path).
     qs = pending_questions(store, session_id=session)
     assert len(qs) == 1
     question_id = str(qs[0].id)

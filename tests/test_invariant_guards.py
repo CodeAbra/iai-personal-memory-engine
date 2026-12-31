@@ -1,34 +1,3 @@
-"""Grep-based static guards for the runtime's non-negotiable invariants.
-
-Catalog:
-- No paid API: ANTHROPIC_API_KEY and the Anthropic SDK must not appear in
-  runtime code — the only LLM channel is the `claude -p` subprocess billed
-  to the user's subscription.
-- No fcntl.lockf (close-fd trap) anywhere in src/iai_mcp/.
-- Verbatim preservation: no assignment to `.literal_surface` in daemon-side
-  modules.
-- No hardcoded Western clock-time in quiet_window.py — the quiet window is
-  learned from event history.
-- Sealed registry: PROFILE_KNOBS has exactly 10 entries (daemon does NOT
-  add knobs).
-- identity_audit.py does NOT import ProcessLock / concurrency module.
-- live/tombstoned_at co-occurrence: any source write that sets
-  `tombstoned_at` must set `live` in the same write, covering both
-  `values=` dict writes and SQL SET clauses (including f-strings).
-- migrate staging seam: within src/iai_mcp/migrate/, no `.add(...)` call
-  may be fed a row built by `store._to_row(...)` -- a full-table migrate
-  swap must stage byte-for-byte from the SQL row so storage-only columns
-  survive.
-- generational cache counter purity: graph.py's incremental mutators
-  (add_node, set_node_payload, remove_node, add_edge) may only touch the
-  allow-listed pair `_pool_content_version` / `_dirty_since_centrality` as
-  an incremented counter or boolean dirty-flag -- a third such attribute
-  would desync a generational cache keyed on the version stamp.
-- live-graph mutation locality: no assignment or pop/clear/setdefault/
-  update call against `._node_payload[...]` / `._adj[...]` may appear
-  outside graph.py -- every live-graph write must route through graph.py's
-  own bump-carrying mutators.
-"""
 from __future__ import annotations
 
 import ast
@@ -37,8 +6,6 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "iai_mcp"
 
-# Daemon-side modules; the list tolerates absent entries so it can be
-# declared ahead of the module. We scan whichever ones exist today.
 DAEMON_MODULES: tuple[str, ...] = (
     "daemon/__init__.py",
     "daemon/__main__.py",
@@ -60,11 +27,6 @@ def _existing_daemon_files() -> list[Path]:
 
 
 def test_daemon_files_are_actually_scanned():
-    """The daemon-side guard scan filters on `.exists()` and FAILS OPEN: if the
-    daemon source path stops resolving, its entry is silently dropped and the
-    no-paid-API-key / verbatim-preservation guards go dark with no error. Pin
-    the daemon package file into the resolved scan list so a bad repath fails
-    loud instead of losing coverage."""
     scanned = _existing_daemon_files()
     assert scanned, "daemon-side guard scan resolved to an empty file list"
     assert (SRC / "daemon" / "__init__.py") in scanned, (
@@ -73,14 +35,7 @@ def test_daemon_files_are_actually_scanned():
     )
 
 
-# ---------------------------------------------------------------------------
-# ANTHROPIC_API_KEY must never appear in daemon-side code
-# ---------------------------------------------------------------------------
-
 def test_no_api_key_in_daemon():
-    """Zero paid-API cost. ANTHROPIC_API_KEY must not appear in ANY
-    daemon-side module. Insight module uses `claude -p` subprocess with the
-    user's subscription instead."""
     offenders: list[str] = []
     for f in _existing_daemon_files():
         text = f.read_text()
@@ -89,20 +44,11 @@ def test_no_api_key_in_daemon():
     assert not offenders, f"paid-API violation: ANTHROPIC_API_KEY found in {offenders}"
 
 
-# ---------------------------------------------------------------------------
-# Wide-scan guards over ALL of src/iai_mcp/**/*.py — a module whitelist can
-# silently miss new files, so the paid-API guards below glob everything.
-# ---------------------------------------------------------------------------
-
-
 def _all_iai_mcp_files() -> list[Path]:
-    """All Python source files under src/iai_mcp/, recursive — every src
-    module is scanned by default, no explicit allow-listing."""
     return sorted(SRC.rglob("*.py"))
 
 
 def test_no_api_key_anywhere_in_src():
-    """ANTHROPIC_API_KEY must not appear in ANY file under src/iai_mcp/."""
     offenders: list[str] = []
     for f in _all_iai_mcp_files():
         text = f.read_text()
@@ -115,13 +61,6 @@ def test_no_api_key_anywhere_in_src():
 
 
 def test_no_anthropic_sdk_import_anywhere_in_src():
-    """`import anthropic` and `from anthropic` are forbidden anywhere under
-    src/iai_mcp/ — the SDK is not a runtime dependency.
-
-    `claude_cli.py` may legitimately reference the string "anthropic" inside
-    its env-deny-list (built from fragments, never as a literal import) and
-    inside docstrings; this guard greps for actual import statements only.
-    """
     import_pattern = re.compile(r"^(?:from anthropic\b|import anthropic\b)", re.MULTILINE)
     offenders: list[tuple[str, list[str]]] = []
     for f in _all_iai_mcp_files():
@@ -136,13 +75,10 @@ def test_no_anthropic_sdk_import_anywhere_in_src():
 
 
 def test_no_anthropic_client_construction_anywhere_in_src():
-    """`anthropic.Anthropic(...)` client construction is forbidden — an SDK
-    client exists only to make paid-API calls."""
     offenders: list[tuple[str, str]] = []
     for f in _all_iai_mcp_files():
         text = f.read_text()
         if "anthropic.Anthropic(" in text:
-            # Surface the surrounding line for diagnostic clarity.
             for line in text.splitlines():
                 if "anthropic.Anthropic(" in line:
                     offenders.append(
@@ -154,18 +90,10 @@ def test_no_anthropic_client_construction_anywhere_in_src():
 
 
 def test_no_anthropic_messages_sdk_calls_anywhere_in_src():
-    """Anthropic SDK method patterns are forbidden — nightly evaluation goes
-    through the batched subscription path in
-    `reconsolidation_critic.evaluate_batch_reconsolidation`, never through
-    the SDK batch/messages surface.
-    """
     forbidden_patterns = (
         "messages.batches.create",
         "messages.batches.retrieve",
         "messages.batches.results",
-        # A per-record critic loop over messages.create would be a paid-API
-        # runaway; flag any emergence. Note: this matches the SDK method, NOT
-        # the local claude_cli subprocess (which uses subprocess.run / asyncio).
         ".messages.create(",
     )
     offenders: list[tuple[str, str]] = []
@@ -184,18 +112,6 @@ def test_no_anthropic_messages_sdk_calls_anywhere_in_src():
 
 
 def test_reconsolidation_critic_does_not_modify_literal_surface():
-    """Cognitive integrity (Mottron EPF verbatim invariant): the Tier-1
-    critic must never paraphrase, smooth, or otherwise rewrite the
-    `literal_surface` of a memory record. It is permitted to ANNOTATE via
-    `prediction_error` (a separate float field) and via
-    `append_provenance({"prediction_error": ...})`, but must not assign to
-    `.literal_surface` or push a new surface into the record via
-    `store.insert`.
-
-    This guard greps the reconsolidation_critic module for forbidden write
-    patterns — both direct attribute assignment and any pattern that would
-    rebuild + reinsert a record with mutated surface.
-    """
     f = SRC / "reconsolidation_critic.py"
     assert f.exists(), "reconsolidation_critic.py missing"
     text = f.read_text()
@@ -215,9 +131,6 @@ def test_reconsolidation_critic_does_not_modify_literal_surface():
 
 
 def test_reconsolidation_critic_cap_constant_present():
-    """`MAX_RECORDS_PER_CALL` cap is the load-bearing safety knob that turns
-    the batched critic from a runaway per-record loop into the '1 call/night'
-    invariant. Guard against accidental removal."""
     from iai_mcp.reconsolidation_critic import MAX_RECORDS_PER_CALL
 
     assert isinstance(MAX_RECORDS_PER_CALL, int)
@@ -229,13 +142,9 @@ def test_reconsolidation_critic_cap_constant_present():
 
 
 def test_no_anthropic_dependency_in_pyproject():
-    """`anthropic` must not appear as a runtime dependency in
-    pyproject.toml; this guard prevents accidental re-pin."""
     pyproject = SRC.parent.parent / "pyproject.toml"
     assert pyproject.exists(), "pyproject.toml missing"
     text = pyproject.read_text()
-    # Block actual dependency lines like `"anthropic>=0.40.0",`, but allow
-    # comments mentioning the SDK.
     dep_pattern = re.compile(r'^\s*"anthropic[>=<~!]', re.MULTILINE)
     offenders = dep_pattern.findall(text)
     assert not offenders, (
@@ -244,15 +153,7 @@ def test_no_anthropic_dependency_in_pyproject():
     )
 
 
-# ---------------------------------------------------------------------------
-# fcntl.lockf must never be used (POSIX close-fd trap)
-# ---------------------------------------------------------------------------
-
 def test_no_lockf_anywhere():
-    """POSIX fcntl.lockf is released when ANY fd referring to the same file
-    is closed (apenwarr 2010). We must use BSD fcntl.flock which is bound to
-    the open file description. Scan ALL iai_mcp/*.py, not just daemon
-    modules -- mixing the two is also a bug."""
     offenders: list[str] = []
     for f in SRC.glob("*.py"):
         text = f.read_text()
@@ -261,14 +162,7 @@ def test_no_lockf_anywhere():
     assert not offenders, f"close-fd-trap violation: fcntl.lockf in {offenders}"
 
 
-# ---------------------------------------------------------------------------
-# Daemon must NEVER assign to record.literal_surface
-# ---------------------------------------------------------------------------
-
 def test_no_literal_surface_mutation_in_daemon():
-    """Literal preservation. Daemon-side modules must not contain
-    `.literal_surface =` assignment syntax. Reading `.literal_surface` is
-    allowed; writing is forbidden."""
     pattern = re.compile(r"\.literal_surface\s*=")
     offenders: list[tuple[str, list[str]]] = []
     for f in _existing_daemon_files():
@@ -279,18 +173,11 @@ def test_no_literal_surface_mutation_in_daemon():
     assert not offenders, f"verbatim-preservation violation: {offenders}"
 
 
-# ---------------------------------------------------------------------------
-# No hardcoded Western 9-5 / clock-time in quiet_window.py
-# ---------------------------------------------------------------------------
-
 def test_no_hardcoded_clock_time_in_quiet_window():
-    """Global-product mandate: quiet window must be LEARNED from event
-    history, never hardcoded. Flag obvious clock-time literals."""
     f = SRC / "quiet_window.py"
     if not f.exists():
-        return  # module not yet created
+        return
     text = f.read_text()
-    # Look for common patterns that would indicate clock-based decisions.
     forbidden = [
         r"\b22:00\b",
         r"\b02:00\b",
@@ -307,44 +194,14 @@ def test_no_hardcoded_clock_time_in_quiet_window():
     )
 
 
-# ---------------------------------------------------------------------------
-# Sealed registry: PROFILE_KNOBS has exactly 10 entries
-# (9 autistic-kernel + 1 operator wake_depth MCP-12)
-# ---------------------------------------------------------------------------
-
 def test_profile_knobs_still_sealed():
-    """10-knob registry is sealed. Daemon must not add new knobs. Transient
-    state (hebbian-rate boost during developmental sigma, etc.) belongs in
-    events or .daemon-state.json, never in PROFILE_KNOBS."""
     from iai_mcp import profile
     assert len(profile.PROFILE_KNOBS) == 10, (
         f"PROFILE_KNOBS unseal: expected 10, got {len(profile.PROFILE_KNOBS)}"
     )
 
 
-# ---------------------------------------------------------------------------
-# Profile knob names must NEVER appear in the session-start payload at any
-# wake_depth. Knobs are applied server-side via
-# response_decorator.apply_profile; their names must not cross the MCP wire.
-# ---------------------------------------------------------------------------
-
-
 def test_no_profile_knob_in_session_start_payload(tmp_path):
-    """Knob names must not leak into the lazy pointer fields at
-    wake_depth=minimal (<=30 raw tok design budget).
-
-    The legacy L0 identity kernel (`_seed_l0_identity`) historically recites
-    a handful of autistic-kernel defaults inline in the literal_surface
-    ('literal_preservation=strong, masking_off=true, ...'). That predates
-    this guard and lives inside the user's identity record itself, not a
-    decorator output — so it's scoped into the standard/deep l0 segment and
-    explicitly exempt from this grep guard.
-
-    The invariant this guard DEFENDS is: the lazy minimal payload
-    (identity_pointer / brain_handle / topic_cluster_hint) MUST NOT contain
-    knob names. Knobs are applied server-side by response_decorator; knob
-    names must never reach the MCP wire.
-    """
     from iai_mcp import profile
     from iai_mcp.community import CommunityAssignment
     from iai_mcp.core import _seed_l0_identity
@@ -361,8 +218,6 @@ def test_no_profile_knob_in_session_start_payload(tmp_path):
         payload = assemble_session_start(
             store, assignment, [], profile_state=state,
         )
-        # Only scan the lazy fields. Legacy l0 / l1 / l2 / rich_club carry
-        # user-authored identity content and remain exempt per design.
         lazy_text = " ".join(
             [
                 payload.identity_pointer,
@@ -371,9 +226,6 @@ def test_no_profile_knob_in_session_start_payload(tmp_path):
             ],
         )
         for knob_name in profile.PROFILE_KNOBS:
-            # wake_depth is the operator-facing knob; its echo in the
-            # payload field `wake_depth` is a meta-attribute, not inline
-            # knob text in the lazy pointers.
             assert knob_name not in lazy_text, (
                 f"knob-leak violation: knob name '{knob_name}' found in "
                 f"lazy session-start payload at wake_depth={mode} "
@@ -381,24 +233,10 @@ def test_no_profile_knob_in_session_start_payload(tmp_path):
             )
 
 
-# ---------------------------------------------------------------------------
-# wake_depth=minimal payload (<=30 raw tok) is below the Anthropic prompt-
-# cache minimum (2048 tok). Adding cache_control in session.py would be
-# silently ignored — wastes a breakpoint slot. Guard against regression.
-# ---------------------------------------------------------------------------
-
-
 def test_no_cache_control_in_session_assembler():
-    """session.py must not set cache_control (the minimal prefix cannot be
-    cached; standard+deep caching lives in the TS wrapper, not the Python
-    assembler).
-    """
     f = SRC / "session.py"
     assert f.exists(), "session.py missing"
     text = f.read_text()
-    # Comments that mention "cache_control" are fine (they document the
-    # pitfall). We only guard against actual code references like setattr/
-    # cache_control=... — scan for the pattern with an equals sign.
     pattern = re.compile(r"cache_control\s*[:=]")
     offenders = pattern.findall(text)
     assert not offenders, (
@@ -407,14 +245,7 @@ def test_no_cache_control_in_session_assembler():
     )
 
 
-# ---------------------------------------------------------------------------
-# response_decorator must be pure-local. No Anthropic SDK import, no
-# ANTHROPIC_API_KEY read, no paid-API coupling.
-# ---------------------------------------------------------------------------
-
-
 def test_no_api_key_in_response_decorator():
-    """response_decorator.py stays local-only."""
     f = SRC / "response_decorator.py"
     assert f.exists(), "response_decorator.py missing"
     text = f.read_text()
@@ -430,41 +261,26 @@ def test_no_api_key_in_response_decorator():
     )
 
 
-# ---------------------------------------------------------------------------
-# identity_audit.py must not import ProcessLock
-# ---------------------------------------------------------------------------
-
 def test_identity_audit_has_no_lock_import():
-    """Continuous audit runs even when the daemon is paused. To make that
-    invariant mechanical, identity_audit.py must NOT import the concurrency
-    module -- the only way to accidentally take a lock is to import it."""
     f = SRC / "identity_audit.py"
     if not f.exists():
         return
     text = f.read_text()
-    # No import of iai_mcp.concurrency, no `ProcessLock` symbol reference.
     assert "iai_mcp.concurrency" not in text, (
         "lock-free-audit violation: identity_audit.py imports iai_mcp.concurrency"
     )
     assert "ProcessLock" not in text, (
         "lock-free-audit violation: identity_audit.py references ProcessLock"
     )
-    # Also: no `fcntl.` calls (belt-and-braces).
     assert "fcntl." not in text, (
         "lock-free-audit violation: identity_audit.py uses fcntl directly"
     )
 
 
-# ---------------------------------------------------------------------------
-# HIPPEA cascade module guards
-# ---------------------------------------------------------------------------
-
 def test_no_api_key_in_hippea_cascade():
-    """HIPPEA cascade is pure-local. ANTHROPIC_API_KEY and `anthropic` SDK
-    imports are forbidden in hippea_cascade.py."""
     f = SRC / "hippea_cascade.py"
     if not f.exists():
-        return  # module not yet created
+        return
     text = f.read_text()
     assert "ANTHROPIC_API_KEY" not in text, (
         "paid-API violation: ANTHROPIC_API_KEY in hippea_cascade.py"
@@ -478,12 +294,6 @@ def test_no_api_key_in_hippea_cascade():
 
 
 def test_hippea_cascade_is_read_only_against_store():
-    """Cascade prefetch never mutates the store.
-
-    Grep for store-mutating call patterns (with trailing open-paren so the
-    module's own enumerated-forbidden list in the docstring does not trip
-    this guard).
-    """
     f = SRC / "hippea_cascade.py"
     if not f.exists():
         return
@@ -502,37 +312,6 @@ def test_hippea_cascade_is_read_only_against_store():
     )
 
 
-# ---------------------------------------------------------------------------
-# live/tombstoned_at co-occurrence guard
-#
-# Rule: any source write that sets `tombstoned_at` must set `live` in the
-# same write. Two shapes are checked:
-#
-#   Shape 1 -- a dict literal passed as the `values=` keyword of a call
-#   (`tbl.update(where=..., values={"tombstoned_at": ..., "live": ...})`).
-#   Gated on the `values=` keyword specifically so a plain dict that
-#   happens to carry a `tombstoned_at` key for an unrelated purpose (a
-#   journal record, a log payload) is never flagged.
-#
-#   Shape 2 -- a SQL string with a `SET` clause, covering both a plain
-#   `ast.Constant` string and an `ast.JoinedStr` (f-string). Only the
-#   segment between `SET` and `WHERE` is examined, so a WHERE clause that
-#   mentions `tombstoned_at` (a reconciliation pass correcting drift, or
-#   any read filter) is never flagged.
-#
-# Known blind spot: a dict passed positionally inside a list of tuples
-# (e.g. a hypothetical `update_many_by_id([(rid, {"tombstoned_at": now})])`)
-# is invisible to Shape 1, which gates on the `values=` keyword. Widening
-# Shape 1 to "any dict literal with a tombstoned_at key" would false-positive
-# on the journal-record shape above and require an allow-list that rots. No
-# seam uses the positional-tuple shape today; each verb's own
-# `COUNT(*) WHERE tombstoned_at IS NOT NULL AND live = 1 == 0` regression
-# assertion is the backstop for that blind spot.
-# ---------------------------------------------------------------------------
-
-# Anchored to the `UPDATE ... SET` shape (not a bare `SET`) so a docstring
-# or comment containing the English word "set" ahead of an unrelated
-# `tombstoned_at =` cannot false-positive and break the build.
 _SET_RE = re.compile(r"\bUPDATE\b.*?\bSET\b", re.IGNORECASE | re.DOTALL)
 _WHERE_RE = re.compile(r"\bWHERE\b", re.IGNORECASE)
 _TOMBSTONED_AT_ASSIGN_RE = re.compile(r"tombstoned_at\s*=")
@@ -540,9 +319,6 @@ _LIVE_ASSIGN_RE = re.compile(r"\blive\s*=")
 
 
 def _joinedstr_skeleton(node: ast.JoinedStr) -> str:
-    """Concatenate the constant fragments of an f-string; interpolated
-    values become a single-space gap so surrounding literal text stays
-    adjacent for a `SET ... WHERE` scan."""
     parts: list[str] = []
     for value in node.values:
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
@@ -553,8 +329,6 @@ def _joinedstr_skeleton(node: ast.JoinedStr) -> str:
 
 
 def _set_segment(text: str) -> str | None:
-    """Return the substring between the first `SET` and the next `WHERE`
-    (case-insensitive), or None if the text carries no `SET` clause."""
     set_match = _SET_RE.search(text)
     if set_match is None:
         return None
@@ -578,10 +352,6 @@ class _TombstoneLiveVisitor(ast.NodeVisitor):
 
     def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
         self._check_sql(_joinedstr_skeleton(node), node.lineno)
-        # Do not generic_visit: the constant fragments below this node have
-        # already been folded into the skeleton above, and visiting them
-        # separately would both double-count candidates and lose the
-        # cross-fragment SET...WHERE span.
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if isinstance(node.value, str):
@@ -619,9 +389,6 @@ class _TombstoneLiveVisitor(ast.NodeVisitor):
 
 
 def test_tombstoned_at_write_derives_live_in_same_write():
-    """A write that sets `tombstoned_at` must also set `live` in the same
-    write -- a removed record left with `live = 1` stays reachable on the
-    live-indexed direct recency rail even after this scan is green."""
     all_violations: list[tuple[Path, str, int]] = []
     total_candidates = 0
     for f in _all_iai_mcp_files():
@@ -642,22 +409,11 @@ def test_tombstoned_at_write_derives_live_in_same_write():
 
 
 def test_tombstoned_at_guard_scan_is_actually_populated():
-    """The guard above fails silent (a scan resolving to zero files, or a
-    regex that stopped matching, passes forever). Pin the scanned file list
-    non-empty and confirm two known seams are actually in it."""
     scanned = _all_iai_mcp_files()
     assert scanned, "live/tombstoned_at guard scan resolved to an empty file list"
     assert (SRC / "migrate" / "_blob_quarantine.py") in scanned
     assert (SRC / "migrate" / "_dedupe.py") in scanned
 
-
-# ---------------------------------------------------------------------------
-# migrate staging seam guard: no `.add(...)` call in src/iai_mcp/migrate/ may
-# be fed a row built by `store._to_row(...)`. `_to_row` is an insert
-# serializer -- it drops storage-only columns (tombstoned_at, live,
-# embedding_pending, valence) and regenerates vec_label. A full-table
-# migrate swap must stage byte-for-byte from the SQL row instead.
-# ---------------------------------------------------------------------------
 
 MIGRATE_DIR = SRC / "migrate"
 
@@ -693,11 +449,6 @@ class _ToRowIntoAddVisitor(ast.NodeVisitor):
 
 
 def test_migrate_add_never_fed_by_to_row():
-    """A full-table migrate swap (crypto recovery, re-embedding, etc.) must
-    stage rows byte-for-byte from the source SQL row. `store._to_row(...)`
-    is the fresh-insert serializer; feeding its output into a staging
-    `.add(...)` drops tombstoned_at/live/embedding_pending/valence and
-    regenerates vec_label."""
     all_violations: list[tuple[Path, int]] = []
     for f in _migrate_files():
         tree = ast.parse(f.read_text(), filename=str(f))
@@ -712,8 +463,6 @@ def test_migrate_add_never_fed_by_to_row():
 
 
 def test_migrate_guard_scan_is_actually_populated():
-    """Non-vacuity: a repath that empties the migrate scan must fail loud,
-    not silently pass every migrate file forever."""
     scanned = _migrate_files()
     assert scanned, "migrate staging-seam guard scan resolved to an empty file list"
     for f in scanned:
@@ -722,8 +471,6 @@ def test_migrate_guard_scan_is_actually_populated():
 
 
 def test_to_row_into_add_visitor_flags_planted_violation():
-    """Positive control: prove the visitor actually flags a planted
-    violation, not just passes vacuously because no real file trips it."""
     source = "tbl.add([o._to_row(r)])\n"
     tree = ast.parse(source, filename="<synthetic>")
     visitor = _ToRowIntoAddVisitor(Path("<synthetic>"))
@@ -733,15 +480,6 @@ def test_to_row_into_add_visitor_flags_planted_violation():
         f"call, got {visitor.violations}"
     )
 
-
-# ---------------------------------------------------------------------------
-# rich_club render-time label compaction (IAI_MCP_RICH_CLUB_COMPACT_LABEL):
-# the derived aaak_index+age display label shrinks at the render site;
-# generate_aaak_index and the stored aaak_index column stay untouched. Two-
-# part lossless guard (byte-identity of stored fields + verbatim content-
-# side) plus the token-reduction / saturated-identity gate the owner's
-# decision requires.
-# ---------------------------------------------------------------------------
 
 _RICH_CLUB_ENV = "IAI_MCP_RICH_CLUB_COMPACT_LABEL"
 
@@ -765,10 +503,6 @@ def _seed_rich_club_record(
     now = datetime.now(timezone.utc)
     ts = created_at if created_at is not None else now - timedelta(days=12)
     tags = list(plain_tags or []) + [f"entity:{e}" for e in (entity_tags or [])]
-    # Fixed raw length so _clean_surface(...)[:60] is identical width across
-    # every seeded record; the numeral (within the first 60 chars) makes each
-    # record's content side unique so rendered lines can be traced back to
-    # their source record.
     prefix = f"alice memory record {i:04d} "
     literal_surface = (prefix + "z" * 80)[:80]
     rid = uuid4()
@@ -819,13 +553,7 @@ def _rich_club_lines(markdown: str) -> list[str]:
     return [ln for ln in block.strip("\n").splitlines() if ln.strip()]
 
 
-def test_compact_aaak_label_matches_owner_chosen_format():
-    """Direct fidelity check against the owner-chosen examples from the
-    decision record: tier as one char, entities only when present (dropped
-    'E:' prefix), room hash and tags dropped entirely. Built directly from
-    record fields (tier, tags) -- never a generate_aaak_index round trip
-    (ME-02: a tag/entity value containing '/' can otherwise mis-split into a
-    spoofed field)."""
+def test_compact_aaak_label_format():
     from iai_mcp.session import _compact_aaak_label
 
     assert _compact_aaak_label("semantic", ["semantic", "cls_summary"]) == "S"
@@ -838,14 +566,6 @@ def test_compact_aaak_label_matches_owner_chosen_format():
 
 
 def test_compact_aaak_label_caps_entity_list_with_marker():
-    """Entity-heavy records (real-corpus provenance dumps can carry a dozen+
-    tags) are capped at 4 displayed entities -- an uncapped list can grow
-    long enough to hit the shared 88-char aaak truncation guard in BOTH
-    label forms, at which point the compact form stops saving anything over
-    the legacy one. A record with exactly 4 entities shows all 4 with no
-    marker (nothing was actually dropped); a record with more than 4 is
-    capped AND carries a trailing marker so a capped line is distinguishable
-    from one that genuinely has only 4 entities."""
     from iai_mcp.session import _compact_aaak_label
 
     exactly_four = _compact_aaak_label(
@@ -861,11 +581,6 @@ def test_compact_aaak_label_caps_entity_list_with_marker():
 
 
 def test_compact_aaak_label_caps_entity_string_by_characters():
-    """ME-03: the entity cap bounds COUNT (4) but four long entity names can
-    still produce a joined string long enough to erode the session-start
-    budget margin. The joined string is additionally capped by CHARACTERS
-    (with the truncation marker), so an entity-heavy line actually shrinks
-    even when it has 4 or fewer entities."""
     from iai_mcp.session import _COMPACT_LABEL_ENTITY_CHAR_CAP, _compact_aaak_label
 
     long_entities = [f"entity:very_long_provenance_entity_name_{i:02d}" for i in range(4)]
@@ -880,11 +595,6 @@ def test_compact_aaak_label_caps_entity_string_by_characters():
 
 
 def test_rich_club_two_part_lossless_guard(tmp_path, monkeypatch):
-    """Guard 1: seeded records' literal_surface/pinned/never_merge/trust/
-    detail_level are byte-identical after composition (no write-back).
-    Guard 2: every rendered '## Key memories' line's content side (after the
-    first ': ') is the verbatim _clean_surface(literal_surface)[:60] for its
-    record -- the lever must only ever touch the index side."""
     from iai_mcp.session import _clean_surface
     from iai_mcp.store import MemoryStore
 
@@ -920,12 +630,6 @@ def test_rich_club_two_part_lossless_guard(tmp_path, monkeypatch):
         assert lines, "no rendered rich_club lines found under '## Key memories'"
         assert len(lines) <= len(records)
 
-        # Position-based recovery: _rich_club_segment_with_budget iterates
-        # rich_club_ids in order and its skip filter (record missing / empty
-        # cleaned surface) is label-independent -- every seeded record here
-        # survives that filter, so the Nth rendered line is always the Nth
-        # seeded record. Never recover identity by matching content text
-        # (repeated tags/content can collide across records).
         for idx, line in enumerate(lines):
             assert ": " in line, f"malformed rich_club line (no index/content separator): {line!r}"
             index_side, content_side = line.split(": ", 1)
@@ -934,9 +638,6 @@ def test_rich_club_two_part_lossless_guard(tmp_path, monkeypatch):
                 f"line {idx} content side is not the verbatim source record's "
                 f"literal_surface[:60]: got {content_side!r}, expected {expected!r}"
             )
-            # The lever must only ever touch the index side: compact ON drops
-            # R:/T: entirely, compact OFF (the kill-switch) keeps the legacy
-            # verbose fields -- proves the toggle actually changes rendering.
             if compact:
                 assert "R:" not in index_side and "T:" not in index_side, (
                     f"compact label ON must drop R:/T: from the index side: {index_side!r}"
@@ -958,12 +659,6 @@ def test_rich_club_two_part_lossless_guard(tmp_path, monkeypatch):
 
 
 def test_rich_club_compact_label_token_reduction_and_saturated_identity(tmp_path, monkeypatch):
-    """Token reduction: the same rich_club composition yields a strictly
-    lower tiktoken cl100k_base count with the compact label ON (default)
-    than OFF. Saturated-branch identity: HI-01's decoupled design selects
-    by the legacy (verbose) line cost regardless of the label toggle, so
-    the admitted record id-set is IDENTICAL OFF vs ON *by construction* --
-    a structural regression guard, not a hand-fitted count."""
     import tiktoken
 
     from iai_mcp.session import format_payload_as_markdown
@@ -973,10 +668,6 @@ def test_rich_club_compact_label_token_reduction_and_saturated_identity(tmp_path
     monkeypatch.setattr("iai_mcp.capture.read_pending_live_events", lambda *a, **k: [])
 
     store = MemoryStore(path=tmp_path / "store")
-    # 80 candidates with VARIED per-line cost -- mimics the real corpus's
-    # mix of plain and entity-heavy records (a provenance-tag dump, a long
-    # variable-name list) so the budget boundary is exercised naturally
-    # rather than fixture lengths hand-fitted to a specific budget value.
     records = []
     for i in range(80):
         entity_tags = (
@@ -1003,14 +694,9 @@ def test_rich_club_compact_label_token_reduction_and_saturated_identity(tmp_path
     lines_on = _rich_club_lines(md_on)
     assert lines_off, "OFF branch produced no rich_club lines"
     assert lines_on, "ON branch produced no rich_club lines"
-    # Saturation witness: neither branch admitted every candidate.
     assert len(lines_off) < len(records)
     assert len(lines_on) < len(records)
 
-    # Position-based recovery (never content-text match -- see
-    # test_rich_club_two_part_lossless_guard for the rationale): every
-    # seeded record here survives the render skip filter, so the first
-    # len(lines) rich_club_ids, in order, are exactly the admitted set.
     ids_off = rich_club_ids[: len(lines_off)]
     ids_on = rich_club_ids[: len(lines_on)]
     assert ids_off == ids_on, (
@@ -1027,18 +713,11 @@ def test_rich_club_compact_label_token_reduction_and_saturated_identity(tmp_path
         f"off={tok_off} on={tok_on}"
     )
 
-    # Format spot-check: OFF keeps the legacy verbose fields, ON drops them.
     assert "T:" in md_off and "R:" in md_off
     assert "T:" not in md_on and "R:" not in md_on
 
 
 def test_deep_branch_admitted_set_identical_regardless_of_label_toggle(tmp_path, monkeypatch):
-    """HI-01 decouples selection from rendering: the deep-branch budget is a
-    single legacy-cost constant that does not depend on the label toggle,
-    so there is no OFF/ON ratio left to lock (ME-04 dropped the 1e-9 ratio
-    lock, which blocked future recalibration). Confirms the SAME budget
-    value is used on both toggle states and the admitted record id-set is
-    identical, mirroring the standard-branch structural identity guard."""
     import iai_mcp.session as session_mod
     from iai_mcp.community import CommunityAssignment
     from iai_mcp.profile import default_state
@@ -1096,7 +775,7 @@ def test_deep_branch_admitted_set_identical_regardless_of_label_toggle(tmp_path,
     lines_on = _rich_club_lines(md_on)
     assert lines_off, "OFF branch produced no deep rich_club lines"
     assert lines_on, "ON branch produced no deep rich_club lines"
-    assert len(lines_off) < len(records), "fixture must genuinely saturate the deep budget"
+    assert len(lines_off) < len(records), "fixture must saturate the deep budget"
 
     ids_off = rich_club_ids[: len(lines_off)]
     ids_on = rich_club_ids[: len(lines_on)]
@@ -1106,20 +785,8 @@ def test_deep_branch_admitted_set_identical_regardless_of_label_toggle(tmp_path,
     )
 
 
-# ---------------------------------------------------------------------------
-# Generational cache invariants: no independent counter beyond the
-# allow-listed pair, and no live-graph mutation outside graph.py. A future
-# edit that adds a mutator or drops a bump line must fail a test here, not
-# silently serve a stale corpus.
-# ---------------------------------------------------------------------------
-
 _ALLOWED_COUNTER_ATTRS = frozenset({"_pool_content_version", "_dirty_since_centrality"})
 
-# The incremental per-node/edge mutators -- the methods a hypothetical new
-# "generational counter" would actually be added alongside. clear_and_rebuild
-# is a bulk reset, not an incremental mutator: it legitimately also resets
-# `_centrality_resolved`, an older, unrelated centrality-cache flag that
-# predates this generational cache and is intentionally out of scope here.
 _GRAPH_COUNTER_MUTATOR_METHODS = frozenset({
     "add_node", "set_node_payload", "remove_node", "add_edge",
 })
@@ -1136,13 +803,6 @@ def _is_self_attr(node: ast.AST) -> "ast.Attribute | None":
 
 
 class _VersionCounterVisitor(ast.NodeVisitor):
-    """Collects every `self.X += 1` / `self.X = True|False` target found
-    inside the named incremental-mutator method bodies. Method-scoped (not
-    whole-file) on purpose: `centrality()` and `clear_and_rebuild` touch
-    `_dirty_since_centrality` / `_centrality_resolved` for the pre-existing,
-    unrelated betweenness-centrality cache, which must not trip this guard.
-    """
-
     def __init__(self) -> None:
         self.found: set[str] = set()
         self._in_scope = False
@@ -1180,11 +840,6 @@ class _VersionCounterVisitor(ast.NodeVisitor):
 
 
 def test_no_new_version_counter_or_dirty_flag_in_graph_mutators():
-    """No new independent version counter (`self.X += 1`) or boolean
-    dirty-flag (`self.X = True/False`) may be introduced inside graph.py's
-    incremental mutators beyond the allow-listed pair -- a third counter
-    desyncs a generational cache keyed on `_pool_content_version` from the
-    mutation history it is meant to mirror."""
     tree = ast.parse((SRC / "graph.py").read_text(), filename="graph.py")
     visitor = _VersionCounterVisitor()
     visitor.visit(tree)
@@ -1198,8 +853,6 @@ def test_no_new_version_counter_or_dirty_flag_in_graph_mutators():
 
 
 def test_version_counter_visitor_flags_planted_third_counter():
-    """Positive control: prove the visitor actually flags a planted third
-    counter, not just passes vacuously because no real file trips it."""
     source = (
         "class MemoryGraph:\n"
         "    def add_node(self, node_id, community_id, embedding):\n"
@@ -1224,11 +877,6 @@ _LIVE_GRAPH_MUTATOR_METHODS = frozenset({"pop", "clear", "setdefault", "update"}
 
 
 def _live_graph_root_attr(node: ast.AST) -> str | None:
-    """Walk a (possibly nested, e.g. `self._adj[u][v]`) subscript/attribute
-    chain down to its root and return the attribute name if it is one of
-    the live-graph containers. A bare local name (e.g. the unrelated
-    `encoded_node_payload` variable in runtime_graph_cache.py) is never an
-    `ast.Attribute`, so it never matches."""
     while isinstance(node, ast.Subscript):
         node = node.value
     if isinstance(node, ast.Attribute) and node.attr in _LIVE_GRAPH_ATTRS:
@@ -1280,11 +928,6 @@ class _LiveGraphMutationVisitor(ast.NodeVisitor):
 
 
 def test_live_graph_mutation_only_in_graph_py():
-    """OQ1 machine-enforced: no src/iai_mcp module other than graph.py may
-    write into the live graph's node-payload or adjacency containers
-    directly -- every mutation must route through graph.py's own
-    bump-carrying mutators, or a generational cache keyed on
-    `_pool_content_version` can silently miss a real content change."""
     all_violations: list[tuple[Path, str, int]] = []
     graph_py_candidates = 0
     for f in _all_iai_mcp_files():
@@ -1308,18 +951,12 @@ def test_live_graph_mutation_only_in_graph_py():
 
 
 def test_live_graph_mutation_guard_scan_is_actually_populated():
-    """The guard above fails silent (a scan resolving to zero files passes
-    forever). Pin the scanned file list non-empty and confirm graph.py --
-    the one file this guard exempts from violations -- is actually in it."""
     scanned = _all_iai_mcp_files()
     assert scanned, "live-graph-mutation guard scan resolved to an empty file list"
     assert (SRC / "graph.py") in scanned
 
 
 def test_live_graph_mutation_visitor_flags_planted_violation():
-    """Positive control: prove the visitor actually flags a planted
-    out-of-graph.py `._node_payload[...] =` write, not just passes
-    vacuously because no real file trips it."""
     source = (
         "def leaky_sync(graph, node_id, payload):\n"
         "    graph._node_payload[str(node_id)] = payload\n"
@@ -1332,9 +969,6 @@ def test_live_graph_mutation_visitor_flags_planted_violation():
         f"_node_payload write, got {visitor.violations}"
     )
 
-    # Control: the identical snippet, scanned as if it WERE graph.py, must
-    # not be flagged -- the file-name exemption only ever applies to the
-    # one real graph.py.
     graph_py_visitor = _LiveGraphMutationVisitor(Path("graph.py"))
     graph_py_visitor.visit(tree)
     assert not graph_py_visitor.violations, (

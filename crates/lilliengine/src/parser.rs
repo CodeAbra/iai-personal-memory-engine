@@ -1,12 +1,3 @@
-//! Recursive-descent parser: SQL string -> statement AST node.
-//!
-//! Accepts exactly the statement catalogue the host relies on (SELECT, INSERT,
-//! UPDATE, DELETE, CREATE TABLE/INDEX, ALTER TABLE, DROP TABLE, PRAGMA) and
-//! rejects every out-of-subset construct (JOIN, CTE, window function, subquery,
-//! set operation, DISTINCT, multi-key tails) with a descriptive error at parse
-//! time, so the executor never evaluates an unsupported statement. The error
-//! message text is verbatim parity — callers and tests assert it byte-for-byte.
-
 use lillibrain::Value;
 
 use crate::ast::{
@@ -16,34 +7,21 @@ use crate::ast::{
 use crate::error::{EngineError, Result};
 use crate::lexer::{tokenize, Token};
 
-/// Maximum parenthesis nesting in expressions (pathological-input guard).
 const MAX_NESTING_DEPTH: usize = 50;
-/// Maximum items in an `IN (...)` list.
 const MAX_IN_LIST_SIZE: usize = 1000;
 
-/// Keywords that introduce an unsupported join form.
 const JOIN_KEYWORDS: &[&str] = &[
     "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "FULL", "NATURAL",
 ];
 
-/// Parse a SQL string into its statement AST node.
-///
-/// Returns [`EngineError::ParseError`] / [`EngineError::UnsupportedStatement`]
-/// on any construct outside the supported subset, carrying the verbatim
-/// reference message text.
 pub fn parse(sql: &str) -> Result<Stmt> {
     let tokens = tokenize(sql)?;
     Parser::new(tokens).parse()
 }
 
-/// One select-list item: a plain column name, a non-column expression, or the
-/// COUNT(*) sentinel; paired with an optional output alias.
 enum SelectItem {
-    /// A bare column name.
     Column(String),
-    /// A COUNT(*) aggregate item in a grouped list.
     CountStar,
-    /// A COALESCE / literal projection expression.
     Expr(Expr),
 }
 
@@ -62,8 +40,6 @@ impl Parser {
         }
     }
 
-    // -- token navigation ----------------------------------------------------
-
     fn peek(&self) -> &Token {
         &self.tokens[self.pos]
     }
@@ -78,9 +54,6 @@ impl Parser {
         tok
     }
 
-    /// The display value of a token, matching the reference `Token.value`:
-    /// keyword/ident text, the rendered number, the operator string, the raw
-    /// quoted string/blob form, `?`, `:name`, or the punctuation character.
     fn token_value(tok: &Token) -> String {
         match tok {
             Token::Keyword(s) | Token::Ident(s) | Token::Op(s) | Token::Str(s) | Token::Blob(s) => {
@@ -114,9 +87,6 @@ impl Parser {
         Ok(self.advance())
     }
 
-    /// Consume and return the current token's name value; accepts IDENT and
-    /// KEYWORD so reserved words may be used as identifiers where the grammar
-    /// unambiguously expects a name.
     fn expect_name(&mut self) -> Result<String> {
         match self.peek() {
             Token::Ident(_) | Token::Keyword(_) => Ok(Self::token_value(&self.advance())),
@@ -147,7 +117,6 @@ impl Parser {
         matches!(self.peek(), Token::Eof)
     }
 
-    /// True when the current token (KEYWORD or IDENT) matches any of `values`.
     fn at_keyword(&self, values: &[&str]) -> bool {
         match self.peek() {
             Token::Keyword(_) | Token::Ident(_) => {
@@ -161,8 +130,6 @@ impl Parser {
     fn at_punct(&self, value: char) -> bool {
         matches!(self.peek(), Token::Punct(c) if *c == value)
     }
-
-    // -- top-level dispatch --------------------------------------------------
 
     fn parse(&mut self) -> Result<Stmt> {
         if self.at_eof() {
@@ -178,7 +145,7 @@ impl Parser {
         }
 
         if upper == "EXPLAIN" {
-            self.advance(); // EXPLAIN
+            self.advance();
             if self.at_keyword(&["QUERY"]) {
                 self.advance();
                 if self.at_keyword(&["PLAN"]) {
@@ -209,7 +176,6 @@ impl Parser {
             }
         };
 
-        // Reject set operations after a parsed SELECT.
         if self.at_keyword(&["UNION", "INTERSECT", "EXCEPT"]) {
             let kw = self.peek_value_upper();
             return Err(EngineError::parse(format!(
@@ -217,7 +183,6 @@ impl Parser {
             )));
         }
 
-        // Any token left after a fully parsed statement is an unsupported tail.
         if !self.at_eof() {
             return Err(EngineError::parse(format!(
                 "unexpected trailing tokens after statement: '{}' at position {}",
@@ -228,8 +193,6 @@ impl Parser {
 
         Ok(stmt)
     }
-
-    // -- SELECT --------------------------------------------------------------
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
         self.expect("SELECT")?;
@@ -246,7 +209,7 @@ impl Parser {
             self.advance();
             s.columns = vec!["*".to_string()];
         } else if self.at_keyword(&["COUNT"]) && self.count_star_is_sole_select() {
-            self.advance(); // COUNT
+            self.advance();
             self.expect("(")?;
             self.expect("*")?;
             self.expect(")")?;
@@ -351,7 +314,6 @@ impl Parser {
             }
         }
 
-        // FROM <table>
         self.expect("FROM")?;
         match self.peek() {
             Token::Ident(_) | Token::Keyword(_) => {}
@@ -368,7 +330,6 @@ impl Parser {
 
         s.where_clause = self.parse_where()?;
 
-        // Optional GROUP BY <col> [HAVING COUNT(*) <op> <int>].
         if self.at_keyword(&["GROUP"]) {
             self.advance();
             self.expect("BY")?;
@@ -403,7 +364,6 @@ impl Parser {
             ));
         }
 
-        // Optional ORDER BY <col> [ASC|DESC] [, <col> [ASC|DESC]] — up to two keys.
         if self.at_keyword(&["ORDER"]) {
             self.advance();
             self.expect("BY")?;
@@ -438,7 +398,6 @@ impl Parser {
             }
         }
 
-        // Optional LIMIT [OFFSET], integer literal or '?' placeholder.
         if self.at_keyword(&["LIMIT"]) {
             self.advance();
             if matches!(self.peek(), Token::Placeholder) {
@@ -461,14 +420,13 @@ impl Parser {
         Ok(s)
     }
 
-    /// Read one ORDER BY key, returning `(column_name, is_datetime_wrapped)`.
     fn parse_order_by_key(&mut self) -> Result<(String, bool)> {
         if self.at_keyword(&["DATETIME"])
             && self
                 .peek_at(1)
                 .is_some_and(|t| matches!(t, Token::Punct('(')))
         {
-            self.advance(); // DATETIME
+            self.advance();
             self.expect("(")?;
             let col = self.expect_name()?;
             self.expect(")")?;
@@ -478,7 +436,6 @@ impl Parser {
     }
 
     fn parse_select_item(&mut self) -> Result<(SelectItem, Option<String>)> {
-        // COUNT(*) aggregate item inside a grouped select list.
         if self.at_keyword(&["COUNT"]) && self.peek_next_is_open_paren() {
             self.advance();
             self.expect("(")?;
@@ -488,7 +445,6 @@ impl Parser {
             return Ok((SelectItem::CountStar, alias));
         }
 
-        // COALESCE(<expr>, <fallback>) projection.
         if self.at_keyword(&["COALESCE"]) && self.peek_next_is_open_paren() {
             self.advance();
             self.expect("(")?;
@@ -508,7 +464,6 @@ impl Parser {
             return Ok((SelectItem::Expr(Expr::Coalesce(args)), alias));
         }
 
-        // Scalar literal in the select list.
         if matches!(
             self.peek(),
             Token::Integer(_)
@@ -529,12 +484,7 @@ impl Parser {
             return Ok((SelectItem::Expr(lit), alias));
         }
 
-        // Plain column name.
         let name = self.expect_name()?;
-        // Dotted `table.col` (single-table, no JOIN — qualifier is unambiguous).
-        // Un-aliased, it must synthesize a default output name (sqlite: the
-        // unqualified tail "a") or it hits the "requires an output name" reject
-        // below.
         if self.at_punct('.') {
             self.advance();
             let col = self.expect_name()?;
@@ -542,7 +492,6 @@ impl Parser {
             let out = alias.unwrap_or_else(|| col.clone());
             return Ok((SelectItem::Expr(Expr::Column(format!("{name}.{col}"))), Some(out)));
         }
-        // Reject a function-call '(' after a non-COALESCE identifier.
         if self.at_punct('(') {
             self.advance();
             let mut depth = 1;
@@ -573,7 +522,6 @@ impl Parser {
             .is_some_and(|t| matches!(t, Token::Punct('(')))
     }
 
-    /// True when COUNT(*) at the current position is the sole select item.
     fn count_star_is_sole_select(&self) -> bool {
         let p = self.pos;
         let toks = &self.tokens;
@@ -604,7 +552,6 @@ impl Parser {
         true
     }
 
-    /// Consume an `AS <name>` (or a bare alias) after a select item.
     fn parse_optional_alias(&mut self) -> Result<Option<String>> {
         if self.at_keyword(&["AS"]) {
             self.advance();
@@ -616,8 +563,6 @@ impl Parser {
         }
         Ok(None)
     }
-
-    // -- INSERT --------------------------------------------------------------
 
     fn parse_insert(&mut self) -> Result<InsertStmt> {
         self.expect("INSERT")?;
@@ -692,8 +637,6 @@ impl Parser {
         Ok(i)
     }
 
-    // -- UPDATE / DELETE -----------------------------------------------------
-
     fn parse_update(&mut self) -> Result<UpdateStmt> {
         self.expect("UPDATE")?;
         let table = self.expect_name()?;
@@ -717,8 +660,6 @@ impl Parser {
             where_clause,
         })
     }
-
-    // -- DDL / PRAGMA --------------------------------------------------------
 
     fn parse_ddl(&mut self) -> DdlStmt {
         let first = self.peek_value_upper();
@@ -765,8 +706,6 @@ impl Parser {
         }
     }
 
-    // -- SET clause ----------------------------------------------------------
-
     fn parse_set_clauses(&mut self, allow_excluded: bool) -> Result<Vec<(String, Expr)>> {
         let mut clauses = Vec::new();
         let col = self.expect_name()?;
@@ -787,15 +726,13 @@ impl Parser {
         if allow_excluded
             && matches!(self.peek(), Token::Keyword(k) if k.eq_ignore_ascii_case("EXCLUDED"))
         {
-            self.advance(); // EXCLUDED
+            self.advance();
             self.expect(".")?;
             let col = self.expect_name()?;
             return Ok(Expr::Excluded(col));
         }
         self.parse_primary()
     }
-
-    // -- WHERE / expression grammar ------------------------------------------
 
     fn parse_where(&mut self) -> Result<Option<Expr>> {
         if !self.at_keyword(&["WHERE"]) {
@@ -858,7 +795,6 @@ impl Parser {
             ));
         }
 
-        // IS [NOT] NULL
         if self.at_keyword(&["IS"]) {
             self.advance();
             let mut negated = false;
@@ -873,7 +809,6 @@ impl Parser {
             });
         }
 
-        // IN (...)
         if self.at_keyword(&["IN"]) {
             self.advance();
             self.expect("(")?;
@@ -891,14 +826,13 @@ impl Parser {
             });
         }
 
-        // NOT IN (...)
         if self.at_keyword(&["NOT"])
             && self
                 .peek_at(1)
                 .is_some_and(|t| Self::token_value(t).eq_ignore_ascii_case("IN"))
         {
-            self.advance(); // NOT
-            self.advance(); // IN
+            self.advance();
+            self.advance();
             self.expect("(")?;
             if self.at_keyword(&["SELECT"]) {
                 return Err(EngineError::parse(
@@ -917,7 +851,6 @@ impl Parser {
             });
         }
 
-        // LIKE
         if self.at_keyword(&["LIKE"]) {
             self.advance();
             let right = self.parse_primary()?;
@@ -928,14 +861,13 @@ impl Parser {
             });
         }
 
-        // NOT LIKE
         if self.at_keyword(&["NOT"])
             && self
                 .peek_at(1)
                 .is_some_and(|t| Self::token_value(t).eq_ignore_ascii_case("LIKE"))
         {
-            self.advance(); // NOT
-            self.advance(); // LIKE
+            self.advance();
+            self.advance();
             let right = self.parse_primary()?;
             return Ok(Expr::BinOp {
                 op: "NOT LIKE".to_string(),
@@ -944,7 +876,6 @@ impl Parser {
             });
         }
 
-        // Binary comparison operator
         if let Token::Op(op) = self.peek() {
             let op = op.clone();
             self.advance();
@@ -980,7 +911,6 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
-        // Parenthesised expression.
         if self.at_punct('(') {
             self.advance();
             self.depth += 1;
@@ -1001,20 +931,17 @@ impl Parser {
             return Ok(expr);
         }
 
-        // Placeholder.
         if matches!(self.peek(), Token::Placeholder) {
             self.advance();
             return Ok(Expr::Placeholder);
         }
 
-        // Named placeholder.
         if let Token::NamedParam(name) = self.peek() {
             let name = name.clone();
             self.advance();
             return Ok(Expr::NamedParam(name));
         }
 
-        // String literal — strip the surrounding quotes.
         if let Token::Str(raw) = self.peek() {
             let raw = raw.clone();
             self.advance();
@@ -1022,7 +949,6 @@ impl Parser {
             return Ok(Expr::Literal(Value::Text(body)));
         }
 
-        // Hex-BLOB literal: x'<hex>' -> bytes.
         if let Token::Blob(raw) = self.peek() {
             let raw = raw.clone();
             self.advance();
@@ -1031,21 +957,18 @@ impl Parser {
             return Ok(Expr::Literal(Value::Blob(bytes)));
         }
 
-        // Integer literal.
         if let Token::Integer(v) = self.peek() {
             let v = *v;
             self.advance();
             return Ok(Expr::Literal(Value::Int(v)));
         }
 
-        // Real literal.
         if let Token::Real(f) = self.peek() {
             let f = *f;
             self.advance();
             return Ok(Expr::Literal(Value::Float(f)));
         }
 
-        // Keyword literals.
         if let Token::Keyword(k) = self.peek() {
             match k.to_ascii_uppercase().as_str() {
                 "NULL" => {
@@ -1064,9 +987,8 @@ impl Parser {
             }
         }
 
-        // COALESCE(<expr>, <fallback>).
         if self.matches_call("COALESCE") {
-            self.advance(); // COALESCE
+            self.advance();
             self.expect("(")?;
             let mut args = vec![self.parse_primary()?];
             while self.at_punct(',') {
@@ -1083,9 +1005,8 @@ impl Parser {
             return Ok(Expr::Coalesce(args));
         }
 
-        // datetime(<expr>).
         if self.matches_call("DATETIME") {
-            self.advance(); // DATETIME
+            self.advance();
             self.depth += 1;
             if self.depth > MAX_NESTING_DEPTH {
                 return Err(EngineError::parse(format!(
@@ -1112,14 +1033,12 @@ impl Parser {
             });
         }
 
-        // EXCLUDED in expression context is invalid.
         if matches!(self.peek(), Token::Keyword(k) if k.eq_ignore_ascii_case("EXCLUDED")) {
             return Err(EngineError::parse(
                 "unexpected keyword EXCLUDED in expression context",
             ));
         }
 
-        // Identifier — column reference, possibly dotted.
         if matches!(self.peek(), Token::Ident(_) | Token::Keyword(_)) {
             let name = Self::token_value(&self.advance());
             if self.at_punct('.') {
@@ -1141,8 +1060,6 @@ impl Parser {
         )))
     }
 
-    /// True when the current token is `name` (IDENT or KEYWORD) immediately
-    /// followed by an opening parenthesis — a call form.
     fn matches_call(&self, name: &str) -> bool {
         matches!(self.peek(), Token::Ident(_) | Token::Keyword(_))
             && self.peek_value_upper() == name
@@ -1160,7 +1077,6 @@ impl Parser {
     }
 }
 
-/// The display name of a token's kind, for error messages.
 fn token_kind_name(tok: &Token) -> &'static str {
     match tok {
         Token::Keyword(_) => "KEYWORD",
@@ -1177,8 +1093,6 @@ fn token_kind_name(tok: &Token) -> &'static str {
     }
 }
 
-/// Strip a single pair of surrounding single quotes, matching the reference's
-/// `raw[1:-1]` (no doubled-quote unescaping — the lexer never produces one).
 fn strip_outer_quotes(raw: &str) -> String {
     if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
         raw[1..raw.len() - 1].to_string()
@@ -1187,8 +1101,6 @@ fn strip_outer_quotes(raw: &str) -> String {
     }
 }
 
-/// The output column name for an unaliased literal projection (sqlite3 parity:
-/// `SELECT 1` -> column "1"; `SELECT NULL` -> column "NULL").
 fn literal_output_name(v: &Value) -> String {
     match v {
         Value::Null => "NULL".to_string(),
@@ -1199,8 +1111,6 @@ fn literal_output_name(v: &Value) -> String {
     }
 }
 
-/// Decode a hex string to bytes; an odd-length or non-hex body fails loud,
-/// matching the reference's `bytes.fromhex` ValueError.
 fn decode_hex(hex: &str) -> Result<Vec<u8>> {
     if hex.len() % 2 != 0 {
         return Err(EngineError::parse(format!(

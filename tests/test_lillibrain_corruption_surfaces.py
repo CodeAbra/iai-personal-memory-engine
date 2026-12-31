@@ -1,13 +1,3 @@
-"""On-disk page corruption must surface as a distinct, non-swallowable error.
-
-The record store raises a bare ``sqlite3.DatabaseError`` for a checksum
-mismatch, never the ``sqlite3.OperationalError`` that a routine
-``except OperationalError`` around a query would swallow. Corrupting a stored
-payload byte breaks the leaf page's CRC, and reading it back must fail loud with
-the corruption-class exception so a caller can quarantine rather than silently
-degrade.
-"""
-
 from __future__ import annotations
 
 import errno
@@ -36,8 +26,6 @@ def test_page_corruption_surfaces_as_databaseerror_not_operationalerror(tmp_path
     del store
     gc.collect()
 
-    # The record layer stores the value verbatim, so the marker is findable on
-    # disk. Flipping a byte inside it breaks the leaf page's checksum.
     with open(path, "rb") as fh:
         data = bytearray(fh.read())
     idx = data.find(marker)
@@ -50,18 +38,11 @@ def test_page_corruption_surfaces_as_databaseerror_not_operationalerror(tmp_path
     with pytest.raises(errors.DatabaseError) as exc_info:
         reopened.get(root, 1)
 
-    # The load-bearing distinction: OperationalError is a DatabaseError subclass
-    # that recall handlers routinely catch; corruption must NOT be one, so it
-    # escapes that handler and reaches a corruption-aware path.
     assert not isinstance(exc_info.value, sqlite3.OperationalError), (
         "storage corruption must surface as a bare sqlite3.DatabaseError, not "
         "the swallowable sqlite3.OperationalError"
     )
 
-
-# ---------------------------------------------------------------------------
-# id-index build fails loud on an undecodable row (both drivers, parity)
-# ---------------------------------------------------------------------------
 
 _IDX_DDL = (
     "CREATE TABLE records ("
@@ -70,8 +51,6 @@ _IDX_DDL = (
 _IDX_INSERT = (
     "INSERT INTO records (vec_label, id, tier, payload) VALUES (?, ?, ?, ?)"
 )
-# header_size=2 varint, then serial type 10 (reserved) — decode_record raises
-# ValueError("unknown serial_type 10") on this payload.
 _UNDECODABLE_PAYLOAD = b"\x02\x0a"
 
 
@@ -93,15 +72,10 @@ def _plant_undecodable_cell(conn):
     conn._pager.begin_write()
     BtreeCursor(conn._pager, root_page).insert(999999, _UNDECODABLE_PAYLOAD)
     conn._pager.commit()
-    # Force the next point-lookup to rebuild the id-index from the corrupt tree.
     conn._id_row_cache.pop("records", None)
 
 
 def test_python_driver_id_index_fail_loud_on_undecodable_row(tmp_path):
-    """The pure-Python reference driver no longer silently drops an undecodable
-    id-index row: one bad row fails the whole build, so a point-lookup UPDATE on
-    a valid id raises instead of silently returning an empty result."""
-    # Control: a healthy id-index build lets the point-lookup UPDATE succeed.
     ctrl = _seed_python_records(tmp_path / "control.db")
     ctrl._id_row_cache.pop("records", None)
     ctrl.execute("UPDATE records SET tier = ? WHERE id = ?", ["x", "rec-002"])
@@ -113,18 +87,13 @@ def test_python_driver_id_index_fail_loud_on_undecodable_row(tmp_path):
 
 
 def test_native_and_python_id_index_fail_loud_parity(tmp_path):
-    """Both drivers fail loud on a corrupt id-index row: the Python driver on a
-    planted undecodable payload, the native engine on byte-flipped bytes — so a
-    differential test can never mistake a silent Python drop for engine parity."""
     from iai_mcp_native import engine
 
-    # Pure-Python reference driver: planted undecodable id-index row raises.
     conn = _seed_python_records(tmp_path / "py.db")
     _plant_undecodable_cell(conn)
     with pytest.raises(Exception):
         conn.execute("UPDATE records SET tier = ? WHERE id = ?", ["x", "rec-002"])
 
-    # Native engine: a byte-corrupted id-index row raises the same fail-loud way.
     path = str(tmp_path / "native.db")
     ndb = engine.Connection.open(path, 384)
     ndb.execute(_IDX_DDL, [])
@@ -150,20 +119,13 @@ def test_native_and_python_id_index_fail_loud_parity(tmp_path):
         reopened.execute("UPDATE records SET tier = ? WHERE id = ?", ["x", "rec-002"])
 
 
-# ---------------------------------------------------------------------------
-# WAL recovery open-failure becomes observable
-# ---------------------------------------------------------------------------
-
-
 def test_wal_recovery_open_fail_is_logged(tmp_path, caplog, monkeypatch):
-    """When an existing WAL sidecar cannot be opened during recovery the call
-    returns without crashing, but the un-replayed committed frames are logged."""
     from iai_mcp.lillibrain import wal as wal_mod
 
     db_path = tmp_path / "main.db"
     db_path.write_bytes(b"")
     wal_path = tmp_path / "main.db-wal"
-    wal_path.write_bytes(b"\x00" * 64)  # sidecar exists so os.open is reached
+    wal_path.write_bytes(b"\x00" * 64)
 
     real_open = os.open
 
@@ -174,7 +136,7 @@ def test_wal_recovery_open_fail_is_logged(tmp_path, caplog, monkeypatch):
 
     monkeypatch.setattr(wal_mod.os, "open", _selective_open)
     caplog.set_level(logging.WARNING, logger="iai_mcp.lillibrain.wal")
-    wal_mod.recover_wal_on_open(str(db_path), str(wal_path), 4096)  # must not raise
+    wal_mod.recover_wal_on_open(str(db_path), str(wal_path), 4096)
 
     hits = [
         r
@@ -187,15 +149,7 @@ def test_wal_recovery_open_fail_is_logged(tmp_path, caplog, monkeypatch):
     assert hits, "a failed WAL sidecar open must be logged"
 
 
-# ---------------------------------------------------------------------------
-# Unreadable rollback journal — observable, with an ENOENT split
-# ---------------------------------------------------------------------------
-
-
 def test_rollback_journal_unreadable_is_logged(tmp_path, caplog, monkeypatch):
-    """A present-but-unreadable rollback journal is logged (the interrupted
-    transaction is NOT rolled back) and left in place; a spurious ENOENT takes
-    the silent treat-as-absent branch."""
     import pathlib
 
     from iai_mcp.lillibrain import pager as pager_mod
@@ -203,14 +157,13 @@ def test_rollback_journal_unreadable_is_logged(tmp_path, caplog, monkeypatch):
 
     pgr, _catalog, _root_map = _open_lilli_db(tmp_path / "engine.db")
     journal_path = pgr._journal_path()
-    journal_path.write_bytes(b"\x00" * 64)  # present journal
+    journal_path.write_bytes(b"\x00" * 64)
 
-    # Force the rollback-journal branch: report a non-WAL write-version byte.
     real_pread = os.pread
 
     def _pread(fd, size, offset):
         if size == 1 and offset == pager_mod.HDR_WRITE_VERSION_OFFSET:
-            return b"\x01"  # rollback-journal mode
+            return b"\x01"
         return real_pread(fd, size, offset)
 
     monkeypatch.setattr(pager_mod.os, "pread", _pread)
@@ -224,7 +177,7 @@ def test_rollback_journal_unreadable_is_logged(tmp_path, caplog, monkeypatch):
 
     monkeypatch.setattr(pathlib.Path, "read_bytes", _read_bytes_eacces)
     caplog.set_level(logging.WARNING, logger="iai_mcp.lillibrain.pager")
-    pgr._recover_if_needed()  # must not raise
+    pgr._recover_if_needed()
 
     hits = [
         r
@@ -237,7 +190,6 @@ def test_rollback_journal_unreadable_is_logged(tmp_path, caplog, monkeypatch):
     assert hits, "a present-but-unreadable rollback journal must be logged"
     assert journal_path.exists(), "the journal must not be unlinked on a read error"
 
-    # A spurious ENOENT (vanished between exists() and read) is silent.
     caplog.clear()
 
     def _read_bytes_enoent(self):

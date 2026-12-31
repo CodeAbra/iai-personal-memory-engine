@@ -1,9 +1,3 @@
-"""Structural + behavioral proof that the Signal-B tool-sequence miner never
-rewrites a record's verbatim surface. The module legitimately READS
-literal_surface (it is the loader) -- what must never happen is a WRITE back
-onto it. An AST walk targeting assignment nodes, not a text grep, so line
-numbers and surrounding prose can drift freely."""
-
 from __future__ import annotations
 
 import ast
@@ -58,11 +52,8 @@ def test_guard_fires_on_decoy():
     assert hits != [], (
         "the guard must fire on a decoy that assigns onto "
         "record.literal_surface -- an empty hit list here means the scan "
-        "has no teeth"
+        "catches nothing"
     )
-
-
-# --- behavioral: byte-identity across a full step_proc_mine run ------------
 
 
 def _fresh_store(tmp_path: Path) -> "tuple[MemoryStore, Path]":

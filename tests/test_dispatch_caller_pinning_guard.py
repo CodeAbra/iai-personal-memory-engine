@@ -1,10 +1,3 @@
-"""Default-lane static guard: every core.dispatch branch is either sent by
-a real client surface or carries an explicit, rot-guarded list entry. This
-is the static inverse of the ``--live`` reachability sweep -- it parses
-source only, never imports ``iai_mcp.core``, and runs in the normal
-sequential gate.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -17,10 +10,6 @@ from _live_harness import (
 
 CORE = Path(__file__).resolve().parent.parent / "src" / "iai_mcp" / "core" / "__init__.py"
 
-# Methods dispatched only from an internal path (sleep pipeline, control
-# plane) and never expected from any client surface, each individually
-# justified here. Empty today -- nothing is legitimately internal-only at
-# the dispatch-method layer.
 JUSTIFIED_INTERNAL: "frozenset[str]" = frozenset()
 
 

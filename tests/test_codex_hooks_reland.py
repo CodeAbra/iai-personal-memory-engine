@@ -1,8 +1,3 @@
-"""Regression tests for the three narrow Codex installer fixes: renderer
-companion deploy, element-wise foreign-hook preservation on uninstall, and
-registration-only status wording. Kept in a separate file so the existing
-tests/test_codex_hooks.py fence stays byte-unmodified.
-"""
 from __future__ import annotations
 
 import json
@@ -49,8 +44,6 @@ class TestForeignHookSurvival:
 
         data = json.loads((codex_home / "hooks.json").read_text())
         own_cmd = data["hooks"]["Stop"][0]["hooks"][0]["command"]
-        # Simulate another tool co-locating its own command in the SAME
-        # hooks array entry as ours, rather than as a separate array entry.
         data["hooks"]["Stop"][0]["hooks"].append(
             {"type": "command", "command": "echo foreign-in-same-entry"}
         )
@@ -72,9 +65,6 @@ class TestForeignHookSurvival:
         assert "Stop" not in data2["hooks"]
 
     def test_uninstall_drops_matcher_carrying_entry_when_all_own(self, codex_home):
-        # SessionStart wiring carries a matcher alongside our own hook and
-        # nothing else -- the whole entry (matcher included) must go, not
-        # linger as a dangling {"hooks": [], "matcher": "..."}.
         install_codex_hooks()
         data = json.loads((codex_home / "hooks.json").read_text())
         session_start = data["hooks"]["SessionStart"]
@@ -87,8 +77,6 @@ class TestForeignHookSurvival:
         assert "SessionStart" not in data2["hooks"]
 
     def test_uninstall_preserves_matcher_entry_with_foreign_hook(self, codex_home):
-        # Same matcher-carrying entry, but a foreign hook shares it -- the
-        # entry (and its matcher) must survive with only our hook removed.
         install_codex_hooks()
         data = json.loads((codex_home / "hooks.json").read_text())
         entry = data["hooks"]["SessionStart"][0]

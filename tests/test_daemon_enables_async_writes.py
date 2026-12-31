@@ -1,24 +1,3 @@
-"""Coverage for FIX D (async reconsolidation half): the daemon boot must call
-``store.enable_async_writes()`` so that ``queue_reinforce`` (the per-hit
-reconsolidation-on-retrieval write) is deferred onto the background
-write-behind queue instead of running synchronously on the recall response
-thread, and must call ``store.disable_async_writes()`` on shutdown so the
-queue drains cleanly.
-
-Two groups, mirroring the 177-05 / boot-backpressure-gate test idiom for a
-large async closure (``daemon.main()``) with no direct construction seam:
-
-1. behavioral -- construct a MemoryStore directly, call the exact
-   ``enable_async_writes()`` path the daemon calls, and prove
-   ``queue_reinforce`` enqueues (spy on ``reinforce_record`` to prove it is
-   NOT called synchronously on the calling thread once the queue is live),
-   plus the kill-switch and fail-safe arms.
-2. wiring pins -- source-level assertions that ``daemon/__init__.py`` contains
-   the boot enable call (guarded by the kill-switch) and the shutdown disable
-   call, placed at the correct seams.
-
-Every store here lives under ``tmp_path`` -- never a real or prod store.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -61,11 +40,6 @@ def _make_record(text: str = "hello world") -> MemoryRecord:
     )
 
 
-# ---------------------------------------------------------------------------
-# Group 1: behavioral -- the exact enable_async_writes() path the daemon calls
-# ---------------------------------------------------------------------------
-
-
 class TestEnableAsyncWritesBehavioral:
     def test_enable_async_writes_makes_queue_live(self, tmp_path: Path) -> None:
         store = MemoryStore(path=tmp_path)
@@ -101,16 +75,12 @@ class TestEnableAsyncWritesBehavioral:
 
         asyncio.run(run())
         try:
-            # queue_reinforce must return immediately (enqueue), never call
-            # reinforce_record synchronously on the calling thread.
             store.queue_reinforce([rec.id])
             assert sync_calls == [], (
                 "queue_reinforce called reinforce_record synchronously on "
                 "the calling thread while the reinforce queue was live -- "
                 "reconsolidation must be deferred to the background thread"
             )
-            # Give the background worker a bounded window to drain, then
-            # confirm the reinforcement genuinely happened (not dropped).
             store._reinforce_queue.flush(timeout=2.0)
             assert len(sync_calls) == 1, (
                 "the background reinforce worker never called "
@@ -135,7 +105,6 @@ class TestEnableAsyncWritesBehavioral:
 
         monkeypatch.setattr(store, "reinforce_record", _spy_reinforce)
 
-        # No enable_async_writes() called -- queue is absent.
         assert store._reinforce_queue is None
         store.queue_reinforce([rec.id])
         assert len(sync_calls) == 1, (
@@ -167,7 +136,6 @@ class TestEnableAsyncWritesBehavioral:
         self, tmp_path: Path,
     ) -> None:
         store = MemoryStore(path=tmp_path)
-        # Must not raise when the queue was never enabled.
         asyncio.run(store.disable_async_writes())
         assert store._write_queue is None
 
@@ -185,11 +153,6 @@ class TestEnableAsyncWritesBehavioral:
 
         asyncio.run(run())
         asyncio.run(store.disable_async_writes())
-
-
-# ---------------------------------------------------------------------------
-# Group 2: wiring pins -- source-level assertions on daemon/__init__.py
-# ---------------------------------------------------------------------------
 
 
 class TestDaemonBootWiring:
@@ -222,9 +185,6 @@ class TestDaemonBootWiring:
 
         src = inspect.getsource(_daemon_module)
         enable_idx = src.index("await store.enable_async_writes()")
-        # The enable call must be wrapped in a try/except so a failure to
-        # start the queue never fails boot -- find the try: immediately
-        # preceding it and the except: immediately following it.
         segment = src[max(0, enable_idx - 200):enable_idx + 300]
         assert "try:" in segment
         assert "except Exception" in segment
@@ -290,15 +250,12 @@ class TestDaemonBootWiring:
         )
 
     def test_queue_reinforce_and_boot_preload_unchanged(self) -> None:
-        # This plan must not touch queue_reinforce's routing logic or the
-        # boot preload / L3 gate -- both already exist and route correctly
-        # once the queue is live.
         from iai_mcp import daemon as _daemon_module
         from iai_mcp.store import _store as _store_module
 
         daemon_src = inspect.getsource(_daemon_module)
         assert "background_store_work(" in daemon_src, (
-            "the boot preload L3 gate must remain untouched"
+            "the boot preload must run as background store work"
         )
 
         store_src = inspect.getsource(_store_module)

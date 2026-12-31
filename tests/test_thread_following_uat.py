@@ -1,10 +1,3 @@
-"""End-to-end witness for thread-following recall: a later turn's cue must
-surface an earlier turn's fact byte-for-byte, dispatched through the same
-production entry point (``core.dispatch``) the daemon serves recall through.
-
-Uses a small committed synthetic fixture (alice-only) so the witness is
-portable and never depends on a local, never-committed labelled corpus.
-"""
 from __future__ import annotations
 
 import json
@@ -74,8 +67,6 @@ def test_thread_following_recalls_turn_one_verbatim(tmp_path):
     hits = response.get("hits", [])
     assert hits, f"expected non-empty hits for cue {final_cue!r}, got {response!r}"
 
-    # Verbatim = exact string compare against a hit's stored payload, not a
-    # fuzzy substring-in-hits proxy -- this is what proves lossless recall.
     surfaces = [h.get("literal_surface") for h in hits]
     assert turn_one_text in surfaces, (
         f"turn-1 fact {turn_one_text!r} did not surface verbatim in recall "

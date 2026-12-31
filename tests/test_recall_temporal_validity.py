@@ -101,7 +101,7 @@ def test_valid_from_set_from_created_at(fresh_store, monkeypatch):
     fresh_store.insert(rec)
 
     from iai_mcp import retrieve
-    from iai_mcp.embed import embedder_for_store  # noqa: F401  — patched above
+    from iai_mcp.embed import embedder_for_store  # noqa: F401
     from iai_mcp.pipeline import recall_for_response
 
     graph, assignment, rc = retrieve.build_runtime_graph(fresh_store)

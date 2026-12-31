@@ -1,22 +1,5 @@
 from __future__ import annotations
 
-# Historical context for this file:
-#   It originally pinned the contract of a per-store AESGCM cache that the
-#   store-level decrypt wrapper used to amortize cipher construction across
-#   read loops. The codec/zstd-envelope refactor collapsed that wrapper into a
-#   3-line delegate onto the canonical crypto.decrypt_field primitive, which
-#   constructs its own AEAD context per call. The cache + its invalidate hook
-#   are gone by design (single chokepoint > micro-cache).
-#
-# Per-test disposition under the new contract:
-#   - The "uses cached AESGCM" assertion is gone (cache deleted); rewritten to
-#     prove the delegate routes through crypto.decrypt_field instead.
-#   - "is actually cached" / "invalidate clears" — quarantined; assert on
-#     symbols that no longer exist.
-#   - "byte-identical output" / "unique per-record nonce" — kept; durable
-#     round-trip invariants independent of caching.
-#   - "skips cache for plaintext passthrough" — rewritten as a plaintext
-#     short-circuit guard (is_encrypted() must fire before any decrypt call).
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,11 +60,6 @@ def store(tmp_path: Path) -> MemoryStore:
 def test_decrypt_for_record_delegates_to_crypto_primitive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Store-level decrypt MUST route through the canonical crypto primitive
-    so the codec rules (envelope routing, fail-loud on corruption) apply
-    uniformly. The cache that used to short-circuit this path is gone; the
-    delegate now constructs the AEAD context inside crypto.decrypt_field per
-    call. The durable contract is that the delegate fires."""
     from iai_mcp import crypto as crypto_mod
     from iai_mcp.store import _store as store_mod
 
@@ -110,8 +88,6 @@ def test_decrypt_for_record_delegates_to_crypto_primitive(
 def test_decrypt_for_record_output_byte_identical(
     store: MemoryStore,
 ) -> None:
-    """Round-trip byte-identity is the lossless-recall invariant; the codec
-    must not lose a single byte on any path."""
     verbatim = "ハロー世界 — ground truth literal"
     rec = _make(text=verbatim)
     store.insert(rec)
@@ -125,24 +101,17 @@ def test_decrypt_for_record_output_byte_identical(
     assert via_get.literal_surface == verbatim
 
 def test_cached_aesgcm_property_removed(store: MemoryStore) -> None:
-    """The per-store AESGCM cache and its invalidate hook were removed when
-    the decrypt wrapper collapsed to a delegate. This test pins their absence
-    so the cache cannot drift back in without the contract change being made
-    explicit again."""
     assert not hasattr(store, "_cached_aesgcm"), (
         "_cached_aesgcm property reappeared on MemoryStore — codec route "
         "would silently skip the canonical primitive"
     )
     assert not hasattr(store, "_invalidate_aesgcm_cache"), (
-        "_invalidate_aesgcm_cache helper reappeared on MemoryStore — its "
-        "only previous caller (cmd_crypto_rotate) was updated to drop the "
-        "explicit invalidation, since key rotation now propagates through "
-        "store._crypto_key reassignment"
+        "_invalidate_aesgcm_cache helper reappeared on MemoryStore — key "
+        "rotation propagates through store._crypto_key reassignment and "
+        "needs no explicit invalidation"
     )
 
 def test_decrypt_handles_unique_per_record_nonce(store: MemoryStore) -> None:
-    """Each insert picks a fresh nonce; multiple records with identical
-    plaintext must still round-trip independently."""
     duplicate = "duplicate"
     recs = [_make(text=duplicate) for _ in range(3)]
     for r in recs:
@@ -156,10 +125,6 @@ def test_decrypt_handles_unique_per_record_nonce(store: MemoryStore) -> None:
 def test_decrypt_for_record_short_circuits_for_plaintext_passthrough(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The is_encrypted() short-circuit must fire BEFORE the delegate calls
-    into the primitive; plaintext values cost nothing on the read path. We
-    pin this by spying on crypto.decrypt_field and asserting it never gets
-    invoked when the input lacks the ciphertext prefix."""
     from iai_mcp import crypto as crypto_mod
     from iai_mcp.store import _store as store_mod
 

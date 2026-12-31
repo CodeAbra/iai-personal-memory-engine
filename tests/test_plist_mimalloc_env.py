@@ -1,9 +1,3 @@
-"""Both LaunchAgent surfaces must carry the mimalloc page-decommit env vars.
-
-There are two render targets — the editable-install template and the packaged
-operator plist. Editing only one ships a silent regression for the other
-install path, so this asserts the three keys land in BOTH after rendering.
-"""
 from __future__ import annotations
 
 import platform

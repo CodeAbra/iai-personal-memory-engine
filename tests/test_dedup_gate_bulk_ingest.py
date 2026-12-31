@@ -1,20 +1,3 @@
-"""RED test for sequential bulk-like stream dedup.
-
-No separate bulk-ingest API exists in the tree — no ``bulk_ingest``/
-``direct_teach``/``textbook`` symbol anywhere in ``src/``. A future bulk-ingest
-loop calling ``store.insert()`` sequentially per item already gets intra-batch
-dedup for free, because ``insert()`` is the sole write choke point and the
-write-time pattern-separation gate queries the CURRENT corpus (including
-everything already committed earlier in the same loop) on every call. This
-test exercises that property directly, with NO new bulk-insert code path — a
-plain Python ``for`` loop over ``store.insert()``.
-
-RED today where the stream is large enough that a near-dupe is pushed outside
-the ANN top-k window by closer distractors (mirrors
-test_dedup_gate_eval_set.py's ANN-total-miss mechanism) — the write-time
-gate's near-dup branch has no exact-confirm stage yet.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -25,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from _dedup_eval_fixture import (  # noqa: E402 — test helper; sys.path manipulated above
+from _dedup_eval_fixture import (  # noqa: E402
     EMBED_DIM,
     _make_embedding_at_cosine,
     _reference_embedding,
@@ -84,8 +67,6 @@ def _reset_patsep_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("IAI_MCP_EMBED_DIM", str(EMBED_DIM))
     monkeypatch.delenv("IAI_MCP_EMBED_MODEL", raising=False)
-    # MANDATORY: dry-run defaults True under pytest; the SKIP row-count effect
-    # is invisible otherwise.
     monkeypatch.setenv("IAI_MCP_PATSEP_DRY_RUN", "false")
 
 
@@ -99,20 +80,10 @@ def _make_store(tmp_path: Path) -> MemoryStore:
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_small_stream_collapses_near_dupes_retains_distinct(driver, tmp_path, monkeypatch):
-    """A small mixed near-dup/distinct stream, inserted sequentially via the
-    sole write entry point (store.insert()), collapses near-dupes to one row
-    each while every distinct item keeps its own row.
-
-    Small enough that the ANN top-k prefilter alone suffices (no distractor
-    contention) — a regression guard, may already pass today.
-    """
     _select_driver(driver, monkeypatch)
     store = _make_store(tmp_path)
     try:
-        # Three independent "paragraph groups", one axis pair each so they
-        # never cross-contaminate cosine similarity with each other.
         stream = [
-            # group 0: two near-dup paragraphs (cos 0.99) + one genuinely distinct
             _make_record(
                 embedding=_reference_embedding(axis_index=0, embed_dim=EMBED_DIM),
                 literal_surface="the exact-cosine authority is a resident float32 matrix",
@@ -121,12 +92,10 @@ def test_small_stream_collapses_near_dupes_retains_distinct(driver, tmp_path, mo
                 embedding=_make_embedding_at_cosine(0.99, axis_index=0, embed_dim=EMBED_DIM),
                 literal_surface="the exact-cosine authority is a resident float32 matrix, restated",
             ),
-            # group 1: a genuinely distinct paragraph
             _make_record(
                 embedding=_reference_embedding(axis_index=2, embed_dim=EMBED_DIM),
-                literal_surface="never touch time machine on this machine",
+                literal_surface="the lighthouse lamp turns twice a minute",
             ),
-            # group 2: two more near-dups (cos 0.97) + a distinct
             _make_record(
                 embedding=_reference_embedding(axis_index=4, embed_dim=EMBED_DIM),
                 literal_surface="the sensory tier formalizes the existing live jsonl mechanism",
@@ -145,9 +114,6 @@ def test_small_stream_collapses_near_dupes_retains_distinct(driver, tmp_path, mo
 
         tbl = store.db.open_table(RECORDS_TABLE)
         row_count = tbl.count_rows()
-        # 4 independent groups (g0's anchor, g1's standalone distinct, g2's
-        # anchor, g3's standalone distinct) each survive as exactly 1 row;
-        # g0's and g2's near-dup companions collapse into their group anchor.
         expected = 4
         assert row_count == expected, (
             f"[driver={driver}] sequential stream must collapse near-dupes to 1 "
@@ -160,16 +126,6 @@ def test_small_stream_collapses_near_dupes_retains_distinct(driver, tmp_path, mo
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_bulk_stream_ann_window_miss_still_collapses_via_exact_confirm(driver, tmp_path, monkeypatch):
-    """A near-dupe pushed outside the ANN top-k window by closer distractors
-    (a realistic bulk-ingest / direct-teaching failure mode: many similar
-    chunks from the same source topic) still collapses via the exact-confirm
-    stage, because exact_top_k scans the WHOLE corpus, not just the ANN's
-    approximate top-k.
-
-    RED today: the write-time gate's near-dup branch has no exact-confirm
-    stage; a true near-dup outside the ANN top-cfg.top_k window is not
-    caught.
-    """
     _select_driver(driver, monkeypatch)
     store = _make_store(tmp_path)
     try:

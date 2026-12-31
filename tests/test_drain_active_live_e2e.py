@@ -55,7 +55,7 @@ def _write_live_file(
 def test_drain_active_live_nonce_surfaces(iai_home):
     from iai_mcp.capture import drain_active_live_captures
 
-    B_SESSION = "7173b585-291f-43e4-96b7-80f3a45e9e14"
+    B_SESSION = "bbbbcccc-dddd-eeee-ffff-000000000000"
     NONCE = "e7k9p cross-session ambient nonce live drain e2e"
     A_SESSION = "aaaabbbb-cccc-dddd-eeee-ffffffffffff"
 
@@ -186,13 +186,6 @@ def test_drain_active_idempotent_with_offset(iai_home):
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_drain_active_live_promotion_both_drivers(driver, iai_home, monkeypatch):
-    """The .live.jsonl -> drain -> Hippo promotion path surfaces content
-    identically on both storage drivers.
-
-    Closes the "zero dual-driver coverage" gap for the promotion path:
-    verified this session that no existing test in this cluster exercises
-    LILLI_STORAGE_DRIVER=lilli.
-    """
     if driver == "lilli":
         try:
             import iai_mcp_native  # noqa: F401

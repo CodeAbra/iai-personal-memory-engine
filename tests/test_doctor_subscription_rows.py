@@ -99,7 +99,7 @@ def test_check_p_pass_when_sdk_absent(monkeypatch):
 
     def _raise_for_anthropic(name, *args, **kwargs):
         if name == "anthropic" or name.startswith("anthropic."):
-            raise ImportError(f"No module named '{name}' (v7.5 expected)")
+            raise ImportError(f"No module named '{name}'")
         return real_import(name, *args, **kwargs)
 
     with patch("builtins.__import__", side_effect=_raise_for_anthropic):

@@ -177,10 +177,6 @@ def test_never_merge_existing_record_bypasses_skip(
 def test_directive_new_candidate_bypasses_skip(
     fresh_store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A directive-flagged candidate must never be folded into an existing
-    near-duplicate, same as a never_merge lock -- inserted directly via
-    store.insert() so this isolates the store-level gate from capture.py's
-    own dedup (a different call site entirely)."""
     monkeypatch.setenv("IAI_MCP_PATSEP_DRY_RUN", "false")
 
     rec_a = _make_record(embedding=REFERENCE_EMBEDDING, never_merge=False)
@@ -258,9 +254,6 @@ def test_neither_pinned_skip_merge_still_fires(
 def test_cross_tier_near_dup_never_folds(
     fresh_store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Dedup is a within-tier operation: a semantic summary quotes its
-    episodic members (cos ~0.96 by construction), and folding it into an
-    episode would collapse knowledge into the very memory it summarizes."""
     monkeypatch.setenv("IAI_MCP_PATSEP_DRY_RUN", "false")
 
     episodic = _make_record(embedding=REFERENCE_EMBEDDING, tier="episodic")

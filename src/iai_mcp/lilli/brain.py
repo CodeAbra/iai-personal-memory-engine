@@ -83,7 +83,7 @@ class Brain:
         try:
             from iai_mcp.events import write_event
             write_event(self.hippo_conn, kind=kind, data=data)
-        except Exception as exc:  # noqa: BLE001 -- telemetry must never crash callers
+        except Exception as exc:  # noqa: BLE001
             log.warning("emit_telemetry failed for kind=%s: %s", kind, exc)
 
     def emit_rank_deficiency_warning(self, data: dict) -> None:

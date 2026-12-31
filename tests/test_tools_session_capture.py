@@ -1,7 +1,3 @@
-"""Session-event capture -> store -> query -> snapshot round-trip, and the
-brain-import-boundary contract for `iai_mcp.tools.session`.
-"""
-
 from __future__ import annotations
 
 import json
@@ -22,8 +18,6 @@ _BRAIN_MODULES = (
     "iai_mcp_native",
 )
 
-# One synthetic payload per load-bearing category -- proves the classifier's
-# full 14-category coverage through the same capture path a real hook uses.
 _ALL_14_CATEGORIES_PAYLOADS = [
     (
         {
@@ -73,7 +67,7 @@ _ALL_14_CATEGORIES_PAYLOADS = [
     (
         {
             "tool_name": "Skill",
-            "content": "i-have-adhd",
+            "content": "release-notes",
             "session_id": "sess-14cats",
             "source_hook": "PostToolUse",
         },
@@ -311,9 +305,6 @@ def test_binary_malformed_stdin_is_a_no_op_exit_zero(tmp_path):
 
 
 def test_binary_not_referenced_by_any_repo_deploy_hook_template():
-    """Reads ONLY this repo's own shipped hook templates -- never the
-    operator's live `~/.claude/settings.json` or any file under `~/.claude/`.
-    """
     hooks_dir = REPO / "src" / "iai_mcp" / "_deploy" / "hooks"
     if not hooks_dir.is_dir():
         pytest.skip("no _deploy/hooks directory shipped in this checkout")

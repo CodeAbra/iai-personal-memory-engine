@@ -270,7 +270,7 @@ def test_dedup_smoke_post_fix(
     weight = float(self_loops["weight"].iloc[0])
     assert weight >= 0.9, (
         f"dedup-target self-loop weight floor violated. "
-        f"expected >= 0.9 (post-fix ~1.1); got {weight}"
+        f"expected >= 0.9 (about 1.1); got {weight}"
     )
 
 

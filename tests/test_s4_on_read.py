@@ -303,7 +303,6 @@ def test_monotropic_check_pairwise_scan_skip_above_100(tmp_path):
     assert result == []
     events = query_events(store, kind="s4_monotropic_skip")
     assert len(events) >= 1
-    # No topic name in the skip event -- redacted to a non-content token.
     assert "domain" not in events[0]["data"]
     assert not events[0]["domain"]
 
@@ -336,11 +335,8 @@ def test_monotropic_check_emits_event_on_hit(tmp_path):
     assert len(result) >= 1
     events = query_events(store, kind="s4_monotropic_contradiction")
     assert len(events) >= 1
-    # No topic name in the contradiction event -- redacted to a non-content token.
     assert "domain" not in events[0]["data"]
     assert not events[0]["domain"]
-    # The hint returned to the caller may still name the topic -- it is
-    # displayed to the same user whose content it is, not a stored event.
     assert "coding" in result[0]["text"]
 
 def test_monotropic_check_missing_community_id_returns_empty(tmp_path):

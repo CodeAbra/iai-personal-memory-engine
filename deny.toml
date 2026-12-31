@@ -1,17 +1,12 @@
 # cargo-deny policy for the iai_mcp Rust workspace.
 #
-# Subsumes the legacy hand-rolled `cargo tree | grep` audit. License + ban
-# policy is now declarative and consumed by `cargo deny check licenses bans`.
-#
 # Run from the workspace root:
-#   cargo deny check licenses bans
+#   cargo deny check
 
 [graph]
-# Restrict transitive resolution to macOS + Linux. Without this, cargo-deny
-# also walks the aarch64-pc-windows-msvc graph, which can pull windows-sys /
-# windows as target-conditional deps from the tokenizer crate's transitives —
-# firing the ban check spuriously on a clean macOS workstation where those
-# crates are never actually compiled.
+# Resolve the macOS and Linux graphs only. The Windows graph pulls windows-sys
+# and windows in as target-conditional dependencies, which the ban list below
+# rejects.
 targets = [
     { triple = "x86_64-apple-darwin" },
     { triple = "aarch64-apple-darwin" },
@@ -52,19 +47,15 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 deny = [
-    # Microsoft-owned ONNX Runtime bindings — banned by the workspace's
-    # vendor-independence invariant.
+    # ONNX Runtime bindings: inference runs on Candle.
     { name = "ort" },
     { name = "ort-sys" },
     { name = "onnxruntime" },
-    # PyTorch Rust bindings — banned by the same invariant (the workspace
-    # uses Candle, not PyTorch).
+    # PyTorch bindings: same reason.
     { name = "tch" },
     { name = "tch-sys" },
     { name = "torch-sys" },
-    # Microsoft-vendored Windows API bindings — the workspace builds only
-    # on macOS and Linux; pulling these in would mean a transitive dep
-    # has Windows-only code paths we did not vet.
+    # Windows API bindings have no place in the macOS and Linux graphs.
     { name = "windows-sys" },
     { name = "windows" },
 ]

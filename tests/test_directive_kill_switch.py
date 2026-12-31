@@ -1,16 +1,3 @@
-"""IAI_MCP_DIRECTIVES_OFF kill switch disables the standing-orders tier's two
-injection lanes -- session-start render and the per-turn hook -- while
-leaving the default (unset) path byte-identical to current behavior.
-
-Capture-side contract (post-deletion): there is no classifier write path left
-for the switch to gate -- the auto-classify branch is deleted outright, not
-env-gated. A directive-shaped text with no explicit caller value and no
-marker opt-in never auto-sets directive, regardless of this switch.
-
-Mirrors the IAI_MCP_COFIRE_OFF idiom (src/iai_mcp/cli/_capture.py): default
-unset/absent = feature ON, value "1" = OFF.
-"""
-
 from __future__ import annotations
 
 import os
@@ -99,9 +86,6 @@ def _run_hook(store_root: Path, *, directives_off: bool) -> str:
     return proc.stdout
 
 
-# --- CAPTURE: no classifier write path remains, independent of the switch -
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_kill_switch_on_capture_never_auto_classifies_directive(driver, store, monkeypatch):
     _select_driver(driver, monkeypatch)
@@ -121,9 +105,6 @@ def test_kill_switch_on_capture_never_auto_classifies_directive(driver, store, m
 def test_kill_switch_off_default_capture_never_auto_classifies_directive(
     driver, store, monkeypatch
 ):
-    """Post-deletion contract: the retired classifier's write path is gone,
-    so directive-shaped text is NOT auto-flagged even with the switch unset
-    -- there is no auto-classify branch left for the switch to gate."""
     _select_driver(driver, monkeypatch)
     monkeypatch.delenv("IAI_MCP_DIRECTIVES_OFF", raising=False)
 
@@ -139,8 +120,6 @@ def test_kill_switch_off_default_capture_never_auto_classifies_directive(
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_kill_switch_on_does_not_override_explicit_directive_flag(driver, store, monkeypatch):
-    """The switch has nothing capture-side left to gate; an explicit
-    caller-supplied directive=True/False must pass through untouched."""
     _select_driver(driver, monkeypatch)
     monkeypatch.setenv("IAI_MCP_DIRECTIVES_OFF", "1")
 
@@ -153,9 +132,6 @@ def test_kill_switch_on_does_not_override_explicit_directive_flag(driver, store,
     rec = store.get(UUID(result["record_id"]))
     assert rec is not None
     assert rec.directive is True
-
-
-# --- SESSION-START INJECTION: render_directive_segment returns empty ------
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
@@ -175,9 +151,6 @@ def test_kill_switch_off_default_render_directive_segment_unchanged(driver, stor
     monkeypatch.delenv("IAI_MCP_DIRECTIVES_OFF", raising=False)
     rendered = render_directive_segment(store)
     assert _DIRECTIVE_TEXT in rendered
-
-
-# --- write_directives_cache writes empty content when switch is on --------
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
@@ -210,9 +183,6 @@ def test_kill_switch_off_default_write_directives_cache_unchanged(
 
     assert cache_path.is_file()
     assert _DIRECTIVE_TEXT in cache_path.read_text(encoding="utf-8")
-
-
-# --- PER-TURN HOOK: emit_directives returns early when switch is on -------
 
 
 def test_kill_switch_on_hook_emits_nothing(tmp_path):

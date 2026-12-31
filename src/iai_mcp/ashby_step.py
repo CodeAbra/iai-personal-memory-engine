@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -25,17 +24,6 @@ class BreachInfo:
     direction: Literal["floor_breach", "ceiling_breach"]
 
 
-# The essential variables that may actually arm crisis mode. Average degree
-# does not decay as the graph grows (wiring-economy principle: real networks
-# hold roughly constant average degree at any scale), and giant-component
-# fraction is the Molloy-Reed percolation criterion (<k^2>/<k> > 2) for
-# whether the graph is still one reachable mass -- a shattered giant
-# component is the one condition where recall spreading genuinely breaks.
-# community_count's ratio check is already scale-invariant and keeps its
-# existing gating role. rich_club_ratio and edge_density decay O(1/N) on any
-# large sparse graph and are scale-blind, so they are demoted to
-# telemetry-only: still checked and reported for observability, but never
-# consulted to arm crisis.
 CRISIS_GATING_VARIABLES: frozenset[str] = frozenset(
     {"avg_degree", "giant_component_fraction", "community_count"}
 )
@@ -64,10 +52,6 @@ class EssentialVariableTracker:
         self._ev_min_nodes: int = int(cfg.ev_min_nodes)
 
     def check(self, snapshot: TopologySnapshot) -> dict[str, "BreachInfo | None"]:
-        # Topology statistics are meaningless on tiny graphs -- below the
-        # minimum scale, report all-clear so a fresh install can never
-        # crisis-arm. This generalizes the prior total_nodes == 0 special
-        # case (kept implicitly: 0 < ev_min_nodes always holds).
         if snapshot.total_nodes < self._ev_min_nodes:
             return {key: None for key in _SNAPSHOT_KEYS}
 
@@ -135,16 +119,6 @@ def decide_crisis_transition(
     arm_after_n: int,
     disarm_after_n: int,
 ) -> tuple[bool | None, int, int]:
-    """Pure hysteresis decision over consecutive gating-breach/clear cycles.
-
-    Mirrors the watchdog debounce shape: a trigger only acts once sustained
-    for N consecutive cycles, so a single blip never flips crisis state in
-    either direction. No I/O, no imports beyond stdlib.
-
-    Returns ``(action, new_consecutive_breaches, new_consecutive_clears)``
-    where ``action`` is ``True`` to arm, ``False`` to disarm, or ``None`` if
-    the state should remain unchanged this cycle.
-    """
     if any_gating_breach:
         new_breaches = consecutive_breaches + 1
         new_clears = 0

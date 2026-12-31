@@ -1,11 +1,3 @@
-"""End-to-end coverage for `iai import`: cold-start seeding from existing
-Claude Code (and, in later tasks, Codex CLI) transcripts through the
-already-tested O(N) `capture_transcript` spine.
-
-Hermetic: fixture transcripts + the autouse tmp-home fixtures in
-conftest.py only. Never reads the real `~/.claude` / `~/.codex` /
-`~/.iai-mcp`.
-"""
 from __future__ import annotations
 
 import argparse
@@ -47,8 +39,6 @@ ALICE_CLAUDE_TURNS = [
 def _make_claude_transcript(
     directory: Path, session_id: str, turns: list[tuple[str, str]],
 ) -> Path:
-    """Write a Claude-Code-shaped JSONL transcript (one line per turn),
-    mirroring the fixture shape in test_capture_transcript_flush.py."""
     transcript_path = directory / f"{session_id}.jsonl"
     lines = []
     base_ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -74,9 +64,6 @@ def _make_args(path, *, source: str = "claude", **extra) -> argparse.Namespace:
 
 
 def _open_store_for_read():
-    """Open a MemoryStore over the autouse hermetic root (mirrors the
-    pattern in test_iai_cli_upload.py -- HOME/DEFAULT_STORAGE_PATH are
-    patched to a tmp root by conftest's autouse fixture)."""
     from iai_mcp.store import MemoryStore
     return MemoryStore()
 
@@ -161,8 +148,6 @@ ALICE_CODEX_TURNS = [
 def _make_codex_rollout(
     directory: Path, filename: str, turns: list[tuple[str, str]],
 ) -> Path:
-    """Write a Codex-rollout-shaped JSONL transcript (one `response_item`
-    event per turn), matching `capture_transcript`'s existing codex branch."""
     rollout_path = directory / filename
     lines = []
     for i, (role, text) in enumerate(turns, start=1):
@@ -207,9 +192,6 @@ def test_import_codex_seeds_store(driver, tmp_path, monkeypatch):
 
 
 def _make_shared_dir(tmp_path: Path, label: str) -> Path:
-    """A directory holding both a Claude-shaped file and a nested Codex
-    rollout file -- used to prove `--source` isolates by shape, not by
-    accidentally importing whichever file the walk happens to hit first."""
     shared_root = tmp_path / f"shared-{label}"
     shared_root.mkdir()
     _make_claude_transcript(shared_root, f"sess-claude-{label}", ALICE_CLAUDE_TURNS)
@@ -291,8 +273,6 @@ def test_dry_run_writes_nothing(tmp_path):
 
 
 def test_import_warns_content_stored_unredacted(tmp_path):
-    """`iai import` must warn, on stderr, that imported content is stored
-    as-is and is not scanned for secrets -- non-blocking, no prompt."""
     from contextlib import redirect_stderr
 
     from iai_mcp.iai_cli import cmd_import
@@ -309,13 +289,10 @@ def test_import_warns_content_stored_unredacted(tmp_path):
     err_text = err.getvalue()
     assert "not scanned for secrets" in err_text, err_text
     assert "API keys" in err_text, err_text
-    # stdout carries only the run summary -- the notice never lands there.
     assert "not scanned for secrets" not in out.getvalue()
 
 
 def test_import_warns_content_stored_unredacted_on_dry_run(tmp_path):
-    """The notice also fires on `--dry-run`, which reads sources but writes
-    nothing -- the warning is about the source review, not the write."""
     from contextlib import redirect_stderr
 
     from iai_mcp.iai_cli import cmd_import
@@ -333,17 +310,12 @@ def test_import_warns_content_stored_unredacted_on_dry_run(tmp_path):
 
 
 def test_empty_rollout_file_counts_as_empty_files_not_skipped(tmp_path):
-    """A rollout file with zero parseable turns (format drift / non-message
-    events only) increments `empty_files`, is NOT folded into `skipped`,
-    and the command still exits 0."""
     from iai_mcp.iai_cli import cmd_import
 
     codex_root = tmp_path / "codex-empty"
     sessions_dir = codex_root / "sessions" / "2026" / "01" / "01"
     sessions_dir.mkdir(parents=True)
     empty_rollout = sessions_dir / "rollout-20260101-empty.jsonl"
-    # Valid JSON, valid response_item envelope, but not a "message" payload
-    # -- e.g. a function_call event, which _parse_transcript_obj skips.
     empty_rollout.write_text(
         json.dumps({
             "timestamp": "2026-01-01T00:00:01Z",
@@ -364,10 +336,6 @@ def test_empty_rollout_file_counts_as_empty_files_not_skipped(tmp_path):
 
 
 def test_busy_hint_on_consolidation_window_collision(monkeypatch, tmp_path):
-    """When the SHARED open hits a consolidation-window lock collision,
-    `_open_store_shared_or_fail("import")` returns None and prints the busy
-    hint; `cmd_import` must surface that degrade cleanly (exit 1, no raw
-    traceback) instead of leaving the branch unverified."""
     from contextlib import redirect_stderr
 
     from iai_mcp import iai_cli
@@ -388,18 +356,7 @@ def test_busy_hint_on_consolidation_window_collision(monkeypatch, tmp_path):
     assert iai_cli._STORE_BUSY_HINT in err.getvalue(), err.getvalue()
 
 
-# ---------------------------------------------------------------------------
-# Resume state: skip-unchanged, durability-precedes-watermark, and the
-# never-mint-a-directive guard. Exercised on the lilli driver -- the resume
-# state file is plain JSON and not driver-visible, but the durability +
-# idempotency seam it depends on (flush_record_buffer, capture_turn) is the
-# prod-truth driver's contract.
-# ---------------------------------------------------------------------------
-
 def _spy_capture_transcript(monkeypatch):
-    """Wrap import_sessions.capture_transcript, recording every filename it
-    is actually invoked for, so a resume test can assert a file was NOT
-    re-parsed rather than merely re-inserted-as-zero."""
     import iai_mcp.import_sessions as _mod
 
     real_capture = _mod.capture_transcript
@@ -457,9 +414,6 @@ def test_resume_skips_unchanged_files_on_rerun(tmp_path, monkeypatch):
 def test_file_missing_from_state_is_reimported_after_simulated_interruption(
     tmp_path, monkeypatch,
 ):
-    """A partial resume-state file (as a crash mid-corpus would leave
-    behind) must NOT block the file it never got to: absence from state
-    always means re-import, present-with-matching-mtime always means skip."""
     _select_driver("lilli", monkeypatch)
     from iai_mcp.iai_cli import cmd_import
     from iai_mcp.store import MemoryStore
@@ -469,8 +423,6 @@ def test_file_missing_from_state_is_reimported_after_simulated_interruption(
     file_a = _make_claude_transcript(claude_dir, "sess-a", ALICE_CLAUDE_TURNS)
     file_b = _make_claude_transcript(claude_dir, "sess-b", ALICE_CODEX_TURNS)
 
-    # Fabricate a partial state file, as if a prior run flushed + watermarked
-    # A durably, then crashed before ever touching B.
     store = MemoryStore()
     state_dir = Path(store.db._store_root) / "import-state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -504,10 +456,6 @@ def test_file_missing_from_state_is_reimported_after_simulated_interruption(
 
 
 def test_directive_marker_line_never_mints_directive(tmp_path, monkeypatch):
-    """A transcript line whose text carries the anchored directive-marker
-    prefix is stored as an ordinary episodic record -- capture_transcript
-    is never called with directive_marker_allowed=True, so no directive
-    is ever minted from bulk-imported history."""
     _select_driver("lilli", monkeypatch)
     from iai_mcp.iai_cli import cmd_import
 

@@ -5,7 +5,6 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from iai_mcp.daemon import _load_erasure_config
 from iai_mcp.events import query_events
 from iai_mcp.lilli.cycle.sleep_pipeline import SleepPipeline
 from iai_mcp.store import RECORDS_TABLE, MemoryStore
@@ -162,56 +161,57 @@ def _is_tombstoned(row: dict) -> bool:
     val = row.get("tombstoned_at")
     return val is not None and not pd.isna(val)
 
-def test_low_utility_cohort_tombstoned_after_one_pass(pipeline):
+def _run_first_six_steps(pipe: SleepPipeline) -> None:
+    for step in pipe._STEP_ORDER[:6]:
+        done, payload = pipe._step_methods[step](None)
+        assert done is True, f"{step.name}: {payload}"
+
+def _texts_of(
+    store: MemoryStore, cohort_ids: dict[str, list[UUID]],
+) -> dict[UUID, str]:
+    texts = {
+        rid: store.get(rid).literal_surface
+        for ids in cohort_ids.values()
+        for rid in ids
+    }
+    assert len(texts) == TOTAL_N
+    return texts
+
+def _hidden_ids(store: MemoryStore, ids) -> set[UUID]:
+    df = store.db.open_table(RECORDS_TABLE).to_pandas()
+    rows = {rid: _row_for(df, rid) for rid in ids}
+    return {
+        rid for rid, row in rows.items()
+        if row is not None and _is_tombstoned(row)
+    }
+
+def _assert_all_present(store: MemoryStore, ids) -> None:
+    df = store.db.open_table(RECORDS_TABLE).to_pandas()
+    gone = [rid for rid in ids if _row_for(df, rid) is None]
+    assert not gone, f"{len(gone)} rows were deleted by a night of sleep"
+
+def _assert_all_live(store: MemoryStore, texts: dict[UUID, str]) -> None:
+    _assert_all_present(store, texts)
+    hidden = _hidden_ids(store, texts)
+    assert not hidden, f"{len(hidden)} rows were hidden by a night of sleep"
+    df = store.db.open_table(RECORDS_TABLE).to_pandas()
+    for rid, text in texts.items():
+        assert _row_for(df, rid)["live"] == 1, f"row {rid} is not live"
+        assert store.get(rid).literal_surface == text, f"row {rid} changed text"
+
+def test_low_utility_cohort_stays_live_after_a_night(pipeline):
     pipe, store, cohort_ids = pipeline
+    texts = _texts_of(store, cohort_ids)
 
-    ok, payload = pipe._step_erasure_agent(None)
-    assert ok is True, payload
-    assert payload.get("dry_run") is False, (
-        f"fixture should disable dry-run, got payload={payload}"
-    )
-    assert payload.get("count_quarantined") == LOW_UTILITY_N, (
-        f"expected count_quarantined={LOW_UTILITY_N}, got {payload}"
-    )
+    _run_first_six_steps(pipe)
 
-    tbl = store.db.open_table(RECORDS_TABLE)
-    df = tbl.to_pandas()
-    assert df.shape[0] == TOTAL_N, (
-        f"tombstoning sets a column, must not delete rows; "
-        f"expected {TOTAL_N}, got {df.shape[0]}"
-    )
-
-    for rid in cohort_ids["low_utility"]:
-        row = _row_for(df, rid)
-        assert row is not None, f"low-utility row {rid} disappeared"
-        assert _is_tombstoned(row), (
-            f"low-utility row {rid} should be tombstoned, "
-            f"got tombstoned_at={row.get('tombstoned_at')!r}"
-        )
-
-    for rid in cohort_ids["high_utility"]:
-        row = _row_for(df, rid)
-        assert row is not None, f"high-utility row {rid} disappeared"
-        assert not _is_tombstoned(row), (
-            f"high-utility row {rid} should NOT be tombstoned, "
-            f"got tombstoned_at={row.get('tombstoned_at')!r}"
-        )
-
-    for rid in cohort_ids["protected"]:
-        row = _row_for(df, rid)
-        assert row is not None, f"protected row {rid} disappeared"
-        assert not _is_tombstoned(row), (
-            f"protected row {rid} should NOT be tombstoned (protected carve-out), "
-            f"got tombstoned_at={row.get('tombstoned_at')!r} "
-            f"pinned={row.get('pinned')} never_decay={row.get('never_decay')}"
-        )
+    _assert_all_live(store, texts)
 
 def test_protected_cohort_survives_multiple_passes(pipeline):
     pipe, store, cohort_ids = pipeline
 
     for pass_idx in range(3):
-        ok, payload = pipe._step_erasure_agent(None)
-        assert ok is True, f"pass {pass_idx}: {payload}"
+        _run_first_six_steps(pipe)
 
         tbl = store.db.open_table(RECORDS_TABLE)
         df = tbl.to_pandas()
@@ -226,140 +226,59 @@ def test_protected_cohort_survives_multiple_passes(pipeline):
                 f"pinned={row.get('pinned')} never_decay={row.get('never_decay')}"
             )
 
-def test_aged_tombstones_dropped_after_second_pass(pipeline, monkeypatch):
+def test_nothing_is_dropped_on_a_night_past_seven_days(pipeline, monkeypatch):
     pipe, store, cohort_ids = pipeline
+    texts = _texts_of(store, cohort_ids)
+
+    _run_first_six_steps(pipe)
+    hidden_after_first_night = _hidden_ids(store, texts)
 
     monkeypatch.setattr(
-        "iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: FROZEN_NOW,
+        "iai_mcp.lilli.cycle.sleep_pipeline._utc_now",
+        lambda: FROZEN_NOW + timedelta(days=8),
     )
+    _run_first_six_steps(pipe)
 
-    ok, _ = pipe._step_erasure_agent(None)
-    assert ok is True
-
-    cfg = _load_erasure_config()
-    ttl = cfg.tombstone_ttl_sec
-
-    fast_forward = FROZEN_NOW + timedelta(seconds=ttl + 60)
-    monkeypatch.setattr(
-        "iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: fast_forward,
+    _assert_all_present(store, texts)
+    assert not hidden_after_first_night, (
+        f"{len(hidden_after_first_night)} rows were hidden by the first night"
     )
+    _assert_all_live(store, texts)
 
-    ok2, payload2 = pipe._step_optimize_hippo(None)
-    assert ok2 is True, payload2
-    assert payload2.get("count_dropped_by_erasure") == LOW_UTILITY_N, (
-        f"expected {LOW_UTILITY_N} drops, got {payload2}"
-    )
-
-    tbl = store.db.open_table(RECORDS_TABLE)
-    df = tbl.to_pandas()
-
-    surviving_ids = set(df["id"].tolist())
-    for rid in cohort_ids["low_utility"]:
-        assert str(rid) not in surviving_ids, (
-            f"low-utility row {rid} should be dropped after TTL fast-forward, "
-            f"but is still present"
-        )
-
-    for rid in cohort_ids["high_utility"]:
-        row = _row_for(df, rid)
-        assert row is not None, f"high-utility row {rid} disappeared"
-        assert not _is_tombstoned(row)
-    for rid in cohort_ids["protected"]:
-        row = _row_for(df, rid)
-        assert row is not None, f"protected row {rid} disappeared"
-        assert not _is_tombstoned(row)
-
-    assert df.shape[0] == HIGH_UTILITY_N + PROTECTED_N, (
-        f"expected {HIGH_UTILITY_N + PROTECTED_N} surviving rows "
-        f"({HIGH_UTILITY_N} high-utility + {PROTECTED_N} protected), "
-        f"got {df.shape[0]}"
-    )
-
-def test_dry_run_mode_emits_event_no_mutation(
-    iai_home, tmp_path, monkeypatch,
+@pytest.mark.parametrize("dry_run", ["true", "false"])
+def test_dry_run_variable_changes_nothing(
+    iai_home, tmp_path, monkeypatch, dry_run,
 ):
-    monkeypatch.setenv("IAI_MCP_ERASURE_DRY_RUN", "true")
+    monkeypatch.setenv("IAI_MCP_ERASURE_DRY_RUN", dry_run)
     monkeypatch.setattr(
         "iai_mcp.lilli.cycle.sleep_pipeline._utc_now", lambda: FROZEN_NOW,
     )
 
     store = MemoryStore()
     cohort_ids = _build_three_cohort_store(store, FROZEN_NOW)
-
+    texts = _texts_of(store, cohort_ids)
     pipe = SleepPipeline(
         store=store,
         lifecycle_state_path=tmp_path / "lifecycle_state.json",
     )
 
-    ok, payload = pipe._step_erasure_agent(None)
-    assert ok is True, payload
-    assert payload.get("dry_run") is True, (
-        f"dry-run env var should land in payload, got {payload}"
-    )
-    assert payload.get("count_quarantined") == LOW_UTILITY_N, (
-        f"dry-run must still count the eligibility set "
-        f"(expected {LOW_UTILITY_N}), got {payload}"
-    )
+    _run_first_six_steps(pipe)
 
-    tbl = store.db.open_table(RECORDS_TABLE)
-    df = tbl.to_pandas()
-    assert df.shape[0] == TOTAL_N
-    for _, row in df.iterrows():
-        assert not _is_tombstoned(row.to_dict()), (
-            f"dry-run wrote a tombstone on row id={row.get('id')}; "
-            f"mutation path must be inert when dry_run=True"
-        )
+    _assert_all_live(store, texts)
 
-    events = query_events(store, kind="erasure_agent_pass", limit=10)
-    assert len(events) >= 1, (
-        f"no erasure_agent_pass event emitted in dry-run mode, "
-        f"got events={events}"
-    )
-    body = events[0]["data"]
-    assert body.get("dry_run_mode") is True, body
-    assert body.get("count_quarantined") == LOW_UTILITY_N, body
-    assert len(cohort_ids["low_utility"]) == LOW_UTILITY_N
-
-def test_erasure_event_body_shape_and_uniqueness(pipeline):
+def test_no_erasure_event_is_written(pipeline):
     pipe, store, _ = pipeline
 
-    ok, _ = pipe._step_erasure_agent(None)
-    assert ok is True
+    _run_first_six_steps(pipe)
 
-    events = query_events(store, kind="erasure_agent_pass", limit=10)
-    assert len(events) == 1, (
-        f"exactly one erasure_agent_pass event per pass, "
-        f"got {len(events)} -> {events}"
+    assert query_events(store, kind="hippo_compacted", limit=10), (
+        "the night did not reach compaction"
     )
+    for kind in ("erasure_agent_pass", "erasure_optimize_drops"):
+        events = query_events(store, kind=kind, limit=10)
+        assert events == [], f"{kind} event was written: {events}"
 
-    body = events[0]["data"]
-
-    required_keys = {
-        "count_quarantined",
-        "count_dropped",
-        "total_records_after",
-        "threshold_used",
-        "dry_run_mode",
-    }
-    missing = required_keys - set(body.keys())
-    assert not missing, (
-        f"erasure_agent_pass body missing required keys {sorted(missing)}; "
-        f"got body={body}"
-    )
-
-    assert isinstance(body["count_quarantined"], int), body
-    assert isinstance(body["count_dropped"], int), body
-    assert isinstance(body["total_records_after"], int), body
-    assert isinstance(body["threshold_used"], float), body
-    assert isinstance(body["dry_run_mode"], bool), body
-
-    assert body["count_quarantined"] == LOW_UTILITY_N, body
-    assert body["count_dropped"] == 0, body
-    assert body["total_records_after"] == TOTAL_N, body
-    assert body["threshold_used"] == 0.02, body
-    assert body["dry_run_mode"] is False, body
-
-def test_directive_flagged_record_survives_erasure_agent(
+def test_directive_stays_live_after_a_night(
     iai_home, tmp_path, monkeypatch,
 ):
     monkeypatch.setenv("IAI_MCP_ERASURE_DRY_RUN", "false")
@@ -386,22 +305,12 @@ def test_directive_flagged_record_survives_erasure_agent(
         store=store,
         lifecycle_state_path=tmp_path / "lifecycle_state.json",
     )
-    ok, payload = pipe._step_erasure_agent(None)
-    assert ok is True, payload
-    assert payload.get("count_quarantined") == 0, (
-        f"a live directive must never be erasure-eligible, got {payload}"
-    )
+    _run_first_six_steps(pipe)
 
-    tbl = store.db.open_table(RECORDS_TABLE)
-    df = tbl.to_pandas()
-    row = _row_for(df, rec.id)
-    assert row is not None, "directive record disappeared"
-    assert not _is_tombstoned(row), (
-        f"directive-flagged record must be exempt from erasure eligibility, "
-        f"got tombstoned_at={row.get('tombstoned_at')!r}"
-    )
+    assert store.get(rec.id).directive is True
+    _assert_all_live(store, {rec.id: "alice always wants terse commit messages"})
 
-def test_retired_directive_loses_erasure_exemption(
+def test_retired_directive_stays_live_after_a_night(
     iai_home, tmp_path, monkeypatch,
 ):
     monkeypatch.setenv("IAI_MCP_ERASURE_DRY_RUN", "false")
@@ -432,23 +341,12 @@ def test_retired_directive_loses_erasure_exemption(
         [0.9] * embed_dim,
     )
 
+    assert store.get(rec.id).directive is False, "contradict must retire it"
+
     pipe = SleepPipeline(
         store=store,
         lifecycle_state_path=tmp_path / "lifecycle_state.json",
     )
-    ok, payload = pipe._step_erasure_agent(None)
-    assert ok is True, payload
-    assert payload.get("count_quarantined") == 1, (
-        f"a retired directive must return to normal erasure eligibility, "
-        f"got {payload}"
-    )
+    _run_first_six_steps(pipe)
 
-    tbl = store.db.open_table(RECORDS_TABLE)
-    df = tbl.to_pandas()
-    row = _row_for(df, rec.id)
-    assert row is not None, "retired directive record disappeared"
-    assert _is_tombstoned(row), (
-        "a retired (contradict-cleared) directive must return to normal "
-        "erasure eligibility -- the guard tracks the live flag, not a "
-        "frozen mint-time marker"
-    )
+    _assert_all_live(store, {rec.id: "alice always wants terse commit messages"})

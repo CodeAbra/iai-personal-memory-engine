@@ -1,9 +1,3 @@
-"""The directive sweep retires phantom directives (records with no
-explicit-declaration provenance stamp) while preserving explicitly-declared
-ones, never touching literal_surface, and is idempotent. Every test builds
-a tmp store and asserts it is NOT the real home before mutating anything.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -32,7 +26,6 @@ def _select_driver(driver: str, monkeypatch) -> None:
 
 
 def _assert_not_real_home(store_path: Path) -> None:
-    """Live-store guard: a sweep test must never resolve to the real home."""
     real_home = (Path.home() / ".iai-mcp").resolve()
     resolved = store_path.resolve()
     assert resolved != real_home, (
@@ -86,7 +79,6 @@ def _directive_record(text: str, *, stamped: bool) -> MemoryRecord:
 
 
 def _seed_mixed_directives(store: MemoryStore) -> tuple[list, list]:
-    """Insert 2 stamped (explicit) + 3 unstamped (phantom) live directives."""
     stamped = [
         _directive_record(f"explicit rule {i}: reply in English", stamped=True)
         for i in range(2)
@@ -109,9 +101,6 @@ def _live_directive_ids(store: MemoryStore) -> set:
     }
 
 
-# --- 1. DRY-RUN: reports counts, writes nothing -----------------------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_dry_run_reports_counts_and_writes_nothing(driver, store, store_path, monkeypatch):
     _select_driver(driver, monkeypatch)
@@ -129,13 +118,9 @@ def test_dry_run_reports_counts_and_writes_nothing(driver, store, store_path, mo
     assert result["snapshot_dir"] is None
     assert result["cache_refreshed"] is False
 
-    # Nothing mutated: all 5 records are still live directives.
     assert _live_directive_ids(store) == {r.id for r in stamped + unstamped}
     assert not cache_path.exists()
     assert not any(store_path.glob("hippo-pre-directive-sweep-*"))
-
-
-# --- 2. APPLY: snapshots, flips only unstamped, preserves stamped ----------
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
@@ -161,9 +146,6 @@ def test_apply_flips_unstamped_preserves_stamped(driver, store, store_path, monk
         assert after.directive is False
 
 
-# --- 3. Cache is written UNDER the target store root, not the home default -
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_apply_writes_cache_under_target_store_root(driver, store, store_path, monkeypatch):
     _select_driver(driver, monkeypatch)
@@ -186,9 +168,6 @@ def test_apply_writes_cache_under_target_store_root(driver, store, store_path, m
         assert not real_home_cache.exists()
 
 
-# --- 4. literal_surface is byte-identical before and after -----------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_literal_surface_untouched(driver, store, store_path, monkeypatch):
     _select_driver(driver, monkeypatch)
@@ -201,9 +180,6 @@ def test_literal_surface_untouched(driver, store, store_path, monkeypatch):
         after = store.get(rid)
         assert after is not None
         assert after.literal_surface == surface_before
-
-
-# --- 5. Idempotent: a second --apply retires 0 ------------------------------
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
@@ -220,16 +196,10 @@ def test_second_apply_retires_zero(driver, store, store_path, monkeypatch):
     assert second["directives_found"] == 2
 
 
-# --- 5b. one unreadable record must not abort the whole batch --------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_one_unreadable_record_is_skipped_and_reported_batch_still_completes(
     driver, store, store_path, monkeypatch
 ):
-    """A single undecryptable/malformed directive record must be skipped and
-    counted in `failed`/`errors`, not crash the sweep -- the sweep must still
-    complete and retire the OTHER phantom directives."""
     _select_driver(driver, monkeypatch)
     stamped, unstamped = _seed_mixed_directives(store)
     bad_id = unstamped[0].id
@@ -247,9 +217,7 @@ def test_one_unreadable_record_is_skipped_and_reported_batch_still_completes(
     result = sweep_phantom_directives(store, apply=True, store_path=store_path)
 
     assert result["mode"] == "apply"
-    # 5 live directives total, 1 unreadable -> 4 successfully classified.
     assert result["directives_found"] == 4, result
-    # Of the 4 classified, the 2 remaining phantom (unstamped) ones are targets.
     assert result["unstamped"] == 2, result
     assert result["retired"] == 2, result
     assert result["failed"] == 1, result
@@ -257,39 +225,26 @@ def test_one_unreadable_record_is_skipped_and_reported_batch_still_completes(
     assert result["snapshot_dir"] is not None
     assert result["cache_refreshed"] is True
 
-    # The good phantom directives were actually retired.
     monkeypatch.setattr(store, "get", orig_get)
     for rec in good_unstamped:
         after = store.get(rec.id)
         assert after is not None
         assert after.directive is False
 
-    # The stamped (explicit) directives are untouched.
     for rec in stamped:
         after = store.get(rec.id)
         assert after is not None
         assert after.directive is True
 
-    # The unreadable record's directive flag is left alone (never classified
-    # as a retire target, so never touched by the apply step).
     after_bad = store.get(bad_id)
     assert after_bad is not None
     assert after_bad.directive is True
-
-
-# --- 5c. genuine at-rest corruption (not a mock) proves the same -----------
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_genuinely_corrupted_provenance_ciphertext_is_skipped_not_retired(
     driver, store, store_path, monkeypatch
 ):
-    """Empirical proof (no mocking of store.get): tampering with a directive
-    record's provenance_json ciphertext at rest -- breaking its AES-GCM auth
-    tag -- makes store.get() raise for that record. The sweep must skip and
-    report it, never silently retire it (a corrupt record falling through to
-    `_is_explicitly_stamped(None) -> False -> retired` would silently
-    phantom-clear an unreadable directive)."""
     _select_driver(driver, monkeypatch)
     stamped, unstamped = _seed_mixed_directives(store)
     bad_id = unstamped[0].id
@@ -306,9 +261,6 @@ def test_genuinely_corrupted_provenance_ciphertext_is_skipped_not_retired(
             "test setup requires provenance_json to be encrypted at rest; "
             f"got {original!r}"
         )
-        # Flip one character deep in the ciphertext body (not the version
-        # prefix) so is_encrypted() still recognizes it and attempts decrypt
-        # -- the AES-GCM auth tag check must then fail loudly.
         tail = original[-1]
         flipped = "0" if tail != "0" else "1"
         corrupted = original[:-1] + flipped
@@ -328,22 +280,17 @@ def test_genuinely_corrupted_provenance_ciphertext_is_skipped_not_retired(
     assert result["failed"] == 1, result
     assert any(str(bad_id) in e for e in result["errors"]), result["errors"]
 
-    # The good phantom directives were actually retired.
     for rec in good_unstamped:
         after = store.get(rec.id)
         assert after is not None
         assert after.directive is False
 
-    # The stamped (explicit) directives are untouched.
     for rec in stamped:
         after = store.get(rec.id)
         assert after is not None
         assert after.directive is True
 
-    # The corrupted record's directive flag is untouched -- store.get()
-    # still raises on it (not silently phantom-cleared), and the read below
-    # only checks the raw column, not a decrypted MemoryRecord.
-    with pytest.raises(Exception):  # noqa: B017 -- HippoDecryptError, driver-specific
+    with pytest.raises(Exception):  # noqa: B017
         store.get(bad_id)
     with store.db._conn_lock:
         raw_row = store.db._conn.execute(
@@ -352,19 +299,10 @@ def test_genuinely_corrupted_provenance_ciphertext_is_skipped_not_retired(
     assert bool(raw_row[0]), "corrupted record's directive flag must be untouched"
 
 
-# --- 5d. one failing update() must not abort the apply batch ---------------
-
-
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
 def test_one_failing_update_is_skipped_and_reported_batch_still_completes(
     driver, store, store_path, monkeypatch
 ):
-    """A record that reads fine but whose apply-time update() raises the
-    project's own storage-corruption signal (DatabaseError, not a subclass of
-    OSError/ValueError/RuntimeError) must be skipped and counted in
-    `failed`/`errors`, not crash the sweep -- the sweep must still complete,
-    retire the OTHER phantom directives, produce a summary, and the CLI must
-    exit non-zero."""
     _select_driver(driver, monkeypatch)
     stamped, unstamped = _seed_mixed_directives(store)
     bad_id = unstamped[0].id
@@ -382,7 +320,6 @@ def test_one_failing_update_is_skipped_and_reported_batch_still_completes(
     result = sweep_phantom_directives(store, apply=True, store_path=store_path)
 
     assert result["mode"] == "apply"
-    # All 5 records still read fine -- only the apply-time update fails.
     assert result["directives_found"] == 5, result
     assert result["unstamped"] == 3, result
     assert result["retired"] == 2, result
@@ -391,25 +328,19 @@ def test_one_failing_update_is_skipped_and_reported_batch_still_completes(
     assert result["snapshot_dir"] is not None
     assert result["cache_refreshed"] is True
 
-    # The good phantom directives were actually retired.
     for rec in good_unstamped:
         after = store.get(rec.id)
         assert after is not None
         assert after.directive is False
 
-    # The stamped (explicit) directives are untouched.
     for rec in stamped:
         after = store.get(rec.id)
         assert after is not None
         assert after.directive is True
 
-    # The record whose update failed is left alone (never actually cleared).
     after_bad = store.get(bad_id)
     assert after_bad is not None
     assert after_bad.directive is True
-
-
-# --- 5e. same failure, driven through real CLI dispatch, exits non-zero ----
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])
@@ -434,9 +365,6 @@ def test_cli_exits_nonzero_when_update_fails(driver, store, store_path, monkeypa
     after_bad = store2.get(bad_id)
     assert after_bad is not None
     assert after_bad.directive is True
-
-
-# --- 6. CLI-LEVEL: real argparse dispatch, dry-run then --apply ------------
 
 
 @pytest.mark.parametrize("driver", ["stdlib", "lilli"])

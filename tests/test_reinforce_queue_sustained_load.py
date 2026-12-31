@@ -1,16 +1,3 @@
-"""Sustained-load overflow probe for the reinforce queue.
-
-Pushes enqueue throughput past the queue's drain rate to force overflow,
-asserting the drop is observable via the existing stderr JSON marker
-convention (extended to the profile_modulates edge_type) and that the queue
-degrades gracefully under sustained pressure: no raise, no store corruption,
-no unbounded spill. Drives the real `MemoryStore.queue_profile_modulate`
-entry point with several distinct delta values per call, matching the
-production multi-distinct-delta fan-out (pipeline.py sums a per-hit gain, so
-a recall with several hits groups into several separate queue puts, not
-one). Opt-in (--runslow) throughput probe, not a correctness unit -- does
-not run in the default gate.
-"""
 from __future__ import annotations
 
 import io
@@ -79,9 +66,6 @@ def test_sustained_load_forces_observable_overflow_and_degrades_gracefully(
     real_boost_edges = store.boost_edges
 
     def _slow_boost_edges(*args, **kwargs):
-        # Deliberately slower than the producer loop below, so the queue's
-        # bounded size overflows deterministically within the probe window
-        # rather than depending on machine-speed timing luck.
         time.sleep(0.05)
         return real_boost_edges(*args, **kwargs)
 
@@ -89,8 +73,6 @@ def test_sustained_load_forces_observable_overflow_and_degrades_gracefully(
 
     q = ReinforceWriteQueue(store, coalesce_ms=20, max_queue_size=4, max_batch=8)
     q.start()
-    # Route the real production entry point through this bounded queue, same
-    # as MemoryStore.enable_reinforce_queue() wires it in the daemon.
     monkeypatch.setattr(store, "_reinforce_queue", q)
 
     real_enqueue_pairs = q.enqueue_pairs
@@ -103,10 +85,6 @@ def test_sustained_load_forces_observable_overflow_and_degrades_gracefully(
 
     monkeypatch.setattr(q, "enqueue_pairs", _counting_enqueue_pairs)
 
-    # Distinct delta values per call, modeling pipeline.py's per-hit
-    # total_gain: a recall with several hits produces several distinct
-    # deltas, so queue_profile_modulate's internal by-delta grouping fans
-    # out into one enqueue_pairs call per distinct delta, not one per recall.
     deltas_per_recall = [0.02, 0.05, 0.08, 0.11]
 
     buf = io.StringIO()
@@ -146,23 +124,16 @@ def test_sustained_load_forces_observable_overflow_and_degrades_gracefully(
     )
 
     drop_rate = len(overflow_markers) / n_enqueue_calls
-    # Evidence, not a threshold: the assertion above is graceful-degradation
-    # + observability, not a specific drop percentage.
     print(
         f"sustained-load drop rate: {drop_rate:.2%} "
         f"({len(overflow_markers)}/{n_enqueue_calls} enqueue_pairs calls, "
         f"{n_recalls} recalls x {len(deltas_per_recall)} distinct deltas)"
     )
 
-    # Graceful degrade: no raise reached this point (a raise from enqueue_pairs
-    # or the producer loop would have failed the test above), the store is
-    # not corrupted -- a follow-up recall-shaped read still returns valid hits.
     got = store.get(recs[0].id)
     assert got is not None
     assert got.literal_surface == recs[0].literal_surface
 
-    # ReinforceWriteQueue has no disk-spill path (unlike ProvenanceWriteQueue) --
-    # confirm sustained overflow did not create unbounded spill artifacts.
     spill_paths = [
         p for p in tmp_path.rglob("*")
         if "overflow" in p.name.lower() or "spill" in p.name.lower()

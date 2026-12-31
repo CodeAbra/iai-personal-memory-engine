@@ -1,8 +1,3 @@
-"""step_knob_tune's parallel retrieval-weight observe/apply: proven
-non-interfering with the sealed 10-knob registry, observable on skip,
-own-key-persisting on apply, and deterministic on the pinned nearest-
-preceding pairing rule.
-"""
 from __future__ import annotations
 
 import time
@@ -42,9 +37,6 @@ def _set_driver(monkeypatch: pytest.MonkeyPatch, driver: str) -> None:
 
 @pytest.fixture(autouse=True)
 def _restore_live_profile():
-    """Idiom from test_profile_self_tuning.py -- in-place restore keeps
-    core.LIVE_KNOBS aliased to core._profile_state the same way production
-    hydration must."""
     saved_state = dict(core._profile_state)
     saved_posterior = dict(core._posterior_state)
     saved_hydrated = set(core._profile_hydrated_stores)
@@ -65,9 +57,6 @@ def _reset_live_profile_to_defaults() -> None:
 
 
 def _seed_sealed_knob_window(store: MemoryStore, now: datetime) -> None:
-    """Enough session_started + first_turn_recall traffic to clear
-    wake_depth's min_samples gate -- gives the per-knob loop real signal to
-    evaluate, so the byte-identical comparison below is not vacuous."""
     base = now - timedelta(minutes=30)
     for i in range(MIN_SESSIONS_FOR_WAKE_DEPTH):
         sid = f"alice-{i}"
@@ -103,9 +92,6 @@ def _emit_reinforced(store: MemoryStore, sid: str, reinforced_ids: list[str]) ->
 
 
 def _seed_paired_retrieval_window(store: MemoryStore, n: int, use_rate: float = 1.0) -> None:
-    """n paired (retrieval_used -> retrieval_reinforced) sessions, each with
-    10 hits and a use_rate fraction of them reinforced -- clears
-    RETRIEVAL_MIN_SAMPLES when n >= it."""
     reinforced_count = round(use_rate * 10)
     for i in range(n):
         sid = f"bob-{i}"
@@ -114,11 +100,6 @@ def _seed_paired_retrieval_window(store: MemoryStore, n: int, use_rate: float = 
         time.sleep(0.001)
         _emit_reinforced(store, sid, hit_ids[:reinforced_count])
         time.sleep(0.001)
-
-
-# ---------------------------------------------------------------------------
-# Non-interference: byte-identical sealed-registry output
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -158,19 +139,8 @@ def test_sealed_knob_output_byte_identical_with_retrieval_logic_active(
     assert payload_on["knobs_skipped"] == payload_off["knobs_skipped"]
     assert payload_on["persisted"] == payload_off["persisted"]
 
-    # And prove the retrieval-weight apply path actually ran in the "on"
-    # run -- the byte-identical comparison above must not pass vacuously
-    # because the logic never fired.
     weights_on = load_retrieval_weights_state(store_on)
     assert weights_on["W_COSINE"] != 1.0
-
-
-# ---------------------------------------------------------------------------
-# The skip/apply event must be reachable through the operator-facing
-# events_query dispatch, not just the internal query_events API -- an event
-# absent from the whitelist is invisible to the surface an operator actually
-# uses, defeating the "queryable" claim.
-# ---------------------------------------------------------------------------
 
 
 def test_retrieval_weight_tuned_is_whitelisted_for_events_query() -> None:
@@ -183,11 +153,6 @@ def test_events_query_dispatch_accepts_retrieval_weight_tuned(tmp_path) -> None:
     result = core.dispatch(store, "events_query", {"kind": "retrieval_weight_tuned"})
 
     assert "error" not in result
-
-
-# ---------------------------------------------------------------------------
-# Skip path: observable below the floor
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -212,11 +177,6 @@ def test_skip_path_emits_observable_event_below_floor(tmp_path, monkeypatch, dri
 
     weights = load_retrieval_weights_state(store)
     assert weights["W_COSINE"] == 1.0
-
-
-# ---------------------------------------------------------------------------
-# Apply path: own-key persist, absent from sealed profile knobs
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("driver", _DRIVER_PARAMS)
@@ -255,10 +215,6 @@ def test_apply_path_persists_under_dedicated_key_not_sealed_knobs(
 def test_nightly_tune_invalidates_cache_without_a_manual_call(
     tmp_path, monkeypatch, driver,
 ) -> None:
-    """The nightly tune's own invalidate() call must make the very NEXT
-    recall observe the new weight with no caller invalidating the cache
-    manually -- the whole point of a live feedback loop is that it takes
-    effect without a process restart."""
     from iai_mcp import retrieval_weight_cache
     from iai_mcp.types import EMBED_DIM, MemoryRecord
     from tests._helpers import stub_embedder_for_store
@@ -286,8 +242,6 @@ def test_nightly_tune_invalidates_cache_without_a_manual_call(
     )
     store.insert(rec)
 
-    # Warm the cache with the pre-tune weight -- the state a long-lived
-    # daemon process is already in before its own nightly sleep cycle runs.
     pre_weights = retrieval_weight_cache.load(store)
     assert pre_weights["W_COSINE"] == 1.0
 
@@ -303,7 +257,7 @@ def test_nightly_tune_invalidates_cache_without_a_manual_call(
     monkeypatch.setenv("IAI_MCP_RECALL_RUST_SCORER_OFF", "1")
     monkeypatch.setenv("IAI_MCP_EXACT_AUTHORITY_OFF", "1")
     resp = core.dispatch(store, "memory_recall", {
-        "cue": "cache invalidation probe", "session_id": "cr-01-probe",
+        "cue": "cache invalidation probe", "session_id": "isolation-probe",
         "budget_tokens": 2000, "cue_embedding": vec,
     })
     assert "error" not in resp
@@ -314,11 +268,6 @@ def test_nightly_tune_invalidates_cache_without_a_manual_call(
         f"nightly tune persisted W_COSINE={persisted['W_COSINE']} but the very next recall "
         f"(no manual invalidate) still served the stale cached weight: {reason!r}"
     )
-
-
-# ---------------------------------------------------------------------------
-# Pinned pairing rule -- deterministic, expected-value assertions
-# ---------------------------------------------------------------------------
 
 
 def _row(ts: datetime, session_id: str, data: dict) -> dict:
@@ -335,8 +284,6 @@ def test_pairing_selects_nearest_preceding_recall_and_intersects_used_ids() -> N
         _row(t0, "s1", {"hit_ids": hit_ids_1}),
         _row(t0 + timedelta(seconds=10), "s1", {"hit_ids": hit_ids_2}),
     ]
-    # reinforced_ids intersect ONLY the later (nearest-preceding) recall's
-    # hits, plus one stray id present in neither recall's hit set.
     reinforced_rows = [
         _row(
             t0 + timedelta(seconds=20), "s1",
@@ -363,7 +310,7 @@ def test_pairing_selects_nearest_preceding_recall_and_intersects_used_ids() -> N
 
 def test_pairing_drops_reinforce_with_no_preceding_recall_in_session() -> None:
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    used_rows: list[dict] = []  # no recall at all in this session
+    used_rows: list[dict] = []
     reinforced_rows = [_row(t0, "lonely-session", {"reinforced_ids": ["x"]})]
 
     window_rows = _pair_retrieval_feedback(reinforced_rows, used_rows)

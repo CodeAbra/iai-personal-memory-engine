@@ -1,21 +1,4 @@
 #!/usr/bin/env bash
-# macOS launchd install/uninstall idempotency.
-#
-# Verifies:
-#   - DAEMON-01: plist installed under ~/Library/LaunchAgents
-#   - DAEMON-10: silent install (--yes bypasses the consent banner)
-#   - uninstall removes plist + ~/.iai-mcp/.lock +
-#     ~/.iai-mcp/.daemon.sock + ~/.iai-mcp/.daemon-state.json
-#   - Idempotency: install twice / uninstall twice -> no error
-#
-# Skipped on non-macOS (returns 0). Linux equivalent lives in
-# tests/shell/test_systemd_install.sh.
-#
-# This script does NOT actually invoke launchctl in CI environments where it
-# would fail (GitHub Actions macos-latest runners have launchd but no UI
-# session for `gui/$UID` bootstrap to succeed). The CLI itself uses
-# `check=False` on launchctl so a non-zero return there does not abort the
-# install -- the plist file write + state file removal still happens.
 
 set -euo pipefail
 
@@ -24,7 +7,6 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 0
 fi
 
-# Resolve which Python + iai-mcp module to use. Prefer venv, else system.
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 if [[ -x "$ROOT/.venv/bin/python" ]]; then
     PY="$ROOT/.venv/bin/python"
@@ -39,8 +21,6 @@ LOCK="$STATE_DIR/.lock"
 SOCK="$STATE_DIR/.daemon.sock"
 STATE="$STATE_DIR/.daemon-state.json"
 
-# Snapshot pre-existing state so cleanup restores real user data.
-# Backup directory in /tmp scoped to this run.
 BACKUP_DIR="$(mktemp -d -t iai-mcp-shtest-XXXXXX)"
 PRE_EXISTING_PLIST=0
 PRE_EXISTING_LOCK=0
@@ -64,7 +44,6 @@ if [[ -f "$STATE" ]]; then
 fi
 
 cleanup() {
-    # Always restore the user's pre-existing state, even if the test failed.
     "${CLI[@]}" daemon uninstall --yes >/dev/null 2>&1 || true
     if [[ "$PRE_EXISTING_PLIST" == "1" ]]; then
         mkdir -p "$(dirname "$PLIST")"
@@ -84,8 +63,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# If the user already has a real plist installed, refuse to run -- this
-# script would clobber their service state (separate from file restore).
 if [[ "$PRE_EXISTING_PLIST" == "1" ]]; then
     echo "SKIP: existing plist at $PLIST -- not clobbering user data"
     exit 0
@@ -97,7 +74,6 @@ if [[ ! -f "$PLIST" ]]; then
     echo "FAIL: plist not created at $PLIST"
     exit 1
 fi
-# Pitfall 5 sanity: rendered plist has absolute python path, not /usr/local/bin/python3
 if ! grep -q "$PY" "$PLIST"; then
     echo "FAIL: plist does not contain absolute sys.executable ($PY)"
     cat "$PLIST"
@@ -114,28 +90,26 @@ if [[ ! -f "$PLIST" ]]; then
     exit 1
 fi
 
-# Seed state files so we can verify C4 cleanup actually removes them.
 mkdir -p "$STATE_DIR"
 touch "$LOCK" "$SOCK"
 echo "{}" > "$STATE"
 
-echo "[3/6] First uninstall (C4: remove plist + 3 state files)..."
+echo "[3/6] First uninstall (clean uninstall: plist + 3 state files)..."
 "${CLI[@]}" daemon uninstall --yes
 if [[ -f "$PLIST" ]]; then
     echo "FAIL: plist not removed"
     exit 1
 fi
-# C4 invariant: lock + sock + state file all gone
 if [[ -f "$LOCK" ]]; then
-    echo "FAIL: lock file not removed (C4 violation)"
+    echo "FAIL: lock file not removed"
     exit 1
 fi
 if [[ -f "$SOCK" ]]; then
-    echo "FAIL: socket file not removed (C4 violation)"
+    echo "FAIL: socket file not removed"
     exit 1
 fi
 if [[ -f "$STATE" ]]; then
-    echo "FAIL: state file not removed (C4 violation)"
+    echo "FAIL: state file not removed"
     exit 1
 fi
 
@@ -158,5 +132,5 @@ if [[ -f "$PLIST" ]]; then
     exit 1
 fi
 
-echo "PASS: launchd install/uninstall idempotency + C4 + Pitfall 5"
+echo "PASS: launchd install/uninstall idempotency"
 exit 0

@@ -1,9 +1,3 @@
-"""`tools_exec_client` + `iai-tools`/`iai-mcp tools` run/fetch/batch-run subcommands.
-
-Follows `tests/test_tools_cli_tracer.py`'s naming/shape: real subprocesses
-against a temp `IAI_TOOLS_ROOT`/socket, never a live `~/.iai-tools/`.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -49,7 +43,6 @@ def _run_console_script(name: str, args: list[str], *, env: dict) -> subprocess.
 def _parse_run_id(stdout: str) -> str:
     for line in stdout.splitlines():
         if line.startswith("run_id:"):
-            # "run_id: <id> state: <state>" -- the id is the second token.
             return line.split()[1]
     raise AssertionError(f"no 'run_id:' line found in stdout:\n{stdout}")
 
@@ -58,14 +51,6 @@ _TEST_IDLE_SECS = 1.0
 
 
 def _assert_daemon_exited(sock_path: Path, idle_secs: float = _TEST_IDLE_SECS, margin: float = 3.0) -> None:
-    """Confirms the daemon self-terminated after its idle window.
-
-    Sleeps past `idle_secs` WITHOUT touching the socket first -- each probe
-    connection is itself daemon activity (`connection_opened` records it),
-    so polling by connecting would reset the idle clock and the daemon
-    would never appear idle. Exactly ONE connect attempt, after the sleep,
-    checks the outcome.
-    """
     time.sleep(idle_secs + margin)
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -81,16 +66,11 @@ def _assert_daemon_exited(sock_path: Path, idle_secs: float = _TEST_IDLE_SECS, m
 @pytest.fixture
 def exec_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "iai-tools-root"
-    # AF_UNIX's sun_path is capped at ~104 bytes on macOS -- pytest's own
-    # tmp_path nests several directories deep and overflows that, so the
-    # socket lives in its own short-path directory directly under /tmp.
     sock_dir = Path(tempfile.mkdtemp(prefix="iai-tools-", dir="/tmp"))
     sock_path = sock_dir / ".execd.sock"
     monkeypatch.setenv("IAI_TOOLS_ROOT", str(root))
     monkeypatch.setenv("IAI_TOOLS_SOCKET_PATH", str(sock_path))
     monkeypatch.setenv("IAI_TOOLS_EXECD_BIN", _execd_bin())
-    # Short idle window: every test's own daemon self-terminates quickly so
-    # no live process is ever left running after the test returns.
     monkeypatch.setenv("IAI_TOOLS_IDLE_SECS", str(_TEST_IDLE_SECS))
     try:
         yield {"root": root, "sock_path": sock_path}
@@ -119,8 +99,6 @@ def test_client_fetch_reserves_without_rerunning(exec_env: dict) -> None:
     run_id = run_result["run_id"]
 
     fetch_result = tools_exec_client.fetch(run_id)
-    # tool_run's own initial fetch already served every byte -- a re-fetch
-    # must return nothing NEW, proving no second execution.
     assert fetch_result["bounded_tail"]["stdout"] == ""
     assert fetch_result["run_id"] == run_id
 
@@ -148,9 +126,6 @@ def test_client_fetch_bound_actually_caps_the_returned_window(exec_env: dict) ->
     )
     run_id = run_result["run_id"]
 
-    # Poll until the background child has actually written its output --
-    # a fetch racing ahead of the write would see an empty window and the
-    # bound's effect would be unobservable.
     stdout_log = exec_env["root"] / "artifacts" / run_id / "stdout.log"
     deadline = time.monotonic() + 3.0
     while stdout_log.stat().st_size < 10 if stdout_log.exists() else True:
@@ -362,13 +337,6 @@ def test_embed_index_background_returns_run_id_without_blocking(
     assert str(corpus / "one.py") in calls[0]["args"]
 
 def test_embed_index_cli_never_imports_brain_embedder(tmp_path: Path) -> None:
-    """`sys.modules` in THIS pytest process is already polluted by
-    conftest.py's own recall-helper imports (unrelated fixtures shared
-    across the whole test session), so the in-process assertion above
-    cannot observe this invariant. A clean child process (`python -c`,
-    no conftest.py) mirrors `test_client_imports_no_brain_module`'s
-    precedent instead.
-    """
     env = os.environ.copy()
     env["PYTHONPATH"] = str(REPO / "src") + os.pathsep + env.get("PYTHONPATH", "")
 
@@ -467,10 +435,6 @@ def test_tools_cli_batch_run_argparse_parses_commands_json() -> None:
 
 
 def test_batch_run_commands_json_bypasses_shlex_tokenization(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An argument containing a space and an embedded quote reaches the
-    shared batch body byte-identical -- proving --commands-json never
-    passes through shlex.split, unlike the positional shell-string form.
-    """
     from iai_mcp.tools import exec_cli as exec_cli_mod
 
     captured: "list[list[dict]]" = []
@@ -572,10 +536,6 @@ def test_batch_run_rejects_a_batch_over_the_size_cap(
 def test_batch_run_rejects_a_positional_batch_over_the_size_cap(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
-    """The size cap applies to the positional shell-string form too --
-    the aggregate-response risk it guards against is identical regardless
-    of which input form produced the oversized command list.
-    """
     from iai_mcp.tools import exec_cli as exec_cli_mod
 
     def fail_if_called(*_args, **_kwargs):
@@ -593,20 +553,12 @@ def test_batch_run_rejects_a_positional_batch_over_the_size_cap(
 
 
 def test_batch_command_cap_matches_the_wrapper_constant() -> None:
-    """Pins the literal value, not just `MAX_BATCH_COMMANDS + 1` -- an
-    independent change to either language's constant must fail a test.
-    """
     from iai_mcp.tools import exec_cli as exec_cli_mod
 
     assert exec_cli_mod.MAX_BATCH_COMMANDS == 64
 
 
 def test_batch_run_dual_surface_parity_for_commands_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both `iai-tools batch-run` and `iai-mcp tools batch-run` delegate to
-    the SAME `iai_mcp.tools.exec_cli.cmd_batch_run` -- proven by import
-    identity, so `--commands-json` reaches the same shared body from
-    either surface.
-    """
     from iai_mcp import tools_cli
     from iai_mcp.cli import _tools as cli_tools
     from iai_mcp.tools import exec_cli as exec_cli_mod

@@ -1,17 +1,9 @@
-//! Byte/line-capped tail read of an artifact file: returns the window from a
-//! stored offset up to whichever cap hits first, with an elision count. This
-//! is the RETURN-TO-CONTEXT bound (what re-enters a caller's context on a
-//! fetch) -- distinct from an on-disk FSIZE cap (what lands on disk at all,
-//! a separate future knob); the two bounds are independent.
-
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::ExecError;
 
-/// Bytes returned per fetch window.
 pub const TAIL_BYTE_CAP: u64 = 64 * 1024;
-/// Lines returned per fetch window (whichever cap is hit first wins).
 pub const TAIL_LINE_CAP: usize = 2000;
 
 #[derive(Debug, Clone)]
@@ -36,9 +28,6 @@ pub struct TailWindow {
     pub elided_bytes: u64,
 }
 
-/// Reads from `offset` up to the byte/line cap, re-`stat`ing the file on
-/// every call -- correct for a still-growing file (a later plan's detached
-/// run); liveness is never inferred from mtime here.
 pub fn read_bounded(path: &Path, offset: u64, bound: &TailBound) -> Result<TailWindow, ExecError> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
@@ -57,9 +46,6 @@ pub fn read_bounded(path: &Path, offset: u64, bound: &TailBound) -> Result<TailW
     let mut buf = vec![0u8; read_len as usize];
     file.read_exact(&mut buf)?;
 
-    // Line cap applies on top of the byte-capped window: if hit before all
-    // read bytes are consumed, elide the remainder of THIS window (the rest
-    // stays on disk, untouched).
     let mut consumed = buf.len();
     if bound.line_cap > 0 {
         let mut lines_seen = 0usize;

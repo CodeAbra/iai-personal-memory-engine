@@ -1,7 +1,3 @@
-"""Query-view filters (substring/category/time), structural per-session
-privacy, and the brain-import-boundary contract for the query path.
-"""
-
 from __future__ import annotations
 
 import json
@@ -21,9 +17,6 @@ _BRAIN_MODULES = (
 
 
 def _write_raw_events(sessions_dir: Path, session_id: str, rows: list[dict]) -> None:
-    """Writes pre-built event rows directly to the JSONL file, bypassing
-    capture's wall-clock timestamp so tests can control `ts` precisely.
-    """
     sessions_dir.mkdir(parents=True, exist_ok=True)
     path = sessions_dir / f"{session_id}.jsonl"
     with path.open("w", encoding="utf-8") as f:
@@ -59,23 +52,19 @@ def test_filters_return_expected_rows_in_timeline_order(tmp_path, monkeypatch):
 
     all_events = session.query_events("sess-filters")
     assert len(all_events) == 3
-    # Timeline (append) order.
     assert [e["data"] for e in all_events] == [
         "src/Alpha.py",
         "TypeError: boom",
         "src/beta.py",
     ]
 
-    # Case-insensitive substring match.
     by_substring = session.query_events("sess-filters", substring="ALPHA")
     assert len(by_substring) == 1
     assert by_substring[0]["data"] == "src/Alpha.py"
 
-    # Exact category match, timeline order preserved across two hits.
     by_category = session.query_events("sess-filters", category="file")
     assert [e["data"] for e in by_category] == ["src/Alpha.py", "src/beta.py"]
 
-    # Time range: bound to just the middle event's timestamp.
     by_time = session.query_events(
         "sess-filters",
         since="2026-01-02T00:00:00Z",
@@ -115,7 +104,6 @@ def test_cross_session_query_never_returns_the_other_sessions_events(tmp_path, m
     assert len(b_events) == 1
     assert all(e["data"] != "a-only.py" for e in b_events)
 
-    # An unfiltered query for A still cannot surface B's events, and vice versa.
     a_broad = session.query_events("sess-a", substring="")
     b_broad = session.query_events("sess-b", substring="")
     assert not any(e["data"] == "b-only.py" for e in a_broad)
@@ -127,7 +115,6 @@ def test_traversal_shaped_session_id_never_escapes_the_sessions_directory(tmp_pa
 
     from iai_mcp.tools import session
 
-    # A valid id always resolves under `{root}/sessions/`.
     session.capture_event(
         {
             "tool_name": "Edit",
@@ -140,8 +127,6 @@ def test_traversal_shaped_session_id_never_escapes_the_sessions_directory(tmp_pa
     assert valid_path.exists()
     assert valid_path.parent == tmp_path / "sessions"
 
-    # A traversal-shaped id is rejected outright: no file is created
-    # anywhere, inside or outside the sessions directory.
     session.capture_event(
         {
             "tool_name": "Edit",

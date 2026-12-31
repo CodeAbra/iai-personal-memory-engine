@@ -1,14 +1,3 @@
-"""Filtered-`COUNT(*)` freshness after a non-indexed-column UPDATE (Rust engine).
-
-The engine's filtered-COUNT cache is fenced by the col-indexed write-generation,
-which an UPDATE only advances when the SET touches a col-indexed column. A
-tombstone/restore toggle (`UPDATE records SET tombstoned_at = ?`) changes a
-predicate's row membership without touching any col-indexed column, so a
-generation-only fence under-fences it: the cache can serve a stale over-count
-that a live row scan (`SELECT COUNT(*)` vs `SELECT id ... `) would disagree with.
-These tests lock `COUNT(*) == row scan` across predicate shapes, after both a
-same-connection populate-then-mutate sequence and a cross-connection RO refresh.
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -65,12 +54,6 @@ def _seed(conn, rows: list[tuple]) -> None:
 
 
 def _tombstone_then_restore(conn) -> None:
-    """The exact non-indexed-column mutation shape: tombstone 3 rows, restore 1.
-
-    `tombstoned_at` carries only a partial CREATE INDEX (`WHERE tombstoned_at
-    IS NOT NULL`), which the engine's ColIndex set omits — so this UPDATE never
-    advances `col_generation`, the property under test.
-    """
     conn.execute(
         "UPDATE records SET tombstoned_at = ? WHERE id IN ('r0', 'r1', 'r2')",
         ("2026-02-01T00:00:00",),
@@ -121,9 +104,6 @@ def test_filtered_count_matches_row_scan_after_non_indexed_update(tmp_path, shap
     sq.row_factory = sqlite3.Row
     _seed(sq, rows)
 
-    # Cache-engagement precondition: a repeat of the identical filtered COUNT
-    # must not re-scan (a cache hit), or the DDL failed to arm the cache and
-    # every assertion below would pass vacuously on a broken AND a fixed engine.
     eng.reset_full_scan_count()
     _count(eng, where_sql)
     first_scan_count = eng.full_scan_count()
@@ -153,9 +133,6 @@ def test_filtered_count_matches_row_scan_after_non_indexed_update(tmp_path, shap
 
 
 def test_bare_count_stays_correct_after_non_indexed_update(tmp_path) -> None:
-    """A1: bare COUNT(*) (fenced on col_generation only, unchanged by this fix)
-    stays correct — an UPDATE never changes total row count, and INSERT/DELETE
-    already bump col_generation under has_col_index."""
     rows = _rows()
     eng = _engine_conn(tmp_path / "bare.db")
     _seed(eng, rows)
@@ -174,11 +151,6 @@ def test_bare_count_stays_correct_after_non_indexed_update(tmp_path) -> None:
 
 
 def test_minmax_stays_correct_after_in_place_update_of_ordered_column(tmp_path) -> None:
-    """A2: MIN() over a column with a non-partial declared index (eligible for
-    the ordered-index fast path) reflects an in-place UPDATE of that same
-    column. A failure here is a SEPARATE finding (ordered-index staleness),
-    not fixed by this plan -- reported, not silently weakened.
-    """
     rows = _rows()
     eng = _engine_conn(tmp_path / "minmax.db")
     _seed(eng, rows)
@@ -187,7 +159,7 @@ def test_minmax_stays_correct_after_in_place_update_of_ordered_column(tmp_path) 
     _seed(sq, rows)
 
     for conn in (eng, sq):
-        conn.execute("SELECT MIN(created_at) FROM records")  # warm any ordered path
+        conn.execute("SELECT MIN(created_at) FROM records")
         conn.execute("UPDATE records SET created_at = ? WHERE id = 'r5'", ("2020-01-01T00:00:00",))
         if isinstance(conn, sqlite3.Connection):
             conn.commit()
@@ -199,11 +171,6 @@ def test_minmax_stays_correct_after_in_place_update_of_ordered_column(tmp_path) 
 
 
 def test_ro_mount_sees_fresh_filtered_count_after_refresh(tmp_path) -> None:
-    """A RO mount's cached filtered count is fresh after `.refresh()` following a
-    RW non-indexed UPDATE + commit. `.refresh()` MUST report `True` (the
-    snapshot actually advanced) -- a `False` return would make the freshness
-    check below pass vacuously on the OLD snapshot.
-    """
     from iai_mcp_native import engine
 
     path = tmp_path / "ro_probe.db"

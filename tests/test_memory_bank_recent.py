@@ -320,9 +320,6 @@ def test_recent_append_decrypts_without_knowing_record_id(iai_home):
 
 
 def test_short_writes_never_tear_a_line(iai_home, monkeypatch):
-    """A ciphertext line is several KB; a partial os.write must be completed,
-    not dropped — a torn line is an undecryptable AES-GCM frame (observed
-    live: mid-window lines failing InvalidTag under concurrent appends)."""
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=iai_home / ".iai-mcp" / "store")
@@ -354,9 +351,6 @@ def test_short_writes_never_tear_a_line(iai_home, monkeypatch):
 
 
 def test_direct_capture_mirrors_into_bank_recent(iai_home):
-    """A direct capture (CLI/MCP path, not a transcript drain) must land in
-    the recent bank too — the daemon-down fallback reads only the bank, so a
-    transit layer fed solely by drains goes blind to live captures."""
     from iai_mcp.capture import capture_turn
     from iai_mcp.memory_bank import read_recent_records
 

@@ -1,9 +1,3 @@
-"""Antigravity host wiring (POSIX): named group `iai-pme` in
-~/.gemini/config/hooks.json. The Windows-specific installer behaviors
-(platform-dependent extension/prefix, scheduled task) live in
-test_antigravity_hooks_windows.py — this file exercises the POSIX
-install/uninstall/status flow and the install-time dedup match.
-"""
 from __future__ import annotations
 
 import json
@@ -70,8 +64,6 @@ class TestInstaller:
     def test_uninstall_preserves_foreign_group_containing_basename_substring(
         self, antigravity_config_dir
     ):
-        # A foreign group that happens to mention one of our basenames must
-        # survive uninstall — uninstall only ever pops the _GROUP key.
         antigravity_config_dir.mkdir(parents=True)
         foreign_cmd = "bash /opt/other-tool/wrap-iai-mcp-antigravity-capture.sh-relay.sh"
         foreign = {
@@ -107,9 +99,6 @@ class TestInstaller:
         assert status_antigravity_hooks() == 1
 
     def test_install_heals_a_near_miss_own_entry_in_place(self, antigravity_config_dir):
-        # A hand-edited near-miss own entry (marker substring present, not
-        # the exact command install writes) is healed in place on
-        # reinstall -- one entry, never a duplicate append.
         antigravity_config_dir.mkdir(parents=True)
         install_antigravity_hooks()
         data = json.loads((antigravity_config_dir / "hooks.json").read_text())

@@ -1,15 +1,3 @@
-"""Acceptance + deviation + chaos crash tests for the spawn worker rebuild.
-
-Five tests:
-  (a) Fat-Graph parent RSS delta < 5 MB across a 50k/250k forced rebuild.
-  (b) Concurrent recall during streaming — p99 < 250 ms.
-  (c1) Byte-identity on a clean fixture (zero tombstoned, zero pending).
-  (c2) Explicit deviation: worker drops tombstoned + embedding-pending.
-  (d)  Worker crash chaos: counters + last-good snapshot preserved, fail-fast.
-
-Tests (a), (b), and (d) are slow (subprocess spawn + bulk seeding); they are
-gated on `--runslow` which is already wired through the project conftest.
-"""
 from __future__ import annotations
 
 import gc
@@ -61,9 +49,6 @@ def store(tmp_path: Path) -> MemoryStore:
 
 @pytest.fixture(autouse=True)
 def _reset_rgc_state(monkeypatch: pytest.MonkeyPatch):
-    # Each test starts with the worker timeout flag cleared and a fresh
-    # generation / dirty counter. Acquire the lock to mirror production
-    # discipline around the flag.
     with runtime_graph_cache._PERSISTENT_GRAPH_LOCK:
         runtime_graph_cache._first_spawn_seen = False
     with runtime_graph_cache._GEN_LOCK:
@@ -94,11 +79,6 @@ def _make_rec(seed: int) -> MemoryRecord:
 
 
 def _seed_via_sql(store: MemoryStore, n_nodes: int, n_edges: int, seed: int = 0):
-    """Bulk-insert records and edges directly via the shared connection.
-
-    Bypasses `store.insert` (and its embedder + integrity checks) so the
-    parent RSS-measurement tests can prepare a heavy fixture in seconds.
-    """
     rng = np.random.default_rng(seed)
     db = store.db
     ids: list[UUID] = []
@@ -137,7 +117,6 @@ def _seed_via_sql(store: MemoryStore, n_nodes: int, n_edges: int, seed: int = 0)
 
 
 def _seed_reproducible(store: MemoryStore, n_active: int, n_edges: int, seed: int):
-    """Active-only fixture: every record is active, every edge has active endpoints."""
     rng = np.random.default_rng(seed)
     db = store.db
     ids: list[UUID] = []
@@ -183,15 +162,6 @@ def _seed_planted_partition(
     n_inter: int,
     seed: int,
 ):
-    """Active-only fixture with a clear planted-partition structure.
-
-    K dense blocks of `n_total // K` records each. `n_intra_per_block`
-    intra-block edges in each block + `n_inter` inter-block edges. Yields
-    a graph whose modularity is high enough that mosaic returns
-    `leiden-custom` rather than collapsing to the flat branch — the
-    byte-identity guard tests the mosaic path, not the
-    fallback.
-    """
     rng = np.random.default_rng(seed)
     db = store.db
     ids: list[UUID] = []
@@ -253,7 +223,6 @@ def _seed_mixed(
     n_edges: int,
     seed: int,
 ):
-    """Mixed fixture for the deviation test."""
     rng = np.random.default_rng(seed)
     db = store.db
     active_ids: list[UUID] = []
@@ -287,7 +256,6 @@ def _seed_mixed(
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
-        # Build edges, some referencing inactive records.
         all_ids = active_ids + tomb_ids + pending_ids
         inactive_ids = set(str(u) for u in tomb_ids + pending_ids)
         seen: set[tuple[str, str]] = set()
@@ -329,7 +297,6 @@ def _partition(node_to_community: dict) -> frozenset:
 
 
 def _load_snapshot_assignment(store: MemoryStore):
-    """Decrypt the on-disk snapshot and decode the assignment for inspection."""
     data = runtime_graph_cache._load_and_decrypt_cache(store)
     assert data is not None, "expected persisted snapshot after rebuild"
     assignment = runtime_graph_cache._decode_assignment(data["assignment"])
@@ -338,29 +305,10 @@ def _load_snapshot_assignment(store: MemoryStore):
     return assignment, rich_club, max_degree
 
 
-# ----------------------------- (a) Fat-Graph RSS -----------------------------
-
 @pytest.mark.slow
 def test_fat_graph_parent_rss_delta_under_5mb(store: MemoryStore):
-    """Parent RSS delta per cycle is bounded under repeated forced rebuilds.
-
-    Operating point: 10k records / 50k edges. Embeddings alone are
-    10_000 * 384 * 4 = ~15 MB — three times the 5 MB budget, so a
-    partial parent-side allocation leak (e.g. the projection buffered
-    user-side instead of streamed) is still discriminating. The
-    per-cycle slope is the metric that maps to the phase's RSS isolation
-    requirement; a single cold rebuild's absolute delta also captures
-    irreducible first-spawn warmup (multiprocessing internals, lazy
-    imports, SQLite cache, glibc arenas) which the OS cannot return on
-    `gc.collect()`. The harness rerun at phase verification captures the
-    multi-cycle slope on a larger fixture; this test exercises the
-    steady-state per-cycle delta in one pytest run.
-    """
     _seed_via_sql(store, n_nodes=10_000, n_edges=50_000, seed=42)
 
-    # Warm two cycles: the first-spawn one-time cost (multiprocessing
-    # internals, lazy imports, SQLite cache) shows up across cycle 0 AND
-    # cycle 1; cycle 2 onward is steady-state.
     for _ in range(2):
         warm_result = runtime_graph_cache._rebuild_and_save_rgc(store, force=True)
         assert warm_result.get("rebuilt") is True, (
@@ -371,7 +319,6 @@ def test_fat_graph_parent_rss_delta_under_5mb(store: MemoryStore):
     gc.collect()
     rss_before = psutil.Process(os.getpid()).memory_info().rss
 
-    # Steady-state cycle.
     result = runtime_graph_cache._rebuild_and_save_rgc(store, force=True)
     assert result.get("rebuilt") is True, (
         f"steady-state rebuild did not complete cleanly: {result}"
@@ -387,35 +334,12 @@ def test_fat_graph_parent_rss_delta_under_5mb(store: MemoryStore):
     )
 
 
-# --------------------- (b) Concurrent recall during streaming ---------------
-
 @pytest.mark.slow
 def test_concurrent_recall_during_worker_streaming(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """Recall p99 stays under 100 ms while the parent streams to the worker.
-
-    Operating point: 10k records / 50k edges. The streaming-duration
-    signal (p99 during the parent-side projection pass) is governed by
-    the chunk-size monkeypatches below, not by the raw graph size, so
-    the discriminating power versus a `_conn_lock` starvation regression
-    is preserved at this volume. Reduced from the panel's 100k/500k for
-    the same centrality compute reason as the Fat Graph test above.
-
-    The recall thread calls `load_recall_structural` (the always-warm
-    snapshot read path that recall serves from) rather than
-    `build_runtime_graph` (which rebuilds from scratch and is itself the
-    expensive operation being protected against). This is the correct
-    discriminator for `_conn_lock` starvation: the snapshot read goes
-    through the encrypted-cache decode path, NOT through the shared
-    HippoDB connection, so the only way the streaming pass can block
-    recall is if the dedicated ro-connection accidentally serializes
-    with the writer-side lock.
-    """
     _seed_reproducible(store, n_active=10_000, n_edges=50_000, seed=23)
 
-    # Force the rebuild path to use tiny chunks so the streaming phase is
-    # long enough to observe concurrent recall.
     monkeypatch.setattr(
         "iai_mcp.runtime_graph_cache_ro_export.DEFAULT_RECORDS_CHUNK_SIZE",
         100,
@@ -427,10 +351,6 @@ def test_concurrent_recall_during_worker_streaming(
         raising=False,
     )
 
-    # Prime a last-good snapshot so load_recall_structural has a fast warm
-    # path. The 60-second prime cost is the same first-spawn warmup cost
-    # paid by test (a); recall in production also depends on a prior cycle
-    # having seeded the snapshot.
     prime = runtime_graph_cache._rebuild_and_save_rgc(store, force=True)
     assert prime.get("rebuilt") is True, f"prime rebuild failed: {prime}"
 
@@ -468,28 +388,11 @@ def test_concurrent_recall_during_worker_streaming(
     )
 
 
-# ---------------- (c1) Byte-identity on a clean fixture --------------------
-
 def test_worker_rebuild_byte_identical_to_in_process(store: MemoryStore):
-    """Worker output equals the in-process unfiltered reference on a clean
-    fixture (ZERO tombstoned, ZERO embedding-pending records).
-
-    Today's production path used `all_records()` + `edges-to-pandas`
-    UNFILTERED; the new path filters at the SQL layer. They converge by
-    construction only on fixtures with no inactive records — the deviation
-    on mixed fixtures is asserted by the c2 test below.
-
-    The fixture is a planted-partition graph above the MID_N_LEIDEN
-    threshold so the mosaic path (NOT the flat fallback) is exercised. The
-    test fails loudly if the reference assignment regresses to flat, so the
-    byte-identity guard cannot silently become vacuous.
-    """
     active_ids = _seed_planted_partition(
         store, n_total=800, K=4, n_intra_per_block=5000, n_inter=200, seed=11,
     )
 
-    # Reference: today's literal code path. Construct from `all_records()`
-    # (UNFILTERED) and edges-to-pandas (UNFILTERED).
     ref_records = list(store.all_records())
     ref_nodes = []
     for rec in ref_records:
@@ -519,7 +422,6 @@ def test_worker_rebuild_byte_identical_to_in_process(store: MemoryStore):
     ref_rich_club = rich_club_nodes(ref_graph)
     ref_max_degree = max((d for _, d in ref_graph.degrees()), default=0)
 
-    # Guard: fixture MUST exercise mosaic, not the flat fallback.
     assert ref_assignment.backend != "flat", (
         f"fixture regressed to flat backend ({ref_assignment.backend!r}); "
         f"byte-identity guard is vacuous unless mosaic actually runs"
@@ -528,7 +430,6 @@ def test_worker_rebuild_byte_identical_to_in_process(store: MemoryStore):
         "fixture must yield multiple communities to exercise the partition"
     )
 
-    # Worker path.
     result = runtime_graph_cache._rebuild_and_save_rgc(store, force=True)
     assert result.get("rebuilt") is True, f"rebuild did not complete: {result}"
 
@@ -544,16 +445,7 @@ def test_worker_rebuild_byte_identical_to_in_process(store: MemoryStore):
     assert worker_max_degree == ref_max_degree
 
 
-# ----- (c2) Deviation: worker drops tombstoned + embedding-pending ----------
-
 def test_worker_rebuild_drops_tombstoned_and_embedding_pending(store: MemoryStore):
-    """Worker filters tombstoned and embedding-pending records at SQL.
-
-    The new path matches the `active_records_count` semantics; the inactive
-    records (tombstoned, embedding-pending) are absent from the persisted
-    partition. Documents the intentional deviation versus today's
-    unfiltered in-process path.
-    """
     active_ids, tomb_ids, pending_ids = _seed_mixed(
         store, n_active=199, n_tombstoned=20, n_pending=15, n_edges=400, seed=43,
     )
@@ -575,20 +467,13 @@ def test_worker_rebuild_drops_tombstoned_and_embedding_pending(store: MemoryStor
     )
 
 
-# ------------- (d) Worker crash chaos — counters + snapshot preserved ------
-
 def test_worker_crash_does_not_advance_generation_or_dirty_counter(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ):
-    """A mid-stream worker crash returns rebuilt=False fast-fast, the
-    generation counter does not advance, the dirty counter is not reset,
-    and the last-good snapshot remains live."""
-    # Seed a small fixture and prime a known-good last-good snapshot.
     _seed_reproducible(store, n_active=199, n_edges=300, seed=51)
     seed_result = runtime_graph_cache._rebuild_and_save_rgc(store, force=True)
     assert seed_result.get("rebuilt") is True
     gen_before = runtime_graph_cache.get_current_generation()
-    # Mark a few dirty writes so the counter is observably non-zero.
     for _ in range(7):
         runtime_graph_cache.increment_dirty_counter()
     dc_before = runtime_graph_cache.get_dirty_counter()
@@ -596,7 +481,6 @@ def test_worker_crash_does_not_advance_generation_or_dirty_counter(
     assert gen_before > 0
     assert dc_before == 7
 
-    # Arm the TEST-ONLY crash hook in the child process.
     monkeypatch.setenv("IAI_MCP_RGC_WORKER_CRASH_AFTER_N_NODES", "1")
 
     t0 = time.perf_counter()
@@ -609,11 +493,9 @@ def test_worker_crash_does_not_advance_generation_or_dirty_counter(
         f"crash detection took {duration_s:.2f} s; must fail-fast under 5 s"
     )
 
-    # Generation and dirty counter unchanged.
     assert runtime_graph_cache.get_current_generation() == gen_before
     assert runtime_graph_cache.get_dirty_counter() == dc_before
 
-    # Last-good snapshot is still the source of truth for recall.
     recall_after = runtime_graph_cache.load_recall_structural(store)
     assert _partition(recall_after[0].node_to_community) == _partition(
         recall_before[0].node_to_community

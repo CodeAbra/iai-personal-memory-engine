@@ -1,9 +1,3 @@
-"""Signal-A miner: retrieval_cofired events -> gated directed-pair candidates.
-
-Reads only `used_ids` (the assistant's own first-mention-order reflection),
-never `hit_ids` (the ranker's own output) -- letting a ranker's rank order
-influence the mined signal is the self-confirmation trap.
-"""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -17,13 +11,10 @@ from iai_mcp.store._store import _normalize_ts_for_compare
 
 COFIRE_MINE_SOURCE: str = "retrieval_cofired"
 
-# Bound to the sibling tuner's sample floor -- never re-inline this literal.
 PAIR_COUNT_FLOOR = RETRIEVAL_MIN_SAMPLES
 
-# Reused-not-re-derived starter value, overridable by a later census.
 MIN_DISTINCT_SESSIONS: int = 3
 
-# Defeats query_events' default limit=100, which silently truncates.
 _EVENT_LOAD_LIMIT: int = 10_000_000
 
 
@@ -45,14 +36,6 @@ def mine_cofired_pairs(
     min_count: int = PAIR_COUNT_FLOOR,
     min_distinct_sessions: int = MIN_DISTINCT_SESSIONS,
 ) -> list[CofirePairCandidate]:
-    """Directed consecutive-pair counts over `used_ids`, gated on intra-event
-    count AND distinct-session spread (both inclusive). Pure -- no store, no
-    clock, no randomness; touches only the passed-in event dicts.
-
-    Inter-event pairs (last id of event N -> first id of event N+1, same
-    session) are reported as boundary_count on an already-eligible pair only
-    -- they never contribute to the gating count or session spread.
-    """
     by_session: dict[str, list[dict]] = defaultdict(list)
     for event in events:
         by_session[event.get("session_id", "-")].append(event)
@@ -114,15 +97,9 @@ def _count_matching_events(store: Any, kind: str, since: "datetime | None") -> i
 
 
 def load_cofired_events(store: Any, since: "datetime | None" = None) -> list[dict]:
-    """Every retrieval_cofired event, ascending by row ts, attributed sessions
-    only, with the ranker-authored hit_ids field stripped before the pure
-    miner ever sees the dict.
-    """
     flush_event_buffer(store)
     expected = _count_matching_events(store, COFIRE_MINE_SOURCE, since)
     events = query_events(store, kind=COFIRE_MINE_SOURCE, since=since, limit=_EVENT_LOAD_LIMIT)
-    # A writer landing between the two reads above can only grow the row
-    # count; only fewer rows than counted is a genuine _EVENT_LOAD_LIMIT cut.
     if len(events) < expected:
         raise RuntimeError(
             f"retrieval_cofired load truncated: table has {expected} "

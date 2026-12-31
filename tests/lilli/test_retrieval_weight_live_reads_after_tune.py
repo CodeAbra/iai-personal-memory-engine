@@ -1,9 +1,3 @@
-"""Nightly `tune_retrieval_weight` must self-invalidate the recall-side
-cache -- without an explicit `retrieval_weight_cache.invalidate(store)`
-call, a live daemon keeps serving the pre-tune weight until restart. Every
-existing cache test calls `invalidate()` itself, which would mask a missing
-production call; this file never does.
-"""
 from __future__ import annotations
 
 import time
@@ -59,10 +53,6 @@ def test_tuned_weight_observed_via_recall_shaped_cache_read_without_manual_inval
     store = MemoryStore(path=tmp_path)
     now = datetime.now(timezone.utc)
 
-    # Warm the cache with the pre-tune value first, simulating a live recall
-    # that already read+cached W_COSINE before the sleep cycle runs. If
-    # tune_retrieval_weight never invalidates, this stale cached dict is
-    # exactly what a subsequent recall-shaped read would keep returning.
     pre = retrieval_weight_cache.load(store)
     assert pre["W_COSINE"] == DEFAULT_W_COSINE
 
@@ -75,8 +65,6 @@ def test_tuned_weight_observed_via_recall_shaped_cache_read_without_manual_inval
     assert result["persisted"] is True
     assert result["w_cosine"] != DEFAULT_W_COSINE
 
-    # Production-shaped read: no manual invalidate() call here -- proving
-    # tune_retrieval_weight's own persist path already armed the cache.
     post = retrieval_weight_cache.load(store)
     assert post["W_COSINE"] == result["w_cosine"], (
         "recall-shaped cache read served a stale weight after a successful "
@@ -88,11 +76,6 @@ def test_tuned_weight_observed_via_recall_shaped_cache_read_without_manual_inval
 def test_without_self_invalidation_the_cache_would_serve_the_stale_weight(
     tmp_path, monkeypatch,
 ) -> None:
-    """Proves the first test has teeth: intercepting the production
-    invalidate() call reproduces the stale read this guard exists to catch,
-    confirming the assertion above is not vacuously true regardless of
-    whether tune_retrieval_weight invalidates.
-    """
     store = MemoryStore(path=tmp_path)
     now = datetime.now(timezone.utc)
 

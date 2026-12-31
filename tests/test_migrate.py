@@ -68,7 +68,6 @@ def test_migrate_v1_to_v2_defaults_language_to_en(tmp_path):
 
     store = MemoryStore(path=tmp_path)
     en = _v1_record("This is a reasonable English sentence with enough words.")
-    # non-English fixture data: multilingual behavior under test — keep
     ru = _v1_record("Это осмысленное предложение с достаточным количеством слов.")
     store.insert(en)
     store.insert(ru)
@@ -206,10 +205,6 @@ def test_migrate_result_carries_model_info(tmp_path):
     assert "duration_sec" in result
 
 
-# ---------------------------------------------------------------------------
-# Helpers for timestamp re-derivation tests
-# ---------------------------------------------------------------------------
-
 import json as _json
 from pathlib import Path as _Path
 
@@ -220,7 +215,6 @@ def _make_episodic_record(
     source_uuid: str,
     collapsed_ts: datetime,
 ) -> MemoryRecord:
-    """Build an episodic MemoryRecord with provenance carrying session_id + source_uuid."""
     return MemoryRecord(
         id=uuid4(),
         tier="episodic",
@@ -250,8 +244,6 @@ def _write_fake_transcript(
     session_id: str,
     entries: list[dict],
 ) -> _Path:
-    """Write a fake Claude transcript JSONL under transcript_root/<hash>/<session_id>.jsonl."""
-    # Mimic the real layout: ~/.claude/projects/<hash>/<session_id>.jsonl
     proj_dir = transcript_root / "proj-fake"
     proj_dir.mkdir(parents=True, exist_ok=True)
     transcript_path = proj_dir / f"{session_id}.jsonl"
@@ -261,13 +253,7 @@ def _write_fake_transcript(
     return transcript_path
 
 
-# ---------------------------------------------------------------------------
-# Timestamp re-derivation tests (RED gate — function does not exist yet)
-# ---------------------------------------------------------------------------
-
-
 def test_migrate_rederive_timestamps_updates(tmp_path):
-    """Collapsed created_at values get re-derived from the transcript."""
     from iai_mcp.migrate import migrate_rederive_collapsed_timestamps
     from iai_mcp.store import MemoryStore
 
@@ -275,7 +261,6 @@ def test_migrate_rederive_timestamps_updates(tmp_path):
     session_id = "sess-test"
     transcript_root = tmp_path / "transcripts"
 
-    # All four records share one collapsed timestamp.
     collapsed_ts = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
     uuids = [str(uuid4()) for _ in range(4)]
     texts = [f"User turn {i}" for i in range(4)]
@@ -293,7 +278,6 @@ def test_migrate_rederive_timestamps_updates(tmp_path):
     for r in records:
         store.insert(r)
 
-    # Fake transcript with matching uuids and distinct timestamps.
     transcript_entries = [
         {"type": "user", "uuid": uuids[i], "timestamp": real_ts_strs[i], "sessionId": session_id}
         for i in range(4)
@@ -311,12 +295,10 @@ def test_migrate_rederive_timestamps_updates(tmp_path):
         assert updated is not None
         fetched_ts.append(updated.created_at)
 
-    # All four timestamps must now be distinct.
     assert len(set(fetched_ts)) == 4
 
 
 def test_migrate_rederive_timestamps_idempotent(tmp_path):
-    """Running the migration twice updates zero records on the second run."""
     from iai_mcp.migrate import migrate_rederive_collapsed_timestamps
     from iai_mcp.store import MemoryStore
 
@@ -354,7 +336,6 @@ def test_migrate_rederive_timestamps_idempotent(tmp_path):
 
 
 def test_migrate_rederive_timestamps_dry_run(tmp_path):
-    """dry_run=True reads but never writes; result carries dry_run=True."""
     from iai_mcp.migrate import migrate_rederive_collapsed_timestamps
     from iai_mcp.store import MemoryStore
 
@@ -384,7 +365,6 @@ def test_migrate_rederive_timestamps_dry_run(tmp_path):
     ]
     _write_fake_transcript(transcript_root, session_id, transcript_entries)
 
-    # Snapshot before.
     before_ts = {r.id: store.get(r.id).created_at for r in records}
 
     result = migrate_rederive_collapsed_timestamps(
@@ -392,14 +372,12 @@ def test_migrate_rederive_timestamps_dry_run(tmp_path):
     )
     assert result["dry_run"] is True
 
-    # Nothing written.
     for r in records:
         after = store.get(r.id)
         assert after.created_at == before_ts[r.id]
 
 
 def test_migrate_rederive_preserves_literal_surface(tmp_path):
-    """Only created_at is mutated; literal_surface and provenance_json are byte-identical."""
     from iai_mcp.migrate import migrate_rederive_collapsed_timestamps
     from iai_mcp.store import MemoryStore
 
@@ -429,7 +407,6 @@ def test_migrate_rederive_preserves_literal_surface(tmp_path):
     ]
     _write_fake_transcript(transcript_root, session_id, transcript_entries)
 
-    # Snapshot literal_surface and provenance before migration.
     before = {r.id: (store.get(r.id).literal_surface, store.get(r.id).provenance) for r in records}
 
     migrate_rederive_collapsed_timestamps(store, transcript_root=transcript_root)
@@ -438,19 +415,16 @@ def test_migrate_rederive_preserves_literal_surface(tmp_path):
         after = store.get(r.id)
         assert after.literal_surface == before[r.id][0], "literal_surface changed"
         assert after.provenance == before[r.id][1], "provenance changed"
-        # created_at must have moved to the transcript timestamp.
         assert after.created_at != collapsed_ts
 
 
 def test_migrate_rederive_skips_missing_transcript(tmp_path):
-    """Records with no matching transcript file are left untouched and counted."""
     from iai_mcp.migrate import migrate_rederive_collapsed_timestamps
     from iai_mcp.store import MemoryStore
 
     store = MemoryStore(path=tmp_path)
     session_id = "sess-no-transcript"
     transcript_root = tmp_path / "transcripts"
-    # No transcript file is written for this session.
 
     collapsed_ts = datetime(2026, 5, 1, 0, 0, 0, tzinfo=timezone.utc)
     uuids = [str(uuid4()) for _ in range(3)]
@@ -465,18 +439,15 @@ def test_migrate_rederive_skips_missing_transcript(tmp_path):
 
     result = migrate_rederive_collapsed_timestamps(store, transcript_root=transcript_root)
 
-    # No records updated, all skipped because no transcript.
     assert result["records_updated"] == 0
     assert result["skipped_no_transcript"] >= 3
 
-    # created_at must remain exactly the collapsed value — not fabricated to now().
     for r in records:
         after = store.get(r.id)
         assert after.created_at == collapsed_ts
 
 
 def test_migrate_rederive_writes_event(tmp_path):
-    """A migration_rederive_timestamps event is written after a non-dry run."""
     from iai_mcp.events import query_events
     from iai_mcp.migrate import migrate_rederive_collapsed_timestamps
     from iai_mcp.store import MemoryStore
@@ -514,21 +485,12 @@ def test_migrate_rederive_writes_event(tmp_path):
     assert "records_updated" in events[0]["data"]
 
 
-# ---------------------------------------------------------------------------
-# migrate_salvage_torn_permanent_failed
-# ---------------------------------------------------------------------------
-
-
 def test_salvage_torn_permanent_failed_recovers_complete_lines(tmp_path):
-    """A torn .permanent-failed-*.jsonl file is salvaged: complete (newline-
-    terminated) prefix is re-deferred for normal drain; the torn tail and
-    the original file go to .quarantine/."""
     from iai_mcp.migrate import migrate_salvage_torn_permanent_failed
 
     deferred = tmp_path / ".deferred-captures"
     deferred.mkdir()
     torn = deferred / "sess-1-100.permanent-failed-200.jsonl"
-    # 3 complete records + 1 torn tail with NUL fill (the "torn write" signature)
     torn.write_bytes(
         b'{"version":1}\n'
         b'{"text":"a"}\n'
@@ -538,9 +500,8 @@ def test_salvage_torn_permanent_failed_recovers_complete_lines(tmp_path):
 
     dry = migrate_salvage_torn_permanent_failed(deferred_dir=deferred, dry_run=True)
     assert dry["files_salvaged"] == 1
-    assert dry["records_salvaged"] == 3  # 3 newline-terminated records
+    assert dry["records_salvaged"] == 3
     assert dry["bytes_dropped"] > 0
-    # dry-run does NOT mutate the deferred-captures dir
     assert torn.exists()
     assert not (deferred / ".quarantine").exists()
 
@@ -548,29 +509,24 @@ def test_salvage_torn_permanent_failed_recovers_complete_lines(tmp_path):
     assert real["files_salvaged"] == 1
     assert real["records_salvaged"] == 3
     assert real["bytes_dropped"] == dry["bytes_dropped"]
-    # Original moved to quarantine
     assert not torn.exists()
     quarantined = list((deferred / ".quarantine").iterdir())
     assert len(quarantined) == 1
-    # Salvaged prefix sits in the deferred dir under a .salvaged- name
     salvaged_files = [
         p for p in deferred.iterdir()
         if p.is_file() and ".salvaged-" in p.name
     ]
     assert len(salvaged_files) == 1
-    # And only the complete lines survived
     salvaged = salvaged_files[0].read_bytes()
     assert salvaged.endswith(b"\n")
     assert b'"trunca' not in salvaged
 
-    # Idempotent: a second run is a no-op
     again = migrate_salvage_torn_permanent_failed(deferred_dir=deferred, dry_run=False)
     assert again["files_salvaged"] == 0
     assert again["records_salvaged"] == 0
 
 
 def test_salvage_no_op_when_no_torn_files(tmp_path):
-    """An empty or torn-free deferred dir returns zero counts cleanly."""
     from iai_mcp.migrate import migrate_salvage_torn_permanent_failed
 
     deferred = tmp_path / ".deferred-captures"
@@ -586,9 +542,6 @@ def test_salvage_no_op_when_no_torn_files(tmp_path):
 
 
 def test_write_deferred_captures_uses_atomic_rename_with_pid(tmp_path, monkeypatch):
-    """write_deferred_captures writes to a sibling .jsonl.tmp and os.replaces
-    it to the final name, which includes os.getpid() for parallel-worker
-    collision safety. The final file is only visible AFTER fsync+replace."""
     import json
     from pathlib import Path
 
@@ -610,13 +563,11 @@ def test_write_deferred_captures_uses_atomic_rename_with_pid(tmp_path, monkeypat
     )
     assert out_path.exists()
     assert out_path.suffix == ".jsonl"
-    # Filename includes the pid as the last numeric component
     import os as _os
     parts = out_path.stem.split("-")
     assert parts[-1] == str(_os.getpid()), (
         f"final filename {out_path.name!r} should end with pid {_os.getpid()}"
     )
-    # No leftover .tmp sibling
     deferred = tmp_path / ".iai-mcp" / ".deferred-captures"
     tmp_siblings = list(deferred.glob("*.tmp"))
     assert tmp_siblings == [], f"unexpected .tmp leftover: {tmp_siblings}"

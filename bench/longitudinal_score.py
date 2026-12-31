@@ -29,6 +29,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+from bench.adapters.throwaway_store import throwaway_store
+
 PRODUCTION_STORE = Path.home() / ".iai-mcp"
 BENCH_PASSPHRASE = "iai-mcp-bench-falsifiability-deterministic-2026"
 DEFAULT_STORE_DIR = "/tmp/iai-mcp-longitudinal/store"
@@ -95,7 +97,6 @@ def _run_tier(
     from iai_mcp.embed import Embedder
     from iai_mcp.pipeline import recall_for_benchmark
     from iai_mcp.retrieve import build_runtime_graph, contradict
-    from iai_mcp.store import MemoryStore
     from iai_mcp.types import MemoryRecord
 
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -107,88 +108,81 @@ def _run_tier(
         )
         sys.exit(2)
 
-    os.environ["IAI_MCP_STORE"] = str(store_dir)
     if not os.environ.get("IAI_MCP_CRYPTO_PASSPHRASE"):
         os.environ["IAI_MCP_CRYPTO_PASSPHRASE"] = BENCH_PASSPHRASE
 
-    store = MemoryStore(path=store_dir / "lancedb")
-    # Same insert pathway as the published retrieval bench; disable below is
-    # the drain barrier that makes every row visible before the graph build.
-    asyncio.run(store.enable_async_writes(coalesce_ms=50, max_batch=128))
-    embedder = Embedder()
+    with throwaway_store(store_dir) as store:
+        asyncio.run(store.enable_async_writes(coalesce_ms=50, max_batch=128))
+        embedder = Embedder()
 
-    entries = payload["entries"]
-    texts = [e["text"] for e in entries]
-    embeddings = embedder.embed_batch(texts)
-    # Monotonic timestamps that all lie in the PAST at probe time (newest =
-    # now): a future-dated correction would read as "not yet in effect" and
-    # the staleness machinery would rightly skip it.
-    base = datetime.now(timezone.utc) - timedelta(hours=len(entries))
+        entries = payload["entries"]
+        texts = [e["text"] for e in entries]
+        embeddings = embedder.embed_batch(texts)
+        base = datetime.now(timezone.utc) - timedelta(hours=len(entries))
 
-    topic_to_orig_id: "dict[str, UUID]" = {}
-    pending_corrections: "list[tuple[str, str, list[float]]]" = []
-    for entry, emb in zip(entries, embeddings):
-        ts = base + timedelta(hours=int(entry["order"]))
-        rec_id = uuid4()
-        rec = MemoryRecord(
-            id=rec_id,
-            tier="episodic",
-            literal_surface=entry["text"],
-            aaak_index="",
-            embedding=list(emb),
-            community_id=None,
-            centrality=0.0,
-            detail_level=2,
-            pinned=False,
-            stability=0.0,
-            difficulty=0.0,
-            last_reviewed=None,
-            never_decay=False,
-            never_merge=False,
-            provenance=[{"ts": ts.isoformat(), "cue": entry["text"][:60],
-                         "session_id": entry["session_id"]}],
-            created_at=ts,
-            updated_at=ts,
-            tags=["bench-longitudinal", f"role:{entry['role']}",
-                  f"session:{entry['session_id']}"],
-            language="en",
-        )
-        store.insert(rec)
-        if entry.get("flip") == "original" and entry.get("topic"):
-            topic_to_orig_id[entry["topic"]] = rec_id
-        if tier == "T2-native" and entry.get("flip") == "correction":
-            pending_corrections.append(
-                (entry.get("topic") or "", entry["text"], list(emb))
+        topic_to_orig_id: "dict[str, UUID]" = {}
+        pending_corrections: "list[tuple[str, str, list[float]]]" = []
+        for entry, emb in zip(entries, embeddings):
+            ts = base + timedelta(hours=int(entry["order"]))
+            rec_id = uuid4()
+            rec = MemoryRecord(
+                id=rec_id,
+                tier="episodic",
+                literal_surface=entry["text"],
+                aaak_index="",
+                embedding=list(emb),
+                community_id=None,
+                centrality=0.0,
+                detail_level=2,
+                pinned=False,
+                stability=0.0,
+                difficulty=0.0,
+                last_reviewed=None,
+                never_decay=False,
+                never_merge=False,
+                provenance=[{"ts": ts.isoformat(), "cue": entry["text"][:60],
+                             "session_id": entry["session_id"]}],
+                created_at=ts,
+                updated_at=ts,
+                tags=["bench-longitudinal", f"role:{entry['role']}",
+                      f"session:{entry['session_id']}"],
+                language="en",
             )
+            store.insert(rec)
+            if entry.get("flip") == "original" and entry.get("topic"):
+                topic_to_orig_id[entry["topic"]] = rec_id
+            if tier == "T2-native" and entry.get("flip") == "correction":
+                pending_corrections.append(
+                    (entry.get("topic") or "", entry["text"], list(emb))
+                )
 
-    # Drain first: contradict must be able to read the original row.
-    asyncio.run(store.disable_async_writes())
-    for topic, corr_text, cue_emb in pending_corrections:
-        if topic in topic_to_orig_id:
-            contradict(store, topic_to_orig_id[topic], corr_text, cue_emb)
+        asyncio.run(store.disable_async_writes())
+        for topic, corr_text, cue_emb in pending_corrections:
+            if topic in topic_to_orig_id:
+                contradict(store, topic_to_orig_id[topic], corr_text, cue_emb)
 
-    graph, assignment, rich_club = build_runtime_graph(store)
+        graph, assignment, rich_club = build_runtime_graph(store)
 
-    rows: "list[dict[str, Any]]" = []
-    for probe in payload["probes"]:
-        resp = recall_for_benchmark(
-            store=store, graph=graph, assignment=assignment,
-            rich_club=rich_club, embedder=embedder,
-            cue=probe["cue"], session_id="longitudinal-score",
-            k_hits=pool, mode="concept",
-        )
-        hits = list(resp.hits) if hasattr(resp, "hits") else []
-        hit_texts = [getattr(h, "literal_surface", "") or "" for h in hits]
-        rows.append({
-            "probe_id": probe["probe_id"],
-            "condition": probe["condition"],
-            "topic": probe["topic"],
-            "tier": tier,
-            "expects": probe["expects"],
-            "counterfact": probe.get("counterfact", ""),
-            "hit_texts": hit_texts,
-        })
-    return rows
+        rows: "list[dict[str, Any]]" = []
+        for probe in payload["probes"]:
+            resp = recall_for_benchmark(
+                store=store, graph=graph, assignment=assignment,
+                rich_club=rich_club, embedder=embedder,
+                cue=probe["cue"], session_id="longitudinal-score",
+                k_hits=pool, mode="concept",
+            )
+            hits = list(resp.hits) if hasattr(resp, "hits") else []
+            hit_texts = [getattr(h, "literal_surface", "") or "" for h in hits]
+            rows.append({
+                "probe_id": probe["probe_id"],
+                "condition": probe["condition"],
+                "topic": probe["topic"],
+                "tier": tier,
+                "expects": probe["expects"],
+                "counterfact": probe.get("counterfact", ""),
+                "hit_texts": hit_texts,
+            })
+        return rows
 
 
 def _aggregate(

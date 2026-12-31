@@ -1,13 +1,3 @@
-"""Nightly curiosity mining: deferred recall inputs become pending questions.
-
-The recall hot path buffers ``deferred_curiosity_input`` events (hit ids +
-scores + cue + turn); the CURIOSITY_MINE sleep step re-ranks each cue against
-the current store and mints only on a live contradiction among the fresh top
-candidates. A topic that gained records after the snapshot is active — the
-miner skips it and resolves any pending question on that cue. The watermark
-makes re-runs idempotent, per-session and per-run caps bound the output, and
-the TTL expires questions whose topic simply went quiet.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -60,16 +50,6 @@ def _write_deferred(store, *, cue, scores, session_id="s1", hit_ids=None, turn=1
     )
 
 
-# Entropy is normalized to [0, 1] by log2(n_nonzero); for two scores the
-# divisor is 1, so the p/(1-p) calibration is the raw Shannon value:
-#   [0.5, 0.5]   -> 1.000  (>= ENTROPY_HIGH 0.9, tier "question")
-#   [0.75, 0.25] -> 0.811  (in [0.7, 0.9), tier "inline")
-#   [0.9, 0.1]   -> 0.469  (in [0.4, 0.7), silent log)
-#   [0.99, 0.01] -> 0.081  (< ENTROPY_LOW 0.4, skipped)
-# Many-candidate distributions land on the same scale: 10 equal scores -> 1.0
-# (max uncertainty), one dominant among 10 -> well below the top tier.
-
-
 def test_entropy_normalized_across_candidate_counts():
     from iai_mcp.curiosity import ENTROPY_LOW, compute_entropy
 
@@ -86,7 +66,6 @@ def test_entropy_normalized_across_candidate_counts():
 
 def _contradiction_fixture(store, *, text_a="the daemon restarts nightly",
                            text_b="the daemon restarts weekly"):
-    """Two records joined by a live contradicts edge — the v2 mint trigger."""
     from iai_mcp.store import flush_edge_buffer
 
     a = _rec(vec=[1.0] + [0.0] * (EMBED_DIM - 1), text=text_a)

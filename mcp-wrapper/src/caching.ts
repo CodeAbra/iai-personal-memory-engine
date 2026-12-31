@@ -1,4 +1,3 @@
-
 export interface CacheControl {
   readonly type: "ephemeral";
   readonly ttl: "1h" | "5m";

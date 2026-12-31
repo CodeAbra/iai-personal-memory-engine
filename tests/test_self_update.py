@@ -32,8 +32,6 @@ class TestVersionParseCompare:
         assert vc.is_newer("2.8.0", "garbage") is False
 
     def test_prerelease_latest_never_nags(self) -> None:
-        # The upgrade pins ==latest and an explicit pin installs
-        # prereleases — a non-clean latest must never register as newer.
         assert vc.is_newer("2.8.0rc1", "2.7.3") is False
         assert vc.is_newer("2.7.3rc1", "2.7.3") is False
 
@@ -123,9 +121,6 @@ class TestCacheAndKillSwitch:
         assert vc.pending_update() is None
 
     def test_this_repo_tree_reads_as_editable(self) -> None:
-        # The guard's ground truth: a module living inside a repo tree with
-        # pyproject.toml is a source checkout even without direct_url.json
-        # (legacy egg-info editable installs carry none).
         assert vc.is_editable_install() is True
 
     def test_no_cache_means_no_notice(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -345,8 +340,6 @@ class TestCmdSelfUpdate:
     def test_stale_socket_never_reads_as_live(
         self, monkeypatch: pytest.MonkeyPatch, _isolated: Path,
     ) -> None:
-        # A SIGKILLed daemon leaves its socket file on disk — the success
-        # claim must come from a status round-trip, not a stat().
         self._arm_upgrade(monkeypatch)
         sock = _isolated / ".daemon.sock"
         monkeypatch.setenv("IAI_DAEMON_SOCKET_PATH", str(sock))

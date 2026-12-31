@@ -40,9 +40,6 @@ logger = logging.getLogger(__name__)
 class SimpleRecordView:
 
     id: UUID
-    # Graph-sourced views alias the graph's own float32 buffer; store-sourced
-    # records still carry a Python list, and a node stored without a vector
-    # carries None. Read it with `is not None`, never a bare truth test.
     embedding: "np.ndarray | list[float] | None"
     literal_surface: str
     centrality: float
@@ -73,15 +70,12 @@ def _payload_created_at(raw: object) -> "datetime | None":
 
 
 def _salience_level_for_id(store: MemoryStore, rid: UUID) -> str:
-    """Single-record salience_level off the plaintext column -- the same
-    source `_bulk_salience_ranks` reads for the winners tuple, sized for a
-    one-off lookup instead of a full-table bulk scan."""
     try:
         with store.db.ro_conn() as conn:
             row = conn.execute(
                 "SELECT salience_level FROM records WHERE id = ?", (str(rid),)
             ).fetchone()
-    except Exception as exc:  # noqa: BLE001 -- lookup failure defaults to unflagged, never blocks the read
+    except Exception as exc:  # noqa: BLE001
         logger.debug("salience_level_lookup_failed rid=%s: %s", rid, exc)
         return "unflagged"
     if not row or row[0] not in SALIENCE_LEVEL_ENUM:
@@ -118,7 +112,7 @@ def _read_record_payload(graph, rid: UUID, store: MemoryStore):
             )
     try:
         return store.get(rid)
-    except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+    except Exception as exc:  # noqa: BLE001
         logger.debug("read_record_payload_store_fallback_failed rid=%s: %s", rid, exc)
         return None
 
@@ -127,45 +121,21 @@ W_AAAK = 0.3
 W_DEGREE = 0.1
 W_AGE = 0.05
 COS_SPREAD_MIN = 0.02
-"""Below this cosine spread across the candidate head, similarity carries no
-decision signal and the degree term must not inherit it (dampened
-proportionally; the response gets a flat_cosine hint)."""
 
 
 def _flat_cosine_damp(head_spread: float, threshold: float) -> float:
-    """Degree-weight damp factor for a cosine-flat candidate head.
-
-    Proportional ramp: 0.0 at a fully flat head, 1.0 at or above the
-    threshold — a fixed cutoff would make the degree term snap back to full
-    strength one ulp above it.
-    """
     if threshold <= 0.0:
         return 1.0
     return min(1.0, max(0.0, head_spread / threshold))
 
 W_SPREAD_ACT = 0.0
-"""Activation transfer: a graph-reached candidate inherits a decayed
-fraction of its originating seed's cue-cosine. MUST stay 0.0 in prod:
-cross-bench gates fail at every measured weight — an all-edges transfer
-floods turn-granularity corpora with seed near-neighbours, and an
-entity-gated transfer promotes shared-token distractors over evidence.
-Do not enable (IAI_MCP_W_SPREAD_ACT) without fresh cross-bench proof."""
 
 SPREAD_ACT_DECAY = 0.6
-"""Per-hop attenuation of the transferred activation."""
 
 TEMPORAL_MATCH_BOOST = 1.15
-"""Rank multiplier for records whose creation date matches an explicit
-date mention in the cue. Fires ONLY when the cue names a date (ISO or an
-unambiguous month form) — non-temporal recall is byte-identical. This is
-where temporal binding lives: encoding the date into the stored vector
-inflates same-day unrelated-pair cosine past the similarity floors."""
 
 
 def _env_weight(name: str, default: float) -> float:
-    # Bench-only override tier, same convention as the mechanism
-    # kill-switches: lets a measurement isolate one ranking term without a
-    # rebuild. Absent env means the shipped constant.
     raw = os.environ.get(name, "")
     if raw:
         try:
@@ -175,23 +145,12 @@ def _env_weight(name: str, default: float) -> float:
     return default
 
 TIER_KNOWLEDGE_BOOST_DEFAULT = rank_boost.TIER_KNOWLEDGE_BOOST_DEFAULT
-"""Bounded soft multiplier for knowledge-grade sources at final rank — a
-nudge past equal-scored raw turns, never a filter; 1.0 disables. Both
-classes stand down for verbatim mode/intent (pipeline-only gate; the pure
-arithmetic lives in rank_boost.py, shared with foresight.py)."""
 
 SALIENCE_BOOST_STEP_DEFAULT = rank_boost.SALIENCE_BOOST_STEP_DEFAULT
-"""Bounded additive-per-level rank step for a caller-declared salience
-level -- never a filter. Stands down for verbatim mode/intent, the same as
-the tier_boost family. `IAI_MCP_SALIENCE_BOOST` overrides."""
 
 PROC_PRIME_SEED_CAP: int = 2
-"""Own cap for the priming widening block -- never MULTI_SEED_CAP."""
 
 PROC_PRIME_BOOST_DEFAULT: float = 1.05
-"""Bounded nudge multiplier for a primed candidate at final rank;
-`IAI_MCP_PROC_PRIME_BOOST` overrides. Stands down for verbatim mode/intent,
-mirroring tier_boost."""
 
 _PROC_PRIME_CLAMP_EPS: float = 1e-4
 
@@ -201,33 +160,18 @@ def _salience_boost_step() -> float:
 
 
 def _crossing_consolidation_off() -> bool:
-    """Kill-switch: force the legacy pre-consolidation recall path."""
     return os.environ.get("IAI_MCP_CROSSING_CONSOLIDATION_OFF") == "1"
 
 
 def _defer_profile_boost_off() -> bool:
-    """Kill-switch: force the legacy synchronous profile_modulates boost."""
     return os.environ.get("IAI_MCP_DEFER_PROFILE_BOOST_OFF") == "1"
 
 
 def _generational_cache_off() -> bool:
-    """Kill-switch: force the unconditional records_cache sweep every recall."""
     return os.environ.get("IAI_MCP_GENERATIONAL_CACHE_OFF") == "1"
 
 
 def _resolve_use_rust_scorer(explicit: "bool | None", structural_weight: float) -> bool:
-    """Kill-switch resolution for the hybrid Rust scorer. `explicit` is the
-    caller's own request: the live recall dispatch passes `True`, while
-    every other caller (direct pipeline callers, unit tests, CLI/fallback
-    entry points that never touch the live dispatch) leaves it unset, so
-    the function-level default (`explicit=None` -> the pre-Rust Python
-    reference) stays byte-for-byte backward compatible with every existing
-    caller. `IAI_MCP_RECALL_RUST_SCORER_OFF` forces the reference path even
-    where a caller requested Rust -- the emergency/differential seam.
-    `structural_weight > 0.0` also forces the reference path regardless of
-    the flag: the structural-blend term has no production knob writer, so a
-    caller that deliberately overrides it gets the slower, correct term
-    instead of one silently computed against an always-absent vector."""
     if explicit is None or not explicit:
         return False
     if os.environ.get("IAI_MCP_RECALL_RUST_SCORER_OFF") == "1":
@@ -238,24 +182,10 @@ def _resolve_use_rust_scorer(explicit: "bool | None", structural_weight: float) 
 def _reinsert_rust_winner_gain(
     partial_score: float, pre_gain_base: float, term_multiplier: float, gain_product: float,
 ) -> float:
-    """Reinserts a per-call multiplicative gain (T8 profile modulation) at
-    the exact arithmetic point today's Python formula applies it -- BEFORE
-    the stability lift and the trigram/FTS/lex terms already folded into
-    `partial_score` -- without a second Rust scoring pass. `partial_score`
-    is a Rust `WinnerRow`'s ungained value:
-    `partial_score == (pre_gain_base + stability_lift) * term_multiplier + lex_add`.
-    Multiplying `gain_product` onto the whole `partial_score` would
-    incorrectly scale `stability_lift`/`lex_add` too, which today's formula
-    never does; this reconstruction is algebraically equivalent to
-    recomputing with `pre_gain_base * gain_product` in place of
-    `pre_gain_base`, without needing `stability_lift`/`lex_add` separately."""
     return partial_score + pre_gain_base * term_multiplier * (gain_product - 1.0)
 
 
 LEX_FUSION_W = 0.35
-"""Additive rank-fusion weight for the warm lexical lane: the top BM25 hit
-gains this much, decaying by 1/(1+rank). Comparable to W_AAAK — a signal,
-never a takeover. `IAI_MCP_LEX_FUSION_W` overrides."""
 
 
 def _lex_fusion_w() -> float:
@@ -269,29 +199,21 @@ def _lex_fusion_w() -> float:
 
 LEX_FUSION_K = 32
 LEX_FUSION_MIN_IDF = 4.0
-"""Fusion fires only when the cue carries at least one genuinely rare
-in-corpus token — common-word cues have no lexical signal worth fusing."""
 
 _IDENTIFIER_CUE_RE = re.compile(
-    r'"[^"]{4,}"'                              # quoted exact phrase
-    r"|\b(?=\w*[A-Za-z])(?=\w*\d)\w+\b"        # letter+digit mix
-    r"|\b\w+_\w+\b"                            # snake_case
-    r"|\b[a-z]+[A-Z]\w*\b"                     # camelCase
-    r"|\b[A-Z]{5,}\b"                          # long ALL-CAPS name
-    r"|\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b"    # dotted.path (letter-led)
-    r"|\b[A-Za-z_]\w*/[A-Za-z_]\w\S*"          # path-like
+    r'"[^"]{4,}"'
+    r"|\b(?=\w*[A-Za-z])(?=\w*\d)\w+\b"
+    r"|\b\w+_\w+\b"
+    r"|\b[a-z]+[A-Z]\w*\b"
+    r"|\b[A-Z]{5,}\b"
+    r"|\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b"
+    r"|\b[A-Za-z_]\w*/[A-Za-z_]\w\S*"
 )
 
-# Mid-cue capitalized token (not sentence-initial): a proper-name signal.
 _PROPER_NAME_CUE_RE = re.compile(r"(?<=[a-z0-9,;] )[A-Z][a-z]{2,}\b")
 
 
 def _cue_identifier_grade(cue: str) -> bool:
-    """Whether the cue carries an identifier-shaped token (code name, env
-    var, path, quoted phrase). The lexical lane is trustworthy exactly
-    there; on natural prose, literal-token evidence is anti-correlated
-    with the right answer on paraphrase-style cues (measured -1pp), so
-    the lane must stay silent for prose no matter how rare the words."""
     if _IDENTIFIER_CUE_RE.search(cue):
         return True
     if os.environ.get("IAI_MCP_LEX_PROPER") == "true":
@@ -313,18 +235,8 @@ COMMUNITY_BIAS_CONCEPT: float = 0.1
 
 _POST_RANK_MAX_HITS: int = 50
 
-#: Over-fetch margin above _POST_RANK_MAX_HITS the hybrid Rust scorer keeps
-#: so a per-call-state (Bucket-B) promotion can still land inside the served
-#: window after the rank-only Rust pass: the max observed promotion distance
-#: across a 57-cue production-shaped sweep of real Bucket-B events (T8/T14-
-#: T17), 44 events, p95=14, p99=32, max=32.
 RUST_SCORER_K_MARGIN: int = 32
 
-#: Pending-recency markers may claim at most this share of the recall token
-#: budget when reclaiming space from ranked hits; past it a marker is dropped,
-#: never another ranked hit. Freshness must bias the response, not starve the
-#: associative lane (dozens of same-day markers would otherwise evict every
-#: ranked hit).
 _MARKER_BUDGET_SHARE: float = 0.25
 
 
@@ -357,18 +269,10 @@ class _RecallCoreResult:
     cue_mode: str = "concept"
     budget_used: int = 0
     _records_cache: dict = field(default_factory=dict)
-    # Call-local record-id -> profile_modulation_gain, threaded to
-    # _apply_post_rank_pipeline instead of a rec field write -- the cached
-    # SimpleRecordView objects in graph._records_view_cache must never carry
-    # a prior call's gain.
     _profile_gains: dict = field(default_factory=dict)
-    # Pre-rank community-gate top-1 + K + backend, carried out for the
-    # monotropism_depth signal -- never the post-rank top hit.
     cue_community_id: "str | None" = None
     community_k: "int | None" = None
     community_backend: "str | None" = None
-    # Per-call; threaded to RecallResponse.stage_timings -- never sourced
-    # from the _last_stage_timings_ms module global.
     stage_timings: dict = field(default_factory=dict)
 
 
@@ -376,12 +280,6 @@ PROFILE_SENTINEL_UUID = UUID("00000000-0000-0000-0000-0000000000f1")
 
 
 def _sanitize_vec(v: "np.ndarray") -> "np.ndarray":
-    """Return a finite float32 view of v (NaN/inf replaced with 0.0).
-
-    This is a no-op on already-finite vectors (nan_to_num is cheap and
-    returns the same values unchanged), so calling it on the common/healthy
-    path incurs no correctness cost.
-    """
     return np.nan_to_num(v, nan=0.0, posinf=0.0, neginf=0.0)
 
 
@@ -407,19 +305,12 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return float(np.dot(av, bv) / (na * nb))
 
 
-# Tag keys whose VALUES carry content a natural-language cue can name.
-# Bookkeeping tags (capture, role:*, idem:*, shield:*, raw:*) must never
-# match a cue — a common word like "user" would otherwise bias every
-# record of one role.
+# Bookkeeping tags (capture, role:*, idem:*, shield:*, raw:*) must never match a cue — a common
+# word like "user" would otherwise bias every record of one role.
 _AAAK_CONTENT_TAG_KEYS = frozenset({"doc"})
 
 
 def _aaak_overlap(cue_text: str, aaak_index: str) -> float:
-    # Match the cue against the content of the index — entity anchors and
-    # doc names — never against machine tokens (field keys, wing letters,
-    # hex room ids) or bookkeeping tag values. Entity anchors stay dormant
-    # until the capture path writes entity: tags; until then this term is
-    # honestly near-zero rather than falsely confident.
     if not aaak_index:
         return 0.0
     from iai_mcp.aaak import parse_aaak_index
@@ -432,8 +323,8 @@ def _aaak_overlap(cue_text: str, aaak_index: str) -> float:
         key, sep, value = tag.partition(":")
         if sep and key.lower() in _AAAK_CONTENT_TAG_KEYS and value.strip():
             meaningful.add(value.lower().strip())
-    # Cue tokens get the same edge-punctuation strip as anchors do at
-    # extraction — "zephyrbot?" must match the anchor "zephyrbot".
+    # Cue tokens get the same edge-punctuation strip as anchors do at extraction —
+    # "zephyrbot?" must match the anchor "zephyrbot".
     cue_set = {
         tok
         for raw in cue_text.lower().replace("/", " ").split()
@@ -441,12 +332,8 @@ def _aaak_overlap(cue_text: str, aaak_index: str) -> float:
     }
     if not cue_set or not meaningful:
         return 0.0
-    # Cue-normalized containment: a record with many anchors must not be
-    # penalized for having them — only the cue's coverage matters. A cue
-    # token also matches an anchor when one is a prefix of the other with
-    # at most 3 trailing characters of difference and a stem of at least
-    # 5 — inflected forms of the same name (Russian case endings, English
-    # plurals) must not defeat an exact-name lane.
+    # Cue-normalized containment: a record with many anchors must not be penalized for
+    # having them — only the cue's coverage matters.
     matched = 0
     for tok in cue_set:
         if tok in meaningful:
@@ -487,9 +374,6 @@ def _semantic_lift() -> float:
 
 
 _SALIENCE_RANK_TO_LEVEL: dict[int, str] = {v: k for k, v in SALIENCE_LEVEL_RANK.items()}
-"""Inverse of SALIENCE_LEVEL_RANK -- the Rust winners tuple carries the int
-rank the rank index was built with, not the string label tier_multiplier's
-gate expects."""
 
 
 def _age_penalty(created_at: "datetime | None") -> float:
@@ -526,8 +410,6 @@ def _community_gate_scored(
     top_n: int = 3,
     member_embeddings: dict[UUID, list[float]] | None = None,
 ) -> tuple[list[UUID], dict[UUID, float]]:
-    """Same ranking as ``_community_gate``, also returning the continuous
-    per-community cue-centroid score for the graded soft-gate bonus."""
     cue_vec = _sanitize_vec(np.asarray(cue_emb, dtype=np.float32))
     cue_norm = float(np.linalg.norm(cue_vec))
     if cue_norm > 0.0:
@@ -573,10 +455,6 @@ def _community_gate_max_node_scored(
     top_n: int,
     member_embeddings: dict[UUID, list[float] | np.ndarray],
 ) -> tuple[list[UUID], dict[UUID, float]]:
-    """Same ranking as ``_community_gate_max_node``, also returning the
-    continuous per-community max-member score (``comm_max``) for the graded
-    soft-gate bonus. No new corpus pass — reuses the scores already computed
-    for the top-n slice."""
     mid_regions = assignment.mid_regions
     if not mid_regions:
         return _community_gate_scored(
@@ -607,12 +485,6 @@ def _community_gate_max_node_scored(
         return [], {}
 
     mat = np.stack(rows).astype(np.float32, copy=False)
-    # The gate ranks members by cosine against the cue. On the recall path the
-    # member vectors are already the once-sanitized + L2-normalized pool rows, so
-    # the full nan_to_num + per-row renorm is repeated waste. Keep only a cheap
-    # finite-check: sanitize + renorm once when a non-finite value sneaks in,
-    # otherwise use the already-normalized rows directly. Cosine scores are
-    # unchanged because the rows are unit vectors.
     if not np.isfinite(mat).all():
         mat = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
         norms = np.linalg.norm(mat, axis=1)
@@ -640,13 +512,6 @@ def _pick_seeds(
 ) -> np.ndarray:
     if candidate_indices.size == 0:
         return np.empty(0, dtype=candidate_indices.dtype)
-    # Per-cycle percentile normalization of the centrality term over the
-    # candidate slice. The centrality map may be an exact betweenness or a
-    # bounded approximation whose raw magnitude drifts with the pivot count and
-    # corpus size; the 0.6/0.4 blend is scale-sensitive, so feeding the rank
-    # rather than the raw value keeps the seed boundary set by topology, not by
-    # the magnitude the centrality variant happened to produce. The relative
-    # ordering -- all the seed blend needs from centrality -- is preserved.
     from iai_mcp.centrality_approx import _percentile_normalize
 
     cand_centrality = centrality_arr[candidate_indices].astype(np.float64)
@@ -664,24 +529,14 @@ def _collect_graph_pool(
     records_cache: dict[UUID, "object"] | None,
     store: MemoryStore,
 ) -> tuple[list[UUID], np.ndarray]:
-    # The pool (id sequence + embedding matrix) is recomputed every call from
-    # the graph's own node embeddings -- a vectorized numpy build, not a
-    # per-record Python object construction, so re-running it every recall
-    # carries no material cost. No cross-call memoization on the graph.
     pool_ids: list[UUID] = []
     pool_embs_rows: list["np.ndarray | list[float]"] = []
 
-    # The graph may be the process-wide warm bundle, mutated live by the
-    # store's graph_sync_hook on a concurrent write; a dict resize mid-iteration
-    # raises RuntimeError. One retry re-snapshots — the second pass sees the
-    # post-mutation dict and the bumped _pool_content_version keys the cache.
     try:
         node_ids = list(graph.iter_nodes())
     except RuntimeError:
         node_ids = list(graph.iter_nodes())
 
-    # Resolve which nodes lack an embedding on the graph node and in the cache;
-    # those (and only those) fall through to the store, batched in one fetch.
     def _node_emb(rid: UUID) -> "np.ndarray | list[float] | None":
         node_emb = graph.get_embedding(rid)
         if node_emb is not None:
@@ -696,8 +551,8 @@ def _collect_graph_pool(
     _fallback_batch: dict = {}
     if _fallback_ids:
         try:
-            _fallback_batch = store.get_batch(_fallback_ids)
-        except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+            _fallback_batch = store.get_batch(_fallback_ids, live_only=True)
+        except Exception as exc:  # noqa: BLE001
             logger.debug("collect_graph_pool_store_fallback_failed: %s", exc)
             _fallback_batch = {}
 
@@ -713,14 +568,6 @@ def _collect_graph_pool(
         if emb is not None:
             pool_ids.append(rid)
             pool_embs_rows.append(emb)
-            # The store fallback above already paid for a full record decode
-            # -- stash it into records_cache so a pool member the graph
-            # payload build skipped (embedding_pending there) still resolves
-            # at scoring time instead of hitting the `rec is None: continue`
-            # drop. Cheap-path only; the caller re-checks coverage for any
-            # node this cannot reach (no embedding here at all, or no store
-            # fallback attempted because the embedding already resolved from
-            # the graph/cache).
             if rec is not None and records_cache is not None and rid not in records_cache:
                 records_cache[rid] = rec
     if not pool_ids:
@@ -734,12 +581,6 @@ def _normalize_pool(
     pool_ids: list[UUID],
     pool_embs: np.ndarray,
 ) -> np.ndarray:
-    """Return the sanitized + L2-normalized pool matrix.
-
-    Recomputed every call -- a vectorized numpy nan_to_num + norm + divide
-    over the whole N x D matrix, cheap enough to re-run per recall. No
-    cross-call memoization on the graph.
-    """
     del graph, pool_ids
     if not np.isfinite(pool_embs).all():
         pool_embs = np.nan_to_num(pool_embs, nan=0.0, posinf=0.0, neginf=0.0)
@@ -756,27 +597,6 @@ def _t11_t12_flags(
     fts_hits: "set[UUID]",
     cue: str,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """T11 (trigram-jaccard>0.3, x2.0) and T12 (fts substring, x3.0) as
-    boolean arrays parallel to `pool_ids`, computed from `records_cache` --
-    the same surfaces v16 reads at `fts_hits` construction (T12) and the
-    per-candidate trigram gate (T11). T11 is batched into one call to the
-    Rust `trigram_t11_flags` helper (call-scoped, never resident -- see its
-    docstring) over every present-and-nonempty-surface candidate; this
-    process still holds `_trigram_jaccard` as the byte-identical reference
-    for tests and the non-Rust-scorer path. A pool_id absent from
-    `records_cache` gets `False` for both: v16's own scoring loop drops any
-    candidate absent from records_cache entirely (`rec =
-    records_cache.get(cid); if rec is None: continue`), so False here is
-    the byte-identical read, not a gap -- see
-    `test_reachable_covered_by_records_cache`/`..._under_store_fallback`
-    for the (rare, escalated) divergence this can never silently widen
-    past. `reachable_indices` must be the pre-verbatim-filter union: Rust's
-    own `reachable` narrows under `verbatim_filter` by its own resident tier
-    column, a source independent from `records_cache`'s tier, so passing the
-    unfiltered union is the only way to guarantee every position Rust's
-    filter can retain has a populated flag. Call-local arrays, never
-    written back onto `records_cache`.
-    """
     n_pool = len(pool_ids)
     t11 = np.zeros(n_pool, dtype=bool)
     t12 = np.zeros(n_pool, dtype=bool)
@@ -790,8 +610,6 @@ def _t11_t12_flags(
         rec = records_cache.get(cid)
         if rec is None:
             continue
-        # fts_hits also drives seed widening above -- scoring must read the
-        # exact same set, never an independently recomputed one.
         t12[i] = cid in fts_hits
         if cue_nonempty:
             surface = getattr(rec, "literal_surface", "") or ""
@@ -830,17 +648,13 @@ def _log_malformed_anti_edges(store: MemoryStore, hit_ids: "list[UUID]") -> None
                         "anti_hits_skip_malformed_edge %s=%s",
                         label, val,
                     )
-    except Exception:  # noqa: BLE001 -- observability is best-effort
+    except Exception:  # noqa: BLE001
         pass
 
 
 def _contradicts_edges_with_malformed_warning(
     store: MemoryStore, hit_ids: "list[UUID]",
 ) -> "dict[UUID, list[tuple[UUID, str, float]]]":
-    """Mirrors `incident_edges(hit_ids, edge_types=["contradicts"], top_k=None)`
-    (store/_store.py:3063-3156) exactly so the two never diverge silently --
-    NOT a general `incident_edges` replacement, scoped to this call shape.
-    """
     str_ids = [str(i) for i in hit_ids]
     id_set = set(str_ids)
     ph = ", ".join("?" for _ in str_ids)
@@ -909,16 +723,13 @@ def _find_anti_hits(
             _contr_map = store.incident_edges(
                 hit_ids, edge_types=["contradicts"], top_k=None,
             )
-        except Exception as exc:  # noqa: BLE001 -- anti-hits is enrichment; degrade to []
+        except Exception as exc:  # noqa: BLE001
             logger.debug("_find_anti_hits incident_edges failed: %s", exc)
             return []
     else:
-        # Default path: one query derives the contradicts neighbour map AND
-        # the malformed-endpoint warning from the same fetched rows, instead
-        # of a second ro_conn() acquisition for _log_malformed_anti_edges.
         try:
             _contr_map = _contradicts_edges_with_malformed_warning(store, hit_ids)
-        except Exception as exc:  # noqa: BLE001 -- anti-hits is enrichment; degrade to []
+        except Exception as exc:  # noqa: BLE001
             logger.debug("_find_anti_hits contradicts_fetch_failed: %s", exc)
             return []
 
@@ -939,7 +750,9 @@ def _find_anti_hits(
         aid for aid in _anti_slice
         if not (records_cache is not None and aid in records_cache)
     ]
-    _anti_batch: dict = store.get_batch(_missing_anti) if _missing_anti else {}
+    _anti_batch: dict = (
+        store.get_batch(_missing_anti, live_only=True) if _missing_anti else {}
+    )
     for aid in _anti_slice:
         rec = records_cache.get(aid) if records_cache is not None else None
         if rec is None:
@@ -968,10 +781,6 @@ def _backfill_hit_metadata(
     anti_hits: list[MemoryHit],
     store: MemoryStore,
 ) -> None:
-    """Fill epistemic_status, salience_level, session_id, and captured_at
-    on any hit or anti-hit still carrying None for one of those fields.
-    Every recall entry point MUST call this before returning.
-    """
     _all = [*hits, *anti_hits]
     _missing_ids = list({
         h.record_id for h in _all
@@ -982,7 +791,7 @@ def _backfill_hit_metadata(
         return
     try:
         _full_batch = store.get_batch(_missing_ids)
-    except Exception as exc:  # noqa: BLE001 -- additive enrichment, never crash recall
+    except Exception as exc:  # noqa: BLE001
         logger.debug("epistemic_status_backfill_failed: %s", exc)
         return
     for _h in _all:
@@ -1003,18 +812,9 @@ def _backfill_hit_metadata(
 
 _last_recall_latency_ms: float = 0.0
 _last_stage_timings_ms: dict[str, float] = {}
-"""Opt-in per-stage recall timings, populated only when IAI_MCP_STAGE_PROFILE=1.
-
-Mirrors the _last_recall_latency_ms pattern: written once at _recall_core exit,
-read by callers after the recall_for_response() call returns.
-"""
 
 
 MULTI_SEED_CAP: int = 6
-"""Hard ceiling on the total seed count (base + fts_hits union) after the
-unconditional multi-seed widen. Seed count directly multiplies 2-hop spread
-cost, so this cap must never be relaxed without re-measuring spread latency.
-"""
 
 
 _VERBATIM_FILTER_DEBUG: dict | None = None
@@ -1051,7 +851,7 @@ def _recall_core(
         from iai_mcp import gate as _gate_mod
         _skip_fn = _gate_mod.should_skip_retrieval
         skip_flag, skip_reason = _skip_fn(cue)
-    except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+    except Exception as exc:  # noqa: BLE001
         logger.debug("active_inference_gate_failed: %s", exc)
         skip_flag, skip_reason = False, ""
     if skip_flag:
@@ -1073,9 +873,6 @@ def _recall_core(
                 salience_level=l0_rec.salience_level,
             )
             try:
-                # _l0_prov above already read from l0_rec.provenance before
-                # this append -- the returned hit is fixed either way, so
-                # suppressing this write changes zero bytes of the response.
                 if not recall_suppressed.get():
                     store.append_provenance(
                         l0_rec.id,
@@ -1085,7 +882,7 @@ def _recall_core(
                             "session_id": session_id,
                         },
                     )
-            except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("l0_provenance_append_failed: %s", exc)
             try:
                 write_event(
@@ -1101,7 +898,7 @@ def _recall_core(
                     severity="info",
                     session_id=session_id,
                 )
-            except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("l0_retrieval_used_event_failed: %s", exc)
             return _RecallCoreResult(
                 scored_hits=[l0_hit],
@@ -1118,9 +915,6 @@ def _recall_core(
                 budget_used=budget_used_l0,
             )
 
-    # Tool-schema contract: the cue is embedded server-side UNLESS the caller
-    # supplied a usable cue_embedding (validated: finite, per-store dim,
-    # nonzero norm -- see _valid_cue_vec).
     _embed_t0 = time.perf_counter() if _stage_profile_on else 0.0
     cue_emb = _valid_cue_vec(
         cue_embedding, getattr(store, "embed_dim", None) or EMBED_DIM,
@@ -1146,11 +940,6 @@ def _recall_core(
         _stage_timings["embed"] = (time.perf_counter() - _embed_t0) * 1000.0
 
     _pool_build_t0 = time.perf_counter() if _stage_profile_on else 0.0
-    # Generational cache: keyed ONLY on graph._pool_content_version (no new
-    # counter), mirroring _collect_graph_pool. Captured ONCE here and never
-    # re-read at commit time below -- a mutation landing mid-sweep must key
-    # the torn view under the OLD stamp so the next live-version comparison
-    # misses and rebuilds; the torn view is never served.
     _records_view_version = getattr(graph, "_pool_content_version", None)
     _cached_records_view = getattr(graph, "_records_view_cache", None)
     if (
@@ -1166,15 +955,7 @@ def _recall_core(
             try:
                 node_ids = list(graph.iter_nodes())
             except RuntimeError:
-                # The warm bundle can be mutated concurrently by the store's
-                # graph_sync_hook; a dict resize mid-iteration raises. One
-                # retry re-snapshots -- the second pass sees the
-                # post-mutation node set under the already-bumped version.
                 node_ids = list(graph.iter_nodes())
-            # One bulk plaintext-column scan for the whole rebuild -- the same
-            # source and shape `_bulk_salience_ranks` gives the winners tuple
-            # -- so every SimpleRecordView in this generation carries a real
-            # salience_level instead of resolving through a dead getattr.
             from iai_mcp.store._rank_index import _bulk_salience_ranks
             _salience_ranks = _bulk_salience_ranks(store)
             for rid in node_ids:
@@ -1197,14 +978,9 @@ def _recall_core(
                         _salience_ranks.get(str(rid), 0), "unflagged"
                     ),
                 )
-        except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("records_cache_graph_build_failed: %s", exc)
             _records_base = {}
-        # Cache only when fully resolved from the graph (never the store
-        # fallback below), mirroring _collect_graph_pool's discipline. The
-        # cached object is the pristine just-built base -- it is committed
-        # BEFORE the copy-on-serve step below, so no per-call write further
-        # down can ever reach it, even within this same call.
         if (
             _records_base
             and _records_view_version is not None
@@ -1217,10 +993,7 @@ def _recall_core(
     if _stage_profile_on:
         _stage_timings["pool"] = (time.perf_counter() - _pool_build_t0) * 1000.0
     if not _records_base:
-        # Bounded fallback: an empty candidate graph must not trigger a
-        # full-corpus materialization on the recall path. 1024 recent live
-        # records give the ranking a working pool; the primary path never
-        # lands here. Never cached (store-sourced, not graph-resolved).
+        # Never cached (store-sourced, not graph-resolved).
         import itertools as _it
 
         records_cache = {
@@ -1230,61 +1003,29 @@ def _recall_core(
             )
         }
     else:
-        # Copy-on-serve, unconditionally -- whether this call built the base
-        # fresh or hit the cache from a prior call. The pool-gap backfill
-        # further below (records_cache[rid] = rec) writes into this per-call
-        # shallow copy; the object stored in graph._records_view_cache is
-        # never mutated by any call. This is a dict-key copy only --
-        # SimpleRecordView is a mutable dataclass, so per-call values
-        # (community_id, profile_modulation_gain) are tracked in call-local
-        # dicts below and never written onto the shared record objects.
         records_cache: dict[UUID, "object"] = dict(_records_base)
 
     _pool_t0 = time.perf_counter()
     pool_ids, pool_embs = _collect_graph_pool(graph, records_cache, store)
     _recall_pool_collection_ms = (time.perf_counter() - _pool_t0) * 1000.0
     if _stage_profile_on:
-        # Reuses the pre-existing unconditional _pool_t0 timer above (already
-        # runs regardless of the flag for the recall_timing telemetry sample)
-        # -- adds a dict write only, zero incremental perf_counter() calls.
         _stage_timings["pool_collection"] = _recall_pool_collection_ms
 
-    # Guarantee the invariant _collect_graph_pool's own cheap-path stash
-    # cannot always reach on its own (e.g. a node with a graph-resolvable
-    # embedding but no "surface" payload key never enters its fallback
-    # branch): resolve any remaining pool member records_cache still lacks,
-    # in one batched fetch, before episodic_ids/fts_hits read records_cache
-    # below -- so both see the backfilled surface too. A pool member the
-    # store itself cannot resolve (never inserted) stays absent from
-    # records_cache; the winners loop already tolerates that gracefully.
-    #
-    # Capped at the same ceiling as the empty-pool fallback above: the pool
-    # itself is uncapped by design, so an unbounded gap here could turn into
-    # a full-corpus decrypt if a caller-supplied graph has surface-less
-    # nodes throughout. decode="full" (not "rank") is deliberate, matching
-    # _collect_graph_pool's own store-fallback: RankCandidateView still lacks
-    # `epistemic_status` (served on the hit), so a backfilled record must
-    # resolve through the same decode tier as every other records_cache
-    # entry these consumers share.
     _pool_records_gap_ids = [
         rid for rid in pool_ids if rid not in records_cache
     ][:1024]
     if _pool_records_gap_ids:
         try:
-            _pool_records_gap_batch = store.get_batch(_pool_records_gap_ids)
-        except Exception as exc:  # noqa: BLE001 -- best-effort backfill, never blocks recall
+            _pool_records_gap_batch = store.get_batch(
+                _pool_records_gap_ids, live_only=True,
+            )
+        except Exception as exc:  # noqa: BLE001
             logger.debug("pool_records_cache_gap_backfill_failed: %s", exc)
             _pool_records_gap_batch = {}
         for rid, rec in _pool_records_gap_batch.items():
             if rid not in records_cache:
                 records_cache[rid] = rec
 
-    # The age term needs an authoritative created_at; a graph payload
-    # written without that key leaves the cached view's created_at None.
-    # Recover it from the store in one batched fetch -- same cap/never-block
-    # discipline as the gap backfill above. Never mutate the shared cached
-    # object: a fresh SimpleRecordView replaces only this per-call dict
-    # entry, so graph._records_view_cache stays pristine for the next call.
     _missing_created_at_ids = [
         rid for rid in pool_ids
         if rid in records_cache and getattr(records_cache[rid], "created_at", None) is None
@@ -1292,7 +1033,7 @@ def _recall_core(
     if _missing_created_at_ids:
         try:
             _created_at_batch = store.get_batch(_missing_created_at_ids)
-        except Exception as exc:  # noqa: BLE001 -- best-effort backfill, never blocks recall
+        except Exception as exc:  # noqa: BLE001
             logger.debug("records_cache_created_at_backfill_failed: %s", exc)
             _created_at_batch = {}
         for rid, _full in _created_at_batch.items():
@@ -1303,7 +1044,7 @@ def _recall_core(
                 records_cache[rid] = replace(
                     records_cache[rid], created_at=_full_created_at
                 )
-            except TypeError as exc:  # noqa: BLE001 -- best-effort backfill, never blocks recall
+            except TypeError as exc:  # noqa: BLE001
                 logger.debug("records_cache_created_at_replace_failed rid=%s: %s", rid, exc)
 
     episodic_ids: set | None = None
@@ -1313,8 +1054,6 @@ def _recall_core(
             if getattr(rec, "tier", "episodic") == "episodic"
         }
 
-    # Computed here so it is available to the ranking boost later in the
-    # function.
     fts_hits: set[UUID] = set()
     if cue and len(cue) >= 4:
         cue_lower = cue.lower()
@@ -1338,10 +1077,6 @@ def _recall_core(
         shared_order = np.empty(0, dtype=np.int64)
         cosine_top_indices = np.empty(0, dtype=np.int64)
 
-    # Warm BM25 lane: rank map for the fusion bonus + candidate inclusion.
-    # Fires only for identifier-grade cues — the lane's designed competence.
-    # Answers only from an already-built, generation-current index — a cold
-    # index yields nothing here and warms in the background instead.
     lex_rank: dict[UUID, int] = {}
     if (
         cue
@@ -1362,7 +1097,7 @@ def _recall_core(
                     lex_rank[UUID(str(_lrid))] = _lrank
                 except (TypeError, ValueError):
                     continue
-        except Exception as exc:  # noqa: BLE001 -- the lexical lane is a bonus, never a dependency
+        except Exception as exc:  # noqa: BLE001
             logger.debug("lexical fusion lane skipped: %s", exc)
     _arousal_cue_hash_bytes = hashlib.md5(str(cue).encode("utf-8")).digest()
     _arousal_cue_hash_hex = _arousal_cue_hash_bytes[:4].hex()
@@ -1399,7 +1134,7 @@ def _recall_core(
                 _arousal_mode_bias_adjust = +0.05
             else:
                 _arousal_mode_bias_adjust = 0.0
-        except Exception as exc:  # noqa: BLE001 -- arousal hot-path fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("arousal_budget_real_route_failed: %s", exc)
             _arousal_route = "arousal_skip"
             _arousal_rank_threshold_used = 0.0
@@ -1433,14 +1168,12 @@ def _recall_core(
         try:
             from iai_mcp.centrality_approx import centrality_for_runtime
 
-            # Bounded recompute on the recall path: exact below the node-count
-            # cutoff, deterministic k-source sampled betweenness above it. The
-            # long-lived recall process must never run an unbounded O(V*E)
+            # The long-lived recall process must never run an unbounded O(V*E)
             # Brandes pass when the warm graph is large.
             cen_dict = centrality_for_runtime(graph)
             for i, rid in enumerate(pool_ids):
                 centrality_arr[i] = float(cen_dict.get(rid, 0.0))
-        except Exception as exc:  # noqa: BLE001 -- emit diagnostic then re-raise as NativeError
+        except Exception as exc:  # noqa: BLE001
             write_event(
                 store,
                 "recall_centrality_failed",
@@ -1449,10 +1182,6 @@ def _recall_core(
             raise NativeError(f"centrality recompute failed: {exc}") from exc
     _recall_centrality_ms = (time.perf_counter() - _centrality_t0) * 1000.0
     if _stage_profile_on:
-        # Reuses the pre-existing unconditional _centrality_t0 timer above
-        # (already runs regardless of the flag for the recall_timing
-        # telemetry sample) -- adds a dict write only, mirroring the
-        # pool_collection bucket's zero-incremental-timer-call discipline.
         _stage_timings["centrality"] = _recall_centrality_ms
 
     _seeds_t0 = time.perf_counter() if _stage_profile_on else 0.0
@@ -1463,9 +1192,6 @@ def _recall_core(
     if _stage_profile_on:
         _stage_timings["seeds"] = (time.perf_counter() - _seeds_t0) * 1000.0
 
-    # Multi-seed widening: unconditional (capped union of fts_hits ids into
-    # the seed set, so 2-hop spread also fans out from an exact-substring
-    # match the cosine+centrality blend alone would miss).
     if os.environ.get("IAI_MCP_MULTI_SEED_OFF") != "true":
         if fts_hits:
             _fts_seed_ids = [
@@ -1533,11 +1259,6 @@ def _recall_core(
             rich_indices = rich_indices[
                 shared_cos[rich_indices] >= _arousal_rank_threshold_used
             ]
-    # Warm-lexical hits join as scored CANDIDATES only — never as spread
-    # seeds: seeding them dilutes the shared two-hop quota and starves the
-    # dense seeds' structural neighborhoods (measured -1pp on natural
-    # questions). Inclusion, not steering — mirror of the exact-authority
-    # contract.
     lex_indices = (
         np.array(
             [id_to_idx[r] for r in lex_rank if r in id_to_idx],
@@ -1563,13 +1284,6 @@ def _recall_core(
         reachable_indices = np.empty(0, dtype=np.int64)
 
     pre_filter_reachable_ids = [pool_ids[int(i)] for i in reachable_indices]
-    # Captured before the verbatim/episodic narrowing below: Rust's own
-    # `reachable` union (lib.rs `union_set`) is built from the same four
-    # index arrays with no additional filtering at this stage, then narrowed
-    # under `verbatim_filter` by its own resident tier column -- a source
-    # independent from `episodic_ids` below. Flags must be populated over
-    # this pre-filter union so a position Rust's own filter retains can
-    # never read an unset (default-False) flag.
     flag_reachable_indices = reachable_indices
     if mode == "verbatim" and episodic_ids is not None:
         reachable_indices = np.array(
@@ -1625,16 +1339,7 @@ def _recall_core(
 
     corrector_base_score: dict[str, float] = {}
 
-    # Each entry carries the served reason string, assembled DURING scoring
-    # so every additive term and multiplier that touched the score is in it
-    # — the printed arithmetic must reconcile with the served number.
     scored: list[tuple[float, UUID, str]] = []
-    # Call-local: the per-call community_id / profile_modulation_gain a
-    # candidate resolves to this call, keyed by record id. Read at response
-    # construction and threaded to _apply_post_rank_pipeline -- the shared
-    # SimpleRecordView objects in graph._records_view_cache are never
-    # field-mutated with these values (they would otherwise leak across
-    # calls that reuse the same cached object on a HIT).
     _local_community_id: dict[UUID, UUID] = {}
     _local_profile_gain: dict[UUID, dict] = {}
     tier_boost = _tier_knowledge_boost()
@@ -1678,8 +1383,6 @@ def _recall_core(
             _stage_timings["t11_t12"] = (time.perf_counter() - _t11_t12_t0) * 1000.0
 
         _rank_t0 = time.perf_counter() if _stage_profile_on else 0.0
-        # Widened so a primed candidate survives winners.truncate(k+k_margin)
-        # (lib.rs) -- byte-identical to the shipped constant when unprimed.
         _prime_k_margin = (
             RUST_SCORER_K_MARGIN if not primed_ids
             else max(RUST_SCORER_K_MARGIN, int(flag_reachable_indices.size))
@@ -1720,10 +1423,6 @@ def _recall_core(
             _stage_timings["rank"] = (time.perf_counter() - _rank_t0) * 1000.0
 
         if result_damp < 1.0:
-            # Mirrors the Python-path damp: degree/community/knowledge
-            # boosts already carry it (applied inside the Rust call), tier,
-            # salience and the semantic lift are Bucket-B and carry it here,
-            # at the same insertion point the Python path uses.
             flat_cosine_pool = True
             tier_boost = 1.0 + (tier_boost - 1.0) * result_damp
             salience_step = salience_step * result_damp
@@ -1791,9 +1490,6 @@ def _recall_core(
                         )
                         reason += f" | xgain {gain_product:.3f}"
             if mode != "verbatim" and cue_intent != "historical_verbatim":
-                # Both terms MUST read salience_level from the same source --
-                # rec.salience_level, the pool-cache field -- so they cannot
-                # disagree about the same candidate within one scoring pass.
                 _rec_salience_level = getattr(rec, "salience_level", None)
                 _xtier = rank_boost.tier_multiplier(
                     tier=getattr(rec, "tier", None),
@@ -1836,13 +1532,6 @@ def _recall_core(
             degree = _global_deg_override
             max_deg = float(getattr(graph, "_max_degree", 0) or 0)
         else:
-            # Recomputed every call -- no cross-call memoization on the graph.
-            # Ranking degree counts EARNED edges only: similarity links inferred
-            # at insert and entity anchors minted at sleep must not inflate hub
-            # rank — on look-alike corpora the inferred clique otherwise
-            # outranks the true target on degree alone. Every other edge type
-            # (hebbian, contradicts, schema, temporal) is earned by use or by
-            # consolidation and keeps its degree weight.
             degree = {
                 str(nid): deg
                 for nid, deg in graph.degrees(
@@ -1854,11 +1543,6 @@ def _recall_core(
             _stage_timings["degree"] = (time.perf_counter() - _degree_t0) * 1000.0
         log_max_deg = log(1.0 + max_deg) if max_deg > 0 else 0.0
 
-        # Cleanup-attractor: a bounded shortlist of the
-        # current candidates' structural HVs, used to snap a noisy structural HV
-        # to its nearest codebook entry ONLY within a rejection threshold, before
-        # the structural-similarity score is computed. Bounded to <=200 entries
-        # regardless of how far the confidence widen grew reachable_indices.
         _cleanup_shortlist_hvs: list[bytes] = [
             records_cache[pool_ids[int(i)]].structure_hv
             for i in reachable_indices[:200]
@@ -1878,11 +1562,6 @@ def _recall_core(
             _spread_min = _env_weight("IAI_MCP_COS_SPREAD_MIN", COS_SPREAD_MIN)
             _damp = _flat_cosine_damp(_cos_spread, _spread_min)
             if _damp < 1.0:
-                # Degree, community bias and the knowledge boost are dampened
-                # together: with the head flat, any of them would decide the
-                # ranking exactly the way degree used to. The age penalty
-                # survives deliberately — recency is the honest tie-breaker
-                # when similarity carries no signal.
                 effective_w_degree *= _damp
                 mode_bias *= _damp
                 flat_cosine_pool = True
@@ -1920,8 +1599,9 @@ def _recall_core(
                 spread_contrib = 0.0
                 if w_spread_act > 0.0:
                     _prov = spread_provenance.get(cid)
-                    # Transfer rides ONLY a fully transfer-carrying path (entity
-                    # anchors); the similarity/hebbian mesh must not carry it.
+                    # Transfer rides ONLY a fully transfer-carrying path
+                    # (entity anchors); the similarity/hebbian mesh must not
+                    # carry it.
                     if _prov is not None and _prov[2]:
                         _seed_idx = id_to_idx.get(_prov[0])
                         if _seed_idx is not None:
@@ -1973,12 +1653,6 @@ def _recall_core(
                     )
                 if profile_state:
                     if cand_community is not None or isinstance(rec, SimpleRecordView):
-                        # SimpleRecordView is always call-local (never trust a
-                        # residual attribute -- cache-HIT reuse risk); other
-                        # records_cache value types are per-call-fresh, so when
-                        # this call did not gate them into a community, fall
-                        # back to their own persisted community_id below,
-                        # exactly as before this fix.
                         gains = profile_modulation_for_record(
                             rec, profile_state, knobs_applied=knobs_applied,
                             community_id_override=cand_community,
@@ -2082,12 +1756,9 @@ def _recall_core(
             for j, row in enumerate(scored):
                 tgt = anchor_target.get(str(row[1]))
                 if tgt is not None and row[0] < tgt:
-                    # The served score is replaced wholesale — the reason
-                    # must say so instead of describing the old arithmetic.
                     scored[j] = (tgt, row[1], row[2] + " | anchored-below-corrector")
 
     if primed_ids:
-        # A primed candidate can never eclipse the top genuine fused score.
         _proc_prime_unprimed = [s for s, cid, _ in scored if cid not in primed_ids]
         if _proc_prime_unprimed:
             _proc_prime_ceiling = max(_proc_prime_unprimed) - _PROC_PRIME_CLAMP_EPS
@@ -2112,14 +1783,6 @@ def _recall_core(
         tokens = len(rec.literal_surface) // 4
         suggestions = graph.two_hop_neighborhood([cid], top_k=3)[:3]
         _prov = (rec.provenance or [{}])[0]
-        # SimpleRecordView instances can be the SAME object served again on
-        # a cache HIT, which would leak a stale attribute across cues if
-        # trusted -- this local dict exists to prevent that, so their
-        # attribute is never trusted, even as a fallback. Other
-        # records_cache value types (MemoryRecord from the store-fallback
-        # branch) are always fetched fresh this call and never cache-reused
-        # across calls -- their own persisted field is an unchanged, safe
-        # fallback when this call did not gate the record into a community.
         _served_community_id = _local_community_id.get(
             cid,
             None if isinstance(rec, SimpleRecordView) else getattr(rec, "community_id", None),
@@ -2170,7 +1833,7 @@ def _recall_core(
             session_id=session_id,
             buffered=True,
         )
-    except Exception as exc:  # noqa: BLE001 -- telemetry must never crash recall
+    except Exception as exc:  # noqa: BLE001
         logger.debug("retrieval_arousal_ab_emit_failed: %s", exc)
 
     try:
@@ -2192,7 +1855,7 @@ def _recall_core(
                 session_id=session_id,
                 buffered=True,
             )
-        except Exception as exc:  # noqa: BLE001 -- telemetry MUST NOT break recall
+        except Exception as exc:  # noqa: BLE001
             logger.debug("recall_timing_emit_failed: %s", exc)
 
     core_hints: list[dict] = []
@@ -2229,10 +1892,6 @@ def _recall_core(
                     _stage_timings[_key] = float(hydrate_stage_timings[_key] or 0.0)
         _last_stage_timings_ms.clear()
         _last_stage_timings_ms.update(_stage_timings)
-    # The corpus-stable community count, NOT len(community_scores) -- the
-    # max-node gate scores only communities with a member in this query's
-    # candidate pool, which shrinks and grows per query. mid_regions is the
-    # full corpus grouping the gate was built from.
     return _RecallCoreResult(
         scored_hits=scored_hits,
         activation_trace=activation_trace,
@@ -2275,14 +1934,12 @@ def _apply_post_rank_pipeline(
     if hits:
         try:
             from iai_mcp.provenance_buffer import defer_provenance
-            # Read-only input (hits), no return value read by this call --
-            # suppressing it changes zero bytes of the response.
             if not recall_suppressed.get():
                 defer_provenance(
                     store,
                     [(h.record_id, cue, session_id) for h in hits],
                 )
-        except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("provenance_defer_failed: %s", exc)
 
     anti_hits = _find_anti_hits(
@@ -2299,7 +1956,7 @@ def _apply_post_rank_pipeline(
                 records_cache=records_cache,
                 contradicts_outgoing=contradicts_outgoing,
             )
-        except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("s4_on_read_check_batch_failed: %s", exc)
             hints = []
 
@@ -2311,10 +1968,6 @@ def _apply_post_rank_pipeline(
                 rec = records_cache.get(h.record_id)
                 if rec is None:
                     continue
-                # Same rationale as the community_id read above: SimpleRecordView
-                # instances are never trusted for a residual field value (cache-HIT
-                # reuse risk); other records_cache value types are per-call-fresh
-                # and their own persisted field is a safe, unchanged fallback.
                 gains = (profile_gains or {}).get(h.record_id)
                 if gains is None:
                     gains = (
@@ -2343,18 +1996,16 @@ def _apply_post_rank_pipeline(
                                 edge_type="profile_modulates",
                                 delta=_chunk_deltas,
                             )
-                        except Exception as _chunk_exc:  # noqa: BLE001 — per-chunk degrade
+                        except Exception as _chunk_exc:  # noqa: BLE001
                             logger.debug("boost_edges_chunk_failed: %s", _chunk_exc)
-                except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("boost_edges_profile_modulates_failed: %s", exc)
             else:
                 try:
                     store.queue_profile_modulate(modulate_pairs, modulate_deltas)
-                except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("queue_profile_modulate_failed: %s", exc)
 
-    # Freshness markers carry score 0.0 by design — they are recency signal,
-    # not ranker output, and would collapse the nightly entropy to zero.
     _curio_hits = [
         h for h in s4_scope_hits if h.reason != "pending-recency"
     ][:10]
@@ -2365,8 +2016,6 @@ def _apply_post_rank_pipeline(
                 kind="deferred_curiosity_input",
                 data={
                     "hit_ids": [str(h.record_id) for h in _curio_hits],
-                    # Entropy is computed at night from these scores; the
-                    # ranker state cannot be reconstructed after the fact.
                     "scores": [float(h.score) for h in _curio_hits],
                     "cue": cue[:200],
                     "session_id": session_id,
@@ -2376,7 +2025,7 @@ def _apply_post_rank_pipeline(
                 session_id=session_id,
                 buffered=True,
             )
-        except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("deferred_curiosity_input_event_failed: %s", exc)
 
     patterns_observed: list[dict] = []
@@ -2393,9 +2042,6 @@ def _apply_post_rank_pipeline(
                 tier == "semantic"
                 and any(t.startswith("pattern:") for t in tags)
             )
-            # procedural chunks are dropped silently here, never summarized —
-            # a structured priming surface belongs to the retrieval-priming
-            # consumer, not this filter
             is_procedural = tier == "procedural"
             if is_procedural:
                 continue
@@ -2416,7 +2062,7 @@ def _apply_post_rank_pipeline(
                         evidence_count = sum(
                             len(v) for v in _schema_edges.values()
                         )
-                    except Exception as exc:  # noqa: BLE001 — degradable evidence count
+                    except Exception as exc:  # noqa: BLE001
                         logger.debug("evidence_count_incident_edges_failed: %s", exc)
                         evidence_count = 0
                     patterns_observed.append({
@@ -2433,12 +2079,10 @@ def _apply_post_rank_pipeline(
         try:
             from iai_mcp.core import task_support_probe_active
             _probe_active = task_support_probe_active()
-        except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+        except Exception as exc:  # noqa: BLE001
             logger.debug("task_support_probe_active_lookup_failed: %s", exc)
             _probe_active = False
         _suggestions_visible_now = suggestions_visible(profile_state or {}, _probe_active)
-        # Gated to null at emit (never inside the pure spec): a flat backend
-        # or K below the floor carries no honest concentration signal.
         from iai_mcp.lilli.cycle.sleep_pipeline._knob_tune_specs import K_MIN
         _gate_signal_valid = (
             community_backend != "flat"
@@ -2468,7 +2112,7 @@ def _apply_post_rank_pipeline(
             session_id=session_id,
             buffered=True,
         )
-    except Exception as exc:  # noqa: BLE001 -- retrieval hot-path fail-safe
+    except Exception as exc:  # noqa: BLE001
         logger.debug("retrieval_used_event_failed: %s", exc)
 
     return hits, anti_hits, hints, patterns_observed
@@ -2508,9 +2152,6 @@ def recall_for_response(
             budget_tokens,
         )
 
-    # Bounded full-quality spread — the default fast-inner-loop parameters.
-    # Wall-clock latency is never a control input; it is written at the end
-    # of this function for telemetry/probe use only.
     _k_com = 3
     _s_hops = 2
 
@@ -2545,9 +2186,6 @@ def recall_for_response(
         retrieval_weights=retrieval_weights,
     )
 
-    # store is passed for the bounded hit-timestamp fill: the maps carry only
-    # contradiction-involved timestamps, and each hit's own valid_from comes
-    # from one <=k-id lookup.
     derive_temporal_validity(
         store, core.scored_hits, outgoing=_tv_outgoing, ts_by_id=_tv_ts,
     )
@@ -2585,21 +2223,12 @@ def recall_for_response(
         hits.append(hit)
         budget_used += tokens
 
-    # Fold the pending-recency markers THROUGH the same token budget that
-    # capped the regular hits above, instead of appending them past the cap.
-    # The freshness markers (score=0.0) are the lowest-priority surfaces; a
-    # marker that would push past budget may trim the lowest-priority *regular*
-    # hit to make room, but the markers' total token cost is capped at
-    # _MARKER_BUDGET_SHARE of the budget — past that cap the marker is dropped,
-    # never another ranked hit.
     try:
         _pending_n = max(10, len(hits))
         _pending_markers = store.recent_pending_markers(n=_pending_n)
         _ranked_ids: set = {h.record_id for h in hits}
         _marker_budget = int(budget_tokens * _MARKER_BUDGET_SHARE)
         _marker_used = 0
-        # The share cap only protects ranked hits; with none packed, markers
-        # may fill the whole budget (degraded freshness-only serving).
         _has_ranked = bool(hits)
         for _pm in _pending_markers:
             if _pm.id in _ranked_ids:
@@ -2607,9 +2236,6 @@ def recall_for_response(
             _pm_tokens = len(_pm.literal_surface or "") // 4
             if _has_ranked and _marker_used + _pm_tokens > _marker_budget:
                 continue
-            # Reclaim budget from the lowest-priority regular (non-marker) hit
-            # when this marker would overflow. Regular hits keep score order
-            # (highest first), so the last regular hit is the cheapest to drop.
             while budget_used + _pm_tokens > budget_tokens and hits:
                 _regular_idx = next(
                     (
@@ -2624,8 +2250,6 @@ def recall_for_response(
                 _dropped = hits.pop(_regular_idx)
                 budget_used -= len(_dropped.literal_surface) // 4
             if budget_used + _pm_tokens > budget_tokens and hits:
-                # No regular hit left to reclaim and the marker still overflows;
-                # skip it rather than exceed budget.
                 continue
             _ranked_ids.add(_pm.id)
             hits.append(MemoryHit(
@@ -2644,20 +2268,16 @@ def recall_for_response(
             ))
             budget_used += _pm_tokens
             _marker_used += _pm_tokens
-    except Exception as _pm_exc:  # noqa: BLE001 -- recency union is additive; never crash recall
+    except Exception as _pm_exc:  # noqa: BLE001
         logger.debug("pending_markers_union_failed: %s", _pm_exc)
 
-    # Legacy-only pre-budget-pack enrichment. The sole post-budget-pack
-    # _backfill_hit_metadata() call below covers hits+anti_hits with the
-    # identical 4 fields; running this here too wastes decode on any hit
-    # later dropped before the response is built.
     if _crossing_consolidation_off():
         _enrich_ids = [_h.record_id for _h in hits if _h.session_id is None]
         _enrich_batch: dict = {}
         if _enrich_ids:
             try:
                 _enrich_batch = store.get_batch(_enrich_ids)
-            except Exception as _exc:  # noqa: BLE001 -- additive enrichment, never crash recall
+            except Exception as _exc:  # noqa: BLE001
                 logger.debug("hit_provenance_enrich_batch_failed: %s", _exc)
                 _enrich_batch = {}
         for _h in hits:
@@ -2690,13 +2310,6 @@ def recall_for_response(
     )
 
     if hits:
-        # Final budget pack after the post-rank pipeline may have reordered the
-        # list. Pack regular hits in their post-rank order up to budget, then
-        # fold the recency markers back in within whatever budget remains,
-        # trimming the lowest-priority regular hit when a marker needs room —
-        # but only within the markers' _MARKER_BUDGET_SHARE slice. Freshness
-        # markers survive the cap without starving the ranked hits; total
-        # emitted token cost stays at or under budget_tokens.
         _regular = [h for h in hits if h.reason != "pending-recency"]
         _markers = [h for h in hits if h.reason == "pending-recency"]
 
@@ -2709,9 +2322,6 @@ def recall_for_response(
             _final_hits.append(_fh)
             _final_budget += _fh_tokens
 
-        # Same share cap as the union fold above: markers reclaim ranked
-        # budget only within _MARKER_BUDGET_SHARE; with no ranked hits packed
-        # they may fill the whole budget.
         _mk_budget = int(budget_tokens * _MARKER_BUDGET_SHARE)
         _mk_used = 0
         _has_ranked_final = bool(_final_hits)
@@ -2767,49 +2377,6 @@ def merge_authority_hits(
     budget_tokens: int,
     max_hits: int = _POST_RANK_MAX_HITS,
 ) -> tuple[list[MemoryHit], int]:
-    """Union exact-similarity authority hits (head) with the pipeline's
-    associative hits (tail), re-packed to the token budget.
-
-    The head is exact-similarity hits in the given order, deduped against the
-    tail by record id. The tail is the pipeline hits not already in the head,
-    in their existing order — this preserves graph rank order and any
-    pending-recency markers exactly where the pipeline placed them. The union
-    is packed head-then-tail with the same token-budget semantics as the
-    pipeline's own pack loop: token cost is ``len(literal_surface) // 4``,
-    packing stops at ``max_hits``, and stops on overflow once at least one hit
-    is packed. Because the head packs first, no tail hit can ever consume
-    budget before a head hit — ranking may only reorder the tail.
-
-    The authority guarantee is INCLUSION in the packed response (no false
-    negatives), not a frozen head order. This function fixes membership and
-    budget only; a caller applying a correctness-driven re-rank afterward
-    (e.g. temporal-validity downweight for stale/contradicted records) is
-    expected to reorder the returned list freely as long as it never drops an
-    authority hit that was packed here.
-
-    This plain pack loop does not run the pipeline's separate marker-reclaim
-    fold, so a pending-recency marker (score 0.0, placed at the tail end) is
-    the first casualty of head budget consumption here rather than getting
-    the reclaim protection it has on the pipeline-only path. This is an
-    accepted trade-off of authority-first ranking, not a bug: authority
-    (guaranteed-correct exact matches) outranks freshness markers under
-    budget pressure.
-
-    An empty authority list is an identity fast path: the pipeline hits and
-    their caller-supplied budget accounting are returned unchanged, so
-    disabling or omitting the authority produces zero behavioral drift.
-
-    When a record appears in both head and tail, the displaced tail hit's
-    ``adjacent_suggestions`` (graph-derived, absent on a fresh authority hit)
-    are copied onto the surviving head hit before the tail hit is dropped, so
-    the association data is not silently lost to the authority promotion.
-    The displaced hit's SCORE survives the same way when it is higher: the
-    graph rank carries correctness signals the raw cosine cannot (knowledge
-    boost, lexical fusion, community bonus), and the authority contributes
-    inclusion, never a score wipe — otherwise the caller's post-merge
-    re-sort would silently reduce every authority-head candidate back to
-    pure cosine order.
-    """
     if not authority_hits:
         return pipeline_hits, sum(len(h.literal_surface) // 4 for h in pipeline_hits)
 
@@ -2820,10 +2387,6 @@ def merge_authority_hits(
             if displaced.adjacent_suggestions and not h.adjacent_suggestions:
                 h.adjacent_suggestions = list(displaced.adjacent_suggestions)
             if displaced.score > h.score:
-                # The authority hit keeps its identity but serves the higher
-                # pipeline score — the reason must carry both provenances,
-                # and the downweight state must travel WITH the score or a
-                # later stale pass halves an already-halved number.
                 h.score = displaced.score
                 h.reason += f" | score from pipeline rank: {displaced.reason}"
                 if getattr(displaced, "_stale_downweighted", False):
@@ -2897,9 +2460,6 @@ def recall_for_benchmark(
             patterns_observed=core.patterns_observed,
         )
 
-    # Parity with the production recall path: superseded hits carry a past
-    # valid_to and are downweighted BEFORE truncation, so the benchmark
-    # measures the ordering production actually serves.
     derive_temporal_validity(
         store, core.scored_hits, outgoing=_tv_outgoing, ts_by_id=_tv_ts,
     )

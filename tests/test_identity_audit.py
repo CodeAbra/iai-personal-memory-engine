@@ -77,7 +77,7 @@ def test_audit_runs_even_when_paused(monkeypatch):
 
     asyncio.run(runner())
 
-    assert len(s5_calls) >= 1, "audit did NOT fire while daemon was 'paused' (C6 violation)"
+    assert len(s5_calls) >= 1, "audit did NOT fire while daemon was 'paused'"
 
 
 def test_audit_shuts_down_cleanly(monkeypatch):

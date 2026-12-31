@@ -1,13 +1,3 @@
-"""Coverage for the reconciled `iai-mcp tools` operator CLI subcommands:
-search-symbol, search-xref, session-search, and stats.
-
-Each test drives the `cmd_tools_*` handler directly against isolated
-temporary stores -- either by monkeypatching the underlying default-root
-helper the handler's callee resolves against (real I/O, no home-directory
-dependence) or, for session-search, via the session store's own
-`IAI_TOOLS_ROOT` env override.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -154,10 +144,6 @@ def test_stats_dispatches_and_prints_real_counts(tmp_path: Path, monkeypatch, ca
 def test_both_index_call_sites_pass_the_dot_dir_allowlist_constant(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """The console script's _cmd_index and the operator CLI's cmd_tools_index
-    are two duplicated implementations, patched together by design -- this
-    proves both actually pass the same shared allowlist constant, not just
-    one of them."""
     recorded_allowlists: list = []
 
     def _spy_iter_study_files(path, **kwargs):

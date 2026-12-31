@@ -38,8 +38,7 @@ def test_get_unknown_id_returns_none(tmp_path):
 
 def test_get_known_id_roundtrip_with_decrypt(tmp_path):
     store = MemoryStore(path=tmp_path)
-    # non-English fixture data: multilingual behavior under test — keep
-    verbatim = "пусть каждое слово сохранится точно — G2 fidelity"
+    verbatim = "пусть каждое слово сохранится точно"
     r = _make(text=verbatim)
     store.insert(r)
     got = store.get(r.id)
@@ -75,10 +74,6 @@ def test_get_does_not_call_unfiltered_to_pandas(tmp_path, monkeypatch):
         "tbl.search(...).where(...)."
     )
 
-    # Positive control: prove the patch fires on the class store.get queries
-    # through. A deliberate full-table to_pandas MUST be recorded, so the
-    # primary assertion above cannot pass as a silent no-op against a class the
-    # query path never touches.
     store.db.open_table(RECORDS_TABLE).to_pandas()
     assert unfiltered_calls, (
         "perf-fence mechanism check failed: a direct HippoTable.to_pandas() was "
